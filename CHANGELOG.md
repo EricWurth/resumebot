@@ -45,6 +45,21 @@ whole job system, and the night's time goes to roles that can still go somewhere
 - The engine's pauses during a night are shorter (copying your profile now costs about a quarter of what it did), and
   starting it no longer prints hundreds of warnings about old process versions.
 
+### New browsers: Camoufox, Firefox and a VPN
+
+- **Camoufox reads the sites.** Every page resumebot reads in a browser is now read in Camoufox, a privacy-focused
+  build of Firefox, in a window of its own that is never hidden. It replaces resumebot's own Chrome and its Chrome
+  setting. Camoufox is not bundled with resumebot: setup downloads a pinned release and checks it by hash, and the
+  install guide says where to get it by hand. Its tabs are muted, it keeps its cookies from night to night, and it
+  switches WebRTC off.
+- **Launch can use Firefox.** Launch in Browser opens your apply tabs in your own Chrome (the default) or your own
+  Firefox: Agent Settings, Missions, "Browser Launch opens its tabs in".
+- **A VPN for the job search.** In Search Settings, "Search from" takes the path of a WireGuard config file you already
+  have and the country your reads must come out of. Every read of the job search (boards, employers' sites, research
+  and the page browser) then goes through that tunnel, with no change to your computer's own network. If the tunnel is
+  down, nothing is read, rather than reading from your own address. Launch and mail use it when it is up. The one read
+  outside it is the lookup on a search engine you run yourself. It takes effect when the app next starts.
+
 ### Faster and lighter
 
 - The night reads all the boards it owes: a job system's reading pace counts every board it has to read that night,
