@@ -77,6 +77,20 @@ describe("the employers store", () => {
     expect(store.getState().rows.map((r) => r.id)).toEqual(["z"]);
   });
 
+  it("clears the rows when a read of a different view fails, and keeps them when the same query reloads and fails", async () => {
+    const { store, api } = await started();
+    vi.mocked(api.employers).mockRejectedValueOnce(new ApiError("down", 503));
+    await store.setView("all");
+    expect(store.getState().status).toBe("error");
+    expect(store.getState().rows).toEqual([]);
+    await store.setView("open");
+    expect(store.getState().rows.map((r) => r.id)).toEqual(["a", "b"]);
+    vi.mocked(api.employers).mockRejectedValueOnce(new ApiError("down", 503));
+    await store.reload();
+    expect(store.getState().status).toBe("error");
+    expect(store.getState().rows.map((r) => r.id)).toEqual(["a", "b"]);
+  });
+
   it("waits for the typing to pause: a word typed letter by letter is one ask, with the letters shown at once", async () => {
     const { store, api } = await started();
     vi.mocked(api.employers).mockClear();

@@ -9,8 +9,11 @@ the engine was given, and never commit (the route owns the transaction; the nigh
 session, is saved at the safe points two of its loops name, `checkpoint.reached`).
 """
 
+import asyncio
 import logging
+import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 
 from process_engine.errors import ActionError
@@ -21,29 +24,40 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
 from app.inbox import events
-from app.jobsearch import off_turn, stages
+from app.jobsearch import off_turn, posting_link, stages
 from app.jobsearch.address import is_board_link
 from app.jobsearch.employers import core as employers
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.employers import not_checked, resolve, signals
 from app.jobsearch.employers import pairs as employer_pairs
+from app.jobsearch.employers import waiting as waiting_employers
 from app.jobsearch.fetch import polite
 from app.jobsearch.fit import classifier, freshness, scoring
 from app.jobsearch.gating import check as gating
 from app.jobsearch.gating import sentence_gates, sift
 from app.jobsearch.imports.tracker import slugify
 from app.jobsearch.measures.pay_place import Gates, as_date, match_key, role_facts
-from app.jobsearch.models import ORIGIN_SCOUT, JobPosting, Opportunity, SearchRun, StageMove
+from app.jobsearch.models import ORIGIN_SCOUT, CleansedPosting, JobPosting, Opportunity, SearchRun, StageMove
 from app.jobsearch.pipeline import quiet
+from app.jobsearch.postings import (
+    board_log,
+    cleansed,
+    list_text,
+    read_progress,
+    role_postings,
+    same_role,
+    site_reads,
+    texts_first,
+    whole,
+)
 from app.jobsearch.postings import index as postings
-from app.jobsearch.postings import read_progress, role_postings, same_role, site_reads, whole
 from app.jobsearch.postings import sourced as sourcing
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.views import engine_gates
 from app.jobsearch.research import keep_current, prioritize
 from app.jobsearch.states import StopGate, StopStep
-from app.jobsearch.work import checkpoint, queue
-from app.sites import job_systems, read_probe, where
+from app.jobsearch.work import checkpoint, clock, functions, queue
+from app.sites import job_systems, read_probe, read_set, where
 from app.sites import registry as site_registry
 from app.timeutil import owner_today
 
@@ -117,8 +131,8 @@ async def scored(session: AsyncSession, owner: str, raw: dict, profile, target_r
     known = role_facts(raw, engine_gates(profile), owner_today())
     breakdown = scoring.compute(
         raw["fit_breakdown"], profile,
-        {**employers.facts(employer), **gating.job_facts(gating.report_subject(raw, employer, target_role), profile,
-                                                         owner_today())},
+        {**employers.facts(employer, None, profile.settings.layoff_window_days),
+         **gating.job_facts(gating.report_subject(raw, employer, target_role), profile, owner_today())},
         facts={"age_days": known["age_days"], "ask": known["ask"], **freshness.facts(as_date(raw.get("posted")), seen)},
         target_role=target_role)
     return {**raw, "fit": breakdown["total"]}, breakdown
@@ -211,11 +225,21 @@ async def store(session, instance, data):
     kept = screened = 0
     on = owner_today()
     texts: dict[str, str] = {}
-    for posting in (await session.scalars(select(JobPosting).where(
-            JobPosting.owner == data["owner"], JobPosting.opportunity_id.is_(None), JobPosting.text.is_not(None),
-            JobPosting.match_key.in_([r["key"] for r in (data.get("fresh") or {}).get("roles") or []] or [""])))).all():
-        if text := whole.of_posting(posting):  # only a source's own whole text is a description (`whole.of_posting`)
+    holders: dict[str, uuid.UUID] = {}  # the posting whose whole copy is the text, by match key (the role names it)
+    for posting, copy, in_copy in (await session.execute(
+            select(JobPosting, CleansedPosting.text_clean, cleansed.whole_sql(JobPosting.id, JobPosting.owner))
+            .outerjoin(CleansedPosting, and_(CleansedPosting.id == JobPosting.current_cleansed_id,
+                                             CleansedPosting.owner == JobPosting.owner))
+            .where(JobPosting.owner == data["owner"], JobPosting.opportunity_id.is_(None),
+                   JobPosting.match_key.in_([r["key"] for r in (data.get("fresh") or {}).get("roles") or []]
+                                            or [""])))).all():
+        # only a source's own whole text is a description (`whole.of_text`)
+        if text := whole.of_text(posting, role_postings.working_text(posting, copy)):
             texts[posting.match_key] = text
+            if in_copy and posting.text_let_go_at is None:  # a role takes its text from the copy, not a second copy
+                holders[posting.match_key] = posting.id
+            else:
+                holders.pop(posting.match_key, None)
     # The target role the title pass gave a posting (docs/PRD.md 30.5), for a role whose report names none.
     fresh_keys = [r["key"] for r in (data.get("fresh") or {}).get("roles") or []]
     matched = await _matched_roles(session, data["owner"], fresh_keys)
@@ -225,7 +249,8 @@ async def store(session, instance, data):
         if raw is None or verdict is None:
             continue
         keep = bool(verdict.get("keep"))
-        employer = await employers.find_or_make(session, data["owner"], raw["company"])
+        employer = await employers.find_or_make(session, data["owner"], raw["company"],
+                                                links=(raw.get("url"), raw.get("apply_url")))
         if texts.get(role["key"]):
             # The text the posting holds (the job system's own, or the page the app fetched) is
             # the role's, whole: a reader's own reading of it, when it sent one, is a summary of it (docs/PRD.md 39.29).
@@ -266,10 +291,11 @@ async def store(session, instance, data):
             "comp": raw.get("comp") or _comp_text(raw),
             "comp_source": raw.get("comp_source") or ("posting" if (raw.get("comp") or _comp_text(raw)) else None),
             "location": raw.get("location"), "move_type": raw.get("work_mode"), "sector": raw.get("sector"),
-            "found": on, "board": raw.get("board"), "url": raw.get("url"), "apply_url": raw.get("apply_url"),
+            "found": on, "board": raw.get("board"), "url": posting_link.clean(raw.get("url")) or raw.get("url"),
+            "apply_url": posting_link.clean(raw.get("apply_url")) or raw.get("apply_url"),
             # The job board link the role was found at is kept for good, even once the employer's own posting is
             # found and becomes `url` (employers/follow.py).
-            "board_url": raw.get("url") if is_board_link(raw.get("url"), boards) else None,
+            "board_url": (posting_link.clean(raw["url"]) or None) if is_board_link(raw.get("url"), boards) else None,
             "ats": raw.get("ats"), "notes": "; ".join(n for n in notes if n) or None,
             "match_key": role["key"], "fit_evidence": evidence or None,
             "screened_out_reason": None if keep else verdict.get("reason"),
@@ -284,8 +310,11 @@ async def store(session, instance, data):
             # the reader left out is recorded as can't tell, so the role is not read again for it: only a rule that is
             # new or in new words, later, sends it back (39.15).
             "gate_answers": sentence_gates.record([], raw.get("gate_answers") or [], profile),
-            # Only the posting's own text (above) is kept as the description: a reader's reading is a summary.
-            "description": texts.get(role["key"]) or None,
+            # Only the posting's own text (above) is the role's text: a reader's reading is a summary. A posting that
+            # holds it in its copy is named for it and the role writes no description (docs/PRD.md 58); a posting with
+            # the text only in its column, a role the scout reported alone, is given the description.
+            "description": None if role["key"] in holders else texts.get(role["key"]) or None,
+            "text_posting_id": holders.get(role["key"]),
             "description_at": datetime.now(UTC) if texts.get(role["key"]) else None,
             "target_role": target, "matched_by_version": version if target else None,
         }
@@ -318,12 +347,13 @@ async def follow_postings(session, instance, data):
     to the round and to the night's read, never a reason to lose them: if it fails, what it did is rolled back, the
     failure is logged, and the process goes on.
 
-    Where the session can release (`db.can_release`: the night's read, outside any process engine call) each phase is
-    its own run of short turns: the follow and the sourcing commit their slices as they go, a phase that raises rolls
+    Where the session can release (`db.can_release`: the night's read and the search round's finish, which stop at this
+    step and run it with `process.run_deferred`, outside any process engine call) each phase is its own run of short
+    turns: the follow and the sourcing commit their slices as they go, a phase that raises rolls
     back only its uncommitted part (the slices already committed stay), and the turn is let go between the phases. The
     step stays re-runnable: the follow, the gate facts and the sourcing each do what is not yet done. Inside an engine's
-    call (`search_round`, `db.holding`) nothing can be committed or rolled back by half, so each phase keeps its
-    savepoint, as before."""
+    call (`db.holding`, or a round finished where the session cannot release) nothing can be committed or rolled back
+    by half, so each phase keeps its savepoint, as before."""
     free = db.can_release(session)
     try:
         if free:
@@ -371,7 +401,8 @@ async def summarize(session, instance, data):
         if reported else "The scout reported no roles."
     )
     span = scoring.bounds(await profile_store.current(session, data["owner"]))
-    best = [f"{r.title} at {r.company}" + (f" ({fit_words(r, span)})" if r.fit is not None else "") for r in top]
+    best = [f"{r.title} at {r.company}" + (f" ({fit_words(r, span)})" if scoring.own_fit(r) is not None else "")
+            for r in top]
     if top:
         text += " Likeliest: " + "; ".join(best) + "."
     run.status, run.ended_at, run.summary = "done", datetime.now(UTC), text
@@ -461,12 +492,25 @@ async def keep(session, instance, data):
 # --- reading the employers' boards (playbooks/jobsearch/read_boards.bpmn, docs/PRD.md path 28) ---------------------
 
 
-#: Careers pages read a night to find employers' job systems.
+#: Careers pages read a day (a night is one calendar day) to find employers' job systems.
 CAREERS_PAGES_A_NIGHT = 40
+#: How many careers pages the night looks at in the page browser (`resolve.look`): each is loaded at the natural pace.
+LOOKS_A_NIGHT = 20
 #: Descriptions read between two looks at the clock (the night's time limit, `polite.timeup`) and between two saves:
 #: four times the reads begun at once (`postings.READ_AT_ONCE`), so the slice's slowest host does not hold the rest of
 #: the width idle for long (docs/PRD.md 28.17).
 DETAILS_AT_A_TIME = 100
+
+
+async def _read_has_time() -> bool:
+    """Whether the read this step belongs to may still begin a careers-page look: its block of ticked hours has not
+    ended (`polite.READ_BY`, which the owner's own start outside every ticked hour sets to the next block's length) and
+    search activity was not paused (`polite.READ_STOP`). The look asks it before each employer and after each wait for
+    its turn, so the one in flight finishes and no new one starts; the employers left wait for a later block, nothing is
+    closed (the 2026-12-11 night review: 13 looks began after the read's block ended)."""
+    stop = polite.READ_STOP.get()
+    by = polite.READ_BY.get()
+    return not (stop and stop[0]) and (by is None or time.monotonic() < by)
 
 
 async def resolve_links(session, instance, data):
@@ -486,15 +530,35 @@ async def resolve_links(session, instance, data):
     await where.seed_employer_sites(session, owner)
     await db.release_if_free(session)
     watched = {e.id for e in await where.watched_employers(session, owner)}
+    # The employers a waiting role depends on, whose careers page names no system yet, are read and looked at too (PRD
+    # 32.3e): the same caps, and a system found for one leaves its site as the owner left it (`keep_off`).
+    waiting = await waiting_employers.without_system(session, owner)
+    # ... and so are the employers of the roles in Followup needed that are still worth chasing, the one with the most
+    # roles first (the owner, 2026-12-03: "yes"; the same caps, the same never-list), so the code-only title match can
+    # read more of the roles the app holds.
+    held = await waiting_employers.of_held_roles(session, owner)
+    line = sorted(waiting | set(held), key=lambda i: (i not in waiting, -held.get(i, 0), str(i)))  # a bar-beater first
+    waiting = waiting | set(held)
+    off = await job_systems.switched_off_ids(session, owner)  # a switched-off system's employers are not read
+    in_line = {i: n for n, i in enumerate(line) if i not in off} | dict.fromkeys(watched - waiting - off, len(line))
     await db.release_if_free(session)
+    if await read_progress.carried():
+        # The day's next block goes on with the day's read: its careers pages, looks and rechecks
+        # (`CAREERS_PAGES_A_NIGHT`, `LOOKS_A_NIGHT`, the owner's `rechecks_a_night`) are the day's, made once by the
+        # read before it.
+        await where.seed_employer_sites(session, owner, keep_off=waiting)
+        await db.release_if_free(session)
+        return {"found": found}
     fetch = polite.make()
     try:
-        pages = await resolve.from_pages(session, owner, fetch, limit=CAREERS_PAGES_A_NIGHT, only=watched)
-        whole = await resolve.complete_boards(session, owner, fetch, only=watched)
+        pages = await resolve.from_pages(session, owner, fetch, limit=CAREERS_PAGES_A_NIGHT, only=in_line)
+        whole = await resolve.complete_boards(session, owner, fetch, only=in_line)
     finally:
         await fetch.close()
+    await db.release_if_free(session)
+    await resolve.look(session, owner, limit=LOOKS_A_NIGHT, only=in_line, go_on=_read_has_time)
     await read_probe.hand_refused(session, owner, pages["refused"])
-    await where.seed_employer_sites(session, owner)
+    await where.seed_employer_sites(session, owner, keep_off=waiting)
     await db.release_if_free(session)
     # Last, so an employer whose system was found just now is seen: one on a system the server has no reader for is the
     # owner's browser's, not a site project's to try.
@@ -529,20 +593,40 @@ async def read_boards(session, instance, data):
     owner = data["owner"]
     fetch = polite.make()
     read = site_reads.combine({}, {})
+    beside = None  # the texts read beside the boards (`texts_first`)
     try:
-        skipped = (await where.unreadable_employer_ids(session, owner)
-                   | await job_systems.switched_off_ids(session, owner))
-        built_in, by_skill = await site_reads.plan(session, owner, [
-            e for e in await where.watched_employers(session, owner) if e.id not in skipped])
         # A job system with filters is asked for the owner's places (Hard pass's work location) and, between full reads,
         # for what is new (docs/PRD.md 39.5, 39.24); the gates then judge everything a board returns, as always.
-        gates = engine_gates(await profile_store.current(session, owner))
-        # Each part is its own: one that fails is logged, its saved boards kept, and the other still runs, so
-        # one failing part does not stop the other.
-        read = site_reads.combine(
-            await _part(session, "the employers' boards", postings.refresh(session, owner, fetch, only=built_in,
-                                                                           gates=gates)),
-            await _part(session, "the sites' skills", site_reads.refresh(session, owner, fetch, by_skill)))
+        current = await profile_store.current(session, owner)
+        gates = engine_gates(current)
+        await db.release_if_free(session)  # the parts take their own turns: this session's holds none while they read
+
+        async def built_in_part(part_session, into):
+            built_in, _ = await site_reads.plan(part_session, owner, await read_set.employers(part_session, owner))
+            return await postings.refresh(
+                part_session, owner, fetch, only=built_in, gates=gates,
+                posted_within_days=current.criteria.posted_within_days,
+                words=tuple(current.criteria.search_phrases()),
+                full_read_every_days=current.settings.full_read_every_days, into=into)
+
+        async def skilled_part(part_session, into):
+            _, by_skill = await site_reads.plan(part_session, owner, await read_set.employers(part_session, owner))
+            return await site_reads.refresh(part_session, owner, fetch, by_skill, into=into)
+
+        # The two parts are read beside each other (the week of nights to 2026-11-28: the built-in part, paced to fill
+        # the whole night, left the employers' own pages no time, so none was begun). Each has its own session (what it
+        # loads and writes is its own), its own counts, and the one fetcher, so a host's pace is shared. The night's
+        # division is unchanged: each site's share of the time left (`Night.seconds_for`). One that fails is logged, its
+        # saved boards kept, and the other still runs.
+        # The owed texts of the job systems are read beside the boards, ahead of each group's next board turn (the
+        # owner, 2026-12-08: "yes, A and B"; docs/PRD.md 28.5k); the step after the boards reads what is left.
+        async with (db.session_factory()() as built_in_session, db.session_factory()() as skilled_session,
+                    texts_first.alongside(owner, int(data.get("details_per_night") or 0), fetch) as beside):
+            first, second = await asyncio.gather(
+                _part(built_in_session, "the employers' boards", lambda into: built_in_part(built_in_session, into)),
+                _part(skilled_session, "the sites' skills", lambda into: skilled_part(skilled_session, into)))
+        read = site_reads.combine(first, second)
+        # (each part has noted its own counts, batch by batch and at its end: `_part`)
         await _recipes_upkeep(session, owner)
         await db.release_if_free(session)
     except Exception as exc:  # planning failed: nothing was read, and the rest of the night still goes on
@@ -555,8 +639,10 @@ async def read_boards(session, instance, data):
     # The postings of a board nothing reads are Not checked (docs/PRD.md 39.8), whatever took it out of the read; the
     # ones this read saw are open or closed as they were found (`postings.store`).
     marked = await not_checked.settle(session, owner)
-    return {**{k: read[k] for k in ("employers", "failed", "seen", "new", "closed", "reopened", "unread", "cut")},
-            "not_checked": marked, "faults": read["faults"][:20]}
+    return {**{k: read[k] for k in ("employers", "failed", "seen", "new", "closed", "reopened", "unread", "cut",
+                                    "rested")},
+            "rests": read.get("rests", []), "not_checked": marked, "faults": read["faults"][:20],
+            "texts_filled": beside.filled if beside is not None else 0}
 
 
 def _fault(what: str, exc: Exception) -> dict:
@@ -574,33 +660,97 @@ async def _let_go(session) -> None:
 
 
 async def _part(session, what: str, running) -> dict:
-    """One part of the read of the boards: its result, or, when it fails, nothing read and one fault naming it (logged
-    with its traceback), so the parts after it still run."""
+    """One part of the read of the boards: its result, or, when it fails, what it had counted before it failed (the
+    sites it read stay read and counted: `running` is given the dict the part fills as it goes) and one fault naming it
+    (logged with its traceback), so the parts after it still run. The part's counts are noted on the run as it goes (a
+    batch of sites at a time, `read_progress.note_sites`) and once more when it ends, whatever way: a part that is cut
+    off or cancelled (the night's end, a stop) keeps what it counted, and a read taken up again adds to it. A part that
+    finds the database too busy for its turn (`db.is_busy`: `Busy`, a pool timeout or SQLite answering busy; a try
+    changed nothing that was not saved) is tried once more."""
+    tries, stretch = 0, uuid.uuid4().hex[:8]  # this go at the part: a read taken up again makes its own
+    while True:
+        tries += 1
+        into: dict = {}
+        key = f"{what}|{stretch}|{tries}"
+        token = read_progress.PART.set((key, into))
+        result: dict | None = None
+        try:
+            try:
+                done = await running(into)
+                result = done
+                return done
+            except Exception as exc:
+                if db.is_busy(exc) and tries == 1:
+                    log.warning("reading %s found the database busy; it is tried once more", what)
+                    await _let_go(session)
+                    continue
+                log.exception("reading %s failed; the rest of the night's read goes on", what)
+                await _let_go(session)
+                kept = {k: v for k, v in (into.get("counts") or {}).items() if k in site_reads.COUNTS}
+                faults = [told for _, told in sorted(into.get("faults") or [], key=lambda f: f[0])]
+                result = {**site_reads.combine(kept, {"rests": list(into.get("rests") or [])}),
+                          "failed": kept.get("failed", 0) + 1, "faults": [*faults, _fault(what, exc)]}
+                return result
+        finally:
+            read_progress.PART.reset(token)
+            await _note_part(session, key, result, into)
+            await _save_part(session)
+
+
+async def _save_part(session) -> None:
+    """The part's tail writes (the night's request counts, `tonight.save`) are committed when the part ends, whatever
+    way and whether or not a release ran after them (`db.release_if_free` does nothing inside a savepoint or a
+    process step): the part's session is its own and is closed at the end of the read, which would drop them. Never
+    raises."""
     try:
-        return await running
-    except Exception as exc:
-        log.exception("reading %s failed; the rest of the night's read goes on", what)
+        await session.commit()
+    except Exception:
+        log.exception("could not save what a part of the night's read wrote last")
         await _let_go(session)
-        return {**site_reads.combine({}, {}), "failed": 1, "faults": [_fault(what, exc)]}
+
+
+async def _note_part(session, key: str, result: dict | None, into: dict) -> None:
+    """The part's counts on the run when it ends: its result, or, when it was cut off, what it had counted. Never
+    raises (a cancelled part is on its way out and the note is bookkeeping)."""
+    try:
+        await read_progress.note_counts(session, result if result is not None else read_progress.snapshot_of(into),
+                                        part=key)
+    except Exception:
+        log.exception("could not note the counts of a part of the night's read")
 
 
 async def read_board_feed(session, instance, data):
     """A board's signed-out job search, when the owner switched it on (PRD path 48): its postings join the same index.
     A step of its own, so a failure in the boards cannot skip it; a failure here is logged and counts nothing."""
     zero = {"seen": 0, "new": 0, "requests": 0, "backoffs": 0, "searches": 0, "searches_read": 0, "skipped": 0,
-            "unread": 0, "stopped": None, "mode": None, "details": 0, "lists_read": 0, "lists_missed": 0}
+            "unread": 0, "stopped": None, "mode": None, "details": 0, "lists_read": 0, "lists_missed": 0,
+            "gated_skips": 0, "employer_skips": 0, "dismissed": 0, "status_skips": 0}
     board = site_registry.board_reader("guest")
     if board is None:  # no reader of a followed board's search here
         return zero
-    try:
-        linked = await board.read_night(session, data["owner"])
-    except Exception:
-        log.exception("reading the board's feed failed; the rest of the night's read goes on")
-        await _let_go(session)
+    if await read_progress.carried():  # the day's earlier read made the day's searches (a night is one calendar day)
         return zero
+    # The feed's counts are kept on the run as each search is saved (`read_progress.note_part`, called by the board's
+    # reader through `read_progress.PART`), so a read killed in the middle keeps what its searches found.
+    into: dict = {}
+    key = f"{read_progress.BOARD_FEED}|{uuid.uuid4().hex[:8]}|1"
+    token = read_progress.PART.set((key, into))
+    linked: dict | None = None
+    try:
+        try:
+            linked = await board.read_night(session, data["owner"])
+        except Exception:
+            log.exception("reading the board's feed failed; the rest of the night's read goes on")
+            await _let_go(session)
+            return zero
+    finally:
+        read_progress.PART.reset(token)
+        await _note_part(session, key, {k: linked.get(k, 0) for k in ("seen", "new")} if linked else None, into)
+    assert linked is not None  # (a read that raised returned above)
     return {key: linked[key] for key in ("seen", "new", "requests", "backoffs", "searches", "searches_read", "skipped",
                                          "unread", "stopped", "mode", "details", "lists_read",
-                                         "lists_missed")}
+                                         "lists_missed", "gated_skips", "employer_skips", "dismissed",
+                                         "status_skips")}
 
 
 async def keep_current_step(session, instance, data):
@@ -645,8 +795,13 @@ async def merge_employers(session, instance, data):
 
 
 async def layoff_notices(session, instance, data):
+    """The layoff notices' feed, matched to the employers (`signals.load_warn`). A step that begins after the block's
+    end asks nothing (the owner, 2026-11-28: nothing new starts; docs/PRD.md 28.17): the feed is read by the next read
+    that reaches this step in its time."""
     fetch = polite.make()
     try:
+        if polite.timeup(fetch):
+            return {"added": 0, "employers": 0, "error": None}
         found = await signals.load_warn(session, data["owner"], fetch)
     finally:
         await fetch.close()
@@ -670,9 +825,9 @@ async def sift_postings(session, instance, data):
 
 
 async def quiet_roles(session, instance, data):
-    """A role whose posting the employer took down, and an Applied role with no word for the owner's number of days,
-    move to Gone Quiet (`quiet.py`; docs/PRD.md 14.7, 15.1.8). After the filter, which links a repost to its role, so a
-    role does not move on the night its repost first appears. Code only: no Claude and no fetching. A pass that cannot
+    """An Applied role with no word for the owner's number of days moves to Gone Quiet (`quiet.py`; docs/PRD.md 14.7,
+    15.1.8). A role no longer moves because its board stopped listing its posting (the owner, 2026-11-24), so `went` is
+    always 0 (the playbook still names it). Code only: no Claude and no fetching. A pass that cannot
     finish is logged and leaves the roles as they were: it never stops the night's read."""
     releasing = db.can_release(session)  # not inside a savepoint or a process step: the pass commits as it goes
     try:
@@ -687,10 +842,17 @@ async def quiet_roles(session, instance, data):
         if releasing:
             await session.rollback()
         return {"went": 0, "silent": 0, "days": None}
-    return {"went": result.went, "silent": result.silent, "days": result.days}
+    return {"went": 0, "silent": result.silent, "days": result.days}  # `went`: the playbook still names it
 
 
 async def read_descriptions(session, instance, data):
+    """The text of every open posting the code gates let through (`_read_descriptions`), tagged `reading_role_pages` and
+    in one time span of the night's ledger (`work/clock.py`)."""
+    with functions.doing(functions.READING_ROLE_PAGES), clock.span(functions.READING_ROLE_PAGES):
+        return await _read_descriptions(session, instance, data)
+
+
+async def _read_descriptions(session, instance, data):
     """The text of every open posting the code gates let through and that has none (docs/PRD.md 39.6), read by code
     from its job system with no Claude: the likeliest first, up to the mission's descriptions a night (-1: every one,
     of this set and of no other). The pages the filter read to learn where a posting is (`sifted.read`) came out of
@@ -698,31 +860,68 @@ async def read_descriptions(session, instance, data):
     a change to the owner's settings let through since, is in the set until it has its text."""
     read_for_places = int((data.get("sifted") or {}).get("read") or 0)
     left = postings.pages_left(int(data.get("details_per_night") or 0), read_for_places)  # None: no limit (limits.py)
-    query = select(JobPosting).where(*postings.needing_text(data["owner"])).order_by(
-        JobPosting.fit_prob.desc().nulls_last(), JobPosting.first_seen)
     if left is not None:  # a read taken up after a restart has spent part of the night's number already
         left = max(0, left - await read_progress.details_before())
     # The owed set is a long read (a long read): with no transaction open yet it is made in a
     # reader's session, which takes no writer's turn, and the rows are then taken into `session` for the fills.
     async with off_turn.reading(session) as reader:
-        waiting = list((await reader.scalars(query if left is None else query.limit(left))).all())
+        # A posting of a job system whose list carries the texts waits for its board's read (`list_text`, PRD 28.8a).
+        held_for_board = await list_text.waiting_clause(reader, data["owner"])
+        # Never-read postings (none, or a snippet) go before the re-reads of postings that hold text (the owner,
+        # 2026-12-08), the likeliest first inside each; `thin` says which a posting is, to count the re-reads apart.
+        thin = whole.posting_thin_sql()
+        query = select(JobPosting, thin).where(
+            *postings.needing_text(data["owner"]), *([held_for_board] if held_for_board is not None else [])
+        ).order_by(*postings.never_read_first(), JobPosting.fit_prob.desc().nulls_last(), JobPosting.first_seen)
+        got = (await reader.execute(query if left is None else query.limit(left))).all()
+        waiting = [row[0] for row in got]
+        rereads = sum(1 for _, is_thin in got if not is_thin)
     session.add_all(waiting)
     await read_progress.set_details_total(session, len(waiting))
     fetch = polite.make()
     filled, reached = 0, 0
+    by_reader, unfilled, why = Counter(), Counter(), Counter()  # for the night log's `texts.end` line
+    ended = "error"
     try:
         # The clock is looked at between slices: when the night's time has run out (docs/PRD.md 28.17) the rest are
-        # left as they are, for the next read to take first.
-        for start in range(0, len(waiting), DETAILS_AT_A_TIME):
-            if polite.timeup(fetch):
-                break
-            batch = waiting[start:start + DETAILS_AT_A_TIME]
-            filled += await postings.fill_details(session, fetch, batch)
-            reached = start + len(batch)
-            await checkpoint.reached()  # a slice's texts are whole: the read saves them here, not at the step's end
-            await read_progress.note_details(session, len(batch))
+        # left as they are, for the next read to take first. Each read group goes through its own postings in slices
+        # of its own, side by side with the others (one request in flight per system is the group's lease, as
+        # before), so a group waiting out a long pace holds back no other group's next slice. They share the one
+        # session, so its database work takes turns (`turn`); the pages are read with the turn free.
+        by_group: dict[str, list[JobPosting]] = {}
+        for posting in waiting:
+            by_group.setdefault(postings.read_group_of(posting), []).append(posting)
+        turn = asyncio.Lock()
+        reached_by = [0]  # postings the read is through with, over every group
+        timed_out = [False]
+
+        async def one_group(rows: list[JobPosting]) -> None:
+            nonlocal filled
+            for start in range(0, len(rows), DETAILS_AT_A_TIME):
+                if polite.timeup(fetch):
+                    timed_out[0] = True
+                    return
+                batch = rows[start:start + DETAILS_AT_A_TIME]
+                told = await (postings.fill_details_told(session, fetch, batch, turn=turn) if len(by_group) > 1
+                              else postings.fill_details_told(session, fetch, batch))
+                async with turn:
+                    filled += told.filled
+                    by_reader.update(told.by_reader)
+                    unfilled.update(told.unfilled)
+                    why.update(told.why)
+                    reached_by[0] += len(batch) - told.unfilled.get("timeup", 0)  # the block's end left the rest
+                    board_log.texts_slice(filled=told.filled, by_reader=told.by_reader,
+                                          left=len(waiting) - reached_by[0])
+                    await checkpoint.reached()  # a slice's texts are whole: the read saves them here
+                    await read_progress.note_details(session, len(batch))
+
+        await postings.gather_or_cancel(*(one_group(rows) for rows in by_group.values()))
+        reached = reached_by[0]
+        ended = "deadline" if timed_out[0] else "complete"
     finally:
         await fetch.close()
+        board_log.texts_end(owed=len(waiting), rereads=rereads, filled=filled, by_reader=by_reader, unfilled=unfilled,
+                            left=len(waiting) - reached, ended_by=ended, why=why, begun=reached)
     return {"filled": filled, "left": len(waiting) - reached}
 
 
@@ -738,8 +937,9 @@ def _register() -> None:
     reg("jobs.resolve_links", resolve_links, inputs=["owner"], outputs=["found"],
         description="Reads each employer's job system from the links the app holds.",
         source="backend/app/jobsearch/employers/resolve.py")
-    reg("jobs.read_boards", read_boards, inputs=["owner"],
-        outputs=["employers", "failed", "seen", "new", "closed", "reopened", "unread", "cut", "not_checked", "faults"],
+    reg("jobs.read_boards", read_boards, inputs=["owner", "details_per_night"],
+        outputs=["employers", "failed", "seen", "new", "closed", "reopened", "unread", "cut", "rested", "rests",
+                 "not_checked", "faults", "texts_filled"],
         description="Reads every switched-on site into the posting index, politely: an employer on a known job system "
                     "through its adapter, a site the scout learned through its saved skill. Records each failure. "
                     "Each board is read to its last page; when the night's time runs out, the boards not begun wait "
@@ -749,9 +949,9 @@ def _register() -> None:
     reg("jobs.read_board_feed", read_board_feed, inputs=["owner"],
         outputs=["seen", "new", "requests", "backoffs", "searches", "searches_read", "skipped", "unread", "stopped",
                  "mode", "details", "lists_read", "lists_missed"],
-        description="Reads a board's job search into the posting index when the owner switched it on and in the "
-                    "owner's off hours; nothing otherwise. Through the app's own Chrome, signed in, when it is up and "
-                    "signed in to the board (the page's own answers, else the page; the whole text of each new "
+        description="Reads a board's job search into the posting index when the owner switched it on, at the "
+                    "times its runbook names; nothing otherwise. In the board's own browser, signed in, when it is "
+                    "up and signed in to the board (the page's own answers, else the page; the whole text of each new "
                     "posting), else as a guest, every one of the owner's searches once. It waits out a slow-down, "
                     "skips a search the board cannot answer and ends at a refusal, a security check or repeated "
                     "slow-downs. A step of its own: a failure reading the boards cannot skip it.",

@@ -105,7 +105,7 @@ async def test_a_line_changed_and_changed_back_is_not_stale(js):
 async def test_a_change_to_the_target_role_stales_the_research_but_other_criteria_do_not(js):
     ids = await _two()
     criteria = copy.deepcopy(PROFILE["criteria"])
-    await _save("criteria", {**criteria, "positioning": "Said another way."})
+    await _save("criteria", {**criteria, "search_locations": ["A made-up other place"]})
     assert await _reasons(ids["Fabrikam"]) == []
     role = {**criteria["target_roles"][0], "qualifications": "A degree and ten years."}
     await _save("criteria", {**criteria, "target_roles": [role]})

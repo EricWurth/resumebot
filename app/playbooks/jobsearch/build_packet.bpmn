@@ -20,6 +20,8 @@
         <porter:field path="brief" type="object" description="What the gather found."/>
         <porter:field path="brief.ready" type="boolean" description="Whether there is a master resume to write from."/>
         <porter:field path="brief.library_started" type="boolean" description="Whether a story library build was started for it."/>
+        <porter:field path="planned" type="object" description="The planner's working notes for the letter: the key duty, the claim, a duty and a story for each paragraph, the first step and what nothing backs. Kept for the compose seat alone."/>
+        <porter:field path="planned.submitted" type="boolean" description="False only when the app closes the step without an answer. It does that by stopping the run, so the engine never sets it."/>
         <porter:field path="composed" type="object" description="What the composer's packet came to."/>
         <porter:field path="composed.submitted" type="boolean" description="False only when the app closes the step without an answer. It does that by stopping the run, so the engine never sets it."/>
         <porter:field path="composed.pages" type="number" description="How many pages the resume prints."/>
@@ -66,6 +68,7 @@
         <bpmn:flowNodeRef>Hold_packet</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>End_ready</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>End_held</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Gw_Plan_answered</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Gw_Compose_answered</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Gw_Facts_1_answered</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Gw_Fix_answered</bpmn:flowNodeRef>
@@ -74,7 +77,8 @@
         <bpmn:flowNodeRef>Gw_Final_fix_answered</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>End_failed</bpmn:flowNodeRef>
       </bpmn:lane>
-      <bpmn:lane id="Lane_packet_writer" name="Writer (seats: composer, facts gate, arbitrator)">
+      <bpmn:lane id="Lane_packet_writer" name="Writer (seats: planner, composer, facts gate, arbitrator)">
+        <bpmn:flowNodeRef>Plan</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Compose</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Facts_1</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Fix</bpmn:flowNodeRef>
@@ -102,20 +106,33 @@ Rules:
 Outputs: `brief.ready`, `brief.library_started`.
 What the owner sees: Nothing at this step.</bpmn:documentation>
       <bpmn:incoming>S_Start__Gather</bpmn:incoming>
-      <bpmn:outgoing>S_Gather__Compose</bpmn:outgoing>
+      <bpmn:outgoing>S_Gather__Plan</bpmn:outgoing>
     </bpmn:serviceTask>
+    <bpmn:task id="Plan" name="The writer plans the letter" porter:role="writer" porter:instructions="jobsearch.planner" porter:template="jobsearch.plan" porter:output="planned">
+      <!-- code: backend/app/jobsearch/writing/seats.py, backend/app/jobsearch/writing/packet_writer.py -->
+      <bpmn:documentation>Actor: Planner (Opus), a seat of the writer's kind: one model turn the runner starts with the step's instruction file and reply shape as its whole system prompt, no tools and no prompt cache of its own beyond the one compose reads.
+Trigger: The brief is ready and the story library is usable.
+Rules:
+1. It is handed exactly what the composer is handed (the posting, the role's research as a requirement match, the story library, the letter blocks and the owner's rules and limits), so the large part of its prompt is the same bytes as the composer's.
+2. It writes working notes and no letter sentences: the key duty of the job, one claim that meets it, the paragraphs in the order that argues best (one duty and one story each, with the ids that prove it and one detail that can be checked), the first step, and the must-haves nothing backs.
+3. The notes are kept as the run's data and handed to the composer only, as a guide to order and choice and never a source of facts. The facts gate, the fix and the arbitrator never see them; they are never printed.
+Outputs: `planned` (the notes).
+What the owner sees: "Waiting for the writer" on the role.</bpmn:documentation>
+      <bpmn:incoming>S_Gather__Plan</bpmn:incoming>
+      <bpmn:outgoing>S_Plan__Gw_Plan_answered</bpmn:outgoing>
+    </bpmn:task>
     <bpmn:task id="Compose" name="The writer composes the packet" porter:role="writer" porter:instructions="jobsearch.composer" porter:template="jobsearch.packet" porter:output="composed">
       <!-- code: backend/app/jobsearch/writing/seats.py, backend/app/jobsearch/writing/packet_writer.py -->
       <bpmn:documentation>Actor: Composer (Opus), a seat of the writer's kind: one model turn the runner starts with the step's instruction file and reply shape as its whole system prompt, no tools and no prompt cache.
-Trigger: The brief is ready and the story library is usable.
+Trigger: The plan was written.
 Rules:
-1. It is handed the posting, the role's research as a requirement match, the story library (resume lines by role with the owner's counts, scope lines, achievements, and the letter blocks by story) and the owner's rules and limits.
+1. It is handed the posting, the role's research as a requirement match, the story library (resume lines by role with the owner's counts, scope lines, achievements, and the letter blocks by story) and the owner's rules and limits, and the planner's notes (never printed, never a source of facts).
 2. It chooses the library's lines and their order, the scope lines, the competencies and two or three letter blocks, and writes only the headline, the summary, the letter's opening, the links between blocks and its close. It never rewords a library line.
 3. In the same turn it reads the whole packet end to end as a seasoned hiring manager and editor would, and cuts freely what is said twice, padded, overstated, or does nothing for this job.
 4. Code turns library ids into the master lines they rest on, keeps each role within the owner's count, puts its firm-side lines first where the owner's rules ask for it, prints only the competency terms a printed line carries, and cuts bullets until the resume fits the owner's page limit.
 Outputs: `composed.pages`, `composed.problems`.
 What the owner sees: "Waiting for the writer" on the role.</bpmn:documentation>
-      <bpmn:incoming>S_Gather__Compose</bpmn:incoming>
+      <bpmn:incoming>S_Plan__Compose</bpmn:incoming>
       <bpmn:outgoing>S_Compose__Gw_Compose_answered</bpmn:outgoing>
     </bpmn:task>
     <bpmn:serviceTask id="Check_1" name="Run the code fact checks" porter:action="jobs.packet_checks" porter:output="checked1">
@@ -285,6 +302,17 @@ Trigger: The packet was held.
 What the owner sees: the packet and its problems on the role's page.</bpmn:documentation>
       <bpmn:incoming>S_Hold_packet__End_held</bpmn:incoming>
     </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="Gw_Plan_answered" name="Did the planner answer?" default="S_Plan__Compose">
+      <bpmn:documentation>Actor: Job search.
+Trigger: The planner answered, or the app closed the step without an answer.
+Rules:
+1. Drawn for the reader of the file: the app closes a step that gets no answer by stopping the whole run from outside the engine, so the engine never sets `planned.submitted` to false and never takes the failed way. The run ends Stopped (see "Closed as failed").
+Outputs: The way out taken.
+What the owner sees: Nothing at this step.</bpmn:documentation>
+      <bpmn:incoming>S_Plan__Gw_Plan_answered</bpmn:incoming>
+      <bpmn:outgoing>S_Plan__Compose</bpmn:outgoing>
+      <bpmn:outgoing>F_Plan_failed</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
     <bpmn:exclusiveGateway id="Gw_Compose_answered" name="Did the composer answer?" default="S_Compose__Check_1">
       <bpmn:documentation>Actor: Job search.
 Trigger: The composer answered, or the app closed the step without an answer.
@@ -358,6 +386,7 @@ Rules:
 1. "Closed as failed" is how the app ends a run from outside the engine; the engine never takes this way, because nothing in the engine sets the step's answer to false. The run ends Stopped on the Agents page and the reason is kept in the run's history. Other stops (the time passed, removed, released back to the line, orphaned at start) are not failures and are not drawn.
 Outputs: Nothing; the run is cancelled from outside the engine.
 What the owner sees: the packet says it failed and offers Build again.</bpmn:documentation>
+      <bpmn:incoming>F_Plan_failed</bpmn:incoming>
       <bpmn:incoming>F_Compose_failed</bpmn:incoming>
       <bpmn:incoming>F_Facts_1_failed</bpmn:incoming>
       <bpmn:incoming>F_Fix_failed</bpmn:incoming>
@@ -366,7 +395,12 @@ What the owner sees: the packet says it failed and offers Build again.</bpmn:doc
       <bpmn:incoming>F_Final_fix_failed</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:sequenceFlow id="S_Start__Gather" sourceRef="Start_packet" targetRef="Gather"/>
-    <bpmn:sequenceFlow id="S_Gather__Compose" sourceRef="Gather" targetRef="Compose"/>
+    <bpmn:sequenceFlow id="S_Gather__Plan" sourceRef="Gather" targetRef="Plan"/>
+    <bpmn:sequenceFlow id="S_Plan__Gw_Plan_answered" sourceRef="Plan" targetRef="Gw_Plan_answered"/>
+    <bpmn:sequenceFlow id="S_Plan__Compose" name="It answered" sourceRef="Gw_Plan_answered" targetRef="Compose"/>
+    <bpmn:sequenceFlow id="F_Plan_failed" name="The app closed it as failed" sourceRef="Gw_Plan_answered" targetRef="End_failed">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">planned.submitted = false</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="S_Compose__Gw_Compose_answered" sourceRef="Compose" targetRef="Gw_Compose_answered"/>
     <bpmn:sequenceFlow id="S_Compose__Check_1" name="It answered" sourceRef="Gw_Compose_answered" targetRef="Check_1"/>
     <bpmn:sequenceFlow id="F_Compose_failed" name="The app closed it as failed" sourceRef="Gw_Compose_answered" targetRef="End_failed">

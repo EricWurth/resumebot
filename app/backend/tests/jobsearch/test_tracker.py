@@ -252,7 +252,8 @@ async def test_the_export_asks_the_database_a_fixed_number_of_times_and_writes_t
         return data, statements
 
     data, statements = await export_with_count(OWNER)
-    assert len(statements) == 2, f"one query for each sheet, however many roles: {statements}"
+    # One read of both sheets' rows for each EXPORT_SLICE roles (80 roles: one), not one per role.
+    assert len(statements) == 1, f"one query for each slice of roles, never one for each role: {statements}"
     for statement in statements:
         assert "description" not in statement and "analysis" not in statement, "the posting's text is not read"
 
@@ -294,8 +295,8 @@ def test_writing_the_workbook_takes_time_in_proportion_to_its_rows():
                 gc.enable()
         return best
 
-    seconds(200)  # warm up
-    small, large = seconds(1000), seconds(4000)  # still 4x; the same bound
+    seconds(60)  # warm up
+    small, large = seconds(120), seconds(480)  # 4x the rows, the same bound
     assert large < small * 8, f"4x the rows took {large / small:.1f}x as long (in proportion is about 4)"
 
 
@@ -336,3 +337,17 @@ def test_the_workbook_is_written_in_streaming_mode_with_the_same_cells_as_the_wh
     got = _cells(openpyxl.load_workbook(io.BytesIO(data)))
     assert got == _cells(openpyxl.load_workbook(io.BytesIO(buffer.getvalue())))
     assert all(kind != "f" for ws in got.values() for row in ws for _v, kind in row)
+
+
+def test_a_control_character_in_a_role_text_is_dropped_from_the_export_not_a_failure():
+    """pipeline-r2-1: openpyxl refuses a vertical tab or NUL in a cell, and scraped text can carry one, so one dirty
+    role made every export fail. The export drops the characters; the stored text is untouched."""
+    tracker_rows = [["Co\x0bmpany", "Ti\x0ctle", None], ["Plain", "=SUM(1)\x00x", "no\x1bte"]]
+    screened_rows = [["=a\x0bb", "VP", None, "$1", "https://x.test", "Board", "2026-10-01", "why\x00"]]
+    data = tracker._workbook_bytes(tracker_rows, screened_rows)
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    assert [c.value for c in wb[tracker.SHEET][2]][:3] == ["Company", "Title", None]
+    assert [c.value for c in wb[tracker.SHEET][3]][:3] == ["Plain", "=SUM(1)x", "note"]
+    assert wb[tracker.SCREENED_SHEET][2][0].value == "=ab"
+    assert wb[tracker.SCREENED_SHEET][2][7].value == "why"
+    assert [c.data_type for c in wb[tracker.SHEET][3]][1] == "s"

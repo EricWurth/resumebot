@@ -4,8 +4,10 @@ Only what must run at every start is here: filling in what a release added (the 
 missions, the process files) and settling what an interrupted run left. A repair of what an earlier release left behind,
 done once, is a migration (`migrations/versions`), never a step here."""
 
+import asyncio
 import gc
 import logging
+import time
 
 from process_engine import versions as proc_versions
 from process_engine.engine import keep_files
@@ -24,7 +26,7 @@ from app.jobsearch.owner_actions import runner as owner_runner
 from app.jobsearch.pipeline import stored_order
 from app.jobsearch.postings import same_role
 from app.jobsearch.profile import store as profile_store
-from app.jobsearch.research import keep_current, settle
+from app.jobsearch.research import settle
 from app.jobsearch.work import instruction_files, stuck
 from app.jobsearch.writing import seats
 from app.log_setup import configure_logging as configure_logging
@@ -58,7 +60,41 @@ async def build_lookups(owner: str) -> None:
             log.exception("start-up lookup %s failed; the engine starts without it", name)
 
 
-async def run_startup_fixups(session: AsyncSession, owner: str) -> None:
+#: The steps of `run_startup_fixups` that wait until the engine serves (`finish_after_serving`). Each one works out
+#: again, for every role, what the last run already stored, so the engine answers before it and not after it: on the
+#: owner's 5 GB database the stored order took 14 s of an idle PC and 84 to 123 s of a busy one (2026-11-24), the
+#: browser queue 4.5 s and 73 to 78 s. Until they have run, the board and the browser queue show what the last run left.
+LATE_STEPS = frozenset({"the stored order", "the browser work queue"})
+
+
+#: A step that finds the file held by the other program (`db.is_busy`) is tried again this many times in all, this
+#: many seconds apart, before the start goes on without it: the steps that take a night's runs up again after a
+#: restart run only here.
+BUSY_TRIES = 4
+BUSY_RETRY_SECONDS = 2.0
+
+
+async def finish_after_serving(owner: str) -> None:
+    """What the start leaves for after the engine serves, as one background task (`main._running`): the browser's
+    queue, the lookups the work asks for (the roles index, the classifier) and the stored order, in that order, so the
+    work that hands out jobs has its queue first and the board's order, which only reads, comes last. Nothing here is
+    waited for: a pass that needs a lookup before it is built makes it itself (the roles index is made by one call at a
+    time, the others wait for it). A step that fails is logged and the rest go on."""
+    began = time.monotonic()
+    try:
+        with db.background():  # the start's own limits (`db.background`)
+            async with db.session_factory()() as session:
+                await run_startup_fixups(session, owner, late=True, only=("the browser work queue",))
+            await build_lookups(owner)
+            async with db.session_factory()() as session:
+                await run_startup_fixups(session, owner, late=True, only=("the stored order",))
+    except Exception:
+        log.exception("the start's late steps failed; the engine goes on without them")
+    log.info("start-up timing: the late steps, %.1f s", time.monotonic() - began)
+
+
+async def run_startup_fixups(session: AsyncSession, owner: str, *, late: bool | None = None,
+                             only: tuple[str, ...] | None = None) -> None:
     """What every start does to the data before the app serves: fills in what a release added and settles what an
     earlier release left. Each step is safe to run again (tests/test_startup.py runs the start twice).
 
@@ -68,7 +104,11 @@ async def run_startup_fixups(session: AsyncSession, owner: str) -> None:
     step that works in batches (the stored order, the browser's queue) commits between them. A step that fails is rolled
     back to where it last committed and logged with its traceback, and the start goes on without it, so a bad row never
     turns into a crash loop and one step's database error never poisons the next (each step is safe to run again, so
-    what it committed before it failed stands)."""
+    what it committed before it failed stands).
+
+    `late` says which steps run: None (the default, a test and the whole app's seam) all of them; False the ones the
+    engine needs before it serves; True only the `LATE_STEPS`, which `finish_after_serving` runs once it does. `only`
+    names the steps to run among those."""
     steps = [
         ("the roster", lambda: roster.ensure_roster(session, owner)),
         # A new install's Rules for ATS screening start with four plain starter rules, saved once as version 1 of the
@@ -87,11 +127,10 @@ async def run_startup_fixups(session: AsyncSession, owner: str) -> None:
         # release that changes `comp.METHOD_VERSION`), and a role whose expectation moved is settled again: its score
         # and its gates read it. This one stays, since it runs again for each new method.
         ("old research asks", lambda: settle.old_asks(session, owner)),
-        # Stops judged under an older Hard pass than the one in force (or none), and scores worked out under an older
-        # Prioritization (or none), are judged and worked out again: a save that changes nothing makes no new version,
-        # so a release's stops and scores would otherwise wait for the owner to change the setting (docs/PRD.md 39.14,
-        # 39.21, 39.23). Nothing to do once every stop and score is current; the night's read does the same.
-        ("stale stops and scores", lambda: keep_current.run(session, owner)),
+        # Stops judged under an older Hard pass than the one in force (or none) and scores worked out under an older
+        # Prioritization (or none) are not a start-up step: a re-gate of a large log took minutes, and the engine does
+        # not serve until the steps are done. It runs in the background once the engine serves (`main._running`,
+        # `keep_current.start_background`; docs/PRD.md 39.14, 39.21, 39.23).
         # What the lanes of the board are read by (`stored_order`, docs/PRD.md 24.19) is worked out again for every role
         # and written where it differs: the roles a release found with nothing stored (migration 0151), a release that
         # changed a rule of the number, and a write no trigger saw.
@@ -108,6 +147,9 @@ async def run_startup_fixups(session: AsyncSession, owner: str) -> None:
         # Every stopped domain is loaded for the fetcher; a refusal or bot check is a stop for good (docs/PRD.md path
         # 28), at the board until the owner's next off hours start (48.14 d).
         ("stopped hosts", lambda: host_stops.load(session, owner)),
+        # What the rule that kept a stop per host left: a group rest with no end rests to the next off hours, and the
+        # roles a host's stop held, whose employer's board is not stopped, are read again (the owner, 2026-11-22).
+        ("stops of the old per-host rule", lambda: host_stops.settle_old_stops(session, owner)),
         # The browser's queue of small items, seeded from the roles and sites as they stand:
         # source items for the roles to source, read items for the postings to read, scan and map items for the sites.
         ("the browser work queue", lambda: browser_queue.refresh(session, owner)),
@@ -115,6 +157,9 @@ async def run_startup_fixups(session: AsyncSession, owner: str) -> None:
         # 1 the first time, and a release that changed one is followed (or the owner is asked, when their own version
         # is in force): docs/PRD.md path 16.2.
         ("the process files' versions", lambda: proc_versions.refresh(session)),
+        # A stored version that no longer loads, with a newer one in force, is marked archived (never deleted), so it
+        # stops warning on every reload.
+        ("dead process versions", lambda: proc_versions.archive_dead(session)),
         ("the shipped process rule", lambda: shipped_rule.settle(session)),
         # The shipped process files are kept by their text, so a run started before a release finishes on its own
         # file after the release changes it (the vendored process-engine).
@@ -132,9 +177,21 @@ async def run_startup_fixups(session: AsyncSession, owner: str) -> None:
         ("interrupted Launch in Browser runs", lambda: apply_go.settle_runs(session, owner)),
     ]
     for name, step in steps:
-        try:
-            await step()
-            await session.commit()
-        except Exception:
-            log.exception("start-up step %s failed; the app starts without it", name)
-            await session.rollback()
+        if (late is not None and (name in LATE_STEPS) != late) or (only is not None and name not in only):
+            continue
+        began = time.monotonic()
+        for attempt in range(1, BUSY_TRIES + 1):
+            try:
+                await step()
+                await session.commit()
+                break
+            except Exception as failed:
+                await session.rollback()
+                if db.is_busy(failed) and attempt < BUSY_TRIES:
+                    log.warning("start-up step %s found the database busy (try %d of %d); trying again",
+                                name, attempt, BUSY_TRIES)
+                    await asyncio.sleep(BUSY_RETRY_SECONDS)
+                    continue
+                log.error("start-up step %s failed; the app starts without it", name, exc_info=True)
+                break
+        log.info("start-up timing: %s, %.1f s", name, time.monotonic() - began)

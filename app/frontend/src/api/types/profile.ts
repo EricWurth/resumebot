@@ -34,11 +34,17 @@ export interface TargetRole {
 export interface Criteria {
   /** Company: what kind of employer the owner wants. */
   company: string;
+  /** Locations to search (docs/PRD.md 30.5): the places every job board search with a place uses. */
+  search_locations?: string[];
+  /** Posted within (docs/PRD.md 30.5): the days back every source's search looks. 2 when not set. */
+  posted_within_days?: number;
+  /** Most roles one search run keeps (docs/PRD.md 30.5). 400 when not set. */
+  max_roles_per_run?: number;
+  /** Results per search (backend `Criteria.results_per_search`): what one search of the job board's public search reads, in pages of ten. */
+  results_per_search: number;
+  /** Search focus: what a search is aimed at when "Search now" gives none (backend `Criteria.default_focus`). */
+  default_focus: string;
   target_roles: TargetRole[];
-  /** How the owner presents themselves: read by the writer of resumes and letters and by the ranking (shown under Also sent to agents). */
-  positioning?: string;
-  /** What an older profile held that no field does (shown under Also sent to agents). */
-  notes?: ProfileNote[];
   [stored: string]: unknown;
 }
 
@@ -134,7 +140,7 @@ export interface GateCompensation {
  * has no switch of its own: its section has one (`GateSet.sections_off`). */
 export interface Gate {
   id: string;
-  kind: "rule" | "employer_fact" | "posting_age" | "job_fact";
+  kind: "rule" | "employer_fact" | "posting_age" | "job_fact" | "posting_terms";
   /** The part of a posting it belongs to. A gate saved before gates had parts has none: it loads into its kind's home
    * (a sentence in Description, an employer rule in Company, a posting age in Job posting), never guessed from its words. */
   section?: SectionId;
@@ -154,6 +160,12 @@ export interface Gate {
   /** The target role (its id) this gate is for, on that role's tab of Hard pass; empty or left out: every role (the All
    * tab). The page only writes [] or one id; the server splits a gate that names several. */
   roles?: string[];
+  /** A terms gate (`kind: "posting_terms"`) only: the text part it searches (its `section` is the same part), the terms
+   * the user lists (whole words, any case) and whether a short Claude check reads the matching sentences before a role
+   * is stopped. Left out on every other kind. */
+  part?: "description" | "responsibilities" | "qualifications" | "preferred" | "compensation";
+  terms?: string[];
+  claude_check?: boolean;
 }
 
 /** What one role's tab of Hard pass holds besides its gate lines: its own switches, work location and lowest pay. They add
@@ -172,15 +184,22 @@ export interface GateSet {
   location: GateLocation;
   compensation: GateCompensation;
   other: Gate[];
-  /** At most two open applications per employer: past two, the other roles there are held out of the deck (34.2). On by default. */
+  /** At most N open applications per employer: with N, the other roles there are held out of the deck (34.2). On by default. */
   employer_limit: boolean;
+  /** N, at least 1; the server sends 2 for a document stored without it. */
+  employer_limit_count: number;
   /** Each target role's own tab, by the role's id: only a role with something set has an entry. The server always sends
    * it ({} when there is nothing); a missing one is read as {}. */
   by_role?: Record<string, RoleGates>;
   /** Names that were gated here before employers had their own switch; they move onto employer records. */
   employer_names: string[];
-  /** What an older profile held that no field does (a gate that was switched off, for one): kept word for word. */
-  notes: ProfileNote[];
+  /** How a posting that does not say how it is worked is taken for the work location (the server sends "onsite" for a
+   * document stored without it). */
+  assumed_way: "onsite" | "hybrid" | "remote" | "unknown";
+  /** The currency pay is read in, a code such as "USD". */
+  pay_currency: string;
+  /** Whether a role is closed when the employer takes its posting down. */
+  close_when_posting_gone: boolean;
 }
 
 /** The parts of a posting asks are grouped by (docs/PRD.md 30.6), in the order a posting reads. */
@@ -296,7 +315,6 @@ export interface Scoring {
   /** Each target role's own switches, by the role's id: only a role with a part switched off has an entry. The server always
    * sends it ({} when there is nothing); a missing one is read as {}. */
   by_role?: Record<string, RoleSwitches>;
-  notes: ProfileNote[];
   /** How much "can I do it" counts against "does it fit what I want" when the read roles are put in order, 0 to 1: the share
    * of a read role's queue score that is its match (the Proven share of its graded required items), the rest the share of
    * its other asks it earned. The server always sends it (0.5 until the owner sets it); a missing one is read as 0.5. */
@@ -329,9 +347,84 @@ export interface CompExample {
   capped_at_likely_offer: boolean;
 }
 
+/** What a million tokens of one model cost, in dollars (backend profile/prices.py). */
+export interface ModelPrice {
+  input: number;
+  cache_read: number;
+  write_5m: number;
+  write_1h: number;
+  output: number;
+}
+
 export interface ProfileSettings extends CompMethod {
-  rules: { id: string; area: string; says: string }[];
-  notes: ProfileNote[];
+  /** The four numbers of the queue's order, two rows at the top of Prioritization, each with a tick (backend profile/schema.py `Settings`). */
+  stale_days: number;
+  stale_penalty: number;
+  golden_hours: number;
+  golden_bonus: number;
+  stale_on?: boolean;
+  golden_on?: boolean;
+  /** How many days back the mail is read (Notifications; backend `Settings.email_lookback_days`, 60 until changed). */
+  email_lookback_days: number;
+  /** A posting this many days old or newer is fresh and adds `fresh_bonus` percent to the fit it is ordered by (Prioritization). */
+  fresh_days: number;
+  fresh_bonus: number;
+  /** A dated layoff newer than this many days counts as recent on an employer (Employers). */
+  layoff_window_days: number;
+  /** The mail tabs left out when the inbox is read (Notifications). */
+  mail_leave_out_tabs: string[];
+  /** How many roles Second Impression and Ready to Launch each hold (Agent Settings). */
+  second_impression_size: number;
+  ready_to_launch_size: number;
+  /** Agent Settings (backend `Settings`): the model and effort the owner chose for a kind of agent (a kind not here runs on its default), the
+   * longest a session may run and its most steps, a browser session's own limit (null: none), the minutes an item may take in the browser by
+   * kind, the items a browser session takes, and the owner's time zone (blank: the install's). */
+  agent_models: Record<string, { model?: string | null; effort?: string | null }>;
+  longest_session_minutes: number;
+  most_steps: number;
+  browser_session_minutes: number | null;
+  source_item_minutes: number;
+  read_item_minutes: number;
+  scan_item_minutes: number;
+  browser_items_per_session: number;
+  timezone: string;
+  /** Agent Settings, the rest (backend `Settings`): whether a small model reads place, pay and way of working; the minutes a silent run is let go before it is closed as failed; the hours before an agent shows as offline and the minutes before one shows as stuck; the price table behind the dollar figures; the order of the kinds of work (keys of `AgentModels.work`, a kind left out is not handed out); the stages whose employers are researched; and the bands of the ranking scale. */
+  small_model_reads_facts: boolean;
+  silent_run_minutes: number;
+  agent_offline_hours: number;
+  agent_stuck_minutes: number;
+  usage_limit_retry_minutes: number;
+  /** Backups (Agent Settings, backend `Settings`): whether a compressed backup is made in the data folder after the night's run, and how many days of backups are kept (at least 1, no most). */
+  backup_nightly: boolean;
+  backup_days_kept: number;
+  prices: Record<string, ModelPrice>;
+  web_search_usd: number;
+  fallback_input_usd: number;
+  fallback_output_usd: number;
+  work_order: string[];
+  research_stages: string[];
+  ranking_bands: { least: number; meaning: string }[];
+  /** Where to look (backend `Settings`, docs/PRD.md 30.3a): hours between a site's scans, days between a filtered board's full reads, detail pages a site is asked for a night, most pages one site read walks, the failed learns, learning rounds, days between looks at an off site and looks a night that switch a site off, and the websites the browser may work on (empty: all). */
+  scan_again_hours: number;
+  full_read_every_days: number;
+  details_a_night: number;
+  site_read_pages: number;
+  learn_tries: number;
+  learn_rounds: number;
+  recheck_after_days: number;
+  rechecks_a_night: number;
+  browser_domains: string[];
+  /** "When it runs" (backend `Settings.run_hours`, docs/PRD.md 25.10): for each scheduled mission, by its key, each weekday's short name to the hours ticked in it (0 is midnight to 1 AM), on the owner's own clock. Nothing the schedule starts runs outside them. */
+  run_hours: Record<string, Record<string, number[]>>;
+  /** Where the app's reads leave from (docs/PRD.md 28.14): the path of the owner's WireGuard config file and the two-letter country the reads must come out of; both blank is off. */
+  wireguard_config?: string;
+  search_from?: string;
+  search_engine_url?: string;
+}
+
+/** What the Schedule tab reads besides the settings (GET /profile/schedule): the cells of this week that overlap Claude's peak window. */
+export interface ScheduleView {
+  peak_cells: Record<string, number[]>;
 }
 
 export interface Profile {

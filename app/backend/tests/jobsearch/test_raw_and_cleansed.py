@@ -5,10 +5,12 @@ adapters over a mock transport; synthetic data only."""
 
 import hashlib
 import json
+import zlib
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from sqlalchemy import func, select
+import pytest
+from sqlalchemy import select
 
 from app import db
 from app.jobsearch import adapters
@@ -16,10 +18,10 @@ from app.jobsearch.adapters import _posting
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.models import CleansedPosting, Employer, JobPosting, Opportunity, RawPosting
-from app.jobsearch.postings import cleanse, cleansed, raw_copies, reparse, role_postings
+from app.jobsearch.postings import cleanse, cleansed, raw_copies, role_postings
 from app.jobsearch.postings import index as postings
-from app.sites import feed_read
 from tests.builders import browser_card, browser_world, scan_hand_in
+from tests.jobsearch.text_layers import list_carries_texts
 from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS
 
 NIGHT = datetime(2026, 10, 8, 5, 0, tzinfo=UTC)
@@ -27,6 +29,11 @@ ITEM = {"id": 11, "title": "Director of Programs", "location": {"name": "Remote"
         "absolute_url": "https://boards.example.test/acme/jobs/11", "first_published": "2026-10-01T00:00:00Z",
         "content": "<p>Lead the programs team.</p><p>Pay range: $120,000 - $150,000 per year</p>"
                    "<p>Acme is an equal opportunity employer and does not discriminate against anyone.</p>"}
+
+
+@pytest.fixture(autouse=True)
+def _a_list_that_carries_its_texts(monkeypatch):
+    list_carries_texts(monkeypatch, EXAMPLE_SYSTEM)
 
 
 def _fetcher(board: dict, detail: dict | None = None) -> Fetcher:
@@ -70,8 +77,8 @@ async def test_a_read_keeps_each_item_as_it_came_with_its_source_time_and_hash(j
         acme = await _acme(session)
         await postings.refresh(session, OWNER, _fetcher({"jobs": [ITEM]}), now=NIGHT)
         (raw,) = await _raw(session)
-        body = raw_copies.inflate(raw.body)
-        assert json.loads(body) == ITEM
+        body = raw_copies.body_of(ITEM)[0]
+        assert raw.body == b"", "the page's bytes are not stored (W5): only their hash and size"
         assert raw.body_sha256 == hashlib.sha256(body).hexdigest() and raw.body_bytes == len(body)
         assert (raw.kind, raw.reader, raw.ext_id, raw.source_id) == ("item", f"adapter:{EXAMPLE_SYSTEM}", "11", acme.id)
         assert (raw.fetched_at, raw.http_status, raw.content_type) == (NIGHT, 200, "application/json")
@@ -87,7 +94,7 @@ async def test_the_same_bytes_again_write_nothing_and_a_changed_posting_adds_a_s
         assert len(await _raw(session)) == 1 and len(await _cleansed(session)) == 1
         await postings.refresh(session, OWNER, _fetcher({"jobs": [changed]}), now=NIGHT + timedelta(days=2))
         rows = await _raw(session)
-        assert [json.loads(raw_copies.inflate(r.body))["title"] for r in rows] == [
+        assert [r.parsed["title"] for r in rows] == [
             "Director of Programs", "Head of Programs"], "the history is kept"
         assert (await _cleansed(session))[-1].title == "Head of Programs"
 
@@ -114,7 +121,8 @@ async def test_a_recipes_item_says_which_recipe_version_read_it(js):
         await postings.store(session, OWNER, listing, source_id=acme.id, ats_name="own_site", company="Acme",
                              now=NIGHT, counts=counts, reader="recipe:request", reader_version=3)
         (raw,) = await _raw(session)
-        assert (raw.reader, raw.reader_version, json.loads(raw_copies.inflate(raw.body))) == ("recipe:request", 3, item)
+        assert (raw.reader, raw.reader_version, raw.body_sha256) == (
+            "recipe:request", 3, hashlib.sha256(raw_copies.body_of(item)[0]).hexdigest())
 
 
 async def test_a_detail_answer_is_kept_as_the_bytes_the_site_sent_and_joins_the_item_in_the_cleansed_copy(js):
@@ -126,7 +134,10 @@ async def test_a_detail_answer_is_kept_as_the_bytes_the_site_sent_and_joins_the_
         posting = (await session.scalars(select(JobPosting))).one()
         assert await postings.fill_details(session, _fetcher({"jobs": []}, detail), [posting], NIGHT) == 1
         (answer,) = await _raw(session, "detail")
-        assert json.loads(raw_copies.inflate(answer.body)) == detail and answer.http_status == 200
+        sent = json.dumps(detail, ensure_ascii=False, separators=(",", ":")).encode()  # as httpx wrote the reply
+        assert (answer.body, answer.body_sha256, answer.body_bytes) == (
+            b"", hashlib.sha256(sent).hexdigest(), len(sent))
+        assert answer.http_status == 200
         assert answer.url.endswith("/v1/boards/acme/jobs/11") and answer.reader == f"adapter:{EXAMPLE_SYSTEM}"
         current = (await _cleansed(session))[-1]
         assert current.raw_id == answer.id and len(current.from_raw) == 2
@@ -159,7 +170,7 @@ async def test_a_detail_answer_that_came_with_no_reply_keeps_its_text_as_a_raw_c
         session.add_all([employer, role])
         await session.flush()
         posting = JobPosting(owner=OWNER, employer_id=employer.id, ats="own_site", ext_id="own-1", company="Acme",
-                             title="Programs Lead", match_key="acme|programs lead", url=OWN_PAGE, text=snippet,
+                             title="Programs Lead", match_key="acme|programs lead", url=OWN_PAGE,
                              first_seen=NIGHT, last_seen=NIGHT, links=[], opportunity_id=role.id)
         session.add(posting)
         await session.flush()
@@ -168,14 +179,11 @@ async def test_a_detail_answer_that_came_with_no_reply_keeps_its_text_as_a_raw_c
         assert len((await cleansed.copy_of(session, OWNER, role.id)).text_clean) < cleansed.MIN_TEXT
         fetch = Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(route)), per_host_seconds=0)
         assert await postings.fill_details(session, fetch, [posting], NIGHT) == 1
-        assert posting.text == OWN_WHOLE
+        assert await raw_copies.raw_text(session, posting) == OWN_WHOLE, "the raw rows' text"
         assert (await cleansed.copy_of(session, OWNER, role.id)).text_clean == OWN_WHOLE
         newest = (await _raw(session, "detail"))[-1]
-        assert newest.reader == "code:text" and raw_copies.inflate(newest.body) == OWN_WHOLE.encode()
-
-
-def test_a_raw_copy_of_text_the_app_read_as_plain_data_is_not_parsed_again_from_its_bytes():
-    assert "code:text" in reparse.NOT_REPARSED
+        assert newest.reader == "code:text" and newest.text == OWN_WHOLE and newest.body == b""
+        assert newest.body_sha256 == hashlib.sha256(OWN_WHOLE.encode()).hexdigest()
 
 
 # --- the cleansed copy ----------------------------------------------------------------------------------------------
@@ -221,8 +229,8 @@ async def test_a_listing_the_browser_reported_is_kept_as_it_was_reported(js):
     async with db.session_factory()() as session:
         (raw,) = await _raw(session)
         assert (raw.reader, raw.kind, raw.no_raw) == ("browser", "item", False)
-        sent = json.loads(raw_copies.inflate(raw.body))
-        assert sent["title"] == card["title"] and sent["description"] == POSTING_WORDS
+        assert raw.body == b"" and raw.body_bytes > 0, "kept as reported: its hash and size, not its bytes"
+        assert raw.parsed["title"] == card["title"] and raw.text == POSTING_WORDS
         (c,) = await _cleansed(session)
         assert c.title == card["title"] and c.text_clean.startswith("Programs Lead")
 
@@ -238,7 +246,7 @@ async def test_a_later_list_read_that_gives_a_posting_its_whole_text_makes_a_cop
         assert len((await _cleansed(session))[-1].text_clean) < cleansed.MIN_TEXT, "the listing gave a snippet"
         await postings.refresh(session, OWNER, _fetcher({"jobs": [whole_item]}), now=NIGHT + timedelta(days=1))
         (posting,) = (await session.scalars(select(JobPosting))).all()
-        assert len(posting.text) >= cleansed.MIN_TEXT
+        assert len(await raw_copies.raw_text(session, posting)) >= cleansed.MIN_TEXT
         assert len((await _cleansed(session))[-1].text_clean) >= cleansed.MIN_TEXT
 
 
@@ -251,7 +259,7 @@ async def test_a_later_browser_report_that_gives_a_posting_its_whole_text_makes_
     await scan_hand_in([browser_card(1, description=POSTING_WORDS)], now=NIGHT + timedelta(days=1))
     async with db.session_factory()() as session:
         (posting,) = (await session.scalars(select(JobPosting))).all()
-        assert posting.text == POSTING_WORDS and posting.detail_at is not None
+        assert await raw_copies.raw_text(session, posting) == POSTING_WORDS and posting.detail_at is not None
         assert len((await _cleansed(session))[-1].text_clean) >= cleansed.MIN_TEXT
 
 
@@ -266,8 +274,8 @@ async def test_a_role_the_scout_reported_is_kept_as_it_was_reported(js):
         await session.flush()
         await role_postings.log_reported(session, {**REPORT, "id": role.id})
         (raw,) = await _raw(session)
-        sent = json.loads(raw_copies.inflate(raw.body))
-        assert (raw.reader, sent["description"], sent["id"]) == ("scout", REPORT["description"], str(role.id))
+        assert (raw.reader, raw.text, raw.body) == ("scout", REPORT["description"], b"")
+        assert raw.body_bytes > 0
         assert (await _cleansed(session))[0].text_clean == REPORT["description"]
 
 
@@ -278,7 +286,7 @@ async def test_a_row_of_the_tracker_import_is_kept_as_it_was_read(js):
         await session.flush()
         await role_postings.log_imported(session, [{**REPORT, "id": role.id}])
         (raw,) = await _raw(session)
-        assert (raw.reader, json.loads(raw_copies.inflate(raw.body))["title"]) == ("import", "Lead")
+        assert (raw.reader, raw.parsed["title"], raw.body) == ("import", "Lead", b"")
 
 
 # --- the rebuild ----------------------------------------------------------------------------------------------------
@@ -310,71 +318,89 @@ async def test_a_new_cleaner_version_rebuilds_the_copies_from_raw_with_no_fetch(
         assert await _raw(session) == raws, "the raw copies are not touched"
 
 
-async def test_the_rebuild_runs_the_readers_parse_again_on_the_raw_bytes(js, monkeypatch):
-    async with db.session_factory()() as session:
-        await _acme(session)
-        await postings.refresh(session, OWNER, _fetcher({"jobs": [ITEM]}), now=NIGHT)
-        reader = adapters.ADAPTERS[EXAMPLE_SYSTEM]
-        original = reader.parse_item
-
-        def better(r, board):
-            post = original(r, board)
-            post["title"] = post["title"].upper()
-            return post
-
-        monkeypatch.setattr(reader, "parse_item", better)
-        _next_version(monkeypatch)
-        counts = await raw_copies.recleanse(session, OWNER)
-        assert (counts["reparsed"], counts["stored"]) == (1, {})
-        assert (await _cleansed(session))[-1].title == "DIRECTOR OF PROGRAMS"
-
-
-async def test_a_detail_answer_is_made_again_by_giving_its_stored_reply_back_to_the_adapter(js, monkeypatch):
-    listed = {k: v for k, v in ITEM.items() if k != "content"}
-    detail = {**ITEM, "content": "<p>The whole description of the programs job.</p>"}
-    async with db.session_factory()() as session:
-        await _acme(session)
-        await postings.refresh(session, OWNER, _fetcher({"jobs": [listed]}), now=NIGHT)
-        posting = (await session.scalars(select(JobPosting))).one()
-        await postings.fill_details(session, _fetcher({"jobs": []}, detail), [posting], NIGHT)
-        text_of = feed_read.html_to_text
-        monkeypatch.setattr(feed_read, "html_to_text", lambda s: (text_of(s) or "").upper())
-        _next_version(monkeypatch)
-        counts = await raw_copies.recleanse(session, OWNER)
-        assert (counts["reparsed"], counts["stored"]) == (2, {}), "the list item and the detail answer"
-        assert (await _cleansed(session))[-1].text_clean == "THE WHOLE DESCRIPTION OF THE PROGRAMS JOB."
-
-
-async def test_a_raw_row_no_reader_can_parse_again_starts_from_its_stored_parse_and_is_named(js, monkeypatch):
+async def test_the_rebuild_of_a_legacy_row_starts_from_its_stored_parse(js, monkeypatch):
     async with db.session_factory()() as session:
         acme = await _acme(session)
-        session.add(JobPosting(owner=OWNER, employer_id=acme.id, ats=EXAMPLE_SYSTEM, ext_id="old-1", company="Acme",
-                               title="Programs Lead", location="Remote", text="Lead programs.\nOwn the budget.",
-                               first_seen=NIGHT, last_seen=NIGHT, links=[]))
+        old = JobPosting(owner=OWNER, employer_id=acme.id, ats=EXAMPLE_SYSTEM, ext_id="old-1", company="Acme",
+                         title="Programs Lead", location="Remote", first_seen=NIGHT, last_seen=NIGHT, links=[])
+        session.add(old)
         await session.flush()
-        await raw_copies.keep_legacy(session, OWNER)
+        await raw_copies.keep_text(session, old, "Lead programs.\nOwn the budget.")
         _next_version(monkeypatch)
         counts = await raw_copies.recleanse(session, OWNER)
-        assert (counts["rebuilt"], counts["reparsed"], counts["stored"]) == (1, 0, {"legacy": 1})
+        assert (counts["rebuilt"], counts["reparsed"], counts["stored"]) == (1, 0, {})
         old, new = await _cleansed(session)
         assert new.cleaner_version == old.cleaner_version + 1 and new.text_clean == old.text_clean == (
             "Lead programs.\nOwn the budget.")
 
 
-async def test_a_posting_read_before_raw_copies_were_kept_enters_as_no_raw_and_only_once(js):
+# --- no page body is stored, and the description is kept once (the database plan's W5) -------------------------------
+
+
+async def test_a_new_row_stores_no_bytes_keeps_their_hash_and_size_and_holds_the_text_once(js):
+    async with db.session_factory()() as session:
+        await _acme(session)
+        await postings.refresh(session, OWNER, _fetcher({"jobs": [ITEM]}), now=NIGHT)
+        (raw,) = await _raw(session)
+        sent = raw_copies.body_of(ITEM)[0]
+        assert (raw.body, raw.body_sha256, raw.body_bytes) == (b"", hashlib.sha256(sent).hexdigest(), len(sent))
+        assert "text" not in raw.parsed and "Lead the programs team." in (raw.text or ""), "the text is in the column"
+        assert raw.parsed["title"] == "Director of Programs"
+        await postings.refresh(session, OWNER, _fetcher({"jobs": [ITEM]}), now=NIGHT + timedelta(days=1))
+        assert len(await _raw(session)) == 1, "the same bytes again make no second row: the key is the hash"
+
+
+async def test_a_copy_made_from_a_new_row_equals_the_copy_made_from_an_old_row_with_the_same_text(js):
+    """Text in `parsed` (a row written before) or in the column (a new row) gives the cleaner the same input."""
+    parsed = {"title": "Programs Lead", "company": "Acme", "location": "Remote", "text": "Lead the programs team.\n"
+              "Pay range: $120,000 - $150,000 per year"}
     async with db.session_factory()() as session:
         acme = await _acme(session)
-        session.add(JobPosting(owner=OWNER, employer_id=acme.id, ats=EXAMPLE_SYSTEM, ext_id="old-1", company="Acme",
-                               title="Programs Lead", location="Remote", text="Lead programs.\nOwn the budget.",
-                               first_seen=NIGHT, last_seen=NIGHT, links=[]))
-        session.add(JobPosting(owner=OWNER, employer_id=acme.id, ats=EXAMPLE_SYSTEM, ext_id="old-2", company="Acme",
-                               title="No text here", first_seen=NIGHT, last_seen=NIGHT, links=[]))
+        old = RawPosting(owner=OWNER, source_id=acme.id, reader="adapter:x", kind="item", ext_id="old",
+                         fetched_at=NIGHT, body=zlib.compress(b"{}"), body_sha256="a" * 64, body_bytes=2,
+                         parsed=dict(parsed))
+        new = raw_copies._row(OWNER, acme.id, None, reader="adapter:x", reader_version=None, kind="item", ext_id="new",
+                              url=None, now=NIGHT, status=200, content_type="application/json", body=b"{}",
+                              parsed=dict(parsed))
+        session.add_all([old, new])
         await session.flush()
-        assert await raw_copies.keep_legacy(session, OWNER) == 1
-        assert await raw_copies.keep_legacy(session, OWNER) == 0
-        (raw,) = await _raw(session)
-        (c,) = await _cleansed(session)
-        assert (raw.kind, raw.no_raw) == ("legacy", True)
-        assert raw_copies.inflate(raw.body) == b"Lead programs.\nOwn the budget."
-        assert c.no_raw and c.title == "Programs Lead" and c.text_clean == "Lead programs.\nOwn the budget."
-        assert await session.scalar(select(func.count()).select_from(CleansedPosting)) == 1
+        assert "text" in old.parsed and "text" not in new.parsed and new.text == parsed["text"] and old.text is None
+        have = await raw_copies.held(session, OWNER, acme.id)
+        a, b = (raw_copies.build(OWNER, have[ext], NIGHT) for ext in ("old", "new"))
+        assert have["new"][0].parsed["text"] == parsed["text"], "the loader puts the column's text back"
+        assert (a.title, a.text_clean, a.locations, a.pay_min, a.pay_max) == (
+            b.title, b.text_clean, b.locations, b.pay_min, b.pay_max)
+        assert a.text_clean and (a.marks, a.removed) == (b.marks, b.removed)
+        assert raw_copies.same_inputs(raw_copies.cleaner_inputs(have["old"]), raw_copies.cleaner_inputs(have["new"]))
+
+
+def test_a_reader_of_a_row_with_no_bytes_does_not_raise_and_a_damaged_one_is_not_one_either():
+    with pytest.raises(zlib.error):
+        raw_copies.inflate(b"")  # the reason the readers never reach it for an emptied body: not a ValueError
+    assert raw_copies.page_read_out(b"", {"text": "kept"}, None) == {"text": "kept"}
+    assert raw_copies.page_read_out(b"", {}, "in the column") == {"text": "in the column"}
+    assert raw_copies.page_read_out(b"not deflated", {}, None) is None
+    assert raw_copies.page_read_out(zlib.compress(b"[1]"), {}, None) is None
+    assert raw_copies.page_read_out(zlib.compress(b'{"text": "from the bytes"}'), {"text": "other"}, None) == {
+        "text": "from the bytes"}, "a row that holds its bytes reads from them, as before"
+    read = {"text": None, "work_mode": "Remote"}
+    assert raw_copies.page_read_out(b"", {"text": "the posting's", "read": read}, None) == read
+    assert raw_copies.page_read_out(b"", {"read": {"work_mode": "Remote"}}, "the row's") == {
+        "work_mode": "Remote", "text": "the row's"}
+
+
+async def test_the_rebuild_reads_the_stored_parse_and_runs_no_reader_again(js, monkeypatch):
+    async with db.session_factory()() as session:
+        await _acme(session)
+        await postings.refresh(session, OWNER, _fetcher({"jobs": [ITEM]}), now=NIGHT)
+        reader = adapters.ADAPTERS[EXAMPLE_SYSTEM]
+
+        def worse(*_a, **_k):
+            raise AssertionError("a row with no bytes is never parsed again")
+
+        monkeypatch.setattr(reader, "parse_item", worse)
+        _next_version(monkeypatch)
+        counts = await raw_copies.recleanse(session, OWNER)
+        assert (counts["rebuilt"], counts["reparsed"], counts["stored"]) == (1, 0, {})
+        new = (await _cleansed(session))[-1]
+        assert new.title == "Director of Programs" and "Lead the programs team." in new.text_clean

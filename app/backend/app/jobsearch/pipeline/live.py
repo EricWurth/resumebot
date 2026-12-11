@@ -63,9 +63,11 @@ until the launcher ended the app."""
 import asyncio
 import json
 import logging
+import sys
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 
 from process_engine.models import ProcHistory, ProcInstance, ProcToken, ProcVersion, ProcWait
@@ -75,6 +77,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session as OrmSession
 from sqlalchemy.orm.base import PASSIVE_NO_INITIALIZE
 
+from app import night_log
 from app.jobsearch import stages
 from app.jobsearch.models import (
     BrowserItem,
@@ -119,6 +122,15 @@ MOST_HELD = 1000
 COUNTS_AFTER_SECONDS = 0.25
 #: Where a session keeps the messages of its open transaction until it commits.
 PENDING = "live_pending"
+#: Where a session keeps the rows its open transaction deleted, by class, for the delete audit (`_audit_deletes`).
+DELETED = "live_deleted"
+#: The classes whose deleted rows the night log counts (a bulk `delete()` statement is not seen by the flush hook; the
+#: hourly row-count ledger is the guard there).
+AUDITED = (Opportunity, JobPosting, Employer, Site, Task, Notification, Packet, BrowserItem)
+#: A commit that deletes this many rows of one class is a WARNING line.
+DELETE_WARN_AT = 25
+#: How many ids a delete line names.
+DELETE_IDS = 5
 #: The messages a stream can ask for by name (`?topics=`); `hello` and `resync` always go.
 TOPICS = frozenset({"changed", "role", "counts", "packet", "summary", "task", "notification", "employer",
                     "profile_version",
@@ -326,10 +338,28 @@ def _read_tags(obj: Notification, new: bool) -> tuple[str, ...]:
     return ("new",) if was is None else ("was_read:yes",) if was else ("was_read:no",)
 
 
-def _any_column_changed(obj: object) -> bool:
+#: A heartbeat after this long a silence (or the first) is told: the Agents page derives offline, not responding and
+#: "checked in" from the beat, and the owner's shortest clock for them is a minute.
+BEAT_QUIET = timedelta(seconds=30)
+
+
+def _any_column_changed(obj: object, quiet: frozenset[str] = frozenset(), beats: frozenset[str] = frozenset()) -> bool:
+    """Whether a column changed, leaving out the `quiet` ones (a column changed alone does not count) and the `beats`
+    that followed a beat within `BEAT_QUIET` (one after a longer silence, or the first, counts)."""
     state = sa_inspect(obj)
     assert state is not None
-    return any(state.get_history(key, PASSIVE_NO_INITIALIZE).has_changes() for key in state.manager)
+    for key in state.manager:
+        if key in quiet:
+            continue
+        history = state.get_history(key, PASSIVE_NO_INITIALIZE)
+        if not history.has_changes():
+            continue
+        if key in beats and history.added and history.deleted:
+            new, old = history.added[0], history.deleted[0]
+            if isinstance(new, datetime) and isinstance(old, datetime) and abs(new - old) <= BEAT_QUIET:
+                continue
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -344,10 +374,16 @@ class AreaWatch:
     #: False for a table with no `owner` column: its owner is then `settings.owner`.
     owned: bool = True
     only: Callable[[dict], bool] | None = None
+    #: Columns a heartbeat or a lease renewal writes: a change of only these is not told to the `agents` area (the row
+    #: made, removed or changed in any other column is). The Agents page shows state, not each beat.
+    agents_quiet: frozenset[str] = frozenset()
+    #: Heartbeat columns the page derives a state from: quiet only when the beat follows another within `BEAT_QUIET`, so
+    #: an agent or runner coming back after a silence is still told.
+    agents_beats: frozenset[str] = frozenset()
 
 
 #: The facts (`facts.py`) the Agents page shows: the window's two lines, the browser-down note and the "Run now" asks.
-SHOWN_FACTS = ("night_left", "night_spend", "browser_down")
+SHOWN_FACTS = ("night_left", "night_spend")
 SHOWN_FACT_PREFIXES = ("asked:", "owner_asked:")
 
 
@@ -368,11 +404,13 @@ AREA_WATCH: dict[type, AreaWatch] = {
     Proposal: AreaWatch(("gaps",), "run_id"),
     GapAnswerRow: AreaWatch(("gaps",), "id"),
     GapNotTrue: AreaWatch(("gaps",), "id"),
-    AgentConnection: AreaWatch(("agents", "ready"), "id"),
-    AgentRunner: AreaWatch(("agents",), "id"),
+    AgentConnection: AreaWatch(("agents", "ready"), "id", agents_beats=frozenset({"last_seen_at", "checked_in_at"})),
+    AgentRunner: AreaWatch(("agents",), "id", agents_beats=frozenset({"seen_at"})),
     AgentKindPause: AreaWatch(("agents",), "id"),
-    BrowserItem: AreaWatch(("agents",), "=browser"),
-    SearchRun: AreaWatch(("agents", "missions"), "id"),
+    BrowserItem: AreaWatch(("agents",), "=browser", agents_quiet=frozenset({
+        "lease_until", "due_by", "code_at", "next_at", "tries", "last_result", "last_note", "order_at", "priority",
+        "done_at", "link"})),
+    SearchRun: AreaWatch(("agents", "missions"), "id", agents_beats=frozenset({"session_seen_at"})),
     EngineFact: AreaWatch(("agents",), "key", only=_shown_fact),
     Mission: AreaWatch(("missions",), "id"),
     MissionRun: AreaWatch(("missions",), "mission_id"),
@@ -396,6 +434,7 @@ def _keep_areas(pending: list, obj: object, *, new: bool, gone: bool) -> None:
         return
     if not (new or gone or _any_column_changed(obj)):
         return
+    beat_only = not (new or gone or _any_column_changed(obj, watch.agents_quiet, watch.agents_beats))
     inspected = sa_inspect(obj)
     assert inspected is not None
     state = inspected.dict
@@ -408,7 +447,49 @@ def _keep_areas(pending: list, obj: object, *, new: bool, gone: bool) -> None:
         value = state.get(watch.id_attr)
         ident = "" if value is None else str(value)
     for area in watch.areas:
+        if beat_only and area == "agents":
+            continue
         pending.append((owner, CHANGED, ident, (area,)))
+
+
+def _caller() -> str:
+    """The innermost frame of the app's own code that is not this module (`module:function:line`), where a row was
+    deleted from: what the delete line names, never a path outside the app."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_globals.get("__name__", "")
+        if name.startswith("app.") and name != __name__:
+            return f"{name.removeprefix('app.')}:{frame.f_code.co_name}:{frame.f_lineno}"
+        frame = frame.f_back
+    return "unknown"
+
+
+def _audit(session: OrmSession) -> None:
+    """Note the rows this flush deletes, of the audited classes, by class: how many, the first few ids, and the caller
+    of the first. Only ids and the caller, never a row's content."""
+    found = None
+    for obj in session.deleted:
+        if isinstance(obj, AUDITED):
+            if found is None:
+                found = session.info.setdefault(DELETED, {})
+            entry = found.setdefault(type(obj).__name__, {"n": 0, "ids": [], "caller": _caller()})
+            entry["n"] += 1
+            if len(entry["ids"]) < DELETE_IDS:
+                entry["ids"].append(str(sa_inspect(obj).dict.get("id"))[:8])
+
+
+@event.listens_for(OrmSession, "after_commit")
+def _audit_deletes(session: OrmSession) -> None:
+    """One night line `rows.deleted` for each audited class a committed transaction deleted rows of: the count, the
+    first ids and the caller. INFO; WARNING from `DELETE_WARN_AT` rows. Never raises."""
+    found = session.info.pop(DELETED, None)
+    for name, entry in (found or {}).items():
+        try:
+            level = logging.WARNING if entry["n"] >= DELETE_WARN_AT else logging.INFO
+            logging.getLogger(f"{night_log.LOGGER}.rows").log(level, night_log.line(
+                "rows.deleted", cls=name, count=entry["n"], ids=",".join(entry["ids"]), caller=entry["caller"]))
+        except Exception:  # a log that fails says nothing
+            continue
 
 
 @event.listens_for(OrmSession, "after_flush")
@@ -426,6 +507,7 @@ def _collect(session: OrmSession, _flush_context) -> None:
         state = inspected.dict
         pending.append((state.get("owner"), kind, str(state.get("id")), tags))
 
+    _audit(session)
     for obj in session.deleted:  # still the flush's own list in this hook
         _keep_areas(pending, obj, new=False, gone=True)
         if isinstance(obj, (Task, Notification, Employer, Site)):
@@ -492,6 +574,7 @@ def _send(session: OrmSession) -> None:
 @event.listens_for(OrmSession, "after_rollback")
 def _drop(session: OrmSession) -> None:
     session.info.pop(PENDING, None)
+    session.info.pop(DELETED, None)
 
 
 def frame(seq: int, kind: str, data: dict) -> str:

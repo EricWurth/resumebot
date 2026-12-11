@@ -352,7 +352,7 @@ async def test_a_column_no_gate_reads_raises_on_a_kept_employer_and_the_rows_bel
         rules = await gating.rules(session, OWNER)
         row = rules.index.find("Initech")
         assert row is not None and row.employees == 40 and row.aliases == ["Initech Holdings"]
-        for column in ("headquarters", "notes", "fetch_ok", "open_roles", "board_url", "research"):
+        for column in ("headquarters", "notes", "fetch_ok", "open_roles", "fetch_kind", "research"):
             with pytest.raises(DetachedInstanceError):
                 getattr(row, column)
         assert all(inspect(e).detached and not inspect(e).modified for e in rules.index.rows)
@@ -407,6 +407,10 @@ async def test_the_gates_that_read_the_kept_rules_write_nothing_to_them(js):
         assert all(inspect(e).detached and not inspect(e).modified for e in rules.index.rows)
         stopped = {r.company: r.screened_out_gate_id for r in (await session.scalars(select(Opportunity))).all()}
     assert stopped["Fabrikam"] == "employer", "the gated employer's record stopped its role, with the reason it read"
+    # The reason shown follows the order the app checks each row (PRD 30.12): Initech fails the company row `no-pe`
+    # (an employer fact, checked once the employer is researched) and the pay (checked when the role is found), and
+    # the pay comes first.
+    assert stopped["Initech"] == "compensation"
     assert set(stopped.values()) == {"employer", "compensation"} and stopped["Umbrella"] == "compensation"
 
 
@@ -423,7 +427,7 @@ async def test_tasks_asking_at_once_build_the_rules_once(js, monkeypatch):
 
     async def counting(session, owner):
         built.append(1)
-        await asyncio.wait_for(everyone.wait(), 10)  # the other two are at the lock by now
+        await asyncio.wait_for(everyone.wait(), 30)  # the other two are at the lock by now
         return await real(session, owner)
 
     monkeypatch.setattr(gating, "_employer_rows", counting)

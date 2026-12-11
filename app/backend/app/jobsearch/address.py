@@ -7,7 +7,8 @@
   job, or an employer's page whose address names one. Never a careers home page, a board's front page, a search or a
   listing page, a sign-in page or anything that is not a public web address. It never reads `hosts`.
 - `posting_page(link)`: the address a link is judged and stored as: an apply form whose posting page follows from it
-  by a fixed rule (`System.apply_page`) is rewritten to that page, any other link comes back as given.
+  by a fixed rule (`System.apply_page`) is rewritten to that page, any other link comes back as given, less its
+  fragment and the query parameters that do not name the posting (`posting_link.clean`).
 
 Synchronous, database-free, total: None, a non-string or garbage gives False (or the stripped text for `posting_page`),
 and nothing is raised. A caller words its own refusal. The order of the checks in `is_single_posting` is behaviour (a
@@ -173,7 +174,9 @@ def _generic(host: str, parts: list[str], query: dict[str, str]) -> bool:
         return shaped
     if any(p in _LISTING for p in parts):
         return False
-    if any(query.get(k) for k in _ID_KEYS):
+    # An id names a posting only below a path: a host's bare root with `?jobId=123` is a placeholder, and a role holding
+    # it was chased to a home page every night (the owner, 2026-12-08, bug hunt; docs/PRD.md 32.6).
+    if parts and any(query.get(k) for k in _ID_KEYS):
         return True
     if len(parts) < 2:
         return False
@@ -279,10 +282,12 @@ def posting_page(link: object) -> str:
     given = (link or "").strip() if isinstance(link, str) else ""
     if not given:
         return given
+    from app.jobsearch import posting_link  # it asks `is_single_posting`, so it sits above this module
+
     a = Address.of(given)
     if a is None:
         return given
     for rule in _apply_rules():
         if (page := rule(a)) is not None and is_single_posting(page):
-            return page
-    return given
+            return posting_link.clean(page)
+    return posting_link.clean(given)

@@ -32,15 +32,18 @@ import asyncio
 import io
 import re
 import uuid
+from collections.abc import Collection
+from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
+from app import db
 from app.errors import DomainError
-from app.jobsearch import stages
+from app.jobsearch import off_turn, stages
 from app.jobsearch.measures.pay_place import WORK_MODES, match_key, parse_comp_text
 from app.jobsearch.models import ORIGIN_TRACKER, STAGE_MOVES_AT, Opportunity, Packet, StageMove
 from app.jobsearch.postings import role_postings
@@ -69,6 +72,7 @@ ATTR = {
     "queueRank": "queue_rank", "matchKey": "match_key", "fitEvidence": "fit_evidence", "colAdjusted": "col_adjusted",
     "colAdjustedComp": "col_adjusted_comp",
 }
+SCREENED_ATTRS = ["company", "title", "location", "comp", "url", "board", "found", "screened_out_reason"]
 SCREENED_COLUMNS = ["company", "title", "location", "comp", "url", "board", "found", "reason"]
 
 
@@ -326,72 +330,88 @@ _FOLLOWED_LINK = "employer_posting_found"
 IMPORTED = "tracker_imported"
 
 
-async def _worked_on(session: AsyncSession, owner: str) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
-    """(the roles the app has done something with since they came in, the roles whose link the app followed). The first
-    are roles researched (the analyst asked or answered), given a packet, moved to another stage by someone other than
-    an earlier import (the owner on the board, an agent, the switch on an employer's page: each leaves a stage move,
-    whichever code made it), or with a line in their history. A role with none of these has not been touched, and the
-    file may change it. The second keep the link the app took."""
-    worked = set(await session.scalars(select(Opportunity.id).where(
-        Opportunity.owner == owner, Opportunity.analysis_state.is_not(None))))
-    worked |= set(await session.scalars(select(Packet.role_id).where(Packet.owner == owner)))
+#: How many roles one batch holds: ids in one statement, and rows inserted or updated in one writer's turn.
+BATCH = 500
+
+
+def _chunks(ids: list[uuid.UUID]):
+    for start in range(0, len(ids), BATCH):
+        yield ids[start:start + BATCH]
+
+
+async def _worked_on(
+    session: AsyncSession, owner: str, role_ids: Collection[uuid.UUID]
+) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
+    """(the roles of `role_ids` the app has done something with since they came in, the roles of them whose link the app
+    followed). The first are roles researched (the analyst asked or answered), given a packet, moved to another stage by
+    someone other than an earlier import (the owner on the board, an agent, the switch on an employer's page: each
+    leaves a stage move, whichever code made it), or with a line in their history. A role with none of these has not
+    been touched, and the file may change it. The second keep the link the app took. Only the roles asked about are
+    looked at: the file names a few of the app's roles, and the three tables are far bigger than that."""
+    worked: set[uuid.UUID] = set()
+    followed: set[uuid.UUID] = set()
+    ids = list(role_ids)
+    if not ids:
+        return worked, followed
     ours = set(await session.scalars(
         select(TrailEvent.at).where(TrailEvent.owner == owner, TrailEvent.event == IMPORTED)))
-    moves = (await session.execute(select(StageMove.role_id, StageMove.at).where(
-        StageMove.owner == owner, StageMove.from_status.is_not(None)))).all()  # a role's coming in is no move
-    worked |= {role_id for role_id, at in moves if at not in ours}
-    history = (await session.execute(select(TrailEvent.link_id, TrailEvent.event).where(
-        TrailEvent.owner == owner, TrailEvent.link_kind == "opportunity", TrailEvent.link_id.is_not(None)))).all()
-    followed = {role_id for role_id, event in history if role_id is not None and event == _FOLLOWED_LINK}
-    worked |= {role_id for role_id, event in history if role_id is not None and event != _FOLLOWED_LINK}
+    for chunk in _chunks(ids):
+        worked |= set(await session.scalars(select(Opportunity.id).where(
+            Opportunity.owner == owner, Opportunity.id.in_(chunk), Opportunity.analysis_state.is_not(None))))
+        worked |= set(await session.scalars(select(Packet.role_id).where(
+            Packet.owner == owner, Packet.role_id.in_(chunk))))
+        moves = (await session.execute(select(StageMove.role_id, StageMove.at).where(
+            StageMove.owner == owner, StageMove.role_id.in_(chunk),
+            StageMove.from_status.is_not(None)))).all()  # a role's coming in is no move
+        worked |= {role_id for role_id, at in moves if at not in ours}
+        history = (await session.execute(select(TrailEvent.link_id, TrailEvent.event).where(
+            TrailEvent.owner == owner, TrailEvent.link_kind == "opportunity", TrailEvent.link_id.in_(chunk)))).all()
+        followed |= {role_id for role_id, event in history if role_id is not None and event == _FOLLOWED_LINK}
+        worked |= {role_id for role_id, event in history if role_id is not None and event != _FOLLOWED_LINK}
     return worked, followed
 
 
-def _bring_up_to_date(role: Opportunity, values: dict, link_followed: bool) -> bool:
-    """Set the role's synced fields to the file's. Returns whether any changed. A link the app followed is the app's,
-    and an Ended stage says why it ended (docs/PRD.md 31.7): Rejected is the employer's no, the others are unknown."""
-    changed = False
-    for field in SYNCED:
-        if link_followed and field == "url":
-            continue
-        if getattr(role, field) != values[field]:
-            if field == "status":
-                role.ended_reason = stages.default_end_reason(values["status"])
-            setattr(role, field, values[field])
-            changed = True
-    return changed
+def _changes(role: Opportunity, values: dict, link_followed: bool) -> dict:
+    """The role's synced fields that the file says differently. A link the app followed is the app's."""
+    return {field: values[field] for field in SYNCED
+            if not (link_followed and field == "url") and getattr(role, field) != values[field]}
 
 
-async def import_tracker(session: AsyncSession, owner: str, source) -> dict:
-    """Bring the tracker's rows into the app. A row that is a role the app has already is that role (matched by the key
-    the scout makes, `match_key`); one that is not is stored as a new role, with the tracker's words read into the app's
-    (see the module's note). A role from an earlier import that the app has not done anything with since is brought up
-    to date with the file; one it has, or one the app's own search found, stays as the app has it.
-
-    Returns counts: `rows` read, `added`, `already_there` (rows that are a role the app has: of them `updated` from the
-    file and `left_as_in_app`, the rest were already as the file says), `repeated` (a row for a role an earlier row of
-    the file already named) and `skipped_blank` (no company or title)."""
-    rows = read_tracker(source)
-    stamp = utc_now()  # the import's one time: the roles it stores, its stage moves and its line in the Activity
-    await session.flush()  # a move already waiting is the caller's, not the import's
-    session.sync_session.info[STAGE_MOVES_AT] = stamp
-    try:
-        return await _import_rows(session, owner, rows, stamp)
-    finally:
-        session.sync_session.info.pop(STAGE_MOVES_AT, None)
+def _apply(role: Opportunity, changes: dict) -> None:
+    """Set the fields `_changes` found. An Ended stage says why it ended (docs/PRD.md 31.7): Rejected is the employer's
+    no, the others are unknown."""
+    for name, value in changes.items():
+        if name == "status":
+            role.ended_reason = stages.default_end_reason(value)
+        setattr(role, name, value)
 
 
-async def _import_rows(session: AsyncSession, owner: str, rows: list[dict], stamp: datetime) -> dict:
-    """`import_tracker` once the file is read: the session stamps every stage move made here with `stamp`."""
+@dataclass
+class ImportPlan:
+    """What reading the file decided, made on a reader and written later: the counts as they stand, the roles to store,
+    and the roles to bring up to date (their id, the file's fields for them, whether the app followed their link)."""
+
+    counts: dict
+    new: list[dict] = field(default_factory=list)
+    updates: list[tuple[uuid.UUID, dict, bool]] = field(default_factory=list)
+
+    def would_count(self) -> dict:
+        """The counts of a dry run: the roles to store are counted as stored."""
+        return {**self.counts, "added": len(self.new)}
+
+
+async def plan_import(session: AsyncSession, owner: str, rows: list[dict], stamp: datetime) -> ImportPlan:
+    """Decide what the file does to the roles, and write nothing: every role is read, the three tables of history only
+    for the roles the file names. `session` may be a reader's; no loaded role is changed here."""
     stored = _Stored(list((await session.scalars(
         select(Opportunity).where(Opportunity.owner == owner).order_by(Opportunity.created_at, Opportunity.id)
         .options(defer(Opportunity.description), defer(Opportunity.analysis), defer(Opportunity.fit_breakdown),
                  defer(Opportunity.gate_answers)))).all()))
-    worked, followed = await _worked_on(session, owner)
     named: set = set()  # the roles (their ids) and the new keys the file has named so far
-    values: list[dict] = []
-    counts = {"rows": len(rows), "added": 0, "already_there": 0, "updated": 0, "left_as_in_app": 0, "repeated": 0,
-              "skipped_blank": 0}
+    plan = ImportPlan({"rows": len(rows), "added": 0, "already_there": 0, "updated": 0, "left_as_in_app": 0,
+                       "repeated": 0, "skipped_blank": 0})
+    counts = plan.counts
+    matched: list[tuple[Opportunity, dict]] = []
     for raw in rows:
         company, title = _text(raw["company"]), _text(raw["title"])
         if not company or not title:
@@ -405,7 +425,7 @@ async def _import_rows(session: AsyncSession, owner: str, rows: list[dict], stam
         named.add(role.id if role is not None else key)
         fields = row_values(raw)
         if role is None:
-            values.append({
+            plan.new.append({
                 "id": uuid.uuid4(), "owner": owner, "slug": _text(raw["id"]) or slugify(company, title),
                 "company": company, "title": title, "match_key": key, "origin": ORIGIN_TRACKER, "created_at": stamp,
                 **fields,
@@ -416,12 +436,74 @@ async def _import_rows(session: AsyncSession, owner: str, rows: list[dict], stam
             })
             continue
         counts["already_there"] += 1
-        if role.origin != ORIGIN_TRACKER or role.id in worked:
+        if role.origin != ORIGIN_TRACKER:
             counts["left_as_in_app"] += 1
-        elif _bring_up_to_date(role, fields, role.id in followed):
+        else:
+            matched.append((role, fields))
+    worked, followed = await _worked_on(session, owner, [role.id for role, _ in matched])
+    for role, fields in matched:
+        if role.id in worked:
+            counts["left_as_in_app"] += 1
+        elif _changes(role, fields, role.id in followed):
             counts["updated"] += 1
-    for start in range(0, len(values), 500):
-        chunk = values[start:start + 500]
+            plan.updates.append((role.id, fields, role.id in followed))
+    return plan
+
+
+async def import_tracker(session: AsyncSession, owner: str, source, *, dry_run: bool = False) -> dict:
+    """Bring the tracker's rows into the app. A row that is a role the app has already is that role (matched by the key
+    the scout makes, `match_key`); one that is not is stored as a new role, with the tracker's words read into the app's
+    (see the module's note). A role from an earlier import that the app has not done anything with since is brought up
+    to date with the file; one it has, or one the app's own search found, stays as the app has it.
+
+    Returns counts: `rows` read, `added`, `already_there` (rows that are a role the app has: of them `updated` from the
+    file and `left_as_in_app`, the rest were already as the file says), `repeated` (a row for a role an earlier row of
+    the file already named) and `skipped_blank` (no company or title).
+
+    The reading and deciding is done on a reader (no writer's turn: `off_turn.reading`), and `session` takes the turn
+    only to write, in batches of `BATCH` roles, each ended with `db.release_if_free`, so no other writer waits for the
+    whole file. With `dry_run` nothing is written and `session` is not used for the reading when it is free."""
+    rows = read_tracker(source)
+    stamp = utc_now()  # the import's one time: the roles it stores, its stage moves and its line in the Activity
+    await session.flush()  # a move already waiting is the caller's, not the import's
+    async with off_turn.reading(session) as reader:
+        plan = await plan_import(reader, owner, rows, stamp)
+    if dry_run:
+        return plan.would_count()
+    session.sync_session.info[STAGE_MOVES_AT] = stamp
+    try:
+        return await _write_plan(session, owner, plan, stamp)
+    finally:
+        session.sync_session.info.pop(STAGE_MOVES_AT, None)
+
+
+async def _write_plan(session: AsyncSession, owner: str, plan: ImportPlan, stamp: datetime) -> dict:
+    """The writes of `plan`, a batch at a time: the session stamps every stage move made here with `stamp`. Each batch
+    looks again at the rows it changes in the writer (the app may have worked on a role since the plan was made)."""
+    counts = plan.counts
+    for start in range(0, len(plan.updates), BATCH):
+        batch = plan.updates[start:start + BATCH]
+        ids = [role_id for role_id, _, _ in batch]
+        roles = {r.id: r for r in (await session.scalars(
+            select(Opportunity).where(Opportunity.owner == owner, Opportunity.id.in_(ids))
+            .options(defer(Opportunity.description), defer(Opportunity.analysis), defer(Opportunity.fit_breakdown),
+                     defer(Opportunity.gate_answers)))).all()}
+        worked, followed = await _worked_on(session, owner, ids)
+        for role_id, fields, _ in batch:
+            role = roles.get(role_id)
+            if role is None:
+                counts["updated"] -= 1
+                continue
+            if role_id in worked:
+                counts["updated"] -= 1
+                counts["left_as_in_app"] += 1
+            elif changes := _changes(role, fields, role.id in followed):
+                _apply(role, changes)
+            else:
+                counts["updated"] -= 1
+        await db.release_if_free(session)
+    for start in range(0, len(plan.new), BATCH):
+        chunk = plan.new[start:start + BATCH]
         result = await session.execute(
             insert(Opportunity).values(chunk)
             .on_conflict_do_nothing(index_elements=["owner", "match_key"]).returning(Opportunity.id))
@@ -436,6 +518,7 @@ async def _import_rows(session: AsyncSession, owner: str, rows: list[dict], stam
         await role_postings.log_imported(session, [v for v in chunk if v["id"] in stored_ids])
         # The roles stored now are looked at, as the hook would for roles saved through the session.
         queue.post_new_roles(session, owner, [v for v in chunk if v["id"] in stored_ids], cause="core:tracker.import")
+        await db.release_if_free(session)
     if counts["added"] or counts["updated"]:
         session.add(TrailEvent(
             owner=owner, at=stamp, actor="app", who=trail.APP_WHO, event=IMPORTED,
@@ -459,9 +542,14 @@ def _write_row(sheet, row: list) -> None:
     (a scout's report is data from the web), and openpyxl would store it as a formula that Excel runs when the sheet
     is opened. Each row is written once and not kept, so the workbook is never all in memory."""
     from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
     cells = []
     for value in row:
+        if isinstance(value, str):
+            # Scraped or agent text can carry a character Excel cannot store (a vertical tab, NUL); openpyxl raises on
+            # it and one dirty role would fail every export. Dropped from the file only, never from the stored role.
+            value = ILLEGAL_CHARACTERS_RE.sub("", value)
         if isinstance(value, str) and value.startswith("="):
             cell = WriteOnlyCell(sheet, value=value)
             cell.data_type = "s"
@@ -475,29 +563,41 @@ EXPORT_SLICE = 500  # rows built between yields to the event loop
 
 async def export_rows(session: AsyncSession, owner: str) -> tuple[list[list], list[list]]:
     """The two sheets' rows: `Tracker` (every role not screened out, the tracker's columns in the tracker's order,
-    oldest first; the queue order is the page's) and `ScreenedOut`. Two queries of just the columns the sheets hold: a
-    role also carries its posting text and research, and loading those whole for every role was most of the cost."""
-    kept = (await session.execute(
-        select(*[getattr(Opportunity, ATTR[c]) for c in COLUMNS])
-        .where(Opportunity.owner == owner, Opportunity.status != stages.GATED_OUT)
-        .order_by(Opportunity.created_at, Opportunity.slug))).all()
-    dropped = (await session.execute(
-        select(Opportunity.company, Opportunity.title, Opportunity.location, Opportunity.comp, Opportunity.url,
-               Opportunity.board, Opportunity.found, Opportunity.screened_out_reason)
-        .where(Opportunity.owner == owner, Opportunity.status == stages.GATED_OUT)
-        .order_by(Opportunity.created_at, Opportunity.slug))).all()
-    # The status column holds the stage's name (docs/PRD.md 23.10), which reads back in through from_tracker.
+    oldest first; the queue order is the page's) and `ScreenedOut`. Only the columns the sheets hold are read (a role
+    also carries its posting text and research, and loading those whole for every role was most of the cost), and they
+    are read `EXPORT_SLICE` rows at a time in table order, each slice a statement of its own: one statement over every
+    role runs as long as a cold read of the whole table takes (the first export after an update, with the engine's
+    start-up work on the disk), and a statement past `db.STATEMENT_TIMEOUT_MS` is stopped and answered 503. The slices
+    are one transaction, so they see one snapshot; the sheets' order is made here, as the database would have."""
+    shown = [ATTR[c] for c in COLUMNS]
+    wanted = list(dict.fromkeys([*shown, "screened_out_reason", "created_at"]))
+    at = {name: i + 1 for i, name in enumerate(wanted)}  # column 0 is the row's place in the table
+    place = literal_column("rowid")
+    last = 0
+    found: list[tuple] = []
+    while True:
+        batch = (await session.execute(
+            select(place, *[getattr(Opportunity, name) for name in wanted])
+            .where(Opportunity.owner == owner, place > last).order_by(place).limit(EXPORT_SLICE))).all()
+        found.extend(batch)
+        if len(batch) < EXPORT_SLICE:
+            break
+        last = batch[-1][0]
+        await asyncio.sleep(0)  # the loop (and the writer's turn) is free between slices
+    # The database's order: oldest first, a missing time before any, then the slug.
+    found.sort(key=lambda r: (r[at["created_at"]] is not None, r[at["created_at"]] or 0, r[at["slug"]]))
     status_at = COLUMNS.index("status")
     tracker_rows = []
-    for start in range(0, len(kept), EXPORT_SLICE):
-        for values in kept[start:start + EXPORT_SLICE]:
-            row = [_cell(v) for v in values]
-            row[status_at] = stages.LABELS.get(values[status_at], values[status_at])
-            tracker_rows.append(row)
-        await asyncio.sleep(0)  # the loop (and the writer's turn) is free between slices
     screened_rows = []
-    for start in range(0, len(dropped), EXPORT_SLICE):
-        screened_rows.extend([_cell(v) for v in values] for values in dropped[start:start + EXPORT_SLICE])
+    for start in range(0, len(found), EXPORT_SLICE):
+        for values in found[start:start + EXPORT_SLICE]:
+            if values[at["status"]] == stages.GATED_OUT:
+                screened_rows.append([_cell(values[at[name]]) for name in SCREENED_ATTRS])
+                continue
+            row = [_cell(values[at[name]]) for name in shown]
+            # The status column holds the stage's name (docs/PRD.md 23.10), which reads back in through from_tracker.
+            row[status_at] = stages.LABELS.get(values[at["status"]], values[at["status"]])
+            tracker_rows.append(row)
         await asyncio.sleep(0)
     return tracker_rows, screened_rows
 

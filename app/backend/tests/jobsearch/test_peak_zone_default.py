@@ -7,7 +7,7 @@ from app.jobsearch.work.hours import in_peak
 
 
 def test_default_peak_window_is_the_same_instant_whatever_zone_the_user_lives_in():
-    s = Settings()
+    s = Settings(avoid_peak=True)  # the box is off for a new install: the window is the same when ticked
     assert s.peak_zone == "America/Los_Angeles"
     # Wednesday 2026-03-04 05:00 Pacific (standard time) is 13:00 UTC; the window runs to 19:00 UTC.
     assert not in_peak(s, datetime(2026, 3, 4, 12, 59, tzinfo=UTC))

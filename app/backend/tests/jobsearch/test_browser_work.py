@@ -37,6 +37,7 @@ from app.models.work import Task
 from app.settings import settings
 from app.sites import skills
 from app.sites.models import Site
+from app.sites.registry import Registry
 from app.timeutil import owner_today
 from tests.builders import (
     ONE,
@@ -54,10 +55,11 @@ from tests.builders import (
     scan_hand_in,
 )
 from tests.jobsearch.example_world import example_world  # noqa: F401  (the fixture)
+from tests.jobsearch.text_layers import raw_texts
 from tests.support import DEFAULT_OWNER as OWNER
 from tests.support import POSTING_WORDS, PROFILE, before_the_lock, committed, learn_sites, reads_on
 
-pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "example_world")
+pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "map_window_open", "example_world")
 
 NOW = datetime(2026, 10, 9, 22, 0, tzinfo=UTC)
 
@@ -176,14 +178,16 @@ async def test_the_queue_is_seeded_with_a_source_item_for_each_board_role_and_a_
     assert by[("scan", ONE)].site == ONE and by[("scan", ONE)].link == f"https://www.{ONE}/jobs/"
 
 
-async def test_a_role_whose_stored_link_is_already_one_employer_posting_is_sourced_in_code_and_never_queued(js):
+@pytest.mark.parametrize("status", [{}, {"status": "followup_needed"}], ids=["on deck", "followup needed"])
+async def test_a_role_whose_stored_link_is_already_one_employer_posting_is_sourced_in_code_and_never_queued(js, status):
     """Many roles went on deck at once and the browser opened each before the
     code's sourcing step reached it, though the role's own link was already one posting on the employer's job system
     (its session only "found" that same link). The queue now sources such a role from what it holds, and queues only
-    the roles code cannot source."""
+    the roles code cannot source. The roles asked for are one list (`models.wants_sourcing`), so the same holds for a
+    role in Followup needed: it is sourced from the employer's link it carries and no session is sent to find it."""
     await browser_world()
-    held = await _role(1, url=FEEDSYS.format(n=1), apply_url=FEEDSYS.format(n=1), board_url=None)
-    open_one = await _role(2)  # only the board's link: a session must follow its Apply button
+    held = await _role(1, url=FEEDSYS.format(n=1), apply_url=FEEDSYS.format(n=1), board_url=None, **status)
+    open_one = await _role(2, **status)  # only the board's link: a session must follow its Apply button
     await _refresh()
     role = await _get(Opportunity, held)
     assert (role.source_url, role.source_kind) == (FEEDSYS.format(n=1), "employer") and role.sourced_at is not None
@@ -222,7 +226,7 @@ async def test_a_followup_needed_source_item_is_never_handed_to_a_session(js, mo
     hand-out, no count of work for a worker, no free domain for one; the code worker still takes it."""
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: True)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)
     await browser_world(extra_sites=False)
     waiting = await _role(1, status="followup_needed", url="https://jobs.thirdboard.test/view/1", board_url=None)
     await _refresh()
@@ -278,12 +282,15 @@ async def test_a_stuck_followup_item_a_session_gave_up_on_is_tried_again_once_by
 async def test_the_roles_the_owner_asked_for_are_queued_as_the_owners_items_and_the_rest_as_the_backlog(js):
     """The backlog waits for 1 to 7 am; training new sites can happen anytime (the owner, 2026-11-04). What is handed
     out at any hour is `owners_item`: priority 0 (a star, a move to Ready to Launch before the role was read, a research
-    the owner asked for: for the sourcing and for the reading of the role), and a map. A role's source or read the app
-    queued by itself, and a site's scan, wait for the off hours (PRD 52.9)."""
+    the owner asked for: for the sourcing and for the reading of the role), and the map of a site the owner added
+    (queued at priority 0, PRD 52.9; the owner, 2026-11-22). A role's source or read the app queued by itself, a site's
+    scan and a map of a site the app found wait for the off hours and the map window."""
     await browser_world(extra_sites=False)
     async with db.session_factory()() as session:
         session.add(Site(owner=OWNER, url="https://jobs.otherboard.test/", kind="job_board", read_by="browser",
                          created_at=NOW))
+        session.add(Site(owner=OWNER, url="https://jobs.ownerboard.test/", kind="job_board", read_by="browser",
+                         created_at=NOW, added_by="owner"))
         await session.commit()
     asked = {analysis.ASKED_BY: analysis.ASKED_BY_OWNER}
     plain, plain_read = await _role(1), await _sourced(5)
@@ -294,11 +301,14 @@ async def test_the_roles_the_owner_asked_for_are_queued_as_the_owners_items_and_
     rows = {(row.kind, row.target): row for row in await items()}
     owners = {key for key, row in rows.items() if takeable.owners_item(row)}
     assert {key for key, row in rows.items() if row.priority == 0} == {
-        ("source", str(starred)), ("source", str(ready_asked)), ("source", str(asked_deck)),
+        ("map", "jobs.ownerboard.test"), ("source", str(starred)), ("source", str(ready_asked)),
+        ("source", str(asked_deck)),
         ("read", str(starred_read)), ("read", str(ready_asked_read)), ("read", str(asked_read))}
-    assert owners - {key for key, row in rows.items() if row.priority == 0} == {
-        key for key in rows if key[0] == "map"}, "the owner's items are those, and the mapping of a site"
-    assert {("source", str(plain)), ("read", str(plain_read)), ("scan", ONE)} <= set(rows) - owners, "the backlog"
+    assert {key for key, row in rows.items() if row.priority == 0 and key[0] == "map"} == {
+        ("map", "jobs.ownerboard.test")}, "the mapping of a site the owner added is theirs"
+    assert ("map", "jobs.otherboard.test") not in owners, "the mapping of a site the app found is the backlog"
+    assert {("source", str(plain)), ("read", str(plain_read)), ("scan", ONE),
+            ("map", "jobs.otherboard.test")} <= set(rows) - owners, "the backlog"
 
 
 async def test_by_day_the_apps_code_takes_only_the_owners_items_and_by_night_the_rest(js, monkeypatch):
@@ -306,7 +316,7 @@ async def test_by_day_the_apps_code_takes_only_the_owners_items_and_by_night_the
     the backlog, and the 1 to 7 AM run still drains it (PRD 52.9)."""
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     await browser_world(extra_sites=False)
     backlog, starred = await _sourced(3), await _sourced(4, favorited_at=NOW)
 
@@ -319,22 +329,8 @@ async def test_by_day_the_apps_code_takes_only_the_owners_items_and_by_night_the
 
     assert await take() == str(starred), "the owner's own"
     assert await take() is None, "the backlog waits for the night"
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: True)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)
     assert await take() == str(backlog), "and the night drains it"
-
-
-async def test_a_role_in_followup_needed_that_holds_its_employers_link_is_sourced_in_code_and_never_queued(js):
-    """The roles asked for are one list (`models.wants_sourcing`): the code's own sourcing step looks at the same
-    roles the queue does, so a role in Followup needed that already carries one posting on the employer's job system is
-    sourced from it and no session is sent to find it."""
-    await browser_world()
-    held = await _role(1, status="followup_needed", url=FEEDSYS.format(n=1), apply_url=FEEDSYS.format(n=1),
-                       board_url=None)
-    open_one = await _role(2, status="followup_needed")
-    await _refresh()
-    role = await _get(Opportunity, held)
-    assert (role.source_url, role.source_kind) == (FEEDSYS.format(n=1), "employer") and role.sourced_at is not None
-    assert {row.target for row in await items(kind="source")} == {str(open_one)}
 
 
 async def test_the_source_items_dropped_while_followup_roles_were_left_out_are_opened_again_at_the_back(js):
@@ -486,7 +482,61 @@ async def test_a_job_the_owner_added_by_its_link_is_read_before_any_role(js):
                             title="Programs Director", company="Umbrella Works")
     assert reply["item"] == "done"
     posting = await _get(JobPosting, posting_id)
-    assert (posting.title, posting.company, posting.text) == ("Programs Director", "Umbrella Works", POSTING_WORDS)
+    assert (posting.title, posting.company) == ("Programs Director", "Umbrella Works")
+    assert (await raw_texts([posting]))[posting.ext_id] == POSTING_WORDS, "the raw row and copy"
+
+
+async def test_a_job_the_owner_added_waits_for_the_night_first_in_it_and_goes_at_once_on_run_now(js, monkeypatch):
+    """The owner, 2026-11-23: "A job i add should wait unless its urgent" (PRD 52.9). The read of a job added by its
+    link and the sourcing and reading of a role it made are not `owners_item`: by day nothing is handed out for them,
+    and in the off hours they go first (`pace.ADDED`, before the starred). Run now on the kind
+    (`pool.owner_running`) hands them out at any hour, and a star stays the owner's at any hour."""
+    from app.jobsearch.pool import core as pool
+    from app.jobsearch.work import hours as night
+
+    await browser_world(extra_sites=False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
+    link = "https://www.elsewhere.example.test/jobs/77"
+    async with db.session_factory()() as session:
+        session.add(JobPosting(
+            owner=OWNER, employer_id=uuid.uuid4(), ats="owner", ext_id="added", company="Added link", title=link,
+            match_key="added link|elsewhere", url=link, links=[link], first_seen=NOW, last_seen=NOW,
+            filtered_at=NOW, route="titles"))
+        await session.commit()
+    asked = {analysis.ASKED_BY: analysis.ASKED_BY_OWNER}
+    made = await _sourced(2, origin="owner", analysis=asked)  # a role the owner's link made: asked for, and added
+    explicit = await _sourced(3, analysis=asked)  # a role of the scout's the owner asked research of
+    starred = await _sourced(4, favorited_at=NOW)
+    await _refresh()
+    rows = {(row.kind, row.target): row for row in await items()}
+    added_read = next(row for row in rows.values() if row.link == link)
+    added_key = added_read.target
+    assert added_read.priority == bp.ADDED and not takeable.owners_item(added_read)
+    assert rows[("read", str(made))].priority == bp.ADDED and rows[("read", str(explicit))].priority == 0
+    assert takeable.owners_item(rows[("read", str(starred))]) and takeable.owners_item(rows[("read", str(explicit))])
+
+    async def kinds_offered(taker: Taker) -> list[str]:
+        async with db.session_factory()() as session:
+            return [row.target for row, _ in await takeable.ask(session, taker, NOW)]
+
+    hour_decides = Taker.session(OWNER, bp.WORKER)  # owners_only None: the hour and Run now decide
+    by_day = await kinds_offered(hour_decides)
+    assert {str(explicit), str(starred)} <= set(by_day), "by day, what the owner asked for goes on"
+    assert not {added_key, str(made)} & set(by_day), "by day, what the owner added waits"
+
+    async def running(session, owner, kind, now=None):
+        return True
+
+    monkeypatch.setattr(pool, "owner_running", running)
+    assert {added_key, str(made)} <= set(await kinds_offered(hour_decides)), "Run now takes them at any hour"
+
+    async def idle(session, owner, kind, now=None):
+        return False
+
+    monkeypatch.setattr(pool, "owner_running", idle)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)
+    at_night = await kinds_offered(hour_decides)
+    assert at_night.index(added_key) < at_night.index(str(starred)), "in the off hours the added job goes first"
 
 
 async def test_a_scan_comes_back_eight_hours_after_the_last_one(js):
@@ -520,6 +570,20 @@ async def test_a_worker_gets_one_item_with_its_instructions_first_and_the_same_i
     assert row.lease_until == NOW + bp.LEASE
 
 
+@pytest.mark.parametrize("verdict", ["forbids", "silent"])
+async def test_a_terms_verdict_never_keeps_a_role_from_being_queued_and_handed_out(js, monkeypatch, verdict):
+    """R-SIT-11 (the owner, 2026-11-10: the denying sites are only left off the screens; "nothing new stops the app
+    following a link onto one"): with every host's terms saying `forbids` (or `silent`), a board role still gets its
+    source item from `bq.refresh` and a session is handed it."""
+    await browser_world()
+    role = await _role(1)
+    monkeypatch.setattr(Registry, "verdict", lambda self, host: verdict)
+    await _refresh()
+    assert {row.target for row in await items(kind="source")} == {str(role)}
+    handed = await next_item(WORKER, NOW)
+    assert handed["item"]["kind"] == "source" and handed["item"]["role"]["title"] == "Programs Director 1"
+
+
 async def test_source_comes_before_read_and_read_before_scan(js):
     await browser_world(extra_sites=False)
     await _sourced(1)
@@ -532,11 +596,13 @@ async def test_source_comes_before_read_and_read_before_scan(js):
     assert kinds == ["source", "read", "none"]
 
 
-async def test_the_youngest_role_is_sourced_first(js):
+async def test_a_role_is_sourced_in_the_nights_order_not_the_youngest_first(js):
+    """The owner, 2026-11-24: the order of the reads must be random. The order is drawn from the night
+    (`takeable._order`, tested in test_night_budget.py): either role may be first."""
     await browser_world(extra_sites=False)
     old, young = await _role(2), await _role(8)
     got = await next_item(WORKER, NOW)
-    assert got["item"]["role"]["title"] == "Programs Director 8"
+    assert got["item"]["role"]["title"] in ("Programs Director 2", "Programs Director 8")
     assert {old, young}
 
 
@@ -563,11 +629,12 @@ async def test_a_session_with_nothing_it_can_take_is_told_to_stop_and_its_run_cl
     assert run.outcome == "done" and run.ended_at is not None and run.summary == "Handed back nothing."
 
 
-async def test_a_browser_session_is_stopped_after_its_share_of_items_and_a_fresh_one_continues(js, monkeypatch):
-    """Every page a session read stays in its context, so a long one costs more a turn. After `MAX_ITEMS_PER_SESSION`
-    the session is told to stop, its run closes, and the next session takes the rest."""
-    monkeypatch.setattr(bd, "MAX_ITEMS_PER_SESSION", 2)
+async def test_a_browser_session_is_stopped_after_its_share_of_items_and_a_fresh_one_continues(js):
+    """Every page a session read stays in its context, so a long one costs more a turn. After the owner's items per
+    session (Agent Settings, `browser_items_per_session`) the session is told to stop, its run closes, and the next
+    session takes the rest."""
     await browser_world(extra_sites=False)
+    await _hard_pass(browser_items_per_session=2)
     for n in (1, 2, 3):
         await _role(n)
     at = NOW
@@ -587,12 +654,11 @@ async def test_a_browser_session_is_stopped_after_its_share_of_items_and_a_fresh
     assert [i.state for i in await items(kind="source")].count("waiting") == 0
 
 
-async def test_the_pathfinder_has_no_cap_and_a_stop_with_nothing_to_take_ends_the_session(js, monkeypatch):
-    monkeypatch.setattr(bd, "MAX_ITEMS_PER_SESSION", 0)
-    await browser_world(learned=False, extra_sites=False)
+async def test_the_pathfinder_has_no_cap_and_a_stop_with_nothing_to_take_ends_the_session(js):
+    await browser_world(learned=False, extra_sites=False, added_by="owner")
+    await _hard_pass(browser_items_per_session=1)
     got = await next_item(PATHFINDER, NOW)
     assert got["item"]["kind"] == "map", "a map takes as long as a site needs: no cap"
-    monkeypatch.setattr(bd, "MAX_ITEMS_PER_SESSION", 8)
     stopped = await next_item(WORKER, NOW)
     assert stopped["stop"] is True and stopped["end_session"] is True, "nothing to take: the last word"
 
@@ -748,7 +814,7 @@ async def test_a_session_that_ends_gives_its_item_back_at_once_and_its_run_close
     assert row.state == "waiting" and row.leased_by is None
     async with db.session_factory()() as session:
         run = (await session.scalars(select(MissionRun))).one()
-    assert run.outcome == "failed" and "ended holding an item" in run.summary
+    assert run.outcome == "failed" and "ended while reading; the item went back and is tried again" in run.summary
 
 
 async def test_a_session_that_hands_nothing_back_for_ten_minutes_is_ended(js):
@@ -759,6 +825,60 @@ async def test_a_session_that_hands_nothing_back_for_ten_minutes_is_ended(js):
     assert quiet is False
     quiet = await in_session(WORKER, lambda s: bq.silent(s, OWNER, WORKER, NOW + timedelta(minutes=11)))
     assert quiet is True and (await items(kind="source"))[0].state == "waiting"
+
+
+async def _silent_run(*, holding: bool, handed: int = 0):
+    """A browser session's run nothing has touched for three leases: holding an item or not, and having handed
+    `handed` results back; returns (settled run line via settle_run, the same read by run_as_read)."""
+    await browser_world(extra_sites=False)
+    await _role(1)
+    if holding:
+        await next_item(WORKER, NOW)
+    else:
+        await in_session(WORKER, lambda s: bl.session_run(s, OWNER, WORKER, NOW))
+    if handed:
+        async with db.session_factory()() as session:
+            run = (await session.scalars(select(MissionRun))).one()
+            run.started = {**run.started, "handed": handed}
+            await session.commit()
+    later = NOW + timedelta(minutes=31)
+
+    async def entry(s):
+        return (await s.scalars(select(MissionRun))).one()
+
+    async def read(s):
+        e = await entry(s)
+        assert await bl.run_as_read(s, e, later) is True
+        out = (e.outcome, e.summary)
+        await s.rollback()
+        return out
+
+    async def settle(s):
+        assert await bl.settle_run(s, await entry(s), later) is True
+
+    seen = await in_session(WORKER, read, commit=False)
+    await in_session(WORKER, settle)
+    async with db.session_factory()() as session:
+        run = await entry(session)
+    return (run.outcome, run.summary), seen
+
+
+async def test_a_session_that_went_silent_holding_nothing_ends_failed_with_the_silence_note(js):
+    settled, seen = await _silent_run(holding=False)
+    assert settled[0] == "failed" and bl.SILENCE_NOTE in settled[1]
+    assert seen == settled
+
+
+async def test_a_session_that_went_silent_holding_an_item_ends_with_the_held_note(js):
+    settled, seen = await _silent_run(holding=True)
+    # reworded 2026-12-03 (reliability 18; PRD 28.5): the outcome is as before; the note no longer reads as a fault
+    assert settled[0] == "failed" and "ended while reading; the item went back and is tried again" in settled[1]
+    assert seen == settled
+
+
+async def test_a_session_that_handed_results_back_and_went_silent_still_ends_done(js):
+    settled, seen = await _silent_run(holding=False, handed=2)
+    assert settled[0] == "done" and seen == settled
 
 
 # --- what each result does ------------------------------------------------------------------------------------------
@@ -885,6 +1005,33 @@ async def test_a_not_found_because_the_browser_would_not_open_a_tab_uses_no_try_
     assert (await items(kind="source"))[0].tries == 1
 
 
+async def test_a_no_tab_mark_does_not_outlive_the_item_going_back_by_lease_expiry(js):
+    """The mark was kept for the process's life, so a later genuine unreadable result used no try."""
+    await browser_world(extra_sites=False)
+    await _role(1)
+    got = await next_item(WORKER, NOW)
+    bh.note_tab_failed(got["item"]["item_id"])
+    later = NOW + timedelta(minutes=11)
+    again = await next_item(WORKER_B, later)  # the lease ran out: the item went back and is taken again
+    assert again["item"]["item_id"] == got["item"]["item_id"]
+    await hand_back(WORKER_B, again["item"]["item_id"], "not_found", now=later,
+                    note="no posting with this title on the careers site")
+    assert (await items(kind="source"))[0].tries == 1
+
+
+async def test_a_no_tab_mark_does_not_outlive_the_item_going_back_untried_at_a_stop(js):
+    await browser_world(extra_sites=False)
+    await _role(1)
+    got = await next_item(WORKER, NOW)
+    bh.note_tab_failed(got["item"]["item_id"])
+    await in_session(WORKER, lambda s: bl.release_all_untried(s, OWNER, NOW))
+    again = await next_item(WORKER, LATER)
+    assert again["item"]["item_id"] == got["item"]["item_id"]
+    await hand_back(WORKER, again["item"]["item_id"], "not_found", now=LATER,
+                    note="no posting with this title on the careers site")
+    assert (await items(kind="source"))[0].tries == 1
+
+
 async def test_the_card_shows_why_the_browser_gave_up(js):
     from app.jobsearch.pipeline import row as role_row
 
@@ -955,12 +1102,12 @@ async def test_a_placeholder_note_is_refused(js):
         await _refused(WORKER, got["item"]["item_id"], "not_found", "note", note=note)
 
 
-async def test_unreadable_waits_a_day_and_does_not_end_the_role(js):
+async def test_unreadable_waits_the_owners_hours_and_does_not_end_the_role(js):
     await browser_world(extra_sites=False)
     role_id = await _sourced(1)
     got = await next_item(WORKER, NOW)
     reply = await hand_back(WORKER, got["item"]["item_id"], "unreadable", now=NOW, note="only a preview shows")
-    assert reply["item"] == "waiting" and "tomorrow" in reply["note"]
+    assert reply["item"] == "waiting" and "tried again in 24 hours" in reply["note"], "the owner's retry hours"
     role = await _get(Opportunity, role_id)
     assert role.status == stages.SECOND_IMPRESSION and role.description is None
 
@@ -1027,7 +1174,7 @@ async def test_a_scan_whose_runbook_no_longer_fits_sends_the_site_to_the_pathfin
 async def test_a_map_is_done_only_after_its_runbook_is_kept(js):
     from tests.support import browser_recipe
 
-    ids = await browser_world(learned=False, extra_sites=False)
+    ids = await browser_world(learned=False, extra_sites=False, added_by="owner")
     got = await next_item(PATHFINDER, NOW)
     item = got["item"]
     assert item["kind"] == "map" and item["site"] == ONE and "runbook_template" in item
@@ -1041,17 +1188,31 @@ async def test_a_map_is_done_only_after_its_runbook_is_kept(js):
         assert await skills.current_skill(session, ids[ONE]) is not None
 
 
-async def test_a_failed_map_counts_a_try_waits_a_day_and_the_fifth_switches_the_site_off(js):
-    ids = await browser_world(learned=False, extra_sites=False)
-    at = NOW
-    for n in range(1, 6):
-        got = await next_item(PATHFINDER, at)
-        assert got["item"]["kind"] == "map", n
-        await hand_back(PATHFINDER, got["item"]["item_id"], "failed", now=at, note="the results never load")
-        at += timedelta(hours=24, seconds=1)
+async def test_one_failed_map_leaves_the_site_on_and_is_tried_again_after_a_day(js):
+    ids = await browser_world(learned=False, extra_sites=False, added_by="owner")
+    got = await next_item(PATHFINDER, NOW)
+    await hand_back(PATHFINDER, got["item"]["item_id"], "failed", now=NOW, note="the results never load")
     async with db.session_factory()() as session:
         site = await session.get(Site, ids[ONE])
-    assert site.learn_tries == 5 and site.on is False and site.off_by == "app"
+    assert (site.learn_tries, site.on) == (1, True)
+    again = await next_item(PATHFINDER, NOW + timedelta(hours=24, seconds=1))
+    assert again["item"]["kind"] == "map" and again["item"]["site"] == ONE
+
+
+async def test_a_site_with_three_failed_maps_still_on_is_switched_off_at_its_next_try_not_tried(js):
+    ids = await browser_world(learned=False, extra_sites=False, added_by="owner")
+    why = "the results never load"
+    async with db.session_factory()() as session:
+        site = await session.get(Site, ids[ONE])
+        site.learn_tries, site.learn_note = 3, why
+        await session.commit()
+    got = await next_item(PATHFINDER, NOW)
+    assert got.get("item") is None, "no map of it is handed out"
+    async with db.session_factory()() as session:
+        site = await session.get(Site, ids[ONE])
+        assert (site.on, site.off_by, site.learn_tries) == (False, "app", 3)
+        assert site.off_note == f"couldn't learn how to read it in your browser ({why})"
+    assert [r.state for r in await items(kind="map")] == ["dropped"]
 
 
 # --- the run's line, item by item -------------------------------------------------------------------------------------
@@ -1069,18 +1230,15 @@ async def test_the_runs_line_says_what_was_handed_back_item_by_item(js):
         got = await next_item(WORKER, at)
         await hand_back(WORKER, got["item"]["item_id"], result, now=at, **fields)
         at += timedelta(seconds=20)
-    # the role sourced with no text came by code is read next, at its own posting
-    follow = await next_item(WORKER, at)
-    assert follow["item"]["kind"] == "read" and follow["item"]["link"] == FEEDSYS.format(n=1)
-    await hand_back(WORKER, follow["item"]["item_id"], "unreadable", now=at, note="only a preview shows")
-    stop = await next_item(WORKER, at + timedelta(seconds=20))
+    # the role sourced with no text came by code is read next at its own posting, which is a job system's: code reads
+    # it and no session is handed it (PRD 28.5c), so the session is told to stop
+    stop = await next_item(WORKER, at)
     assert stop["stop"] is True
     async with db.session_factory()() as session:
         run = (await session.scalars(select(MissionRun))).one()
     assert run.outcome == "done"
     assert run.summary == ("Sourced 1 role. 1 posting had been taken down; its role ended. Couldn't find the original "
-                           "posting of 1 role: no posting on the careers site. Couldn't read 1 posting in full: only a "
-                           "preview shows.")
+                           "posting of 1 role: no posting on the careers site.")
 
 
 def test_a_runs_line_never_says_no_postings_when_roles_were_sourced():
@@ -1144,7 +1302,7 @@ async def test_work_waiting_on_a_job_board_stopped_until_the_next_night_is_no_st
     from app.jobsearch.fetch import host_stops
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     await browser_world(extra_sites=False)
     link = "https://www.board.test/jobs/view/7001/"
     await _role(1, url=link, board_url=link, favorited_at=NOW)
@@ -1164,7 +1322,7 @@ async def _scan_waits_ready(monkeypatch, *, by_day: bool) -> None:
     from app.jobsearch.work import hours as night
 
     if by_day:
-        monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+        monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     await browser_world(extra_sites=False)
     await _refresh()
     assert [(i.kind, i.state) for i in await items()] == [("scan", "waiting")]
@@ -1194,13 +1352,17 @@ async def test_a_scan_that_waits_in_the_off_hours_is_a_stall(js, monkeypatch):
     assert "1 waiting, the oldest for 1 hour." in line and "Stalled: nothing handed back for 1 hour" in line
 
 
-async def test_a_scan_ready_since_the_afternoon_has_waited_for_a_worker_only_since_the_night_began(js, monkeypatch):
+async def test_a_scan_ready_since_the_afternoon_has_waited_for_a_worker_only_since_the_block_began(js, monkeypatch):
     """Without this the night began with "nothing handed back for 12 hours" (and an Inbox item) until its first scan
     came back: the clock of a scheduled item starts when the owner's off hours (1 AM here) do."""
     monkeypatch.setattr(settings, "timezone", "America/New_York")
-    await _scan_waits_ready(monkeypatch, by_day=False)  # ready since 18:00 local; the night began at 01:00 local
+    await _scan_waits_ready(monkeypatch, by_day=False)  # ready since 18:00 local; the block began at 01:00 local
+    from app.jobsearch.profile.schema import WEEKDAYS
+    from tests.support import save_settings
+
+    await save_settings(run_hours={"read_browser": {d: list(range(1, 7)) for d in WEEKDAYS}})  # 1 to 7 AM
     began = NOW + timedelta(hours=7)  # 05:00 UTC the next day: 01:00 in New York
-    assert "Stalled" not in await _health(began + timedelta(minutes=10)), "ten minutes into the night"
+    assert "Stalled" not in await _health(began + timedelta(minutes=10)), "ten minutes into the block"
     assert "Stalled: nothing handed back for 40 minutes" in await _health(began + timedelta(minutes=40))
 
 
@@ -1219,7 +1381,7 @@ async def test_a_starred_roles_item_that_waits_by_day_is_a_stall(js, monkeypatch
     """What the owner starred is handed out at any hour (`owners_item`), so it waiting by day is a stall."""
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     await browser_world(extra_sites=False)
     await _role(1, favorited_at=NOW)
     await _refresh()
@@ -1232,7 +1394,7 @@ async def test_a_backlog_role_item_that_waits_by_day_is_no_stall(js, monkeypatch
     nothing may take is not stalled. It was a stall while a source or read was handed out at any hour."""
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     await browser_world(extra_sites=False)
     await _role(1)
     await _role(2, status="followup_needed")
@@ -1260,9 +1422,9 @@ async def test_a_site_to_map_that_waits_while_peak_hours_hold_the_pool_is_no_sta
     after 2 hours. `open_work` already leaves work the pool is held from out; the stall now does too."""
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     monkeypatch.setattr(night, "in_peak", lambda s, now=None: True)
-    await browser_world(learned=False, extra_sites=False)
+    await browser_world(learned=False, extra_sites=False, added_by="owner")
     await _refresh()
     assert [(i.kind, i.state) for i in await items()] == [("map", "waiting")]
     for hours in (1, 3):
@@ -1275,7 +1437,7 @@ async def test_a_starred_roles_item_that_waits_while_peak_hours_hold_the_pool_is
     sessions that would take it."""
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     monkeypatch.setattr(night, "in_peak", lambda s, now=None: True)
     await browser_world(extra_sites=False)
     await _role(1, favorited_at=NOW)
@@ -1289,8 +1451,8 @@ async def test_a_map_waits_for_a_worker_only_since_the_peak_hours_that_held_it_e
     work the pool was held from has waited for a worker only since the hold lifted (`availability.counts_from`)."""
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
-    await browser_world(learned=False, extra_sites=False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)  # a map goes in a ticked hour
+    await browser_world(learned=False, extra_sites=False, added_by="owner")
     await _hard_pass(avoid_peak=True)  # the owner avoids Claude's peak hours (the test world's profile does not)
     morning = datetime(2026, 10, 9, 15, 0, tzinfo=UTC)  # 8 AM in Los Angeles, a Friday: inside the default window
     await _refresh(morning)
@@ -1468,7 +1630,7 @@ async def test_two_sessions_asking_at_once_never_deadlock_on_the_missions_row(js
         if len(arrived) >= 2:
             both_in.set()
         try:  # fixed: the second session waits for the first's commit and never gets here, so it gives up waiting
-            await asyncio.wait_for(both_in.wait(), 2)
+            await asyncio.wait_for(both_in.wait(), 30)
         except TimeoutError:
             pass
         return await real_refresh(session, owner, now)
@@ -1578,7 +1740,7 @@ async def test_marking_the_held_items_leaves_an_item_a_session_leased_since_it_w
     """The note of a leased item is its worker's: an item that left Waiting between the read and the lock is not marked
     (the lock's `where` on its state)."""
     free, leased, _ = await _three_waiting_items()
-    monkeypatch.setattr(settings, "browser_domains", "elsewhere.test")  # every item is for another domain: held back
+    await _hard_pass(browser_domains=["elsewhere.test"])  # every item is for another domain: held back
 
     async def a_session_leases_it():
         async with db.session_factory()() as other:
@@ -1591,7 +1753,7 @@ async def test_marking_the_held_items_leaves_an_item_a_session_leased_since_it_w
         await bp.mark_held(session, OWNER)
         await session.commit()
     rows = {item.id: item for item in await items(kind="source")}
-    assert rows[free.id].last_note == bp.held_note()
+    assert rows[free.id].last_note == bp.held_note(("elsewhere.test",))
     assert (rows[leased.id].state, rows[leased.id].last_note) == (bp.LEASED, None), "the leased item is left as it is"
 
 
@@ -1700,3 +1862,52 @@ LI_ASK = {analysis.ASKED_BY: analysis.ASKED_BY_OWNER}
 
 
 
+
+
+async def _deck_of_two(*numbers: int) -> None:
+    """Second Impression with two seats, holding roles with these numbers: the bar is the weakest."""
+    from tests.support import save_settings
+
+    await save_settings(second_impression_size=2)
+    for at, number in enumerate(numbers):
+        await _role(20 + at, status="second_impression", queue_points=number, sourced_at=NOW,
+                    description=POSTING_WORDS, description_at=NOW)
+
+
+async def test_a_role_with_no_text_of_its_posting_is_no_challenger_so_the_app_makes_no_read_item_for_its_number(js):
+    """Was: a challenger the app gave up on had a read item, tried once a night all the same (PRD 24.15b, "a NO_TEXT
+    role is a challenger with a reason"). New (the owner, 2026-11-30, PRD 24.24): a role holds a number, and so a place
+    above the bar, only with the text of its posting, so a role with none is no challenger and nothing is read for its
+    number's sake; its text is chased in the order of Followup needed."""
+    from app.jobsearch.browser import takeable
+    from app.jobsearch.models import POSTING_NOT_FOUND
+
+    await browser_world()
+    await _deck_of_two(60, 56)
+    given_up = await _sourced(1, status="first_impression", queue_points=70, analysis={POSTING_NOT_FOUND: True})
+    below = await _sourced(2, status="first_impression", queue_points=50, analysis={POSTING_NOT_FOUND: True})
+    await _refresh()
+    async with db.session_factory()() as session:
+        assert await takeable.challengers(session, OWNER, 2) == {}, "no text, no challenge, whatever the number says"
+    reads = {item.role_id for item in await items(kind="read")}
+    assert given_up not in reads and below not in reads
+
+
+async def test_a_followup_needed_read_is_code_only_and_never_offered_to_a_session_even_after_a_pass_on(js):
+    """Old (found 2026-11-30): only a Followup needed role's `source` was code-only; its `read` went to a session once
+    code passed it on. New (PRD 32.6, the owner, 2026-11-13): its `read` is code-only too; others are not."""
+    await browser_world(extra_sites=False)
+    waiting = await _sourced(1, status="followup_needed")
+    plain = await _sourced(2)
+    starred = await _sourced(3, status="followup_needed", favorited_at=NOW)
+    await _refresh()
+    by = {row.target: row for row in await items(kind="read")}
+    assert (by[str(waiting)].code_only, by[str(plain)].code_only, by[str(starred)].code_only) == (True, False, False)
+    async with db.session_factory()() as session:
+        row = await session.get(BrowserItem, by[str(waiting)].id)
+        row.code_at = NOW
+        await session.commit()
+    async with db.session_factory()() as session:
+        for_sessions = [r.id for r, _ in await takeable.ask(
+            session, takeable.Taker.session(OWNER, bp.WORKER, owners_only=False), NOW)]
+    assert row.id not in for_sessions

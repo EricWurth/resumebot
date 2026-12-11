@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from app.jobsearch.fetch import polite
+from app.jobsearch.fetch.fault import Whose, judge
 from app.jobsearch.fetch.polite import (
     Fetcher,
     GuardedBackend,
@@ -26,6 +27,7 @@ from app.jobsearch.fetch.polite import (
     TooLarge,
     public_url,
 )
+from tests.night._clock import run_virtual
 
 # --- the address, as written -------------------------------------------------------------------------------------
 
@@ -237,8 +239,10 @@ async def test_a_redirect_from_https_to_http_is_refused():
     seen: list = []
     fetch = _fetcher(_site({("a.example", "/jobs"): _to("http://a.example/jobs"),
                             ("a.example", "/jobs2"): httpx.Response(200)}, seen))
-    with pytest.raises(Refused, match="https to http"):
+    with pytest.raises(Refused, match="https to http") as raised:
         await fetch.get("https://a.example/jobs")
+    # the site's own answer is a downgrade, so it stays the site's refusal and none of the app's own kinds
+    assert type(raised.value) is Refused and judge(raised.value).whose is Whose.SITE_REFUSED
 
 
 async def test_a_redirect_from_http_to_https_is_followed():
@@ -388,9 +392,9 @@ async def test_a_crawl_delay_longer_than_the_app_waits_leaves_the_host_alone():
     seen: list = []
     fetch = _fetcher(_site({("a.example", "/robots.txt"): httpx.Response(200, text="User-agent: *\nCrawl-delay: 600"),
                             ("a.example", "/one"): httpx.Response(200)}, seen))
-    with pytest.raises(RobotsRefused, match="more time between requests") as caught:
+    with pytest.raises(RobotsRefused, match="more time between requests"):
         await fetch.get("https://a.example/one")
-    assert not caught.value.unreachable and "/one" not in [r.url.path for r in seen]
+    assert "/one" not in [r.url.path for r in seen]
 
 
 async def test_a_wildcard_disallow_stops_the_read():
@@ -402,16 +406,14 @@ async def test_a_wildcard_disallow_stops_the_read():
         await fetch.get("https://a.example/jobs/1/apply")
 
 
-async def test_robots_txt_that_cannot_be_had_is_told_apart_from_robots_txt_that_says_no():
-    for status, unreachable, reads in ((404, None, True), (410, None, True), (500, True, False), (503, True, False)):
+async def test_robots_txt_that_cannot_be_had_allows_the_read_like_one_that_is_missing():
+    """Old: a 500 or 503 for robots.txt refused the read ("could not be read, so nothing on it is read this time").
+    New (the owner, 2026-11-28: "If we can't read it, assume we can still read their site."): the read goes on."""
+    for status in (404, 410, 429, 500, 503):
+        polite.forget_robots()  # each answer is its own case
         fetch = _fetcher(_site({("a.example", "/robots.txt"): httpx.Response(status),
                                 ("a.example", "/jobs"): httpx.Response(200, text="ok")}))
-        if reads:
-            assert (await fetch.get("https://a.example/jobs")).text == "ok"
-        else:
-            with pytest.raises(RobotsRefused) as caught:
-                await fetch.get("https://a.example/jobs")
-            assert caught.value.unreachable is unreachable
+        assert (await fetch.get("https://a.example/jobs")).text == "ok", status
 
 
 # --- a robots.txt that redirects (RFC 9309, 2.3.1.2) ------------------------------------------------------------------
@@ -426,9 +428,8 @@ async def test_a_robots_txt_that_redirects_to_plain_http_is_read_and_its_rules_a
         ("a.example", "/jobs"): httpx.Response(200, text="ok"),
         ("a.example", "/private/x"): httpx.Response(200, text="not for us")}, seen))
     assert (await fetch.get("https://a.example/jobs")).text == "ok"
-    with pytest.raises(RobotsRefused, match="asks not to read /private/x") as caught:
+    with pytest.raises(RobotsRefused, match="asks not to read /private/x"):
         await fetch.get("https://a.example/private/x")
-    assert not caught.value.unreachable, "the rules were had, and they say no"
     assert [(r.url.scheme, r.url.path) for r in seen[:2]] == [("https", "/robots.txt"), ("http", "/seo")]
     assert "/private/x" not in [r.url.path for r in seen]
 
@@ -470,13 +471,12 @@ async def test_five_redirects_of_a_robots_txt_are_followed_and_a_longer_chain_le
     fetch = _fetcher(handle)
     if reads:
         assert (await fetch.get("https://a.example/jobs")).text == "ok"
-        with pytest.raises(RobotsRefused, match="asks not to read /private") as caught:
+        with pytest.raises(RobotsRefused, match="asks not to read /private"):
             await fetch.get("https://a.example/private")
-        assert not caught.value.unreachable
     else:
-        with pytest.raises(RobotsRefused) as caught:
-            await fetch.get("https://a.example/jobs")
-        assert caught.value.unreachable, "more than five redirects: the rules could not be had"
+        # more than five redirects: the rules could not be had, so everything is allowed (the owner, 2026-11-28)
+        assert (await fetch.get("https://a.example/jobs")).text == "ok"
+        assert (await fetch.get("https://a.example/private")).text == "ok"
 
 
 async def test_a_robots_txt_that_redirects_to_a_private_address_is_never_followed_there():
@@ -487,18 +487,12 @@ async def test_a_robots_txt_that_redirects_to_a_private_address_is_never_followe
     assert {r.url.host for r in seen} == {"a.example"}
 
 
-@pytest.mark.parametrize(("status", "reads"), [(404, True), (410, True), (500, False), (503, False)])
-async def test_a_redirected_robots_txt_that_ends_in_an_error_is_told_as_one_that_ends_in_it_without_a_redirect(
-        status, reads):
+@pytest.mark.parametrize("status", [404, 410, 429, 500, 503])
+async def test_a_redirected_robots_txt_that_ends_in_an_error_allows_the_read(status):
     fetch = _fetcher(_site({("a.example", "/robots.txt"): _to("http://a.example/seo?target=robots"),
                             ("a.example", "/seo"): httpx.Response(status),
                             ("a.example", "/jobs"): httpx.Response(200, text="ok")}))
-    if reads:
-        assert (await fetch.get("https://a.example/jobs")).text == "ok"
-    else:
-        with pytest.raises(RobotsRefused) as caught:
-            await fetch.get("https://a.example/jobs")
-        assert caught.value.unreachable
+    assert (await fetch.get("https://a.example/jobs")).text == "ok"
 
 
 # --- size and time -----------------------------------------------------------------------------------------------
@@ -542,13 +536,11 @@ async def test_a_compressed_answer_under_the_cap_comes_back_decoded():
     assert reply.json() == {"jobs": [1, 2]} and reply.headers["content-type"] == "application/json"
 
 
-async def test_a_robots_txt_bigger_than_its_cap_is_unreadable_not_unlimited(monkeypatch):
+async def test_a_robots_txt_bigger_than_its_cap_cannot_be_read_so_everything_is_allowed(monkeypatch):
     monkeypatch.setattr(polite, "MAX_ROBOTS_BYTES", 1_000)
     fetch = _fetcher(_site({("a.example", "/robots.txt"): httpx.Response(200, text="# x\n" * 1_000),
                             ("a.example", "/jobs"): httpx.Response(200)}))
-    with pytest.raises(RobotsRefused) as caught:
-        await fetch.get("https://a.example/jobs")
-    assert caught.value.unreachable
+    assert (await fetch.get("https://a.example/jobs")).status_code == 200
 
 
 async def test_a_site_that_answers_slowly_is_given_up_after_the_time_cap(monkeypatch):
@@ -604,13 +596,15 @@ async def test_a_host_is_asked_no_more_than_once_a_second_and_another_host_does_
     for url in ("https://a.example/one", "https://a.example/two", "https://b.example/one"):
         await fetch.get(url)
     at = {(host, path): when for host, path, when in asked}
-    assert at[("a.example", "/one")] - at[("a.example", "/robots.txt")] == 1.0
-    assert at[("a.example", "/two")] - at[("a.example", "/one")] == 1.0
+    # the wait is the pace times a random factor of 1 to 2 (natural.HTTP_FACTOR): never shorter than the pace
+    assert 1.0 <= at[("a.example", "/one")] - at[("a.example", "/robots.txt")] <= 2.0
+    assert 1.0 <= at[("a.example", "/two")] - at[("a.example", "/one")] <= 2.0
     assert at[("b.example", "/robots.txt")] == at[("a.example", "/two")], "the first ask of a new host does not wait"
-    assert at[("b.example", "/one")] - at[("b.example", "/robots.txt")] == 1.0
+    assert 1.0 <= at[("b.example", "/one")] - at[("b.example", "/robots.txt")] <= 2.0
 
 
-async def test_only_what_is_left_of_the_second_is_waited(clock):
+async def test_only_what_is_left_of_the_second_is_waited(clock, monkeypatch):
+    monkeypatch.setattr(Fetcher, "_factor", lambda self, host: 1.0)  # the random factor is tested above
     fetch = Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(
         lambda r: httpx.Response(404) if r.url.path == "/robots.txt" else httpx.Response(200))))
     await fetch.get("https://a.example/one")
@@ -635,7 +629,7 @@ def _too_many(retry_after: str | None = None) -> httpx.Response:
     return httpx.Response(429, headers={} if retry_after is None else {"Retry-After": retry_after})
 
 
-@pytest.mark.parametrize("header, waited", [("7", 7.0), ("60", 60.0), (None, 5.0), ("soon", 5.0), ("0", 0.0)])
+@pytest.mark.parametrize("header, waited", [("7", 7.0), ("60", 60.0), (None, 60.0), ("soon", 60.0), ("0", 0.0)])
 async def test_too_many_requests_is_waited_out_once_for_as_long_as_the_site_says_and_then_asked_again(
         clock, header, waited):
     route = _answers(_too_many(header), httpx.Response(200, text="through"))
@@ -645,10 +639,25 @@ async def test_too_many_requests_is_waited_out_once_for_as_long_as_the_site_says
     assert clock.slept == [waited]
 
 
-async def test_a_wait_longer_than_a_minute_is_not_taken_and_the_answer_comes_back_at_once(clock):
+async def test_a_stop_recorded_during_the_retry_after_wait_ends_the_retry(clock, monkeypatch):
+    """Found in the 2026-12-01 code review (fetch-pacing-09): the entry checks ran once, so a retry went to a host a
+    sibling read had stopped during the wait."""
+    route = _answers(_too_many("5"), httpx.Response(200, text="through"))
+    fetch = _fetcher(_site({("a.example", "/jobs"): route}))
+    monkeypatch.setattr(polite.host_stops, "stopped_reason",
+                        lambda url, now=None: "refused twice" if route.asked else None)
+    with pytest.raises(polite.Stopped):
+        await fetch.get("https://a.example/jobs")
+    assert len(route.asked) == 1
+
+
+async def test_a_wait_longer_than_a_minute_is_not_taken_and_the_host_rests(clock):
+    """Changed on purpose (the owner, 2026-11-24, docs/PRD.md 28.5a): the 429 used to come back with nothing
+    recorded; it now rests the host (the rest itself: test_rest_on_second_429.py)."""
     route = _answers(_too_many("61"), httpx.Response(200))
     fetch = _fetcher(_site({("a.example", "/jobs"): route}))
-    assert (await fetch.get("https://a.example/jobs")).status_code == 429
+    with pytest.raises(Refused):
+        await fetch.get("https://a.example/jobs")
     assert len(route.asked) == 1 and clock.slept == []
 
 
@@ -659,10 +668,13 @@ async def test_a_quick_test_of_a_site_does_not_wait_out_too_many_requests(clock)
     assert len(route.asked) == 1 and clock.slept == []
 
 
-async def test_a_second_too_many_requests_is_the_answer_and_the_site_is_not_asked_a_third_time(clock):
+async def test_a_second_too_many_requests_ends_the_read_and_the_site_is_not_asked_a_third_time(clock):
+    """Changed on purpose (the owner, 2026-11-21, docs/PRD.md 28.5a): the second answer used to come back as a 429; it
+    is now a soft limit that rests the host and ends the read (the rest itself: test_rest_on_second_429.py)."""
     route = _answers(_too_many("2"), _too_many("2"), httpx.Response(200))
     fetch = _fetcher(_site({("a.example", "/jobs"): route}))
-    assert (await fetch.get("https://a.example/jobs")).status_code == 429
+    with pytest.raises(Refused):
+        await fetch.get("https://a.example/jobs")
     assert len(route.asked) == 2 and clock.slept == [2.0]
 
 
@@ -849,19 +861,25 @@ async def test_a_tenant_read_slowly_does_not_hold_the_platforms_other_tenants_up
     assert len(own) == 2 and own[1] - own[0] >= 0.75 * slowed, "the slowed tenant is still asked at its own pace"
 
 
-async def test_a_host_alone_is_still_asked_at_its_pace_and_never_waits_longer_for_the_platforms_sake():
+def test_a_host_alone_is_still_asked_at_its_pace_and_never_waits_longer_for_the_platforms_sake(monkeypatch):
     """The pace of a host is as it was (28.5): one request each pace after the last began, whatever the platform does. A
-    lone host's place is held for the pace and its next request waits for the same pace, so the two add no wait."""
-    pace = 0.1
-    site = Timed(delay=0.01)
-    fetch = Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(site)), per_host_seconds=pace)
-    began = time.monotonic()
-    for page in range(4):
-        await fetch.get(f"https://acme.wd5.tenantone.test/jobs?page={page}")
-    took = time.monotonic() - began
-    starts = site.starts("acme.wd5.tenantone.test")
-    assert all(b - a >= 0.75 * pace for a, b in zip(starts, starts[1:], strict=False)), "the pace is kept"
-    assert took < 4 * pace + 0.1, "four requests took four paces and a bit: the place held for the pace added nothing"
+    lone host's place is held for the pace and its next request waits for the same pace, so the two add no wait.
+    Runs on the virtual clock: how fast the machine is cannot change what is waited."""
+    monkeypatch.setattr(Fetcher, "_factor", lambda self, host: 1.0)  # the random factor is tested above
+    pace = 0.25
+
+    async def main(_clock) -> None:
+        site = Timed(delay=0.01)
+        fetch = Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(site)), per_host_seconds=pace)
+        began = time.monotonic()
+        for page in range(4):
+            await fetch.get(f"https://acme.wd5.tenantone.test/jobs?page={page}")
+        took = time.monotonic() - began
+        starts = site.starts("acme.wd5.tenantone.test")
+        assert all(b - a >= 0.75 * pace for a, b in zip(starts, starts[1:], strict=False)), "the pace is kept"
+        assert took < 4 * pace + 0.25, "four paces and a bit: the place held for the pace added nothing"
+
+    run_virtual(main)
 
 
 async def test_two_boards_of_one_host_take_turns_at_the_hosts_pace():
@@ -892,25 +910,60 @@ async def test_a_hosts_robots_txt_is_read_once_however_many_requests_reach_it_to
     assert site.robots == {"boards-api.feedone.test": 1, "api.feedfour.test": 1}
 
 
-async def test_a_robots_txt_that_could_not_be_read_is_read_once_too_and_every_request_waiting_is_refused():
+async def test_a_robots_txt_that_could_not_be_read_is_read_once_too_and_every_request_waiting_is_allowed():
     site = Timed(robots=500)
     fetch = _fast(site)
     results = await asyncio.gather(*(fetch.get(f"https://boards-api.feedone.test/v1/boards/b{n}/jobs")
                                      for n in range(6)), return_exceptions=True)
-    assert all(isinstance(r, RobotsRefused) and r.unreachable for r in results)
-    assert site.robots == {"boards-api.feedone.test": 1} and site.began == []
+    assert [r.status_code for r in results] == [200] * 6
+    assert site.robots == {"boards-api.feedone.test": 1}
 
 
-async def test_requests_waiting_for_one_busy_host_hold_no_place_of_its_platform():
+def test_requests_waiting_for_one_busy_host_hold_no_place_of_its_platform():
     """The host is waited for before the platform's place: six requests queued on one slow tenant must not take the
     platform's places from its other tenants. Old (a place taken first, then the host): the other tenant waited for the
-    places the queue held, six answers' time."""
-    site = Timed(delay=0.2)
-    fetch = _fast(site)
-    queue = [asyncio.create_task(fetch.get(f"https://roche.wd3.tenantone.test/jobs/{n}")) for n in range(6)]
-    await asyncio.sleep(0.03)
-    began = time.monotonic()
-    await fetch.get("https://acme.wd5.tenantone.test/jobs")
-    waited = time.monotonic() - began
-    await asyncio.gather(*queue)
-    assert waited < 0.5, f"the other tenant waited {waited:.2f} s behind another tenant's queue"
+    places the queue held, six answers' time. Runs on the virtual clock."""
+    async def main(_clock) -> None:
+        site = Timed(delay=0.2)
+        fetch = _fast(site)
+        queue = [asyncio.create_task(fetch.get(f"https://roche.wd3.tenantone.test/jobs/{n}")) for n in range(6)]
+        await asyncio.sleep(0.03)
+        began = time.monotonic()
+        await fetch.get("https://acme.wd5.tenantone.test/jobs")
+        waited = time.monotonic() - began
+        await asyncio.gather(*queue)
+        assert waited < 0.5, f"the other tenant waited {waited:.2f} s behind another tenant's queue"
+
+    run_virtual(main)
+
+
+async def test_two_fetchers_keep_one_hosts_pace_together(monkeypatch):
+    """Found 2026-12-01 night diagnosis: each fetcher paced a host alone, so many fetchers asked one host over a
+    request a second, with requests overlapping. The pace and the one open request are the host's, not the fetcher's."""
+    begun: list[float] = []
+    open_now = 0
+    most_open = 0
+
+    async def exchange(self, method, url, headers, kwargs, cap):
+        nonlocal open_now, most_open
+        begun.append(time.monotonic())
+        open_now += 1
+        most_open = max(most_open, open_now)
+        await asyncio.sleep(0.05)
+        open_now -= 1
+        return httpx.Response(200, text="ok")
+
+    monkeypatch.setattr(polite.Fetcher, "_exchange", exchange)
+    monkeypatch.setattr(polite.Fetcher, "_factor", lambda self, host: 1.0)
+    a = polite.Fetcher(per_host_seconds=0.2)
+    b = polite.Fetcher(per_host_seconds=0.2)
+    try:
+        url = "https://pace.example.com/"
+        await asyncio.gather(*[(a if i % 2 else b)._sent("pace.example.com", "GET", url, {}, {}, 10)
+                               for i in range(4)])
+    finally:
+        await a.close()
+        await b.close()
+    gaps = [y - x for x, y in zip(begun, begun[1:], strict=False)]
+    assert len(begun) == 4 and most_open == 1
+    assert min(gaps) >= 0.15  # 0.2 s pace, less timer slack

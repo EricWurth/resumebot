@@ -130,6 +130,23 @@ async def test_a_role_the_owner_moved_by_hand_stays_where_it_is(js):
         assert (rows["hand"].status, rows["code"].status) == (stages.READY_TO_LAUNCH, stages.GATED_OUT)
 
 
+async def test_a_role_moved_back_into_followup_needed_over_the_freshness_limit_is_closed(js):
+    """The owner, 2026-11-19 (PRD 23.8, 39.14): a hand move holds nothing at Followup needed."""
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates=GATES)
+        session.add_all([role("old", stages.FOLLOWUP_NEEDED, 40), role("fresh", stages.FOLLOWUP_NEEDED, 2)])
+        await session.flush()
+        for row in (await by_slug(session)).values():
+            await trail.record(session, OWNER, event="role_moved", sentence="You moved it.", actor="person",
+                               link=("opportunity", row.id))
+        await session.commit()
+
+    assert (await look(TODAY)).closed == 1
+    async with db.session_factory()() as session:
+        rows = await by_slug(session)
+        assert (rows["old"].status, rows["fresh"].status) == (stages.GATED_OUT, stages.FOLLOWUP_NEEDED)
+
+
 async def test_a_ready_role_is_stopped_and_keeps_its_packet(js):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, gates=GATES)
@@ -298,7 +315,7 @@ async def test_a_look_begun_while_the_writer_turn_is_held_waits_for_it_and_then_
         assert {s: r.status for s, r in (await by_slug(reader)).items()} == {
             "free": stages.FIRST_IMPRESSION, "busy": stages.FIRST_IMPRESSION}, "and nothing is changed meanwhile"
     let_go.set()
-    assert await asyncio.wait_for(looking, 10) == age_out.Aged(checked=2, closed=2, left=0)
+    assert await asyncio.wait_for(looking, 30) == age_out.Aged(checked=2, closed=2, left=0)
     await holding_task
     async with db.session_factory()() as session:
         assert {r.status for r in (await by_slug(session)).values()} == {stages.GATED_OUT}

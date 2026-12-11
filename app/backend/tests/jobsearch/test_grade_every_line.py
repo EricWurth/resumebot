@@ -150,7 +150,7 @@ async def test_a_posting_with_no_requirement_section_keeps_the_analysts_own_list
     assert "requirement_lines" not in task
 
 
-async def test_a_line_that_cannot_be_measured_is_in_no_count(js):
+def test_a_line_that_cannot_be_measured_is_in_no_count():
     kept = {"required": [{"item": "a", "class": "P"}, {"item": "b", "class": "N"}, {"item": "c", "class": "U"}],
             "preferred": [{"item": "d", "class": "N"}]}
     role = SimpleNamespace(analysis=kept)
@@ -165,7 +165,7 @@ def test_the_twenty_percent_proven_gate_counts_only_the_lines_a_resume_can_measu
     assert result == "pass" and "1 of 2 required items Proven or Transferable, 50%" in fact
 
 
-async def test_the_analyst_is_told_to_answer_every_numbered_line_with_n_for_the_unmeasurable(js):
+def test_the_analyst_is_told_to_answer_every_numbered_line_with_n_for_the_unmeasurable():
     from app.harness import instructions as files
     said = files.read("instructions", "jobsearch.analyst")
     assert "requirement_lines" in said and "every line" in said and "N" in said

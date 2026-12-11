@@ -39,6 +39,11 @@ LEADS_BD = "leads_bd"
 #: The fact the Main work dial reads: one of the owner's words (or `none`), stored on the role with its quote.
 MAIN_WORK = "main_work"
 
+#: The facts whose Must is a terms gate (`Gate.kind` `posting_terms`, the gate's `fact`): the user lists the words, the
+#: gate searches a part of the posting for them, and a short Claude read of the matching sentences fills the fact the
+#: gate stops on (docs/PRD.md 30.12, 46.4).
+TERMS_FACTS = (LEADS_BD, MAIN_WORK)
+
 #: The headcount bands (docs/PRD.md 21.4), by the number of employees below which each ends. A fixed table: published
 #: sizes, not one person's preference.
 SIZE_BANDS = (("micro", 10), ("small", 100), ("mid", 1000), ("large", None))
@@ -130,6 +135,21 @@ def _word_regex(word: str) -> re.Pattern | None:
     return re.compile(f"{before}{pattern}{after}", re.IGNORECASE)
 
 
+@functools.lru_cache(maxsize=512)
+def _phrases(value: str) -> tuple[tuple[str, re.Pattern | None], ...]:
+    """The entries of a list, each with its whole-word pattern (`_word_regex`), kept by the list's text: the clear and
+    the gates ask one list of every sentence of every posting, so it is split and compiled once."""
+    return tuple((word, _word_regex(word)) for word in values_of(value))
+
+
+@functools.lru_cache(maxsize=512)
+def _any_phrase(value: str) -> re.Pattern | None:
+    """One pattern that finds any entry of a list (`_phrases`' patterns as alternatives), or None when the list holds
+    none: a text it does not match holds no entry, so most sentences are settled by one search, not one per entry."""
+    found = [rx.pattern for _word, rx in _phrases(value) if rx is not None]
+    return re.compile("|".join(f"(?:{p})" for p in found), re.IGNORECASE) if found else None
+
+
 def title_hits(title: str | None, value, except_value=None) -> list[str]:
     """The words and phrases of a Title words list that a title holds, in the list's order. A match is whole words, in
     any case; the spaces and hyphens inside a phrase stand for each other ("entry level" is "Entry-Level"), and every
@@ -137,20 +157,39 @@ def title_hits(title: str | None, value, except_value=None) -> list[str]:
     `except_value` is a list of phrases, found the same way: a listed word that sits wholly inside one of them
     where it occurs is no hit ("assistant vice president" lets that title past "vice
     president"), and one outside them still is."""
-    text = title or ""
+    text, listed, excepted = title or "", str(value or ""), str(except_value or "")
+    if len(text) > _KEPT_TEXT:
+        return list(_hits_of(text, listed, excepted))
+    return list(_hits(text, listed, excepted))
+
+
+#: The longest text whose answer is kept: a sentence or a title, never a whole posting body, so the keep stays small.
+_KEPT_TEXT = 400
+
+
+@functools.lru_cache(maxsize=16_384)
+def _hits(text: str, value: str, except_value: str) -> tuple[str, ...]:
+    """`_hits_of` for a short text, kept: the sentences of a posting are asked of the same lists again and again (a
+    posting's old and cleaned text share almost every sentence)."""
+    return _hits_of(text, value, except_value)
+
+
+def _hits_of(text: str, value: str, except_value: str) -> tuple[str, ...]:
+    """`title_hits` on plain values; a text no entry touches is answered at once."""
+    any_word = _any_phrase(value)
+    if any_word is None or not any_word.search(text):
+        return ()
     spans = []
-    for phrase in values_of(except_value):
-        ex = _word_regex(phrase)
+    for _phrase, ex in _phrases(except_value):
         if ex is not None:
             spans += [m.span() for m in ex.finditer(text)]
     hits = []
-    for word in values_of(value):
-        rx = _word_regex(word)
+    for word, rx in _phrases(value):
         if rx is None:
             continue
         if any(not any(a <= m.start() and m.end() <= b for a, b in spans) for m in rx.finditer(text)):
             hits.append(word)
-    return hits
+    return tuple(hits)
 
 
 def title_hit_words(hits: list[str]) -> str:

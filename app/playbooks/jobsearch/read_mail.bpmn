@@ -15,6 +15,8 @@
       <porter:dataModel>
         <porter:field path="owner" type="string" description="Whose mailbox this is."/>
         <porter:field path="since" type="string" description="The first day the read looks at (YYYY-MM-DD)."/>
+        <porter:field path="polled" type="number" description="How many new job messages the poll before the process found, already kept as rows (the process is made only when there are some)."/>
+        <porter:field path="partial" type="boolean" description="Whether the poll did not read all the mailbox (an answer of the server was skipped): the report says so and the next read reaches back."/>
         <porter:field path="read" type="object" description="What the mailbox read brought."/>
         <porter:field path="read.new" type="number" description="How many new job messages were kept."/>
         <porter:field path="settled" type="object" description="What the rules did."/>
@@ -68,7 +70,7 @@ What the owner sees: the mission running on Missions.</bpmn:documentation>
       <bpmn:documentation>Actor: Job search.
 Trigger: The read started.
 Rules:
-1. The mailbox is opened with the owner's saved login (never read back from anywhere, never logged or sent to a model) and asked, by the mail server, for mail since the window's first day that carries an application, interview, candidate, offer or recruiting word. Only the commands the copied reader's guard allows are ever sent: log in, list, examine, search, and fetch with peek. No message is changed, moved, flagged, deleted or marked read, and nothing is sent.
+1. The mailbox is looked at before the process is made, in memory, with no transaction held (the poll): it is opened with the owner's saved login (never read back from anywhere, never logged or sent to a model) and asked, by the mail server, for mail since the window's first day that carries an application, interview, candidate, offer or recruiting word. A poll with no new job mail, or one that fails, makes no process and writes only the end of its run; this step then keeps what the poll found (`polled`). A process that began without the poll made (no `polled`) looks at the mailbox here, from `since` or, when none was given, from the owner's days back (`email_lookback_days`). Only the commands the copied reader's guard allows are ever sent: log in, list, examine, search, and fetch with peek. No message is changed, moved, flagged, deleted or marked read, and nothing is sent.
 2. Only mail that looks like job mail is read further: from a known job system, with a job word in the subject, or from an address that names an employer of a role in play. A message already handled (by its message id) is never read again.
 3. Of each message only the start of its text is read, and a calendar invite (.ics) is the one attachment that is opened, read in code for its date, time, place, link and people. No link in a message is opened.
 4. A message kept is a row: its sender, subject and day, and the start of its text until it is acted on.

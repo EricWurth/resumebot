@@ -1,13 +1,14 @@
-"""The turn-wait log: off unless RESUMEBOT_TURN_LOG=1, one
+"""The turn-wait log: off unless debug mode (JOBSEARCH_DEBUG), one
 line per writer turn in the data folder's logs, a summary that reads them back. Everything is made up."""
 
 import asyncio
 import datetime
+import time
 import uuid
 
 import pytest
 
-from app import db, turn_log
+from app import db, settings, turn_log
 from app.errors import Busy
 from tests.core.test_sqlite_writer_turn import ADD, engine, quick_engine  # noqa: F401 - fixtures
 
@@ -28,17 +29,17 @@ def test_a_failing_write_is_dropped(tmp_path):
     turn_log.TurnLog(blocked, clock=lambda: NOW).record(0.1, 0.1)  # raises nothing
 
 
-def test_nothing_is_logged_when_the_variable_is_unset(tmp_path, monkeypatch):
+def test_nothing_is_logged_when_debug_mode_is_off(tmp_path, monkeypatch):
     monkeypatch.setenv("RESUMEBOT_DATA_DIR", str(tmp_path))
-    monkeypatch.delenv("RESUMEBOT_TURN_LOG", raising=False)
+    monkeypatch.setattr(settings.settings, "debug", False)
     before = list(db.turn_ends)
     turn_log.install_from_environment()
     assert db.turn_ends == before
 
 
-def test_the_variable_turns_it_on_in_the_data_folder(tmp_path, monkeypatch):
+def test_debug_mode_turns_it_on_in_the_data_folder(tmp_path, monkeypatch):
     monkeypatch.setenv("RESUMEBOT_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("RESUMEBOT_TURN_LOG", "1")
+    monkeypatch.setattr(settings.settings, "debug", True)
     before = list(db.turn_ends)
     turn_log.install_from_environment()
     try:
@@ -66,7 +67,10 @@ async def test_a_real_turn_and_a_refused_one_are_logged(tmp_path, quick_engine):
     assert db.turn_ends == []  # stopping took the watcher out
     lines = (tmp_path / "logs" / "turn-waits-2030-01-02.log").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2 and lines[0].endswith("busy") and "hold=" in lines[1]
-    assert float(lines[0].split()[1].split("=")[1]) >= 0.09  # the refused one waited its limit
+    # The refused one waited its limit (0.1 s). asyncio fires a timer up to one tick of the monotonic clock early
+    # (the loop's clock resolution, about 15.6 ms on Windows), so the measured wait is the limit less at most one tick.
+    tick = time.get_clock_info("monotonic").resolution
+    assert float(lines[0].split()[1].split("=")[1]) >= 0.1 - tick - 0.001
 
 
 def test_the_summary_gives_count_percentiles_over_one_second_busy_and_the_longest_hold():
@@ -108,8 +112,10 @@ async def test_the_place_is_the_first_frame_outside_the_database_code(tmp_path, 
         await takes_the_turn()
     finally:
         db.turn_ends.pop()
-    assert seen and seen[0] is not None and seen[0].endswith(":takes_the_turn:" + seen[0].rsplit(":", 1)[1])
-    assert "test_turn_log" in seen[0]
+    assert seen and seen[0] is not None
+    first = seen[0].split(" < ")[0]  # the place is now a short stack, innermost app frame first
+    assert first.endswith(":takes_the_turn:" + first.rsplit(":", 1)[1])
+    assert "test_turn_log" in first
 
 
 def test_the_summary_still_reads_a_line_that_carries_a_place():

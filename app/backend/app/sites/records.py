@@ -5,11 +5,15 @@ What happened is written to `trail_events` (`app.models.work.TrailEvent`):
 `_record_activity` writes one (who, kind, text, and the agent's own words kept as the muted detail).
 """
 
+import time
 import uuid
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import night_log
+from app.jobsearch.work import heartbeat
 from app.jobsearch.work.claim import claim_one
 from app.models.work import TrailEvent
 from app.sites.base import OPEN_STATUSES
@@ -25,6 +29,49 @@ from app.sites.models import (
 )
 from app.textutil import cut_at_word, squash
 from app.trail.service import APP_WHO
+
+#: What a site line says of a reason or a failure's words: cut here, so a line stays short (the night log cuts at 120).
+REASON_MAX = 160
+
+
+def host_of(url: str | None) -> str:
+    """The host of a site's address for a night line: never the path or the query, `-` when there is none."""
+    text = (url or "").strip()
+    if not text:
+        return "-"
+    try:
+        parts = urlsplit(text if "//" in text else f"//{text}")
+        return (parts.netloc.rsplit("@", 1)[-1] or "-")[:80]
+    except ValueError:
+        return "?"
+
+
+def reason_text(reason: object, limit: int = REASON_MAX) -> str:
+    """A reason for a night line: one line, any address in it cut to its host, held to `limit` characters."""
+    text = " ".join(night_log.scrub(str(reason or "")).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def say(event: str, *, warn: bool = False, **fields: object) -> None:
+    """One night line from the site loop (`app.night.hb`, as the work layer's): hosts only, never a URL."""
+    heartbeat.say(event, warn=warn, **fields)
+
+
+#: How many successes of `skill.try` a host is told of in an hour (`try_said`).
+TRY_SAID_PER_HOUR = 3
+_try_said: night_log.Bounded = night_log.Bounded()
+
+
+def try_said(host: str, now: float | None = None) -> bool:
+    """True for the first `TRY_SAID_PER_HOUR` calls for a host in an hour (and counts them), False after: a good try is
+    worth a line only at first, a failing one is always told."""
+    at = time.monotonic() if now is None else now
+    hour = int(at // 3600)
+    seen = _try_said.get(host)
+    count = seen[1] if seen is not None and seen[0] == hour else 0
+    _try_said[host] = (hour, count + 1)
+    return count < TRY_SAID_PER_HOUR
+
 
 #: `who` as the loop says it -> the trail's actor and the name the Activity page shows.
 _ACTORS = {"agent": ("agent", "Scout"), "you": ("person", "You"), "app": ("app", APP_WHO)}

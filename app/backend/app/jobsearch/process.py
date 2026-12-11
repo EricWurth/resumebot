@@ -83,6 +83,9 @@ REVIEW_STEP = "Reviewer_reads"
 #: its own mode with its own instruction file.
 CLARIFY_GAPS = "jobsearch_clarify_gaps"
 CLARIFY_STEP = "Coach_clarifies"
+#: The nightly backup (docs/PRD.md path 17.11, `work/night_backup.py`): after the night's run, once everything has
+#: stopped, a compressed backup of the database, the old ones pruned and a line in Activity. Every step is code.
+NIGHTLY_BACKUP = "jobsearch_nightly_backup"
 #: The catch-up after a tracker import (docs/PRD.md 2.9, `catch_up.py`): every role the import brought in that is still
 #: in play, researched at once.
 CATCH_UP = "jobsearch_catch_up"
@@ -137,6 +140,7 @@ def load_actions() -> None:
     from app.jobsearch.pipeline import favorites  # noqa: F401
     from app.jobsearch.research import analysis  # noqa: F401
     from app.jobsearch.research import employer as employer_research  # noqa: F401
+    from app.jobsearch.work import night_backup  # noqa: F401
     from app.jobsearch.writing import library as story_library  # noqa: F401
     from app.jobsearch.writing import (
         packet_writer,  # noqa: F401
@@ -229,10 +233,12 @@ def engine() -> Engine:
     return AppEngine(library(), registry, catalog=catalog())
 
 
-#: The job-search steps that read the network and run after an agent's answer (an employer's careers pages and the
-#: open feeds, after the researcher's report). A `reading_engine` stops at each instead of running it inside its own
-#: call, and the caller runs it with `run_deferred`, with no transaction open while it reads.
-READS_NETWORK = frozenset({"jobs.employer_board", "mail.act"})
+#: The job-search steps that read the network: an employer's careers pages and the open feeds, after the researcher's
+#: report or in the catch-up after an import (`catch_up.look_for_boards`), and the mail's act. A `reading_engine`
+#: stops at each instead of running it inside its own call, and the caller runs it with `run_deferred`, with no
+#: transaction open while it reads. `mail.match` reads every role and employer and matches in pure computing, which
+#: inside the engine's call held the door's turn about a minute (docs/PRD.md 14.5).
+READS_NETWORK = frozenset({"jobs.employer_board", "mail.act", "mail.match", "jobs.catch_up_boards"})
 
 
 def reading_engine() -> Engine:
@@ -240,6 +246,18 @@ def reading_engine() -> Engine:
     call, which holds the caller's transaction (and the instance's row) for as long as the far side takes. The caller
     runs them with `run_deferred`. The process file still decides which step comes next and what each is given."""
     return AppEngine(library(), registry, catalog=catalog(), deferred=READS_NETWORK)
+
+
+#: The search round's step that follows job-board roles to their employers' postings. It reads and writes every role
+#: still waiting, which inside the engine's call is one transaction (the writer's turn held for minutes); stopped at, it
+#: runs with `run_deferred`, where it commits in short turns, as it does in the night's read.
+ROUND_DEFERRED = frozenset({"jobs.follow_postings"})
+
+
+def round_engine() -> Engine:
+    """A live engine for finishing a search round that stops at the follow step (`ROUND_DEFERRED`) instead of running it
+    inside its call. The caller runs it with `run_deferred`. The process file still decides the order."""
+    return AppEngine(library(), registry, catalog=catalog(), deferred=ROUND_DEFERRED)
 
 
 async def run_deferred(session, moving: Engine, instance_id, *, leave_on_failure: bool = False) -> ProcInstance:
@@ -267,7 +285,8 @@ async def run_deferred(session, moving: Engine, instance_id, *, leave_on_failure
         if instance is None:
             raise RuntimeError("the process is gone")
         try:
-            result = await action.fn(session, instance, copy.deepcopy(instance.data or {}))
+            with db.turn_for(f"process step {name}"):  # the turns the step takes are named in the turn log lines
+                result = await action.fn(session, instance, copy.deepcopy(instance.data or {}))
         except ActionError as error:
             await session.rollback()
             await moving.complete(session, instance_id, step, error=error.code, error_message=error.message)

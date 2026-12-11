@@ -1,5 +1,5 @@
-"""Read in your browser: the job sites a server cannot read (a sign-in, a bot block), read in the user's everyday Chrome
-by a Claude session the user starts (docs/PRD.md 30.8, docs/browser-reader.md). The app cannot start it:
+"""Read in your browser: the job sites a server cannot read (a sign-in, a bot block), read in the page browser
+by a Claude session (docs/PRD.md 30.8, docs/browser-reader.md). The app cannot start it:
 the session starts its own run when it calls in (`browser/leases.py`, `session_run`), so this mission's schedule is
 "outside" the app's, and Run now is refused in words that say so. A run is open from the session's first item to its
 end, and is closed here when its session went silent."""

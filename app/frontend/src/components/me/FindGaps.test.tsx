@@ -5,6 +5,7 @@ import { fakeLive, pollTimers } from "../../test-live";
 import { json, render, stubFetch } from "../../test-utils";
 import { ToastProvider } from "../toast/ToastProvider";
 import MeScreen from "./MeScreen";
+import { WRITING_SETTINGS } from "./writingSettingsFixture";
 
 // Made up: no real person's resume, employers or roles.
 const DOCS: Documents = {
@@ -36,7 +37,7 @@ const DOCS: Documents = {
   },
   writing: {
     voice_rules: [], ats_rules: [], interview_rules: [], resume_global: [], resume_header: [], resume_summary: [], resume_competencies: [], resume_achievements: [],
-    resume_experience: [], resume_education: [], role_rules: {}, page_margin_inches: null, letter_global: [], letter_header: [], letter_greeting: [],
+    resume_experience: [], resume_education: [], role_rules: {}, page_margin_inches: null, ...WRITING_SETTINGS, letter_global: [], letter_header: [], letter_greeting: [],
     letter_opening: [], letter_body: [], letter_closing: [], letter_signoff: [], letter_role_rules: {}, banned: [], legacy_patterns: [],
     review_steps: [], drift_patterns: [], review_flags: [], humanizing: [], style_off: [], credentials: [], notes: [],
   },
@@ -392,6 +393,15 @@ describe("Find Gaps: a run", () => {
     await tick();
     expect(await screen.findByText("Starting")).toBeInTheDocument();
     expect(screen.queryByText(queued)).toBeNull();
+  });
+
+  it("does not draw the previous role's run under the role just started, before the dashboard reports its run (frontend-r2-6)", async () => {
+    serve({ start: () => json({ id: "r2" }) }); // the dashboard still has no active run for Role Two
+    open();
+    expect(await screen.findByRole("heading", { level: 2, name: "Role One" })).toBeInTheDocument();
+    fireEvent.click(await on("Find gaps for Role Two"));
+    await waitFor(() => expect(screen.queryByRole("heading", { level: 2, name: "Role One" })).toBeNull());
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
   });
 
   it("says why a run could not start, in the server's words, and shows no new run", async () => {

@@ -19,6 +19,11 @@ A step is one of {"run": {...}} (the install script), {"op": ...} (`OPS` below) 
 Assertions are on files, recorded calls and exit codes, never on timing. A leak scanner fails any scenario whose output,
 logs or status file hold a token-shaped string or one of the scenario's own secrets.
 
+`rehearse.py real-pc COMMAND...` runs COMMAND on the real PC with the real `claude` on it, so it sets one guard
+variable in the command's environment, RESUMEBOT_REHEARSAL=1 (a guard, not a user setting): `resumebot signin` then
+never opens a real sign-in page. Seed the data folder with `seed_token_shaped` (`sk-ant-` and 48 filler characters, no
+real value); real-pc refuses a `--data` folder whose token file holds anything else.
+
 Not covered, because it needs the real thing (the release's own rehearsal on a real PC keeps it): the real `claude`, a
 real venv and pip, Task Scheduler, winget and UAC, the desktop app's restart, a port clash through stack.py, and two
 sign-ins at once.
@@ -27,6 +32,7 @@ sign-ins at once.
 import argparse
 import contextlib
 import glob
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -70,6 +76,8 @@ ENGINE_OFFSET = 100
 OLD_TAG, OLD_VERSION = "app-v0.9.0", "0.9.0"
 OWNER_NAME = "Rehearsal Owner"
 ZONE = "America/New_York"
+TOKEN_FILE = "claude-oauth-token"  # mirrors setup_cli.TOKEN_FILE: real-pc must not import setup_cli (it needs httpx)
+TOKEN_MIN_LENGTH = 40  # mirrors setup_cli.TOKEN_MIN_LENGTH
 #: Programs a scenario may really start. Anything else (the real claude, pythonw, a browser) fails it.
 REAL_PROGRAMS = frozenset({"git", "tasklist"})
 #: What a snapshot or an end state leaves out: the script's own record, its lock, logs, backups and git's folder.
@@ -385,9 +393,20 @@ class Recorder:
         asked = re.search(r"-TaskName '((?:[^']|'')*)'", script)
         name = asked.group(1).replace("''", "'") if asked else ""
         if "Register-ScheduledTask" in script:
-            argument = re.search(r"-Argument '((?:[^']|'')*)'", script)
-            held_tasks[name] = argument.group(1).replace("''", "'") if argument else ""
+            # the n-th name takes the n-th arguments
+            names = re.findall(r"Register-ScheduledTask -TaskName '((?:[^']|'')*)'", script)
+            arguments = re.findall(r"-Argument '((?:[^']|'')*)'", script)
+            for index, each in enumerate(names):
+                held_tasks[each.replace("''", "'")] = (
+                    arguments[index].replace("''", "'") if index < len(arguments) else "")
             tasks.write_text(json.dumps(held_tasks), encoding="utf-8")
+            # the sign-in trigger each registered task was given (the owner, 2026-12-10), for `check: task` `logon`
+            triggers = self.world.recorded / "triggers.json"
+            held_triggers = read_json(triggers)
+            for each in names:
+                held_triggers[each.replace("''", "'")] = (
+                    "New-ScheduledTaskTrigger -AtLogOn" in script and "-Trigger $trigger" in script)
+            triggers.write_text(json.dumps(held_triggers), encoding="utf-8")
         elif "Get-ScheduledTask" in script:
             text = f"TASK {held_tasks[name]}\n" if name in held_tasks else ""
         if "CreateShortcut($new)" in script:
@@ -768,7 +787,8 @@ def op_start_task(world: World, step: dict) -> None:
     cli = setup_cli()
     data = Path(fill(world, step.get("data", "{data}")))
     program, arguments = cli.start_command(data)
-    cli._register_task(program, arguments, cli.start_task_name(data))
+    start_name = cli.start_task_name(data)
+    cli._register_task(program, arguments, start_name)
 
 
 def op_snapshot(world: World, step: dict) -> None:
@@ -848,11 +868,18 @@ def check_sql(world, step):
     files = matches(world, step["db"])
     if not files:
         return [f"{step['db']} is not there"]
-    connection = sqlite3.connect(f"{files[0].resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        value = connection.execute(step["query"]).fetchone()[0]
-    finally:
-        connection.close()
+    with tempfile.TemporaryDirectory() as unpacked:
+        found = files[0]
+        if found.suffix == ".gz":  # a compressed backup is unpacked beside nothing, into a throwaway folder
+            plain = Path(unpacked) / found.stem
+            with gzip.open(found, "rb") as packed, plain.open("wb") as out:
+                shutil.copyfileobj(packed, out)
+            found = plain
+        connection = sqlite3.connect(f"{found.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            value = connection.execute(step["query"]).fetchone()[0]
+        finally:
+            connection.close()
     return [] if value == step["equals"] else [f"{step['query']} gave {value!r} (wanted {step['equals']!r})"]
 
 
@@ -901,14 +928,19 @@ def check_recorded(world, step):
 
 def check_task(world, step):
     """The recorded scheduled tasks: with `name`, that task's arguments must hold each of `has` and none of `lacks`
-    (a missing task fails); with `count`, that many tasks are recorded."""
+    (a missing task fails); with `count`, that many tasks are recorded; with `no_watch`, no supervisor watch task is;
+    with `logon`, the task does (true) or does not (false) start at the user's sign-in."""
     tasks = read_json(world.recorded / "tasks.json")
     problems = []
     if "count" in step and len(tasks) != step["count"]:
         problems.append(f"{len(tasks)} tasks recorded (wanted {step['count']})")
+    if step.get("no_watch") and (left := [name for name in tasks if "start-watch" in name]):
+        problems.append(f"a watch task is recorded (the install no longer registers one): {left}")
     if "name" in step:
         if step["name"] not in tasks:
             return problems + [f"no task {step['name']!r} recorded"]
+        if "logon" in step and bool(read_json(world.recorded / "triggers.json").get(step["name"])) != step["logon"]:
+            problems.append(f"task {step['name']} {'has no' if step['logon'] else 'has a'} sign-in trigger")
         text = tasks[step["name"]]
         problems += [f"task {step['name']} lacks {word!r}" for word in step.get("has", [])
                      if fill(world, word) not in text]
@@ -1119,17 +1151,172 @@ def run_scenario(spec: dict, base: Path, repositories: dict[str, str], newest: s
         world.close()
 
 
+# --- the real-PC rehearsal's guard ------------------------------------------------------------------------------------
+
+DATA_VARIABLE = "RESUMEBOT_DATA_DIR"
+GUARDED_TASKS = ("resumebot", "resumebot-start")
+#: The install also makes a start task named `resumebot-start-<hash>`; every task with this prefix is guarded too.
+GUARDED_PREFIX = "resumebot-start-"
+
+
+def quote(text: str) -> str:
+    """A PowerShell single-quoted literal: only the quote is doubled, backslashes stay as they are."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+class RealPc:
+    """The owner's own PC, as the real-PC rehearsal's guard sees it: the user variable, two scheduled tasks and the
+    desktop shortcuts. Only this class touches the real things; a test puts a fake with the same methods in its
+    place."""
+
+    def _ps(self, script: str, check: bool = True) -> str:
+        """Run one PowerShell line. A failure raises, so a guard that could not put something back says so."""
+        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", check=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if check and done.returncode != 0:
+            raise RuntimeError(f"PowerShell failed ({done.returncode}): {done.stderr.strip() or script}")
+        return done.stdout.strip()
+
+    def get_variable(self, name: str) -> str | None:
+        found = self._ps(f"[Environment]::GetEnvironmentVariable('{name}', 'User')")
+        return found or None
+
+    def set_variable(self, name: str, value: str | None) -> None:
+        self._ps(f"[Environment]::SetEnvironmentVariable('{name}', "
+                 f"{'$null' if value is None else quote(value)}, 'User')")
+
+    def get_task(self, name: str) -> str | None:
+        return self._ps(f"Export-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue", check=False) or None
+
+    def set_task(self, name: str, xml: str | None) -> None:
+        if xml is None:
+            self._ps(f"Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false -ErrorAction SilentlyContinue")
+        else:
+            quoted = quote(xml)
+            self._ps(f"Register-ScheduledTask -TaskName '{name}' -Xml {quoted} -Force | Out-Null")
+
+    def task_names(self) -> list[str]:
+        """The names of the scheduled tasks that start with the guarded prefix."""
+        found = self._ps(f"(Get-ScheduledTask -TaskName '{GUARDED_PREFIX}*' -ErrorAction SilentlyContinue).TaskName",
+                         check=False)
+        return [line.strip() for line in found.splitlines() if line.strip()]
+
+    def desktop(self) -> Path:
+        found = self._ps("[Environment]::GetFolderPath('Desktop')")
+        if not found:
+            raise RuntimeError("PowerShell gave no Desktop folder")
+        return Path(found)
+
+    def shortcuts(self) -> dict[str, bytes]:
+        return {f.name: f.read_bytes() for f in self.desktop().glob("resumebot*.lnk")}
+
+    def set_shortcuts(self, held: dict[str, bytes]) -> None:
+        for file in self.desktop().glob("resumebot*.lnk"):
+            if file.name not in held:
+                file.unlink()
+        for name, data in held.items():
+            (self.desktop() / name).write_bytes(data)
+
+
+@contextlib.contextmanager
+def keep_pc_as_found(pc):
+    """Record the user variable RESUMEBOT_DATA_DIR, the start tasks and the desktop shortcuts, and put them back when
+    the block ends, even on failure (a test install on the maintainer's PC must leave them as found)."""
+    variable = pc.get_variable(DATA_VARIABLE)
+    tasks = {name: pc.get_task(name) for name in (*GUARDED_TASKS, *pc.task_names())}
+    shortcuts = pc.shortcuts()
+    try:
+        yield
+    finally:
+        pc.set_variable(DATA_VARIABLE, variable)
+        for name, xml in tasks.items():
+            if pc.get_task(name) != xml:
+                pc.set_task(name, xml)
+        made = [name for name in pc.task_names() if name not in tasks]
+        for name in made:
+            pc.set_task(name, None)  # a start task the rehearsal made
+        pc.set_shortcuts(shortcuts)
+        if watch := [name for name in made if "start-watch" in name]:
+            raise RuntimeError(f"the install registered a supervisor watch task (it no longer does): {watch}")
+
+
+def seed_token_shaped(data: Path) -> Path:
+    """Write the agents' sign-in file with a value shaped like a token and worth nothing, so a rehearsal's `signin`
+    finds a token stored and never starts a real one. Returns the file."""
+    target = Path(data) / "secrets" / TOKEN_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("sk-ant-" + "x" * 48, encoding="utf-8")
+    return target
+
+
+def _data_folder_in(command: list[str]) -> Path | None:
+    for index, word in enumerate(command):
+        if word == "--data" and index + 1 < len(command):
+            return Path(command[index + 1])
+        if word.startswith("--data="):
+            return Path(word[len("--data="):])
+    return None
+
+
+def unsafe_token_seed(command: list[str]) -> Path | None:
+    """The token file of the command's `--data` folder when it holds something that is not token-shaped (a sign-in
+    would then start), else None."""
+    data = _data_folder_in(command)
+    if data is None:
+        return None
+    path = Path(data) / "secrets" / TOKEN_FILE
+    try:
+        held = path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    shaped = (held.startswith("sk-ant-") and held.count("sk-ant-") == 1 and len(held) >= TOKEN_MIN_LENGTH
+              and not any(c.isspace() for c in held))
+    return None if not held or shaped else path  # the rule of setup_cli.token_is_stored, in the stdlib
+
+
+def seed_settings_file(data: Path) -> Path:
+    """Write the settings file `resumebot init` would, with this rehearsal's owner and time zone, unless one is there:
+    without them the install stops at its missing pieces, and init refuses to rewrite a file naming another owner.
+    Call it, and `seed_token_shaped`, before a real-pc run. Returns the file."""
+    target = Path(data) / ".env"
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = (f"# resumebot settings, made by `resumebot init`\nJOBSEARCH_OWNER={OWNER_NAME}\n"
+                f"JOBSEARCH_TIMEZONE={ZONE}\n")
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+    return target
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ask = argparse.ArgumentParser(prog="rehearse.py", description="Run the install script on a scratch PC, scenario by "
                                   "scenario.")
-    ask.add_argument("names", nargs="*", help="scenario names or file names (default: the fast tier)")
+    ask.add_argument("names", nargs="*", help="scenario names or file names (default: the fast tier); `real-pc "
+                     "COMMAND...` runs a command on the real PC, and its --data folder's token file must be "
+                     "token-shaped (seed_token_shaped), because a rehearsal never signs in")
     ask.add_argument("--slow", action="store_true", help="the slow tier as well (the release runs it)")
     ask.add_argument("--list", action="store_true", help="name the scenarios and stop")
     ask.add_argument("--keep", action="store_true", help="leave the scenarios' folders for a look")
-    args = ask.parse_args(argv)
+    words = sys.argv[1:] if argv is None else argv
+    args = ask.parse_args([] if words[:1] == ["real-pc"] else words)  # a real-pc command keeps its own flags
+    if words[:1] == ["real-pc"]:
+        # `rehearse.py real-pc COMMAND...`: the real-PC rehearsal's command, run with the PC put back as found.
+        command = words[1:]
+        if command[:1] == ["--"]:
+            command = command[1:]
+        if not command:
+            ask.error("real-pc needs the command to run")
+        bad = unsafe_token_seed(command)
+        if bad is not None:
+            print(f"real-pc will not start: {bad} holds a value that is not token-shaped, so the install would open a "
+                  "real sign-in. Seed it with seed_token_shaped (sk-ant- and 48 filler characters).", file=sys.stderr)
+            return 2
+        with keep_pc_as_found(RealPc()):
+            return subprocess.run(command, check=False, env={**os.environ, "RESUMEBOT_REHEARSAL": "1"}).returncode
     chosen = scenarios(args.slow, args.names)
     if args.list:
         for spec in chosen:

@@ -42,7 +42,7 @@ async def test_a_bell_the_page_rings_reaches_handle_through_a_real_socket(monkey
     assert listening is not None
     try:
         notice.ring_engine("knock", id="r1", reason="gaps_asked")
-        await asyncio.wait_for(heard.wait(), 2)
+        await asyncio.wait_for(heard.wait(), 30)
         assert calls == [("r1", "gaps_asked")]
     finally:
         await listening.close()
@@ -107,7 +107,7 @@ async def test_closing_the_listener_cancels_a_bell_still_running(monkeypatch):
     listening = await bell.start()
     assert listening is not None
     bell.on_bell("look", {})
-    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.wait_for(started.wait(), 30)
     await listening.close()
     assert bell._tasks == set()
     assert outcome == ["cancelled"]

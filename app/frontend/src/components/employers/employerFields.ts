@@ -56,9 +56,8 @@ export function draftOf(e: Employer): Record<string, string> {
   return out;
 }
 
-/** Only what the form changed, as the server takes it. */
-export function changesOf(e: Employer, draft: Record<string, string>): Partial<Employer> {
-  const was = draftOf(e);
+/** Only what the form changed from `was` (the facts it started from, not the live row), as the server takes it. */
+export function changesOf(was: Record<string, string>, draft: Record<string, string>): Partial<Employer> {
   const out: Record<string, unknown> = {};
   for (const f of FIELDS) {
     const v = draft[f.key];

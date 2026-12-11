@@ -2,13 +2,14 @@
 and the master lines it proposes from them.
 
 A run started from a job (`find_gaps.start_job`) finishes with themes graded Proven, Transferable or Unproven. On it
-the owner asks the Coach (a session of the `coach` kind, in its own mode `clarify`) for questions: one or two for each
-Transferable or Unproven theme, as cards, except for a theme the owner hid as not relevant, said is not true (kept, by
-theme, for the target role or the job: `GapNotTrue`) or that already has a card. The owner answers each in their own
-words, skips it, or says it is not true. Then the Coach is asked to propose lines from the answers: master lines in the
-owner's own words, each a cut of the answer at its ends and nothing else (`is_cut`), each citing its answer and saying
-where it goes (a new line under a job, or evidence on one of that job's existing lines). A proposal already stored,
-whatever its status, is not made again (`proposals.py`); the owner accepts, edits or rejects each one there.
+the owner asks the Coach (a session of the `coach` kind, in its own mode `clarify`) for questions: up to the owner's
+most for each Transferable or Unproven theme, as cards, except for a theme the owner hid as not relevant, said is not
+true (kept, by theme, for the target role or the job: `GapNotTrue`) or that already has a card. The owner answers each
+in their own words, skips it, or says it is not true. Then the Coach is asked to propose lines from the answers: master
+lines in the owner's own words, each a cut of the answer at its ends and nothing else (`is_cut`), each citing its
+answer and saying where it goes (a new line under a job, or evidence on one of that job's existing lines). A proposal
+already stored, whatever its status, is not made again (`proposals.py`); the owner accepts, edits or rejects each one
+there.
 
 Both are a job (`GapCoachJob`) and a run of the process `playbooks/jobsearch/clarify_gaps.bpmn`: waiting (the owner's
 request) -> working (a session took it with `jobs.coach`) -> done (`jobs.coach_submit` gave questions or proposals that
@@ -28,6 +29,7 @@ from process_engine.registry import actions as registry
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.harness import instructions as files
 from app.jobsearch import process
 from app.jobsearch.gaps import proposals
 from app.jobsearch.gaps import runs as find_gaps
@@ -47,9 +49,10 @@ ASK, PROPOSE = CoachMode.ASK, CoachMode.PROPOSE
 #: The fewest characters an answer may have (as a drafted line's words, `gap_drafts.MIN_WORDS`): with less there is
 #: nothing to propose a line from. There is no most: the words are kept and handed on whole.
 MIN_ANSWER = 10
-#: The most questions for a theme, how often the Coach's answer may be sent back before the job fails, how long a taken
-#: job may go with no sign of life, and the longest a proposal's one line of why may be.
-MAX_QUESTIONS, MAX_REFUSALS = 2, 3
+#: How often the Coach's answer may be sent back before the job fails, how long a taken job may go with no sign of life,
+#: and the longest a proposal's one line of why may be. The most questions for a theme is the owner's
+#: (`Settings.coach_questions_per_theme`, Missions, Find Gaps).
+MAX_REFUSALS = 3
 FINISH_WITHIN = timedelta(minutes=10)
 MAX_WHY = 600
 #: The instruction file and the response template the process step names (`playbooks/jobsearch/clarify_gaps.bpmn`).
@@ -108,6 +111,23 @@ async def fail(session: AsyncSession, job: GapCoachJob, why: str, now: datetime)
     await stuck.cancel_instance(session, job.instance_id, why, f"the Coach job {job.id}")
 
 
+def _old(owner: str, now: datetime):
+    """What makes a job one that ended long ago: `expire` drops it, `owed_old` asks whether there is one."""
+    return (GapCoachJob.owner == owner, GapCoachJob.state.in_((DONE, FAILED)),
+            GapCoachJob.created_at < now - job_queue.KEEP_FOR)
+
+
+async def owed_late(session: AsyncSession, owner: str) -> bool:
+    """Whether a job is open, the only kind `expire` can fail as late (a read)."""
+    return await job_queue.has_open(session, GapCoachJob, owner, working=WORKING, waiting=WAITING)
+
+
+async def owed_old(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire` has a job to drop (a read)."""
+    old = _old(owner, now or datetime.now(UTC))
+    return await session.scalar(select(GapCoachJob.id).where(*old).limit(1)) is not None
+
+
 async def expire(session: AsyncSession, owner: str, now: datetime | None = None, *, fail_late: bool = True,
                  drop_old: bool = True) -> None:
     """Fail the jobs that took too long and drop the ones that ended long ago. Run before any read of the jobs. The
@@ -115,9 +135,7 @@ async def expire(session: AsyncSession, owner: str, now: datetime | None = None,
     now = now or datetime.now(UTC)
     if drop_old:
         with queue.exempt("jobs that ended long ago are only tidied: no loop reads them, the screen does"):
-            await session.execute(delete(GapCoachJob).where(
-                GapCoachJob.owner == owner, GapCoachJob.state.in_((DONE, FAILED)),
-                GapCoachJob.created_at < now - job_queue.KEEP_FOR))
+            await session.execute(delete(GapCoachJob).where(*_old(owner, now)))
     if not fail_late:
         return
     open_jobs = (await session.scalars(
@@ -332,9 +350,13 @@ async def task(session: AsyncSession, owner: str, job: GapCoachJob) -> dict:
         raise GapError(NO_SUCH_JOB)
     docs = await profile_store.owner_documents(session, owner)
     texts = documents.master_texts(docs.resume)
+    most = (await profile_store.current(session, owner)).settings.coach_questions_per_theme
+    numbers: dict[str, object] = {"coach_questions_per_theme": most}
     reply = {"ok": True, "id": str(job.id), "mode": TASK_MODES[CoachMode(job.mode)], "role": run.title,
-             "instructions": await instruction_files.read(session, owner, "instructions", INSTRUCTIONS),
-             "response_template": await instruction_files.read(session, owner, "templates", TEMPLATE)}
+             "instructions": files.render(await instruction_files.read(session, owner, "instructions", INSTRUCTIONS),
+                                          numbers),
+             "response_template": files.render(await instruction_files.read(session, owner, "templates", TEMPLATE),
+                                               numbers)}
     if job.mode == ASK:
         wanted = set(job.items)
         reply["themes"] = [_theme_view(t, texts, len(run.postings or [])) for t in run.themes or []
@@ -365,12 +387,12 @@ async def part(session: AsyncSession, owner: str, job: GapCoachJob, which: str) 
     return {"ok": True, "id": str(job.id), "note": "There is nothing more to read for this job."}
 
 
-def check_questions(raw, themes: dict[str, str]) -> tuple[dict[str, list[str]], list[str]]:
+def check_questions(raw, themes: dict[str, str], most: int) -> tuple[dict[str, list[str]], list[str]]:
     """The questions a session sent, by theme, and every problem with them named at once so it can fix them and send
-    them all again: each is about one of the themes it was given, is not empty, there are one or two for a theme, and
-    every theme has some."""
+    them all again: each is about one of the themes it was given, is not empty, there are at most `most` (the owner's)
+    for a theme, and every theme has some."""
     if not isinstance(raw, list) or not raw:
-        return {}, ["questions must be a list of {theme, question}: one or two for each theme you were given"]
+        return {}, [f"questions must be a list of {{theme, question}}: up to {most} for each theme you were given"]
     problems: list[str] = []
     out: dict[str, list[str]] = {}
     for i, q in enumerate(raw):
@@ -387,9 +409,9 @@ def check_questions(raw, themes: dict[str, str]) -> tuple[dict[str, list[str]], 
         else:
             out.setdefault(theme, []).append(words)
     for theme, asked in out.items():
-        if len(asked) > MAX_QUESTIONS:
-            problems.append(f"{theme} has {len(asked)} questions; at most {MAX_QUESTIONS}: keep the sharpest")
-    problems += [f"{theme} has no question: write one or two for it" for theme in themes if theme not in out]
+        if len(asked) > most:
+            problems.append(f"{theme} has {len(asked)} questions; at most {most}: keep the sharpest")
+    problems += [f"{theme} has no question: write up to {most} for it" for theme in themes if theme not in out]
     return out, problems
 
 
@@ -463,7 +485,9 @@ async def submit(session: AsyncSession, owner: str, job: GapCoachJob, body: dict
         raise GapError(NO_SUCH_JOB)
     if job.mode == ASK:
         by_id = {t["id"]: t for t in run.themes or []}
-        asked, problems = check_questions(body.get("questions"), {i: by_id[i]["name"] for i in job.items if i in by_id})
+        most = (await profile_store.current(session, owner)).settings.coach_questions_per_theme
+        asked, problems = check_questions(
+            body.get("questions"), {i: by_id[i]["name"] for i in job.items if i in by_id}, most)
         if problems:
             return await _refuse(session, job, problems, now)
         scope = find_gaps.scope_of(run)

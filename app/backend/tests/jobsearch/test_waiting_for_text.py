@@ -22,11 +22,13 @@ from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.missions import core as missions
 from app.jobsearch.models import DESCRIPTION_BOARD, Employer, JobPosting, Opportunity
 from app.jobsearch.pipeline import row as role_row
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import analysis, prioritize
 from app.models.work import TrailEvent
 from tests.builders import analysis_setup, findings, put_in_line, submit_findings
 from tests.jobsearch.made_up_sites_b import made_up_boards  # noqa: F401 (used through pytestmark)
+from tests.jobsearch.text_layers import raw_text_of, role_text
 from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS, reads_on
 
 pytestmark = pytest.mark.usefixtures("made_up_boards")
@@ -127,7 +129,9 @@ async def test_a_role_that_waits_says_so_in_its_history_and_its_row_says_nothing
         # Old: the row said "Waiting for the posting's text · Its first hours add 20" (the made-up role was posted
         # today). New (docs/PRD.md 24.18): waiting is the normal run, so the row says nothing; the history says it, and
         # the hours are the row's key.
-        assert row["next"] is None and row["first_hours_bonus"] == 20
+        # Newer (PRD 24.24, the owner, 2026-11-30): a role with no text of its posting has no number, so no bonus
+        # (was 20)
+        assert row["next"] is None and row["first_hours_bonus"] == 0 and row["score"] is None
 
 
 async def test_the_sources_page_is_fetched_in_code_and_the_role_is_researched_from_it(js, monkeypatch):
@@ -158,7 +162,9 @@ async def test_only_the_source_is_read_never_another_link_of_the_role(js, monkey
 async def test_a_role_that_is_not_sourced_has_nothing_fetched_whatever_links_it_has(js, monkeypatch):
     seen = web(monkeypatch, PAGE)
     ids = await analysis_setup()
-    await put_in_line(ids["Fabrikam"], description=None, url=OWN, apply_url=OWN, source_url=None, source_kind=None,
+    # Its Apply link is left out: one posting on a host that is no job board is the employer's own and is followed on
+    # purpose (app 2.53.0, PRD 32.3, `sourced.stored_source`; test_followup_apply_url_followed.py).
+    await put_in_line(ids["Fabrikam"], description=None, url=OWN, apply_url=None, source_url=None, source_kind=None,
                       sourced_at=None)
     assert seen.pages == [], "its links are no source until the app says so (postings/sourced.py)"
     role = await _role(str(ids["Fabrikam"]))
@@ -211,12 +217,13 @@ async def test_the_schedules_sweep_puts_a_role_back_in_line_when_the_apps_own_re
     async with db.session_factory()() as session:
         assert await analysis.resume_waiting(session, OWNER) == 0
         role = await session.get(Opportunity, uuid.UUID(role_id))
-        session.add(JobPosting(
+        made = JobPosting(
             owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id="1", company="Fabrikam",
             title="Programs Lead", match_key="fabrikam|programs lead", first_seen=datetime.now(UTC),
-            last_seen=datetime.now(UTC), links=[], opportunity_id=role.id, text=POSTING_WORDS, url=OWN,
-            detail_at=datetime.now(UTC)))
+            last_seen=datetime.now(UTC), links=[], opportunity_id=role.id, url=OWN, detail_at=datetime.now(UTC))
+        session.add(made)
         await session.flush()
+        await raw_copies.keep_text(session, made, POSTING_WORDS)
         assert await analysis.resume_waiting(session, OWNER) == 1
         await session.commit()
     assert (await _role(role_id)).analysis_state == analysis.WAITING
@@ -225,11 +232,14 @@ async def test_the_schedules_sweep_puts_a_role_back_in_line_when_the_apps_own_re
 async def _posting_holding(role_id: str, *, url: str, text: str = POSTING_WORDS) -> None:
     """A posting of the role, read whole by its job system, at `url`."""
     async with db.session_factory()() as session:
-        session.add(JobPosting(
+        made = JobPosting(
             owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id=url, company="Fabrikam",
             title="Programs Lead", match_key="fabrikam|programs lead", first_seen=datetime.now(UTC),
-            last_seen=datetime.now(UTC), links=[], opportunity_id=uuid.UUID(role_id), text=text, url=url,
-            detail_at=datetime.now(UTC)))
+            last_seen=datetime.now(UTC), links=[], opportunity_id=uuid.UUID(role_id), url=url,
+            detail_at=datetime.now(UTC))
+        session.add(made)
+        await session.flush()
+        await raw_copies.keep_text(session, made, text)
         await session.commit()
 
 
@@ -238,23 +248,25 @@ async def _waiting_lines() -> int:
         return len((await session.scalars(select(TrailEvent).where(TrailEvent.event == "waiting_for_text"))).all())
 
 
-async def test_a_role_whose_whole_text_is_a_posting_at_another_address_than_its_source_is_not_restarted(
+async def test_a_role_whose_whole_text_is_a_posting_at_another_address_than_its_source_is_put_in_line_once(
         js, monkeypatch):
-    """The text a posting of the role holds, at an address that is not the role's source, is no text the take (the
-    step "Fetch the posting's text") would give it: the take reads the source, which says no. The schedule's sweep asks
-    the take's own question, so it starts nothing, reads nothing and leaves no history line, however often it runs
-    (PRD 39.30; One role was started every 5 minutes, 283 times a day)."""
+    """The text a posting of the role holds, at an address that is not the role's source, is the text the take (the
+    step "Fetch the posting's text") gives it when its source gives none (`holds_whole`, 0f04e5ad2). The sweep puts the
+    role in line once (the take reads the source once, first); it is then no longer waiting for text, so it is not
+    started again (PRD 39.30). The old rule, that such a role was never restarted, ended a loop of 283 starts a day;
+    the fallback now ends it by giving the role the text."""
     seen = serve(monkeypatch, lambda request: httpx.Response(503))
     role_id = await _no_text_role()
     await _posting_holding(role_id, url="https://careers.fabrikam.example.test/jobs/4012-other")
-    asked, lines = list(seen.pages), await _waiting_lines()
     async with db.session_factory()() as session:
-        assert await analysis.resume_waiting(session, OWNER) == 0
-        assert await analysis.resume_waiting(session, OWNER) == 0
+        assert await analysis.resume_waiting(session, OWNER) == 1
         await session.commit()
-    assert (await _role(role_id)).analysis_state == analysis.NO_TEXT
-    assert await _waiting_lines() == lines, "no new line in its history"
-    assert seen.pages == asked, "and the sweep read nothing"
+    asked = list(seen.pages)
+    async with db.session_factory()() as session:
+        assert await analysis.resume_waiting(session, OWNER) == 0, "once, not every five minutes"
+        await session.commit()
+    assert (await _role(role_id)).analysis_state == analysis.WAITING
+    assert seen.pages == asked, "and the second sweep read nothing"
 
 
 async def test_a_role_that_holds_a_snippet_and_whose_posting_holds_the_whole_text_is_put_back_in_line(js):
@@ -371,7 +383,7 @@ async def test_a_role_is_judged_again_on_its_postings_as_they_are_once_it_is_loc
         if blanked:
             async with db.session_factory()() as other:
                 for posting in (await other.scalars(select(JobPosting))).all():
-                    posting.text, posting.detail_at = None, None
+                    posting.current_cleansed_id, posting.detail_at = None, None  # its text let go
                 await other.commit()
         return saved
 
@@ -411,7 +423,7 @@ async def test_a_role_not_sourced_whose_own_job_systems_posting_holds_the_text_i
     role = await _role(role_id)
     assert role.analysis_state == analysis.WAITING
     assert (role.source_url, role.source_kind) == (posting, "employer"), "Sourced to the posting that holds the text"
-    assert role.description == POSTING_WORDS, "and given its text"
+    assert await role_text(uuid.UUID(role_id)) == POSTING_WORDS, "and given its text (the posting's, named)"
     assert seen.pages == [], "nothing was read"
 
 
@@ -456,18 +468,21 @@ async def test_a_listings_snippet_is_never_the_text_a_role_holds(js):
     role_id = await _no_text_role()
     async with db.session_factory()() as session:
         role = await session.get(Opportunity, uuid.UUID(role_id))
-        session.add(JobPosting(
+        made = JobPosting(
             owner=OWNER, employer_id=uuid.uuid4(), ats="browser", ext_id="snippet", company="Fabrikam",
             title="Programs Lead", match_key="fabrikam|programs lead", first_seen=datetime.now(UTC),
-            last_seen=datetime.now(UTC), links=[], opportunity_id=role.id, text="Lead the programs team.",
-            detail_at=None))
+            last_seen=datetime.now(UTC), links=[], opportunity_id=role.id, detail_at=None)
+        session.add(made)
+        await session.flush()
+        await raw_copies.keep_text(session, made, "Lead the programs team.")
         await session.commit()
     async with db.session_factory()() as session:
         role = await session.get(Opportunity, uuid.UUID(role_id))
         assert (await posting_text.held(session, role)).text == "", "a snippet is not the posting"
         assert await posting_text.take(session, role, posting_text.FromPostings()) is None
         assert await posting_text.take(session, role, posting_text.Capture(POSTING_WORDS)) == posting_text.FETCHED
-        assert (await session.scalar(select(JobPosting.text))) == POSTING_WORDS, "the capture replaces the snippet"
+        posting = (await session.scalars(select(JobPosting))).one()
+        assert await raw_text_of(session, posting) == POSTING_WORDS, "the capture replaces the snippet"
 
 
 async def test_a_run_begun_before_the_order_of_work_changed_is_begun_again_when_a_session_takes_the_role(js):

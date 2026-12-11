@@ -361,13 +361,13 @@ async def test_a_site_on_a_shared_job_system_host_counts_only_the_roles_under_it
         await _world(session)
         host = board_link(SYSTEM_A, "x").removesuffix("/x")  # the system's shared host
         acme = await where.add(session, OWNER, f"{host}/AcmeCo")
-        borealis = await where.add(session, OWNER, f"{host}/Borealis/")
+        borealis = await where.add(session, OWNER, f"{host}/Zephyr/")
         shared = await where.add(session, OWNER, host)
         await _linked(session, f"{host}/acmeco/jobs/1", "Acme one", hours=1)
         await _linked(session, f"{host}/AcmeCo", "Acme front page", hours=2)
         await _linked(session, f"{host}/ACMECO/", "Acme with a slash", hours=3)
         await _linked(session, f"{host}/AcmeCorp/jobs/2", "Another company's", hours=4)
-        await _linked(session, f"{host}/borealis/jobs/3", "Borealis one", hours=5)
+        await _linked(session, f"{host}/zephyr/jobs/3", "Zephyr one", hours=5)
         await _linked(session, host.replace("https://", "https://jobs.") + "/AcmeCo/4", "Acme on a subdomain", hours=6)
         await _linked(session, f"{host}/other/5", "Neither", hours=7)
         ids = (acme.id, borealis.id, shared.id)
@@ -375,7 +375,7 @@ async def test_a_site_on_a_shared_job_system_host_counts_only_the_roles_under_it
     acme_id, borealis_id, shared_id = ids
     assert await _titles(client, f"{SITES}/{acme_id}/roles") == [
         "Acme on a subdomain", "Acme with a slash", "Acme front page", "Acme one"]
-    assert await _titles(client, f"{SITES}/{borealis_id}/roles") == ["Borealis one"]
+    assert await _titles(client, f"{SITES}/{borealis_id}/roles") == ["Zephyr one"]
     assert len(await _titles(client, f"{SITES}/{shared_id}/roles")) == 7, "no path: the whole host and its subdomains"
     listed = {r["id"]: r["roles"] for r in (await client.get(SITES)).json()["sites"]}
     assert (listed[str(acme_id)], listed[str(borealis_id)], listed[str(shared_id)]) == (4, 1, 7)
@@ -398,7 +398,10 @@ def _board_host():
     return (registry.board_hosts() or ("board.example.test",))[0]
 
 
-async def test_a_role_at_a_job_systems_link_counts_for_that_system_without_a_posting_or_a_reader(client):
+async def test_a_role_at_a_job_systems_link_brings_nothing_to_that_system_only_its_boards_open_postings_do(client):
+    """Old: a role whose link is on the system's host counted for it, with no posting and whatever found it. New (PRD
+    30.3, 2026-11-19): the roles a system brought are those of the open postings its listed boards read, so a link alone
+    (a role a learned recipe found for another employer) counts for no system."""
     async with db.session_factory()() as session:
         world = await _world(session)
         acme = world["employers"]["acme"]
@@ -417,25 +420,24 @@ async def test_a_role_at_a_job_systems_link_counts_for_that_system_without_a_pos
         await _linked(session, posting_link(SYSTEM_B, "madeupco", 2), "Someone else's", hours=10, owner="someone else")
         await session.commit()
     page = (await client.get(SITES)).json()["job_systems"]
-    assert {r["key"]: r["roles"] for r in page} == {SYSTEM_A: 4, SYSTEM_B: 1, UNREAD: 1}
+    assert {r["key"]: r["roles"] for r in page} == {SYSTEM_A: 2, SYSTEM_B: 0, UNREAD: 0}
     assert await _titles(client, f"{SITES}/job-systems/{SYSTEM_A}/roles") == [
-        "Posting and link", "First system posting", "First system apply link", "First system link"]
-    assert await _titles(client, f"{SITES}/job-systems/{SYSTEM_B}/roles") == ["Second system link"]
-    assert await _titles(client, f"{SITES}/job-systems/{UNREAD}/roles") == [
-        "Unread system link, a system with no reader"]
+        "Posting and link", "First system posting"]
+    assert await _titles(client, f"{SITES}/job-systems/{SYSTEM_B}/roles") == []
+    assert await _titles(client, f"{SITES}/job-systems/{UNREAD}/roles") == []
     assert (await client.get(f"{SITES}/job-systems/{SYSTEM_C}/roles")).json() == {"total": 0, "items": []}
 
 
-async def test_a_role_can_be_found_at_both_a_site_on_a_job_systems_host_and_that_system(client):
+async def test_a_role_at_a_site_on_a_job_systems_host_and_a_role_its_posting_brought_are_found_apart(client):
     async with db.session_factory()() as session:
-        await _world(session)
+        world = await _world(session)
         site = await where.add(session, OWNER, board_link(SYSTEM_A, "madeupco"))
         await _linked(session, posting_link(SYSTEM_A, "madeupco", 1), "At the site", hours=1)
-        await _linked(session, posting_link(SYSTEM_A, "another", 2), "At the system only", hours=2)
+        await _role(session, world["employers"]["acme"].id, SYSTEM_A, title="At the system only", hours=2)
         site_id = site.id
         await session.commit()
     assert await _titles(client, f"{SITES}/{site_id}/roles") == ["At the site"]
-    assert await _titles(client, f"{SITES}/job-systems/{SYSTEM_A}/roles") == ["At the system only", "At the site"]
+    assert await _titles(client, f"{SITES}/job-systems/{SYSTEM_A}/roles") == ["At the system only"]
 
 
 async def test_a_source_with_no_roles_says_zero_as_a_number_and_has_an_empty_list(client):

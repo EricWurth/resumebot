@@ -24,6 +24,7 @@ from app.jobsearch.gaps import sample as gap_sample
 from app.jobsearch.gaps import tools as gap_tools
 from app.jobsearch.main import app
 from app.jobsearch.models import GapAnswerRow, GapDraft, GapRun, JobPosting, Opportunity, Packet
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import hours as night
 from app.jobsearch.work import instruction_files, session_kinds
@@ -252,9 +253,13 @@ async def test_a_stored_posting_is_a_role_or_a_read_posting_with_its_text_counte
                                             ("Beta", "Beta's text.", None, "builders"),
                                             ("Gamma", None, None, "builders"), ("Delta", "  ", None, "builders"),
                                             ("Epsilon", "Another tab's.", None, "planners")):
-            session.add(JobPosting(owner=OWNER, employer_id=role.id, ats="x", ext_id=company, company=company,
-                                   title="Lead", text=text, target_role=tab_id, opportunity_id=link,
-                                   first_seen=NOW, last_seen=NOW))
+            posting = JobPosting(owner=OWNER, employer_id=role.id, ats="x", ext_id=company, company=company,
+                                 title="Lead", target_role=tab_id, opportunity_id=link,
+                                 first_seen=NOW, last_seen=NOW)
+            session.add(posting)
+            if text:
+                await session.flush()
+                await raw_copies.keep_text(session, posting, text, NOW)
         session.add(Opportunity(owner=OWNER, slug="two", company="Zeta", title="Lead", match_key="zeta|lead",
                                 status="second_impression", target_role="builders", description=None))
         await session.commit()
@@ -955,7 +960,7 @@ def test_the_process_and_its_instruction_file_and_template_are_the_analysts_with
     assert (finder.role, finder.instructions, finder.template) == ("analyst", "jobsearch.gaps", "jobsearch.gaps.report")
     assert {steps[s].action for s in ("Gather_sample", "Settle_run")} == {"jobs.gaps_gather", "jobs.gaps_settle"}
     text = harness_instructions.read("instructions", "jobsearch.gaps").lower()
-    assert "never apply, never fill a form, never solve a captcha and never get around a block" in text
+    assert "never apply, never fill a form, never solve a captcha" in text
     for tool in ("jobs.gaps", "jobs.gaps_progress", "jobs.gaps_report"):
         assert tool in text
     assert "websearch" in text and "webfetch" in text and "read-only" in text

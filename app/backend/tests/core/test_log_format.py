@@ -1,5 +1,6 @@
 """One log line format for the app's lines and uvicorn's: ISO time with its UTC offset, program, pid, level, logger and
-message; uvicorn's access line has no query string (the browser bridge's key travels in one). Everything is made up."""
+message; uvicorn's access line has no query string (a key or the owner's own words may travel in one). Everything is
+made up."""
 
 import io
 import logging
@@ -52,6 +53,25 @@ def test_configure_logging_gives_the_root_handler_the_format(monkeypatch):
         logging.getLogger("uvicorn.access").filters.clear()
 
 
+@pytest.mark.parametrize("debug, level", [(True, logging.DEBUG), (False, logging.NOTSET)])
+def test_debug_mode_sets_the_apps_log_level_to_debug(monkeypatch, debug, level):
+    from app import settings
+
+    monkeypatch.setattr(settings.settings, "debug", debug)
+    root, app_logger = logging.getLogger(), logging.getLogger("app")
+    saved, rlevel, alevel = root.handlers[:], root.level, app_logger.level
+    root.handlers = []
+    try:
+        log_setup.configure_logging()
+        assert app_logger.level == level and root.level == logging.INFO
+        assert app_logger.getEffectiveLevel() == (logging.DEBUG if debug else logging.INFO)
+    finally:
+        root.handlers = saved
+        root.setLevel(rlevel)
+        app_logger.setLevel(alevel)
+        logging.getLogger("uvicorn.access").filters.clear()
+
+
 def test_an_access_line_holds_no_query(program_page):
     stream = io.StringIO()
     config = log_setup.uvicorn_log_config()
@@ -62,7 +82,7 @@ def test_an_access_line_holds_no_query(program_page):
     try:
         logging.config.dictConfig(config)
         logging.getLogger("uvicorn.access").info(
-            '%s - "%s %s HTTP/%s" %d', "127.0.0.1:5000", "GET", f"/bridge?key={SECRET}&x=1", "1.1", 200
+            '%s - "%s %s HTTP/%s" %d', "127.0.0.1:5000", "GET", f"/page?key={SECRET}&x=1", "1.1", 200
         )
         logging.getLogger("uvicorn.error").info("Application startup complete.")
     finally:
@@ -70,7 +90,7 @@ def test_an_access_line_holds_no_query(program_page):
             logging.getLogger(n).handlers, logging.getLogger(n).propagate = handlers, propagate
     out = stream.getvalue()
     assert SECRET not in out
-    assert '"GET /bridge HTTP/1.1" 200' in out
+    assert '"GET /page HTTP/1.1" 200' in out
     lines = out.splitlines()
     assert all(LINE.match(x) and " page " in x for x in lines), lines
 

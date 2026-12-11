@@ -46,12 +46,12 @@ from typing import Annotated, Literal
 from process_engine.models import COMPLETED, OPEN, ProcWait
 from process_engine.registry import actions as registry
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import Boolean, and_, case, cast, func, literal_column, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import db
+from app import db, jsonsql
 from app.errors import DomainError
-from app.jobsearch import as_read, ats, limits, off_turn, process, stages
+from app.jobsearch import as_read, ats, go_notes, limits, off_turn, process, stages
 from app.jobsearch.actors import actor_name
 from app.jobsearch.employers import core as employers
 from app.jobsearch.employers import follow as employer_posting
@@ -60,7 +60,7 @@ from app.jobsearch.fit import scoring, sibling_bands
 from app.jobsearch.gating import check as gating
 from app.jobsearch.gating import gate_facts, stated_place
 from app.jobsearch.imports.tracker import slugify
-from app.jobsearch.measures.pay_place import match_key, names_a_town, says_no_place
+from app.jobsearch.measures.pay_place import match_key, names_a_town
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import record
 from app.jobsearch.models import (
@@ -76,9 +76,10 @@ from app.jobsearch.models import (
     posting_still_sought,
 )
 from app.jobsearch.pipeline import placement
-from app.jobsearch.postings import cleansed, same_role, unbuilt, whole
+from app.jobsearch.postings import cleansed, role_postings, same_role, unbuilt, whole
 from app.jobsearch.postings import sourced as sourcing
 from app.jobsearch.postings import text as posting_text
+from app.jobsearch.postings.record import phrase_in, quote_in
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.gates import gate_lines
 from app.jobsearch.profile.views import look_for, look_for_role, scoring_for_agent
@@ -138,7 +139,8 @@ NOT_SOURCED = "Not sourced yet"
 #: A role nobody has taken waits in the analyst's line however long: a night's finds are all put in line at once and
 #: a session researches one in about three minutes, so the last of hundreds waits the better part of a day, and that is
 #: not a failure. It keeps its place and its owner ask. Only a role a session took (`claim`) can go stuck:
-#: `settings.stuck_minutes` runs from then (`settle_stuck`), and `hand_outs.MAX_CLAIMS` takes without a send fail it.
+#: the owner's `silent_run_minutes` runs from then (`settle_stuck`), and `hand_outs.MAX_CLAIMS` takes without a send
+#: fail it.
 #: How long a role is a session's when the app does not know which session took it (a call that named none), before
 #: another may take it instead. A research is about three minutes (45 at the very most, the runner's run limit); a
 #: session that has said nothing for this long is gone. It is the outer bound: a session the app knows (`Caller`) holds
@@ -223,6 +225,7 @@ class Loose(BaseModel):
 URL_CHARS, PLACE_CHARS, NAME_CHARS = 2000, 300, 200
 MOST_OFFICES, MOST_SECTORS, MOST_EVENTS, MOST_SOURCES = 50, 20, 50, 30
 EVENT_CHARS, SOURCE_CHARS = 1000, 500
+MISSION_CHARS, MOST_VALUES = 600, 8
 MOST_EMPLOYEES = 10_000_000
 FOUNDED_FROM, FOUNDED_TO = 1000, 2100
 #: Every line of a posting's requirement sections is answered (docs/PRD.md 26.12), so a list has no small cap.
@@ -244,6 +247,9 @@ class EmployerFacts(Loose):
     ownership: Literal["public", "private", "pe", "vc", "nonprofit", "government", "unknown"] | None = None
     ai_native: bool | None = None
     events: list[dict] | None = Field(default=None, max_length=MOST_EVENTS)
+    #: The employer's own stated mission and values, quoted from its own site:
+    #: {mission?, values: [{name, definition?}]}.
+    values: dict | None = None
     #: Where each fact came from: {field: url or words}.
     sources: dict[Annotated[str, Field(max_length=40)], Annotated[str, Field(max_length=SOURCE_CHARS)]] = Field(
         default={}, max_length=MOST_SOURCES)
@@ -253,6 +259,38 @@ class EmployerFacts(Loose):
     def _links_are_web_addresses(cls, link):
         """These are shown as links: a value that is not an http(s) address is left out, as if it had not been sent."""
         return http_url(link)
+
+    @field_validator("values")
+    @classmethod
+    def _values_are_quoted_and_small(cls, found):
+        """The mission sentence and up to MOST_VALUES named values, each with an optional definition, trimmed; nothing
+        else is kept. Nothing found (no mission, no value) is left out, as if it had not been sent."""
+        if found is None:
+            return None
+        if not isinstance(found, dict):
+            raise ValueError("values is {mission, values: [{name, definition}]}")
+        if not isinstance(found.get("values") or [], list):
+            raise ValueError("values.values is a list: [{name, definition}]")
+        out: dict = {}
+        mission = " ".join(str(found.get("mission") or "").split())
+        if mission:
+            out["mission"] = mission[:MISSION_CHARS]
+        named = []
+        for item in (found.get("values") or [])[:MOST_VALUES]:
+            item = {"name": item} if isinstance(item, str) else item
+            if not isinstance(item, dict):
+                continue
+            name = " ".join(str(item.get("name") or "").split())[:NAME_CHARS]
+            if not name:
+                continue
+            entry = {"name": name}
+            definition = " ".join(str(item.get("definition") or "").split())[:MISSION_CHARS]
+            if definition:
+                entry["definition"] = definition
+            named.append(entry)
+        if named:
+            out["values"] = named
+        return out or None
 
     @field_validator("events")
     @classmethod
@@ -305,6 +343,22 @@ class Duty(Required):
     group: str = Field(default="", max_length=NAME_CHARS)
 
 
+#: A planted sentence's caps (docs/PRD.md 43.11): it is a quote of the posting, kept on the research, so it cannot grow.
+MOST_POSTING_ASKS, ASK_QUOTE_CHARS, ASK_CHARS = 20, 400, 120
+
+
+class PostingAsk(Loose):
+    """One sentence planted in the posting (the owner, 2026-12-09; docs/PRD.md 43.11): `to` is "person" for a request
+    to the human reader to show they read the posting (include a word or phrase), "ai" for any such request about AI
+    use or addressed to an AI, LLM, agent, assistant or model. `ask` is the word or phrase asked for; `where` is where
+    the posting says to put it. Recorded, never followed here: what to do with one is the owner's and the writer's."""
+
+    quote: str = Field(max_length=ASK_QUOTE_CHARS)
+    to: Literal["person", "ai"]
+    ask: str = Field(min_length=1, max_length=ASK_CHARS)
+    where: Literal["resume", "cover_letter", "application", "message", "other"]
+
+
 class Submission(Loose):
     role: str
     #: The title and the employer as the posting writes them, for a role the owner added by its link, which has only the
@@ -334,6 +388,8 @@ class Submission(Loose):
     #: items, with the same points; the gates never read them. An analysis kept before this holds none.
     #: One item per duty bullet of the posting, so there is no cap on how many.
     responsibilities: list[Duty] = []
+    #: Sentences planted in the posting, in its order (docs/PRD.md 43.11); none when it has none.
+    posting_asks: list[PostingAsk] = Field(default=[], max_length=MOST_POSTING_ASKS)
     fit_breakdown: dict | None = None
     notes: str = ""
     for_owner: list[str] = []
@@ -377,7 +433,7 @@ async def start(session: AsyncSession, owner: str, role: Opportunity, *, by_owne
     return role
 
 
-async def read_ahead(session: AsyncSession, role: Opportunity) -> dict:
+async def read_ahead(session: AsyncSession, role: Opportunity, hosts: frozenset[str] | None = None) -> dict:
     """What the analysis process's first steps read from the network for `role` (its employer's boards when it is not
     Sourced, then its source's text: `sourcing.source_in_code`, `posting_text.take`), read now with no transaction
     open, for `polite.read_ahead`. When there is anything to read, `session` is released first (`db.release`): what the
@@ -385,10 +441,10 @@ async def read_ahead(session: AsyncSession, role: Opportunity) -> dict:
     answers: dict = {}
     source = None  # the link a role not yet Sourced is about to be given by the step before the read
     if role.sourced_at is None:
-        boards = await sourcing.read_boards_ahead(session, [role])
+        boards = await sourcing.read_boards_ahead(session, [role], hosts)
         if boards:
             answers[sourcing.BOARDS_AHEAD] = boards
-        source = await sourcing.predicted_source(session, role, boards)
+        source = await sourcing.predicted_source(session, role, boards, hosts)
         if source is None:
             return answers
     answers.update(await posting_text.ahead(session, role, source))
@@ -438,8 +494,10 @@ async def requeue_for_inputs(session: AsyncSession, role: Opportunity, reasons: 
 
 def deck_read_flag():
     """Whether the role's research is a Second Impression (SQL): the analyst's findings stamped it `DECK_READ`. The one
-    spelling of the stamp that `reads` reads."""
-    return Opportunity.analysis[DECK_READ].as_boolean()
+    spelling of the stamp that `reads` reads. The path is written into the statement (`jsonsql`), as the expression
+    index of migration 0215 writes it (`CAST(json_extract(analysis, '$.deck_read') AS BOOLEAN)`), so the planner can use
+    it."""
+    return cast(jsonsql.field(Opportunity.analysis, DECK_READ), Boolean)
 
 
 def counts(role: Opportunity) -> bool:
@@ -460,7 +518,8 @@ def graded_something():
     """Whether the role's research holds at least one item in what the posting is graded by (SQL: the twin of
     `graded_nothing`, which says the opposite in Python). `reads_graded` and the placement of a Ready to Launch role
     ask it."""
-    return or_(*(func.coalesce(_field(part), "[]") != "[]" for part in GRADED))
+    empty = literal_column("'[]'")  # written into the statement, not sent as arguments, so the index's text matches
+    return or_(*(func.coalesce(_field(part), empty) != empty for part in GRADED))
 
 
 def graded_read(role: Opportunity) -> bool:
@@ -710,11 +769,13 @@ async def waiting(session: AsyncSession, owner: str) -> Opportunity | None:
 
 
 def line_order() -> tuple:
-    """The analyst's line, in order (SQL): the roles the owner asked for first, the earliest ask first, then the rest,
-    the one that has waited longest first. The one order of the three places that read the line: where a session is
-    handed a role (`_eligible`) and the role the Agents page names for the analyst's session when it has none of its
-    own (`waiting`). A row no longer counts the roles ahead of it (docs/PRD.md 24.18)."""
-    return case((_field(ASKED_BY) == ASKED_BY_OWNER, 0), else_=1), Opportunity.analysis_asked_at
+    """The analyst's line, in order (SQL): the roles the owner asked for first, then the rest; inside each group the
+    highest stored number (`queue_points`) first and, on a tie, the one that has waited longest, so a late high
+    number is not behind an old low one (docs/PRD.md 24.15b). The one order of the three places that read the line:
+    where a session is handed a role (`_eligible`) and the role the Agents page names for the analyst's session when it
+    has none of its own (`waiting`). A row no longer counts the roles ahead of it (docs/PRD.md 24.18)."""
+    return (case((_field(ASKED_BY) == ASKED_BY_OWNER, 0), else_=1), Opportunity.queue_points.desc(),
+            Opportunity.analysis_asked_at)
 
 
 def _lapsed_before(moment: datetime):
@@ -739,19 +800,33 @@ def site_of(url: object, boards: Iterable[str] = ()) -> str | None:
     return None if host is None else same_role.board_host(host, boards)
 
 
+def _as_uuid(value: object) -> uuid.UUID | None:
+    try:
+        return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+    except ValueError:
+        return None
+
+
 async def _eligible(session: AsyncSession, owner: str, moment: datetime,
-                    skip: Iterable[uuid.UUID] = ()) -> list[uuid.UUID]:
+                    skip: Iterable[uuid.UUID] = (), own: Iterable[object] = ()) -> list[uuid.UUID]:
     """The roles a session could take now, in the line's order (`line_order`: the roles the owner asked for, then the
     one that has waited longest): with the analyst, not another session's (one heard from lately holds its role,
     `claim`), and on no site that a role another session has taken is on. The owner's rule is that research never
     fetches one site in parallel, whatever the number of sessions: many roles' links are the board's, so one session at
     a time is on the board, and the rest go to the roles on other sites; when every role left is on a site in use, none
     is offered and the sessions wait, they do not double up. A role in `skip` (claimed for another session) is left
-    out."""
+    out, and its site counts as in use too while the role is still with the analyst (a claim no session has taken yet
+    is on its site already; a claim on a role already answered holds no site), except a role that is `own`, the
+    caller's own claim."""
     boards = await employer_posting.job_board_hosts(session, owner)
     in_use = {site_of(url, boards) for url in await session.scalars(select(Opportunity.url).where(
         Opportunity.owner == owner, Opportunity.analysis_state == WAITING,
         Opportunity.analysis_claimed_at.is_not(None), Opportunity.analysis_claimed_at >= _lapsed_before(moment)))}
+    skip = set(skip)
+    claimed = skip - {i for m in own if (i := _as_uuid(m)) is not None}
+    if claimed:
+        in_use |= {site_of(url, boards) for url in await session.scalars(select(Opportunity.url).where(
+            Opportunity.owner == owner, Opportunity.id.in_(claimed), Opportunity.analysis_state == WAITING))}
     # A role whose short Haiku read of its header lines is still to come is not offered yet (`gate_facts.HOLD`): the
     # cheap gates are decided on the posting's facts before anyone is paid to analyse it.
     from app.jobsearch.research import employer as employer_research  # it reads this module's names
@@ -780,7 +855,7 @@ async def roles(session: AsyncSession, owner: str, now: datetime | None = None, 
     for i in held:
         with contextlib.suppress(ValueError):
             skip.add(uuid.UUID(i))
-    return hand_outs.claimed_first(await _eligible(session, owner, moment, skip), mine)
+    return hand_outs.claimed_first(await _eligible(session, owner, moment, skip, mine), mine)
 
 
 async def free(session: AsyncSession, owner: str, now: datetime | None = None, *, mine: Collection = (),
@@ -952,8 +1027,9 @@ async def _on_the_flow(session: AsyncSession, owner: str, role: Opportunity) -> 
 
 async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None = None,
                        since: datetime | None = None) -> int:
-    """An analysis the analyst never sent fails, so the queue moves on: a session took the role and `stuck_minutes`
-    have passed since (counted from `since` when that is later: the end of peak hours). A role no session has taken
+    """An analysis the analyst never sent fails, so the queue moves on: a session took the role and the owner's
+    `silent_run_minutes` have passed since (counted from `since` when that is later: the end of peak hours). A role no
+    session has taken
     is waiting in line, not stuck, however long the line is (a night's finds are all put in line at once): it stays."""
 
     async def find(cutoff: datetime) -> list[Opportunity]:
@@ -964,7 +1040,7 @@ async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None =
     async def close(role: Opportunity) -> None:
         await _give_up(session, owner, role)
 
-    return await stuck.settle_stuck(session, now=now, since=since, what="analysis", find=find, close=close)
+    return await stuck.settle_stuck(session, owner, now=now, since=since, what="analysis", find=find, close=close)
 
 
 # --- the analyst's task ------------------------------------------------------------------------------------------
@@ -1066,7 +1142,7 @@ async def brief_part(session: AsyncSession, owner: str, role: Opportunity, part:
                  # the board's copy stands in where the employer's own posting could not be read: said, so the findings
                  # are not taken for a read of the employer's words (the owner, 2026-11-05, the board's copy hook)
                  **({"posting_text_from": POSTING_TEXT_FROM_BOARD}
-                    if kept and is_board_copy(role) and kept == (role.description or "").strip() else {})},
+                    if kept and is_board_copy(role) and kept == await posting_text.own_text(session, role) else {})},
         **({"match_the_role": CONFIRM_THE_ROLE if confirming else MATCH_THE_ROLE} if matching else {}),
         **({"other_target_roles": [r for r in look_for(profile.criteria).get("target_roles", [])
                                    if r["id"] != role.target_role]} if confirming else {}),
@@ -1155,6 +1231,8 @@ def _research(employer: Employer, found: EmployerFacts, by: str = "analyst") -> 
     for field, value in found.model_dump(exclude={"sources"}).items():
         if value is None or field in mine:
             continue
+        if value == "unknown" and field in ("work_style", "ownership"):
+            continue  # "could not tell" never replaces what the record holds
         if field == "reviews_url" and not employers.reviews_link(value):
             continue  # whoever sends it, only an address that passes the check is kept
         source = found.sources.get(field) or "the analyst's research"
@@ -1277,6 +1355,7 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
     problems += ["responsibilities item has no words: say the duty" for r in sub.responsibilities
                  if not r.item.strip()]
     problems += _duty_problems(sub, text)
+    problems += _posting_ask_problems(sub, text)
     problems += match_problems
     if is_unnamed(role) and not (" ".join((sub.company or "").split()) and " ".join((sub.title or "").split())):
         # Research is what names a role added by its link: findings without the employer and the title would leave it
@@ -1311,7 +1390,8 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
         # findings did not really give (taken after the refusals ran out) leaves the role's match as it was
         await match_target_role(session, owner, role, matched, profile)
     if employer is None and not is_unnamed(role):  # "Added link" is no employer: none is made for it
-        employer = await employers.find_or_make(session, owner, role.company)
+        employer = await employers.find_or_make(session, owner, role.company,
+                                               links=(role.url, role.apply_url, role.board_url))
         role.employer_id = employer.id if employer else None
     filled = _research(employer, sub.employer) if employer else []
     now = datetime.now(UTC)
@@ -1329,8 +1409,7 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
     if sub.work_mode and (role.move_type or "").strip().lower() in ("", "unknown"):
         role.move_type = sub.work_mode
     place = " ".join((sub.location or "").split())
-    if place and ((says_no_place(role.location) and not says_no_place(place))
-                  or stated_place.fills(role.location, role.move_type, place)):
+    if stated_place.would_store(role.location, role.move_type, place):  # the test the check on the findings uses
         role.location = place
     stated_place.fill(role, text)
     # What is kept follows what the analyst answered and what the posting says: "not stated" holds unless the
@@ -1349,6 +1428,7 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
         **({"lines": requirement_lines.as_items(posting_lines)} if posting_lines else {}),
         "responsibilities": [{**r.model_dump(mode="json", by_alias=True), "by": "analyst"}
                              for r in sub.responsibilities],
+        "posting_asks": [a.model_dump(mode="json") for a in sub.posting_asks],
         DECK_READ: True,
         "notes": sub.notes.strip()[:2000], "for_owner": [x.strip()[:400] for x in sub.for_owner if x.strip()][:12],
         "employer_facts_found": filled, "at": now.isoformat(), stated_place.PLACE_KEY: place_answer,
@@ -1390,6 +1470,17 @@ def _duty_problems(sub: Submission, text: str) -> list[str]:
     return [f"responsibilities: the posting lists {len(duties)} duty bullets under {duties[0].heading!r} (the first is "
             f"{duties[0].text[:60]!r}) and none is graded: send one item in `responsibilities` for every duty bullet, "
             "P, T or U (a posting whose duties are written as prose sends none)"]
+
+
+def _posting_ask_problems(sub: Submission, text: str) -> list[str]:
+    """Refuse a planted sentence the posting does not hold, and an ask that is not in its own sentence: a quote the
+    posting does not carry is invented, and so is an ask the quote does not name; either would put a word in the
+    owner's documents or a flag on the role (docs/PRD.md 43.11)."""
+    out = [f"posting_asks item {a.quote[:60]!r} is not in the posting: quote the sentence exactly as the posting "
+           "writes it, or leave it out" for a in sub.posting_asks if not quote_in(text, a.quote)]
+    return out + [f"posting_asks item {a.quote[:60]!r}: the ask {a.ask[:60]!r} is not in its quote: send `ask` as the "
+                  "exact word or phrase the quote names" for a in sub.posting_asks
+                  if quote_in(text, a.quote) and not phrase_in(a.quote, a.ask)]
 
 
 def _line_problems(part: str, items: Sequence[Required], posting_lines: list[requirement_lines.Line]) -> list[str]:
@@ -1555,6 +1646,8 @@ async def action_fetch_text(session, instance, data):
         async with session.begin_nested():
             with line.in_step():  # a role it ends (the posting is gone) keeps its instance
                 how = await posting_text.take(session, role)
+                if how is None:  # nothing at its source: a text a posting of its own holds at another address is its
+                    how = await posting_text.take(session, role, posting_text.FromPostings())  # text (`holds_whole`)
     except Exception:
         log.exception("fetching the posting's text for role %s failed", role.id)
         how = None
@@ -1711,21 +1804,25 @@ async def resume_waiting(session: AsyncSession, owner: str, role_ids: Iterable[u
     query = select(Opportunity).where(*waiting)
     started = 0
     if role_ids is not None:
-        for role in (await session.scalars(query.where(Opportunity.id.in_(list(role_ids))).order_by(Opportunity.id)
-                                           .execution_options(populate_existing=True))).all():
-            if await posting_text.holds_without_read(session, role):
+        roles = (await session.scalars(query.where(Opportunity.id.in_(list(role_ids))).order_by(Opportunity.id)
+                                       .execution_options(populate_existing=True))).all()
+        hosts = await employer_posting.job_board_hosts(session, owner) if roles else None  # once for these roles
+        for role in roles:
+            if await _text_is_here(session, role, hosts):
                 await _put_in_line(session, owner, role)
                 started += 1
         return started
     # The look is a reader's where the session is free (`off_turn.reading`): on SQLite a read in the writer's session
     # took the file's one turn for the whole look (1 to 1.6 s at startup). Only ids leave it; each role is locked alone.
     async with off_turn.reading(session) as reader:
-        wanted = [role.id for role in (await reader.scalars(query.order_by(Opportunity.id).execution_options(
-            populate_existing=True))).all() if await posting_text.holds_without_read(reader, role)]
+        waiting_roles = (await reader.scalars(query.order_by(Opportunity.id).execution_options(
+            populate_existing=True))).all()
+        hosts = await employer_posting.job_board_hosts(reader, owner) if waiting_roles else None  # once for the sweep
+        wanted = [role.id for role in waiting_roles if await _text_is_here(reader, role, hosts)]
     for role_id in wanted:
         await db.release_if_free(session)  # the role is locked alone: no other role row is held by now
         locked = (await as_read.lock(session, Opportunity, [role_id], where=waiting)).rows.get(role_id)
-        if locked is None or not await posting_text.holds_without_read(session, locked):
+        if locked is None or not await _text_is_here(session, locked, hosts):
             continue  # changed since it was read, or held by another transaction (which is changing it anyway: a wait
             # for its row would end the sweep at the lock timeout): left for the next sweep
         try:
@@ -1736,6 +1833,26 @@ async def resume_waiting(session: AsyncSession, owner: str, role_ids: Iterable[u
         started += 1
     await db.release_if_free(session)
     return started
+
+
+async def holds_whole(session: AsyncSession, role: Opportunity) -> bool:
+    """Whether a posting of the role holds a source's own whole text (`whole.of_text`: never a snippet, a page dump or
+    the board's copy) that the fetch step gives the role when its source gives none (`action_fetch_text`). Found when
+    two roles above the bar waited for text with a whole cleansed copy on file at a posting that was not at their
+    source: no read was queued for a role a posting holds text for, and nothing gave them the text (2026-11-29)."""
+    if role.sourced_at is None:
+        return False
+    return any(whole.of_text(p, t) for p, t in await role_postings.of_role_texts(session, role))
+
+
+async def _text_is_here(session: AsyncSession, role: Opportunity, hosts: frozenset[str] | None = None) -> bool:
+    """Whether a waiting role has its text with no read: the fetch step's own question, or a posting of its own holds a
+    whole one (`holds_whole`)."""
+    if hosts is None:
+        held = await posting_text.holds_without_read(session, role)
+    else:  # a sweep over many roles reads the owner's job board hosts once
+        held = await posting_text.holds_without_read(session, role, hosts)
+    return held or await holds_whole(session, role)
 
 
 async def _put_in_line(session: AsyncSession, owner: str, role: Opportunity) -> None:
@@ -1762,7 +1879,7 @@ async def action_settle(session, instance, data):
     role.analysis_state, role.analysed_at = DONE, datetime.now(UTC)
     from app.jobsearch.writing import packets  # imported here: the writer reads this module
 
-    if packets.is_sent_back_skip(role.go_skip):  # the research Launch waited for is back
+    if packets.is_sent_back_skip(role.go_skip) or go_notes.is_recheck(role.go_skip):  # the research is back
         role.go_skip = None
     await settle.roles(session, [role], cause="The analyst researched it", keep_gated_out=True)
     pct = scoring.percent_of(role, scoring.bounds(await profile_store.current(session, role.owner)))
@@ -1834,5 +1951,5 @@ def view(role: Opportunity) -> dict | None:
     a = role.analysis or {}
     return {"state": role.analysis_state, "at": a.get("at"), "pay": a.get("pay"), "required": a.get("required", []),
             "preferred": a.get("preferred", []), "responsibilities": a.get("responsibilities", []),
-            "notes": a.get("notes"), "for_owner": a.get("for_owner", []),
+            "posting_asks": a.get("posting_asks", []), "notes": a.get("notes"), "for_owner": a.get("for_owner", []),
             "employer_facts_found": a.get("employer_facts_found", [])}

@@ -7,6 +7,7 @@
     "recruitee.com"
   ],
   "order": 6,
+  "public_api": true,
   "mail": {
     "kind": "system",
     "senders": [
@@ -110,14 +111,16 @@
         "title": "title",
         "kind": "employment_type_code"
       }
+    },
+    "detail": {
+      "from_list": true,
+      "take": [
+        "text",
+        "posted",
+        "location",
+        "work_mode"
+      ]
     }
   },
-  "flags": {
-    "probe_names": true
-  },
-  "probe": {
-    "url": "https://{slug}.recruitee.com/api/offers/",
-    "present": "offers",
-    "name": "offers.0.company_name"
-  }
+  "flags": {}
 }

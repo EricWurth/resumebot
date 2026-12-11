@@ -16,7 +16,8 @@ from app.jobsearch.fit import classifier
 from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPosting, RoleRank
 from app.jobsearch.pipeline import deck
 from app.jobsearch.postings import cleansed
-from tests.support import OWNER, load_profile
+from tests.jobsearch.text_layers import enter_texts, holding
+from tests.support import OWNER, POSTING_WORDS, load_profile
 
 N = 2 * off_turn.SLICE + 20  # three slices: 250, 250, 20
 SLICES = 3
@@ -48,7 +49,8 @@ async def _world(*, ranked: bool) -> dict[uuid.UUID, uuid.UUID]:
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
         roles = [Opportunity(owner=OWNER, slug=f"r{i}", company=f"Firm {i}", title=f"Title {i}", origin="scout",
-                             status=stages.FIRST_IMPRESSION, match_key=f"firm {i}|r{i}", found=date.today())
+                             status=stages.FIRST_IMPRESSION, match_key=f"firm {i}|r{i}", found=date.today(),
+                             description=POSTING_WORDS if ranked else None)  # a rank counts for a role with text
                  for i in range(N)]
         raws = [RawPosting(owner=OWNER, source_id=source, reader="legacy", kind="legacy", ext_id=f"e{i}",
                            fetched_at=now, body=b"x", body_sha256=f"{i:064x}", body_bytes=1, no_raw=True)
@@ -120,9 +122,10 @@ async def test_the_ranked_ids_and_the_newest_ranks_are_decoded_in_slices(js, mon
 async def test_the_background_sample_reads_its_ids_in_slices(js, monkeypatch):
     now = datetime.now(UTC)
     async with db.session_factory()() as session:
-        session.add_all(JobPosting(
+        session.add_all(holding(JobPosting(
             owner=OWNER, employer_id=uuid.uuid4(), ats="scout", ext_id=f"b{i}", company="Firm", title=f"Lead {i}",
-            match_key=f"b{i}", first_seen=now, last_seen=now, links=[], text=f"words {i}") for i in range(N))
+            match_key=f"b{i}", first_seen=now, last_seen=now, links=[]), f"words {i}") for i in range(N))
+        await enter_texts(session)
         await session.commit()
     seen = _sleeps_in(monkeypatch, "scalars_in_slices")
     async with db.session_factory()() as session:

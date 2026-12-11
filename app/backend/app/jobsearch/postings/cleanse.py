@@ -27,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 
-from app.jobsearch.postings import stems, whole
+from app.jobsearch.postings import dates, stems, whole
 
 #: What each version did: 1 = the first cleaner. Rules: equal_opportunity, benefits, how_to_apply (lines only, never one
 #: with a dollar figure). Fields: title, employer, places, way of working, pay, posted date; marks from structured_fill.
@@ -198,13 +198,6 @@ def _words(value: object) -> str | None:
     return " ".join(str(value).split()) or None if value is not None else None
 
 
-def _date(value: object) -> date | None:
-    try:
-        return date.fromisoformat(str(value)[:10]) if value else None
-    except ValueError:
-        return None
-
-
 def _int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -242,7 +235,7 @@ def cleanse(parsed: dict) -> Cleansed:
         fields["pay"] = Field(f"${low or high:,}-${high or low:,}", pf.LISTING, said)
     elif facts.bands:
         low, high = facts.bands[0][0], facts.bands[0][1]
-    posted = _date(parsed.get("posted"))
+    posted = dates.iso_day(parsed.get("posted"))
     marks = {name: f.as_dict() for name, f in fields.items()}
     Record.from_dict({"fields": marks})  # a mark with no source or quote is refused here, not stored
     return Cleansed(title=title, employer=employer, locations=places, work_mode=mode, pay_min=low, pay_max=high,

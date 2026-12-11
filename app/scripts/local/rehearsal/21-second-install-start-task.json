@@ -2,7 +2,7 @@
   "name": "second-install-start-task",
   "tier": "fast",
   "plan": 21,
-  "about": "Two installs on one PC: the second install's start leaves the first's start task as it was and registers its own beside it.",
+  "about": "Two installs on one PC: the second install's start leaves the first's start task as it was and registers its own beside it (two tasks, each with its one sign-in trigger since the owner's 2026-12-10 decision, and no supervisor watch task).",
   "steps": [
     {
       "run": {
@@ -25,7 +25,9 @@
       "lacks": [
         "second-data"
       ],
-      "count": 2
+      "count": 2,
+      "no_watch": true,
+      "logon": true
     }
   ]
 }

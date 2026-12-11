@@ -45,9 +45,10 @@ export default function RoleRow({ row, current, leaving, busy, mark, onOpen, onS
       aria-current={current ? "true" : undefined}
     >
       <span
-        className={`fi-fit${row.fit == null ? " is-none" : row.fit >= 70 ? " is-high" : ""}`}
-        aria-label={row.fit == null ? "Not scored yet" : `Fit ${row.fit}`}
+        className={`fi-fit${row.fit == null ? " is-none" : row.fit >= 70 ? " is-high" : ""}${row.fitEstimate ? " is-estimate" : ""}`}
+        aria-label={row.fit == null ? "Not scored yet" : `${row.fitEstimate ? "Estimated fit" : "Fit"} ${row.fit}`}
       >
+        {row.fitEstimate && <span className="fi-fit-est">est. </span>}
         {row.fit == null ? "–" : row.fit}
       </span>
       <div className="fi-row-text">

@@ -68,7 +68,7 @@ Source: `sites/plan_check.py:_create_plan_checks`.</bpmn:documentation>
       <bpmn:documentation>Actor: resumebot: checks and report (`site.check`). No model, and no word from the scout.
 Trigger: The check is made.
 Rules:
-1. The action fetches the site itself, through the site's saved skill and `jobsearch/fetch/polite.py`, and counts what came back: postings came back, their number matches what the page says, titles and links are there, sample links open.
+1. The action fetches the site itself, through the site's saved skill and `jobsearch/fetch/polite.py`, and counts what came back: a trial of 10 postings (at least two pages, and one request past a short first page to see whether the list ends); for a recipe that searches (`{phrase}`), one more request with a blank search to see whether the site's own search narrows the list; and the scan recorded (`found.scan`: `search` or `list`, paging, the end), said once in Activity. Postings came back, page 2 brings new ones, a search narrows the list, their number matches what the page says, titles and links are there, sample links open.
 2. An item `done` is on plan only when the counts meet the plan's `done_means`. An item `done` with nothing fetched is off plan ("Nothing came back"), unless the item reports `expected_count` 0 in its `result`: the page itself says it lists nothing. The item arrives with how it ended and what it found (`item.status`, `outcome_reason`, `evidence`, `result`, `data`).
 3. An item that went off plan (`item.status` off_plan) is off plan with its reason (cut to 2,000 characters, `CHECK_DIFFERENCE_MAX_CHARS`), or "It didn't go to plan"; nothing is fetched.
 Outputs: `found`: on plan or not, and the difference.

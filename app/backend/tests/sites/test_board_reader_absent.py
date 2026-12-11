@@ -2,7 +2,7 @@
 the shipped code asks of it gets the answer of a board nothing reads, and nothing raises. Made-up data only."""
 
 from app.jobsearch import models
-from app.jobsearch.browser import go_checks, link_text
+from app.jobsearch.browser import link_text
 from app.sites import loader, registry
 from app.sites.schema import Runbook
 
@@ -32,17 +32,6 @@ def test_a_list_page_with_one_job_open_is_left_as_pasted_where_no_reader_knows_t
         assert link_text._single_job(LIST_PAGE) == LIST_PAGE
 
 
-def test_a_page_sent_on_to_a_search_is_not_taken_for_a_removed_posting_where_no_reader_knows_the_shape():
-    from datetime import date
-    from types import SimpleNamespace
-
-    page = SimpleNamespace(status=200, url="https://jobs.example.test/search?trk=expired_jd_redirect",
-                           html="<html></html>")
-    with registry.replaced(registry.Registry([_board_without_reader()])):
-        _, said = go_checks.page_verdict(page, "https://jobs.example.test/jobs/view/3912345678", date(2026, 11, 15))
-    assert "taken down" not in said
-
-
 def test_no_role_is_looked_up_on_a_board_and_no_listing_is_asked_where_no_reader_holds_the_query():
     import asyncio
 
@@ -57,10 +46,12 @@ def test_no_role_is_looked_up_on_a_board_and_no_listing_is_asked_where_no_reader
         source_next_marked,
     )
     from app.jobsearch.postings import chase
+    from app.jobsearch.research import line
 
     with registry.replaced(registry.Registry([_board_without_reader()])):
         without_the_board = or_(Opportunity.status.in_((SECOND_IMPRESSION, FOLLOWUP_NEEDED)),
                                 and_(read_first(), Opportunity.status.in_(PRE_APPLY)),
-                                and_(source_next_marked(), false()))
+                                and_(source_next_marked(), false()),
+                                and_(line.marked_next(), Opportunity.sourced_at.is_(None)))
         assert str(models.wants_sourcing()) == str(without_the_board)
         assert asyncio.run(chase.fallback_listing(None, "owner")) == []  # type: ignore[arg-type]

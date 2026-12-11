@@ -1,7 +1,7 @@
 """The chain a board the owner added is learned through, cheapest first: a data request, then the page's own HTML
-with its search address, then the app's Chrome with a place box; and the one read of a recipe just kept that decides
+with its search address, then the page browser with a place box; and the one read of a recipe just kept that decides
 whether it stays. Every site is made up (`*.example.test`); no test reaches the network, a model or a real browser:
-the fetcher is `httpx.MockTransport` and Chrome is `FakeChrome`."""
+the fetcher is `httpx.MockTransport` and browser is `FakeBrowser`."""
 
 import json
 import uuid
@@ -27,8 +27,8 @@ from app.sites import recipes, search_fill, skills
 from app.sites.models import Site, SiteRecipe, SiteRecording
 from tests.jobsearch.test_html_recipes import FakeFetcher, listing, posting, shell
 from tests.jobsearch.test_page_recipes import RECIPE as PAGE_RECIPE
-from tests.jobsearch.test_page_recipes import FakeChrome
-from tests.support import OWNER
+from tests.jobsearch.test_page_recipes import FakeBrowser
+from tests.support import OWNER, scripted_tab
 
 NOW = datetime(2026, 11, 17, 1, 0, tzinfo=UTC)
 HOST = "board.example.test"
@@ -64,8 +64,8 @@ def quick(monkeypatch):
 # --- a page recipe's place box --------------------------------------------------------------------
 
 
-class PlaceChrome(FakeChrome):
-    """`FakeChrome` with a place box: what is typed in each box is noted, in order, with what the script was told to
+class PlaceBrowser(FakeBrowser):
+    """`FakeBrowser` with a place box: what is typed in each box is noted, in order, with what the script was told to
     vet the box by."""
 
     def __init__(self, *a, place_ok: bool = True, **kw) -> None:
@@ -97,8 +97,8 @@ def _rows(n: int = 3, host: str = PAGE_HOST) -> list[tuple]:
     return [(f"Programs Director {i}", f"https://{host}/job/{i}", "Springdale") for i in range(1, n + 1)]
 
 
-def _page(monkeypatch, fake: PlaceChrome) -> PlaceChrome:
-    monkeypatch.setattr(page_recipe, "make_tools", lambda: fake)
+def _page(monkeypatch, fake: PlaceBrowser) -> PlaceBrowser:
+    scripted_tab(monkeypatch, fake)
     return fake
 
 
@@ -111,7 +111,7 @@ def test_a_page_recipe_may_name_a_place_box_beside_its_search_box_and_never_alon
 
 
 async def test_each_title_is_typed_and_then_each_place_in_the_place_box_one_search_for_each_pair(monkeypatch):
-    fake = _page(monkeypatch, PlaceChrome({"program manager": [_rows()], "operations": [_rows()]}))
+    fake = _page(monkeypatch, PlaceBrowser({"program manager": [_rows()], "operations": [_rows()]}))
     got = await page_recipe.run(skills.parse_recipe({**PAGE_RECIPE, "place": WHERE}),  # type: ignore[arg-type]
                                 ["program manager", "operations"], places=["Springdale", "Remote"])
     assert fake.order == [("phrase", "program manager"), ("place", "Springdale"), ("phrase", "program manager"),
@@ -122,7 +122,7 @@ async def test_each_title_is_typed_and_then_each_place_in_the_place_box_one_sear
 
 
 async def test_a_recipe_with_no_place_box_or_a_run_with_no_places_types_the_titles_alone(monkeypatch):
-    fake = _page(monkeypatch, PlaceChrome({"a": [_rows()]}))
+    fake = _page(monkeypatch, PlaceBrowser({"a": [_rows()]}))
     await page_recipe.run(skills.parse_recipe(PAGE_RECIPE), ["a"], places=["Springdale"])  # type: ignore[arg-type]
     await page_recipe.run(skills.parse_recipe({**PAGE_RECIPE, "place": WHERE}), ["a"],  # type: ignore[arg-type]
                           places=[])
@@ -130,14 +130,14 @@ async def test_a_recipe_with_no_place_box_or_a_run_with_no_places_types_the_titl
 
 
 async def test_a_run_with_no_titles_reads_the_page_as_it_loads_and_types_no_place(monkeypatch):
-    fake = _page(monkeypatch, PlaceChrome({"": [_rows()]}))
+    fake = _page(monkeypatch, PlaceBrowser({"": [_rows()]}))
     await page_recipe.run(skills.parse_recipe({**PAGE_RECIPE, "place": WHERE}), [],  # type: ignore[arg-type]
                           places=["Springdale"])
     assert fake.order == []
 
 
 async def test_a_place_box_the_vetting_refuses_is_a_changed_shape_and_nothing_else_is_typed(monkeypatch):
-    fake = _page(monkeypatch, PlaceChrome({"a": [_rows()]}, place_ok=False))
+    fake = _page(monkeypatch, PlaceBrowser({"a": [_rows()]}, place_ok=False))
     with pytest.raises(skills.SkillError, match="place box could not be typed in"):
         await page_recipe.run(skills.parse_recipe({**PAGE_RECIPE, "place": WHERE}), ["a"],  # type: ignore[arg-type]
                               places=["Springdale"])
@@ -156,7 +156,7 @@ def test_the_script_that_types_in_a_place_box_vets_the_box_and_the_one_that_type
 
 @pytest.fixture
 def steps(monkeypatch):
-    """The finders' answers (the page itself is `PlaceChrome`): the search box, the place box and next."""
+    """The finders' answers (the page itself is `PlaceBrowser`): the search box, the place box and next."""
     found: dict = {"search": {"found": True, "what": "search box", "href": None},
                    "next": {"found": True, "what": "next page", "href": None},
                    "place": {"found": True, "what": "place box", "href": None, "plain": True}}
@@ -174,7 +174,7 @@ def steps(monkeypatch):
 
 
 async def test_a_recording_with_a_place_types_it_beside_the_title_and_keeps_the_place_box(monkeypatch, steps):
-    fake = _page(monkeypatch, PlaceChrome({"Chef": [_rows()], "": [_rows()]}))
+    fake = _page(monkeypatch, PlaceBrowser({"Chef": [_rows()], "": [_rows()]}))
     recipe, why, status = await page_recipe.propose(PAGE_START, "Chef", "Northtown")
     assert (why, status) == (None, None) and recipe is not None
     assert recipe["search"] == "input#q" and recipe["place"] == WHERE and recipe["next"] == "button.next"
@@ -185,7 +185,7 @@ async def test_a_recording_with_a_place_types_it_beside_the_title_and_keeps_the_
 async def test_a_place_box_that_is_not_there_is_left_out_of_the_recipe(monkeypatch, steps, plain):
     """The box that offers a list of suggestions is `tests/jobsearch/test_place_pick.py`'s (PRD 37.16, 2026-11-17)."""
     steps["place"] = None if plain is None else {**steps["place"], "plain": plain}
-    fake = _page(monkeypatch, PlaceChrome({"Chef": [_rows()], "": [_rows()]}))
+    fake = _page(monkeypatch, PlaceBrowser({"Chef": [_rows()], "": [_rows()]}))
     picked = iter(["input#q", "button.next"])
 
     async def selector(_tab):
@@ -197,7 +197,7 @@ async def test_a_place_box_that_is_not_there_is_left_out_of_the_recipe(monkeypat
 
 
 async def test_a_recording_with_no_place_asked_for_types_none(monkeypatch, steps):
-    fake = _page(monkeypatch, PlaceChrome({"Chef": [_rows()], "": [_rows()]}))
+    fake = _page(monkeypatch, PlaceBrowser({"Chef": [_rows()], "": [_rows()]}))
     picked = iter(["input#q", "button.next"])
 
     async def selector(_tab):
@@ -348,11 +348,11 @@ async def _recordings() -> list[SiteRecording]:
 
 
 def _draws_itself(monkeypatch) -> None:
-    """The page Chrome renders lists postings, a plain fetch of it gets a shell: the page draws itself by script."""
+    """The page browser renders lists postings, a plain fetch of it gets a shell: the page draws itself by script."""
     rendered = {START: listing([1, 2, 3, 4, 5]), **{f"https://{HOST}/job/{n}": posting(n) for n in range(1, 6)}}
-    from tests.jobsearch.test_html_recipes import chrome as html_chrome
+    from tests.jobsearch.test_html_recipes import scripted as html_browser
 
-    html_chrome(monkeypatch, rendered)
+    html_browser(monkeypatch, rendered)
     monkeypatch.setattr(polite, "make", lambda: FakeFetcher({START: shell()}))
 
 
@@ -365,7 +365,7 @@ async def _html_try(site: Site) -> dict:
     return await html_record.record_by_code(OWNER, rec_id)
 
 
-async def test_a_page_that_needs_javascript_asks_for_one_recording_in_the_chrome_for_a_site_the_owner_added(
+async def test_a_page_that_needs_javascript_asks_for_one_recording_in_the_browser_for_a_site_the_owner_added(
         js, monkeypatch):
     _draws_itself(monkeypatch)
     site = await _added()
@@ -410,7 +410,7 @@ async def test_a_page_recording_that_fails_ends_with_its_note_and_asks_for_nothi
     _draws_itself(monkeypatch)
     site = await _added()
     await _html_try(site)
-    fake = PlaceChrome({"": [_rows(1)]})  # one posting: fewer than a recording needs
+    fake = PlaceBrowser({"": [_rows(1)]})  # one posting: fewer than a recording needs
     _page(monkeypatch, fake)
 
     async def no_selector(_tab, step):
@@ -501,7 +501,7 @@ async def test_the_html_try_after_a_demotion_is_a_record_item_taken_at_any_hour_
     assert [w["priority"] for w in wanted] == [0]
 
 
-async def test_an_html_recipe_that_reads_nothing_on_the_first_read_goes_to_the_chrome_once(js, monkeypatch):
+async def test_an_html_recipe_that_reads_nothing_on_the_first_read_goes_to_the_browser_once(js, monkeypatch):
     site = await _added()
     html = {**HTML, "search_url": SEARCH_URL}
     await _live(site, html)
@@ -522,6 +522,7 @@ async def test_a_failure_that_is_not_a_refusal_is_left_to_the_nights_read(js, mo
     site = await _added()
     row = await _live(site, API_RECIPE)
     Web(_api(status=429)).serve(monkeypatch)
+    monkeypatch.setattr(polite, "UNASKED_WAIT", 0.0)  # the retry of a 429 that asks no wait is 60 s since 2.37.3
     assert await recipe_live.first_read(OWNER, site.id) == "error"
     [kept] = await _recipes_of(site)
     assert (kept.id, kept.state) == (row.id, "live")
@@ -565,13 +566,13 @@ async def test_a_recipe_kept_for_an_added_site_launches_the_first_read_after_the
 
 
 class Board:
-    """One made-up board, as data: what its search page makes the browser's capture hold, what Chrome renders, and what
+    """One made-up board, as data: what its search page makes the browser's capture hold, what browser renders, and what
     a plain fetch of its pages and its data request gets. Nothing about a board is in the learner."""
 
     def __init__(self, host: str, *, raw: list[dict], web, rendered: dict | None = None) -> None:
         self.host, self.raw, self.web, self.rendered = host, raw, web, rendered or {}
         self.url = f"https://{host}/openings"
-        self.chrome: PlaceChrome | None = None
+        self.scripted: PlaceBrowser | None = None
 
 
 def _api_board() -> Board:
@@ -614,8 +615,9 @@ def _form_board() -> Board:
 
 
 def _script_board() -> Board:
-    """A board that draws its results by script: the page Chrome renders lists postings, a plain fetch gets a frame, and
-    no data request carries them; only the app's Chrome, typing the title and the place, reads it."""
+    """A board that draws its results by script: the page browser renders lists postings, a plain fetch gets a frame,
+    and
+    no data request carries them; only the page browser, typing the title and the place, reads it."""
     host = "script.example.test"
     pages = {f"https://{host}/openings": listing(range(1, 6)), **{f"https://{host}/job/{n}": posting(n)
                                                                   for n in range(1, 6)}}
@@ -642,8 +644,8 @@ def _writer(capture: dict) -> dict:
     return {"none": "no request of the page carries the listing"}
 
 
-class ChainChrome(PlaceChrome):
-    """The app's Chrome playing a board: pages it renders by address, and the page recipe's scripts."""
+class ChainBrowser(PlaceBrowser):
+    """The page browser playing a board: pages it renders by address, and the page recipe's scripts."""
 
     def __init__(self, board: Board) -> None:
         rows = [(f"Programs Director {i}", f"https://{board.host}/job/{i}", "Springdale") for i in range(1, 4)]
@@ -663,8 +665,8 @@ async def _learn(monkeypatch, board: Board) -> tuple[str, list[str]]:
     next stage when the read says to. Returns the kind of recipe that stays and the stages it went through (the reasons
     of the recordings). It knows no board."""
     board.web.serve(monkeypatch)
-    board.chrome = ChainChrome(board)
-    monkeypatch.setattr(page_recipe, "make_tools", lambda: board.chrome)
+    board.scripted = ChainBrowser(board)
+    scripted_tab(monkeypatch, board.scripted)
 
     async def capture(url, tools=None, interact=True, keyword=None, search=None):
         assert search is not None, "an added site's first recording types the owner's words"
@@ -728,7 +730,7 @@ async def test_one_learner_over_three_differently_shaped_boards_keeps_the_cheape
         assert row.recipe["search_url"] == f"https://{board.host}/openings?q={{phrase}}&where={{place}}"
     if kept == "page":
         assert row.recipe["place"] == WHERE and row.recipe["search"] == "input#q"
-        assert ("place", "Northtown") in board.chrome.order
+        assert ("place", "Northtown") in board.scripted.order
 
 
 async def _recipes_of_host(board: Board) -> list[SiteRecipe]:

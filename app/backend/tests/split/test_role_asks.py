@@ -31,7 +31,8 @@ NOON = datetime(2026, 11, 4, 12, tzinfo=UTC)
 def _role(slug: str = "r1", **fields) -> Opportunity:
     return Opportunity(owner=OWNER, slug=slug, company=f"Co {slug}", title=f"Role {slug}", fit=3, origin="scout",
                        match_key=f"co {slug}|role {slug}", found=date(2026, 11, 4), source_kind="board",
-                       **{"status": stages.SECOND_IMPRESSION, **fields})
+                       **{"status": stages.SECOND_IMPRESSION, "apply_url": f"https://careers.example.test/open/{slug}",
+                          **fields})
 
 
 async def _add(slug: str = "r1", **fields) -> uuid.UUID:
@@ -50,8 +51,8 @@ async def _ask(name: str, args: dict) -> dict:
         return await engine_asks.run_here(session, OWNER, name, args)
 
 
-def test_the_five_asks_are_registered_under_the_names_the_routes_use():
-    names = {"role.research", "role.settle", "role.read_first", "role.fast_track", "employer.refresh"}
+def test_the_asks_are_registered_under_the_names_the_routes_use():
+    names = {"role.research", "role.settle", "role.regate", "role.read_first", "role.fast_track", "employer.refresh"}
     assert names <= set(engine_asks._asks)
 
 
@@ -146,6 +147,29 @@ async def test_the_settle_ask_for_a_role_that_is_gone_settles_nothing(monkeypatc
 
     monkeypatch.setattr(settle, "roles", roles)
     assert await _ask("role.settle", {"role_id": str(uuid.uuid4()), "cause": "x"}) == {"said": None}
+
+
+# --- role.regate ----------------------------------------------------------------------------------------------------
+
+
+async def test_the_regate_ask_runs_the_gates_on_the_role_moved_back_and_commits_what_they_wrote(monkeypatch):
+    from app.jobsearch.gating import regate
+
+    moved = await _add()
+    seen: list[tuple[uuid.UUID, str]] = []
+
+    async def one_role(session, owner, role, *, cause, **kw):
+        seen.append((role.id, cause))
+        role.status = stages.GATED_OUT
+        return "Gated out: a gate stops it"
+
+    monkeypatch.setattr(regate, "one_role", one_role)
+    answer = await _ask("role.regate", {"role_id": str(moved)})
+    gone = await _ask("role.regate", {"role_id": str(uuid.uuid4())})
+    assert answer == {"said": "Gated out: a gate stops it"} and gone == {"said": None}
+    assert seen == [(moved, board.MOVED_BACK_CAUSE)]
+    async with db.session_factory()() as session:
+        assert (await session.get(Opportunity, moved)).status == stages.GATED_OUT, "what the gates wrote is committed"
 
 
 # --- role.read_first ------------------------------------------------------------------------------------------------

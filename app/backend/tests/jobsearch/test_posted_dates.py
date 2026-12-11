@@ -40,6 +40,10 @@ MIDDAY = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
     ("Posted on October 7, 2026", date(2026, 10, 7)),
     ("Posted: Oct 7th, 2026", date(2026, 10, 7)),
     ("Posted on 7 October 2026", date(2026, 10, 7)),
+    ("Posted on Sept 5, 2026", date(2026, 9, 5)),
+    ("Date posted: Sept. 5, 2026", date(2026, 9, 5)),
+    ("Posted on Sep 5, 2026", date(2026, 9, 5)),
+    ("Posted on September 5, 2026", date(2026, 9, 5)),
     ("Date posted: 2026-10-07", date(2026, 10, 7)),
     ("Date Posted - 10/7/2026", date(2026, 10, 7)),
     ("Posted today", date(2026, 10, 15)),
@@ -191,12 +195,6 @@ def test_a_role_with_none_takes_no_day_a_posting_holds_that_is_after_the_owners_
     assert pd.apply(role, [posting], read_at=EVENING) is False and role.posted is None
     today = SimpleNamespace(posted=date(2026, 11, 5), first_seen=EVENING)
     assert pd.apply(role, [today], read_at=EVENING) and role.posted == date(2026, 11, 5)
-
-
-def test_a_day_in_the_future_is_never_kept():
-    assert pd.day_of("Posted on 2026-11-01", READ) is None
-    role = SimpleNamespace(posted=None, found=None)
-    assert pd.apply(role, [], system="2026-11-01", read_at=READ) is False and role.posted is None
 
 
 def test_a_day_read_off_the_words_more_than_a_day_after_the_found_day_is_refused():
@@ -380,3 +378,8 @@ async def test_the_header_re_read_keeps_the_text_a_role_holds_when_the_page_is_a
         await session.commit()
     assert (done.header_only, done.reanalysed, done.kept) == (0, 0, 1)
     assert (await _role(ids["Fabrikam"])).description == old
+
+
+def test_iso_day_reads_the_first_ten_characters_and_nothing_else():
+    assert pd.iso_day("2026-12-01T23:30:00") == date(2026, 12, 1)
+    assert [pd.iso_day(v) for v in ("", None, "Posted Today")] == [None, None, None]

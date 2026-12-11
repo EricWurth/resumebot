@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import jsonsql
+from app.sites import asks as asks_module
 from app.sites import resolution, round_process
 from app.sites.asks import STUCK, ask_owner, settle_project_asks
 from app.sites.base import OPEN_STATUSES, PlanEngineError
@@ -105,6 +106,17 @@ async def planner_run_failed(
         )
         await session.flush()
         return ("planner_retry", "plan") if failed == 1 else None
+    if not await asks_module.owner_may_be_asked(session, project):
+        # A site the app found: the owner knows no more than the app, so nobody is asked (PRD 29.2).
+        from app.sites import unreadable  # imported here: it imports this module
+
+        _record_activity(
+            session, project, "app", "planner_gave_up",
+            f"The scout couldn't finish “{one_line(task.title, 120)}” after {failed} tries.", task_id=task.id,
+        )
+        await session.flush()
+        await unreadable.site_given_up(session, project, "the scout could not finish learning how to read it")
+        return None
     tried = [*state["tried"]]
     question = f"I couldn't finish “{one_line(task.title, 120)}” after {failed} tries."
     task.data = {**task.data, "escalation": {
@@ -170,4 +182,7 @@ async def retry_planner_runs(
         wakes.append((project, "planner_retry", "plan"))
     if held or waiting:
         await session.flush()
+    from app.jobsearch.figures import silent  # late: the figures read the app's modules
+
+    silent.note("planner_retries", len(wakes))
     return wakes

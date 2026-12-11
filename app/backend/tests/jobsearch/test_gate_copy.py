@@ -229,38 +229,49 @@ async def bare_role(session, name: str, **fields) -> Opportunity:
     return role
 
 
+async def a_world_of_every_shape(session) -> tuple[dict, dict]:
+    """Roles of every shape the rule has: the employer's own posting over a bigger board's, the newest of two boards,
+    the one the role was Sourced to, a lone posting, one whose employer's posting has no copy, one whose newest is a
+    stub, one with no posting read, one with a single unread posting, one with no posting, and a posting of another
+    owner. Returns the roles by name and the copy each role with one has chosen (role id to copy id)."""
+    roles, want = {}, {}
+    roles["own"] = await bare_role(session, "own")
+    want[roles["own"].id] = await list_posting(session, roles["own"], "a", system=EXAMPLE_SYSTEM, seen=30, size=300)
+    await list_posting(session, roles["own"], "b", system=ats.JOB_SITE, seen=1, size=9000)
+    roles["newest"] = await bare_role(session, "newest")
+    await list_posting(session, roles["newest"], "a", system=ats.JOB_SITE, seen=20, size=9000)
+    want[roles["newest"].id] = await list_posting(session, roles["newest"], "b", system=ats.BROWSER, seen=2, size=400)
+    roles["sourced"] = await bare_role(session, "sourced", source_url="https://sourced.example.test/job/771234",
+                                       source_kind="employer")
+    want[roles["sourced"].id] = await list_posting(
+        session, roles["sourced"], "a", system=ats.BROWSER, seen=40,
+        url="https://www.sourced.example.test/job/771234-programs-lead")
+    await list_posting(session, roles["sourced"], "b", system=ats.JOB_SITE, seen=1)
+    roles["lone"] = await bare_role(session, "lone")
+    want[roles["lone"].id] = await list_posting(session, roles["lone"], "a", system=ats.JOB_SITE, seen=3)
+    roles["unread"] = await bare_role(session, "unread")  # the employer's posting has no copy: it is no choice
+    await list_posting(session, roles["unread"], "a", system=EXAMPLE_SYSTEM, seen=30, copy=False)
+    want[roles["unread"].id] = await list_posting(session, roles["unread"], "b", system=ats.JOB_SITE, seen=9)
+    roles["thin"] = await bare_role(session, "thin")  # the newest posting has a few header lines: not read yet
+    want[roles["thin"].id] = await list_posting(session, roles["thin"], "a", system=ats.JOB_SITE, seen=20, size=900)
+    await list_posting(session, roles["thin"], "b", system=EXAMPLE_SYSTEM, seen=1, size=40)
+    roles["unfetched"] = await bare_role(session, "unfetched")  # no posting has been read: the rule is over all
+    await list_posting(session, roles["unfetched"], "a", system=ats.JOB_SITE, seen=9, size=20)
+    want[roles["unfetched"].id] = await list_posting(session, roles["unfetched"], "b", system=EXAMPLE_SYSTEM, seen=30,
+                                                     size=10)
+    roles["stub"] = await bare_role(session, "stub")  # one posting, not read yet: the role's only posting is its choice
+    want[roles["stub"].id] = await list_posting(session, roles["stub"], "a", system=EXAMPLE_SYSTEM, seen=2, size=15)
+    roles["none"] = await bare_role(session, "none")
+    theirs = await bare_role(session, "theirs")
+    await list_posting(session, theirs, "a", system=EXAMPLE_SYSTEM, seen=3, owner="another")
+    return roles, want
+
+
 async def test_the_copy_the_gates_read_follows_the_rule_for_every_role_and_the_one_role_read_agrees(js):
     async with db.session_factory()() as session:
-        employers_own = await bare_role(session, "own")
-        employer_copy = await list_posting(session, employers_own, "a", system=EXAMPLE_SYSTEM, seen=30, size=300)
-        await list_posting(session, employers_own, "b", system=ats.JOB_SITE, seen=1, size=9000)
-        neither = await bare_role(session, "neither")
-        await list_posting(session, neither, "a", system=ats.JOB_SITE, seen=20, size=9000)
-        newest_copy = await list_posting(session, neither, "b", system=ats.BROWSER, seen=2, size=400)
-        sourced = await bare_role(session, "sourced", source_url="https://sourced.example.test/job/771234",
-                                  source_kind="employer")
-        sourced_copy = await list_posting(session, sourced, "a", system=ats.BROWSER, seen=40,
-                                          url="https://www.sourced.example.test/job/771234-programs-lead")
-        await list_posting(session, sourced, "b", system=ats.JOB_SITE, seen=1)
-        lone = await bare_role(session, "lone")
-        lone_copy = await list_posting(session, lone, "a", system=ats.JOB_SITE, seen=3)
-        unread = await bare_role(session, "unread")  # the employer's posting has no copy: it is no choice
-        await list_posting(session, unread, "a", system=EXAMPLE_SYSTEM, seen=30, copy=False)
-        unread_copy = await list_posting(session, unread, "b", system=ats.JOB_SITE, seen=9)
-        thin = await bare_role(session, "thin")  # the newest posting has a few header lines: not read yet, no choice
-        thin_copy = await list_posting(session, thin, "a", system=ats.JOB_SITE, seen=20, size=900)
-        await list_posting(session, thin, "b", system=EXAMPLE_SYSTEM, seen=1, size=40)
-        unfetched = await bare_role(session, "unfetched")  # no posting has been read: the rule is over all of them
-        await list_posting(session, unfetched, "a", system=ats.JOB_SITE, seen=9, size=20)
-        unfetched_copy = await list_posting(session, unfetched, "b", system=EXAMPLE_SYSTEM, seen=30, size=10)
-        stub = await bare_role(session, "stub")  # one posting, not read yet: the role's only posting is its choice
-        stub_copy = await list_posting(session, stub, "a", system=EXAMPLE_SYSTEM, seen=2, size=15)
-        await list_posting(session, await bare_role(session, "theirs"), "a", system=EXAMPLE_SYSTEM, seen=3,
-                           owner="another")
+        roles, want = await a_world_of_every_shape(session)
         await session.commit()
-
-    want = {employers_own.id: employer_copy, neither.id: newest_copy, sourced.id: sourced_copy, lone.id: lone_copy,
-            unread.id: unread_copy, thin.id: thin_copy, unfetched.id: unfetched_copy, stub.id: stub_copy}
+    ids = [role.id for role in roles.values()]
     async with db.session_factory()() as session:
         assert await cleansed.gate_current_for_roles(session, OWNER) == want
         held = await cleansed.gate_copies_by_role(session, OWNER)
@@ -268,17 +279,22 @@ async def test_the_copy_the_gates_read_follows_the_rule_for_every_role_and_the_o
         some = list(want)[:3]
         part = await cleansed.gate_copies_of(session, OWNER, some)
         assert part == {role_id: held[role_id] for role_id in some}, "a few roles are read as all of them are"
+        assert await cleansed.gate_copy_ids_for(session, OWNER, ids) == want, "the roles asked for are read as all are"
+        together = await cleansed.gate_copies_for(session, OWNER, ids)
+        assert {role_id: c.id for role_id, c in together.items()} == want
+        assert roles["none"].id not in together, "a role with no copy is left out"
         for role_id, copy_id in want.items():
             one = await cleansed.gate_copy_of(session, OWNER, role_id)
             assert one is not None and one.id == copy_id, "reading one role chooses as reading them all does"
+        assert await cleansed.gate_copy_of(session, OWNER, roles["none"].id) is None
         assert await cleansed.gate_copy_of(session, OWNER, uuid.uuid4()) is None
 
 
 async def test_the_copies_of_more_roles_than_a_few_are_read_with_a_few_arguments_whatever_their_number(js):
-    """The re-gate reads the copy of every role that has one and asyncpg refuses
-    a statement of more than 32,767 arguments, which an `IN` list of the copies' ids carries one of for each. More roles
-    than a few have a copy here, and the statement that loads the copies (`gate_copies_by_role`) carries the ids as one
-    argument, with the same copy found for each role."""
+    """The re-gate reads the copy of every role that has one (`gate_copies_by_role`), and the gate at Cleansed Data
+    asks which copy to read for the roles there (`gate_copy_ids_for`). asyncpg refuses a statement of more than 32,767
+    arguments, which an `IN` list of ids carries one of for each. More roles than a few have a copy here, and each
+    reader carries the ids as one argument, with the same copy found for each role."""
     async with db.session_factory()() as session:
         want = {}
         for number in range(FEW_ARGUMENTS + 1):
@@ -288,29 +304,14 @@ async def test_the_copies_of_more_roles_than_a_few_are_read_with_a_few_arguments
             want[role.id] = copy_id
         await session.commit()
     async with db.session_factory()() as session:
-        with bound_arguments() as bound:
+        with bound_arguments() as bound_all:
             held = await cleansed.gate_copies_by_role(session, OWNER)
+        with bound_arguments() as bound_asked:
+            asked = await cleansed.gate_copy_ids_for(session, OWNER, list(want))
     assert {role_id: copy.id for role_id, copy in held.items()} == want
-    assert bound and max(bound) <= FEW_ARGUMENTS
-
-
-async def test_the_copy_chosen_for_each_of_a_list_of_roles_is_read_with_a_few_arguments_whatever_their_number(js):
-    """The gate at Cleansed Data asks which copy to read for the roles there (`gate_copy_ids_for`), as many as the stage
-    holds: an `IN` list of their ids carried one argument for each, and asyncpg refuses more than 32,767. The ids go
-    as one argument, and the same copy is found for each role."""
-    async with db.session_factory()() as session:
-        want = {}
-        for number in range(FEW_ARGUMENTS + 1):
-            role = await bare_role(session, f"r{number}")
-            copy_id = await list_posting(session, role, "a", system=EXAMPLE_SYSTEM, seen=3, places=("Oakfield, OH",))
-            assert copy_id is not None
-            want[role.id] = copy_id
-        await session.commit()
-    async with db.session_factory()() as session:
-        with bound_arguments() as bound:
-            chosen = await cleansed.gate_copy_ids_for(session, OWNER, list(want))
-    assert chosen == want
-    assert bound and max(bound) <= FEW_ARGUMENTS
+    assert asked == want
+    for bound in (bound_all, bound_asked):
+        assert bound and max(bound) <= FEW_ARGUMENTS
 
 
 class Touched:
@@ -540,7 +541,7 @@ async def test_the_known_town_check_judges_the_place_of_the_employers_posting(js
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
         out = await listed_in_two_places(session, "Fabrikam", employer_in_area=False, status=stages.READY_TO_LAUNCH,
-                                         location="Oakfield", move_type="hybrid")
+                                         location="United States", move_type="hybrid")
         kept = await listed_in_two_places(session, "Initech", employer_in_area=True, status=stages.READY_TO_LAUNCH,
                                           location="US, OH, Riverton", move_type="hybrid")
 
@@ -553,7 +554,7 @@ async def test_the_recheck_before_the_writer_and_the_gate_facts_step_ask_about_t
         js, monkeypatch):
     """The role holds only a country and a way of working. The employer's posting says where; the board's newer, longer
     one says nothing. Decided on the employer's, so the analyst is not sent back for a place and Haiku is not asked."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
         done = {"status": stages.READY_TO_LAUNCH, "analysis_state": "done", "location": "United States",
@@ -653,7 +654,7 @@ async def test_the_decks_turn_judges_a_ready_role_on_the_place_of_the_employers_
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
         out = await listed_in_two_places(session, "Fabrikam", employer_in_area=False, status=stages.READY_TO_LAUNCH,
-                                         location="Oakfield", move_type="hybrid")
+                                         location="United States", move_type="hybrid")
         kept = await listed_in_two_places(session, "Initech", employer_in_area=True, status=stages.READY_TO_LAUNCH,
                                           location="US, OH, Riverton", move_type="hybrid")
 
@@ -681,7 +682,7 @@ async def test_a_changed_pay_floor_is_judged_again_on_the_pay_of_the_employers_p
 async def test_a_haiku_answer_is_judged_on_the_place_of_the_employers_posting(js, monkeypatch):
     """The employer's posting names Riverton and no way of working, and the board's names Oakfield: the way of working
     is asked for. The answer, on site, fails Riverton and would not fail Oakfield."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     said = "Team members are expected on site every day."
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)

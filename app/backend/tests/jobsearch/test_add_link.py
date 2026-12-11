@@ -31,7 +31,8 @@ from app.models.work import TrailEvent
 from app.sites.models import Site
 from tests.builders import PARAGRAPHS, WHOLE, added_link_role, analysis_setup, findings, serve_page, submit_findings
 from tests.jobsearch.example_world import example_world  # noqa: F401  (the fixture)
-from tests.support import OWNER, POSTING_WORDS, answered, waiting_count
+from tests.jobsearch.text_layers import raw_texts
+from tests.support import OWNER, POSTING_WORDS, answered, ticked_except, waiting_count
 
 pytestmark = pytest.mark.usefixtures("example_world")
 
@@ -155,7 +156,8 @@ async def test_a_new_link_is_added_at_once_with_no_page_read_and_waits_in_added_
     posting = await _posting(body["posting"])
     assert (posting.ats, posting.url, posting.links, posting.opportunity_id) == (
         ats.OWNER, OWN_POSTING, [OWN_POSTING], None)
-    assert (posting.title, posting.company, posting.text) == ("jobs.example.test/jobs/7001", ADDED_LINK, None)
+    assert (posting.title, posting.company) == ("jobs.example.test/jobs/7001", ADDED_LINK)
+    assert not (await raw_texts([posting]))[posting.ext_id]
     assert posting.filtered_at is not None and posting.filtered_by is None
     assert (posting.judged_by, posting.target_role) == (None, None), "no target role is chosen by hand"
     assert [c["title"] for c in await _board(client, "added_links")] == ["jobs.example.test/jobs/7001"], (
@@ -166,7 +168,9 @@ async def test_a_new_link_is_added_at_once_with_no_page_read_and_waits_in_added_
     posting = await _posting(body["posting"])
     assert (posting.title, posting.company) == ("Director of Programs", "Umbrella Works")
     assert posting.match_key == "umbrella works|director of programs"
-    assert posting.text and posting.detail_at is not None and posting.route == judged.ROLES == "roles"
+    # the text is in a raw row and its copy, written with the name
+    assert (await raw_texts([posting]))[posting.ext_id]
+    assert posting.detail_at is not None and posting.route == judged.ROLES == "roles"
     assert await _board(client, "added_links") == [], "a named posting is not held in Added links: it becomes a role"
     async with db.session_factory()() as session:
         assert await waiting_count(session, OWNER) == 1, "it waits to become a role, as any posting"
@@ -195,7 +199,7 @@ async def test_the_facts_of_a_page_that_states_when_the_job_was_posted_give_the_
     body = (await client.post(ADD, json={"url": OWN_POSTING})).json()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, uuid.UUID(body["posting"]))
-        assert add_link.name_posting(posting, {
+        assert await add_link.name_posting(session, posting, {
             "title": "Director of Programs", "company": "Umbrella Works", "posted": "2026-10-09",
             "comp_min": 100000, "comp_max": 120000}, datetime.now(UTC)) is True
         await session.commit()
@@ -215,7 +219,8 @@ async def test_a_link_the_app_cannot_read_waits_in_added_links_named_by_its_link
     assert seen.pages == [], "the page is not read at the add"
 
     posting = await _posting(body["posting"])
-    assert (posting.title, posting.company, posting.text) == ("jobs.example.test/jobs/7001", ADDED_LINK, None)
+    assert (posting.title, posting.company) == ("jobs.example.test/jobs/7001", ADDED_LINK)
+    assert not (await raw_texts([posting]))[posting.ext_id]
     assert posting.filtered_at is not None and posting.route == "roles", "the gates ran on what the link gave"
     assert [(c["title"], c["company"]) for c in await _board(client, "added_links")] == [
         ("jobs.example.test/jobs/7001", ADDED_LINK)]
@@ -233,7 +238,8 @@ async def test_a_link_the_app_cannot_read_waits_in_added_links_named_by_its_link
             datetime.now(UTC)) is True
         await session.commit()
     posting = await _posting(body["posting"])
-    assert (posting.title, posting.company, posting.text) == ("Director of Programs", "Umbrella Works", WHOLE)
+    assert (posting.title, posting.company) == ("Director of Programs", "Umbrella Works")
+    assert (await raw_texts([posting]))[posting.ext_id] == WHOLE, "its text is the raw row's, with a copy"
     assert posting.filtered_at is not None and posting.route == "roles"
     assert await _board(client, "added_links") == [], "named: it no longer waits in Added links"
     async with db.session_factory()() as session:
@@ -251,7 +257,8 @@ async def test_the_browser_leaves_a_posting_unnamed_when_it_sends_no_name(client
         for half in ({"title": "Director of Programs"}, {"company": "Umbrella Works"}, {}):
             assert await browser_reader._name_added(session, OWNER, posting, half, WHOLE, datetime.now(UTC)) is False
     posting = await _posting(body["posting"])
-    assert (posting.company, posting.text) == (ADDED_LINK, None)
+    assert posting.company == ADDED_LINK
+    assert not (await raw_texts([posting]))[posting.ext_id]
 
 
 async def test_a_job_boards_link_is_never_read_by_the_app_and_waits_for_the_browser(client, knocks, monkeypatch):
@@ -264,7 +271,8 @@ async def test_a_job_boards_link_is_never_read_by_the_app_and_waits_for_the_brow
 
     posting = await _posting(body["posting"])
     assert (posting.url, posting.links, posting.company) == (EXBOARD_CLEAN, [EXBOARD_CLEAN], ADDED_LINK)
-    assert posting.title == "board.test/jobs/view/3912345678" and posting.text is None
+    assert posting.title == "board.test/jobs/view/3912345678" 
+    assert not (await raw_texts([posting]))[posting.ext_id]
     assert await _to_become_roles() == []
     async with db.session_factory()() as session:
         assert [r["link"] for r in await browser_reader.to_read_added(session, OWNER, -1)] == [EXBOARD_CLEAN]
@@ -293,8 +301,9 @@ async def test_a_pay_under_the_floor_gates_the_added_posting_out_when_the_browse
     body = (await client.post(ADD, json={"url": OWN_POSTING})).json()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, uuid.UUID(body["posting"]))
-        assert add_link.name_posting(posting, {"title": "Director of Programs", "company": "Umbrella Works",
-                                               "comp_min": 60000, "comp_max": 70000}, datetime.now(UTC)) is True
+        assert await add_link.name_posting(session, posting, {
+            "title": "Director of Programs", "company": "Umbrella Works", "comp_min": 60000, "comp_max": 70000},
+            datetime.now(UTC)) is True
         posting.filtered_at = posting.filtered_by = posting.route = None
         await session.flush()
         from app.jobsearch.gating import sift
@@ -422,6 +431,65 @@ async def test_a_role_the_scout_found_is_the_job_whatever_stage_it_is_in_and_the
     assert (await _role(ids["Fabrikam"])).analysis_state is None, "nothing was queued for a role the owner had"
 
 
+async def test_a_role_made_of_an_added_link_with_no_text_waits_for_the_night_by_day_and_starts_at_night(
+        client, monkeypatch):
+    """The owner, 2026-11-23: "A job i add should wait unless its urgent" (PRD 52.9). Starting the analysis of a sourced
+    role with no text reads its page at once (`analysis.read_ahead`): by day the role waits for its text instead
+    (`no_text`, read first in the night's queue), and in the off hours it starts as before."""
+    from types import SimpleNamespace
+
+    from app.jobsearch.work import hours as night
+    from app.jobsearch.work import schedule_gate
+
+    ids = await analysis_setup()
+    link = "https://careers.example.test/job/R-52052/Transformation-Initiative-Lead"
+    posting = SimpleNamespace(url=link)
+    states = []
+    for off_hours in (False, True):
+        monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None, on=off_hours: on)
+        monkeypatch.setattr(night, "in_ticked", (lambda s, mission, now=None: True) if off_hours
+                            else ticked_except(*schedule_gate.SEARCHING))
+        async with db.session_factory()() as session:
+            role = await session.get(Opportunity, ids["Fabrikam"])
+            role.status, role.url, role.origin, role.description, role.analysis_state = (
+                "first_impression", link, "owner", None, None)
+            role.sourced_at = role.source_url = role.source_kind = None
+            await role_from_posting._added_role(session, OWNER, role, posting)
+            states.append((role.analysis_state, role.analysis.get("asked_by"), role.analysis_instance_id is not None))
+            await session.commit()
+    assert states[0] == ("no_text", "owner", False), "by day the text is waited for: no research is started"
+    assert states[1][1:] == ("owner", True), "in the off hours the research is started as before"
+
+
+async def test_a_link_pasted_for_a_role_with_no_text_waits_for_the_night_by_day_and_the_answer_says_so(
+        client, monkeypatch):
+    """The owner, 2026-11-23: "A job i add should wait unless its urgent" (PRD 52.9). Pasting the link of a role the
+    owner has, with no text, would start its research and read the source's page at once: by day the role waits for its
+    text (`no_text`) and the answer says it is read at the next ticked hour. A new link says so as well."""
+    from app.jobsearch.work import hours as night
+    from app.jobsearch.work import schedule_gate
+
+    ids = await analysis_setup()
+    link = "https://careers.example.test/job/R-52052/Transformation-Initiative-Lead"
+    async with db.session_factory()() as session:
+        role = await session.get(Opportunity, ids["Fabrikam"])
+        role.status, role.url, role.origin, role.description, role.analysis_state = (
+            "first_impression", link, "scout", None, None)
+        role.sourced_at = role.source_url = role.source_kind = None
+        await session.commit()
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*schedule_gate.SEARCHING))
+
+    answer = (await client.post(ADD, json={"url": link})).json()
+    assert "Your link is its source now" in answer["said"] and "read at your next ticked hour" in answer["said"]
+    role = await _role(ids["Fabrikam"])
+    assert (role.origin, role.analysis_state, role.analysis_instance_id) == ("owner", "no_text", None)
+
+    serve_page(monkeypatch)
+    new = (await client.post(ADD, json={"url": OWN_POSTING})).json()
+    assert "read at your next ticked hour" in new["said"]
+
+
 async def test_a_link_pasted_for_a_role_that_is_not_sourced_sources_it_and_asks_for_its_research(client):
     """The Crowe case: the role exists (made from a posting the link names) but nothing sourced it. The link is the
     employer's own posting, so it becomes the source, the role is the owner's, and research is queued ahead."""
@@ -483,11 +551,19 @@ async def test_a_job_whose_posting_the_log_holds_for_a_role_is_that_role(client)
     assert (answer["role"], answer["already"]) == (str(ids["Initech"]), True)
 
 
-async def test_a_posting_the_scout_held_that_is_no_role_yet_becomes_the_owners_role_when_its_link_is_added(client):
+async def test_a_posting_the_scout_held_that_is_no_role_yet_becomes_the_owners_role_when_its_link_is_added(
+        client, monkeypatch):
     """The CLA case: a posting nobody has looked at (no gates run, no role) and one waiting for a role. Pasting its link
     puts it through the gates and makes the role at once: the owner's own, asked for ahead of the line, in Landing
-    Zone, and the answer says so (never a retired status name)."""
+    Zone, and the answer says so (never a retired status name). The role is made from what is stored: the job
+    system's own reader is not run (`fill_details`); the browser queue fills the text later."""
     await analysis_setup()
+
+    async def never(*args, **kwargs):
+        raise AssertionError("the add read the posting's text with the job system's reader")
+
+    serve_page(monkeypatch)
+    monkeypatch.setattr(postings_index, "fill_details", never)
     async with db.session_factory()() as session:
         rows = []
         for n, filtered in enumerate((None, datetime.now(UTC))):
@@ -522,32 +598,6 @@ async def test_a_posting_the_scout_held_that_is_no_role_yet_becomes_the_owners_r
     # asked again, it answers with the role where it stands
     again = (await client.post(ADD, json={"url": links[0]})).json()
     assert again["already"] is True and again["role"] is not None and "Landing Zone" in again["said"]
-
-
-async def test_a_posting_the_scout_held_becomes_the_owners_role_at_once_and_its_text_is_not_read_inline(
-        client, monkeypatch):
-    """Old: the add read the held posting's text in code (up to twelve seconds) before making the role. New: the role is
-    made from what is stored and the job system's own reader is not run (`fill_details`); the browser queue fills the
-    text later. (The research's read-ahead of the source, `analysis.start`, is another step, not the add's.)"""
-    await analysis_setup()
-    link = "https://boards.example.test/initech/jobs/7100"
-
-    async def never(*args, **kwargs):
-        raise AssertionError("the add read the posting's text with the job system's reader")
-
-    async with db.session_factory()() as session:
-        session.add(JobPosting(
-            owner=OWNER, employer_id=uuid.uuid4(), ats="feedsys", ext_id="7100", match_key="initech|lead x",
-            company="Initech", title="Programs Lead X", url=link, links=[link], filtered_at=datetime.now(UTC),
-            route="roles", first_seen=datetime.now(UTC), last_seen=datetime.now(UTC)))
-        await session.commit()
-    serve_page(monkeypatch)
-    monkeypatch.setattr(postings_index, "fill_details", never)
-    body = (await client.post(ADD, json={"url": link})).json()
-    assert body["role"] is not None
-    role = await _role(uuid.UUID(body["role"]))
-    assert role.origin == "owner" and (role.analysis or {}).get("asked_by") == "owner"
-
 
 
 # --- what is not a link -----------------------------------------------------------------------------------------

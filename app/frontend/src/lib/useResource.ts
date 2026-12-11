@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { errorMessage } from "../api/client";
 import type { LiveArea } from "../api/types/pipeline";
+import { LIVE_COALESCE_MS } from "../state/store";
 import { useLiveChange } from "./useLiveChange";
 
 interface ResourceOptions<T> {
@@ -88,7 +89,10 @@ export function useResource<T>(load: () => Promise<T>, deps: readonly unknown[],
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, ...deps]);
 
-  useLiveChange(options.liveArea, reload, { id: options.liveId, enabled });
+  // The Agents screen's rows are changed by the engine's work all night: its reads wait for each other. A screen the owner
+  // changes himself reads at once (his own clicks reload by themselves).
+  const coalesceMs = options.liveArea === "agents" ? LIVE_COALESCE_MS : undefined;
+  useLiveChange(options.liveArea, reload, { id: options.liveId, enabled, coalesceMs });
 
   return { data, error, reload, setData, setError };
 }

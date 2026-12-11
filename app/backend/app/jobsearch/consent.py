@@ -12,9 +12,10 @@ or clicks on one:
   reading, a possible false stop, never toward missing a real one: a banner named by none of them (a generic
   "privacy-notice", which a page may carry itself) stays in the page, and a banner a consent manager draws in a shadow
   root or an iframe is not in the page's HTML at all (nor can the clicking see it).
-- `is_decline(label)`: whether a banner's control refuses the cookies that are not strictly needed ("Reject all",
-  "Decline", "Necessary only", "Only essential"). That is the only kind of control the app's code ever clicks
-  (`browser/recipes/interact.decline_consent`); it never accepts, and it clicks nothing else in a banner."""
+- `is_accept(label)`: whether a banner's control accepts the cookies ("Accept all", "I agree", "Got it"). That is the
+  only kind of control the app's code ever clicks (`browser/recipes/interact.accept_consent`; the owner, 2026-11-24:
+  "accept cookes per night. clear them between nights"), and it clicks nothing else in a banner. `is_decline`
+  tells a control that refuses (or keeps only the necessary cookies) from one that accepts."""
 
 import re
 from html.parser import HTMLParser
@@ -175,3 +176,20 @@ def is_decline(label: str | None) -> bool:
     """Whether a banner control's label refuses non-essential cookies (`_DECLINE`); never one that accepts them."""
     plain = " ".join(re.sub(r"[^a-z0-9]+", " ", (label or "").lower().replace("’", "'")).split())
     return bool(plain) and len(plain) <= 60 and _DECLINE.match(plain) is not None
+
+
+#: What a banner's control says when it accepts the cookies, once lowercased with its punctuation made into spaces:
+#: "Accept all", "Allow all cookies", "I agree", "Got it". Only Camoufox clicks one (the owner, 2026-11-20: "Its a new
+#: browser - lets accept tracking"); a control that refuses (`is_decline`) is never one, and neither is "Accept
+#: necessary only" or a preferences button.
+_ACCEPT = re.compile(
+    r"^(?:(?:accept|allow|agree to|agree with)(?: (?:all|the|and|everything))*(?: (?:cookies|cookie))?"
+    r"(?: and (?:close|continue))?"
+    r"|i (?:accept|agree|consent)(?: to all)?|agree|ok|okay|got it|yes i agree|consent)$")
+
+
+def is_accept(label: str | None) -> bool:
+    """Whether a banner control's label accepts the cookies (`_ACCEPT`); never one that refuses or only keeps the
+    necessary ones."""
+    plain = " ".join(re.sub(r"[^a-z0-9]+", " ", (label or "").lower().replace("’", "'")).split())
+    return bool(plain) and len(plain) <= 60 and not is_decline(label) and _ACCEPT.match(plain) is not None

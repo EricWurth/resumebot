@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.mailmine import imap
+from app.mailmine import imap, message
 from app.mailmine.mbox import iter_messages
 from app.mailmine.message import MAX_BODY_CHARS, from_bytes, scrub_quote, sender_key
 from tests.support import pin_clock
@@ -113,12 +113,30 @@ HOSTILE = [
 ]
 
 
+class _Counted:
+    """A compiled pattern that adds the length of each text it is handed to a shared tally."""
+
+    def __init__(self, pattern, seen):
+        self._pattern, self._seen = pattern, seen
+
+    def sub(self, repl, string, *args, **kwargs):
+        self._seen.append(len(string))
+        return self._pattern.sub(repl, string, *args, **kwargs)
+
+
 @pytest.mark.parametrize("raw", [raw for _, raw in HOSTILE], ids=[name for name, _ in HOSTILE])
-def test_a_hostile_message_is_read_fast_and_bounded(raw):
-    started = time.perf_counter()
+def test_a_hostile_message_is_read_fast_and_bounded(raw, monkeypatch):
+    # Bounded work is counted, not timed against the wall clock (a loaded machine made a 0.02 s case take 1.14 s):
+    # every scrub pattern is handed at most MAX_SCRUB_CHARS characters, whatever the message holds. The time check
+    # stays at 1.0 s but is this process's CPU time, which waiting for a CPU under other workers does not add to.
+    handed: list[int] = []
+    for name in ("_URL", "_EMAIL", "_PHONE", "_MASKED", "_LONG_NUMBER", "_CODE"):
+        monkeypatch.setattr(message, name, _Counted(getattr(message, name), handed))
+    started = time.process_time()
     seen = from_bytes(raw)
     scrub_quote(seen.text if seen else "")
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
+    assert handed and max(handed) <= message.MAX_SCRUB_CHARS
     assert seen is not None and len(seen.text) <= MAX_BODY_CHARS and len(seen.subject) <= 300
 
 
@@ -187,11 +205,22 @@ def test_the_server_is_asked_from_a_day_before_since_because_it_counts_the_days_
     assert [q.split(" OR ")[0] for q in inbox.conn.searches] == ["SINCE 06-Nov-2026"]
 
 
+def test_the_senders_asked_for_reach_the_search_the_server_is_sent(monkeypatch):
+    """PRD 14.3: the employers of the roles in play are part of the search (`senders`), whichever way it is asked."""
+    monkeypatch.setattr(imap, "_SecureIMAP", lambda *args, **kwargs: _Conn())
+    inbox = imap.Inbox(SimpleNamespace(host="imap.example.test", port=993, username="me", password="secret"))
+    inbox.read_headers(date(2026, 11, 7), lambda raw, ref: None, stems=("interview",), senders=("acmeexample", "a&b"))
+    (said,) = inbox.conn.searches
+    assert 'FROM "acmeexample"' in said and "a&b" not in said
+    imap._check("UID", ("SEARCH", said))  # the read-only guard lets it through
+
+
 @pytest.mark.parametrize(
     "name, args",
     [
         ("CAPABILITY", ()), ("LOGIN", ("user", "pw")), ("LIST", ()), ("EXAMINE", ('"INBOX"',)), ("LOGOUT", ()),
         ("UID", ("SEARCH", 'SINCE 01-Jan-2026 OR (SUBJECT "interview") (BODY "offer")')),
+        ("UID", ("SEARCH", 'SINCE 01-Jan-2026 OR (SUBJECT "interview") (FROM "acmeexample")')),
         ("UID", ("FETCH", "1,2", "(UID BODY.PEEK[HEADER.FIELDS (DATE FROM)] BODY.PEEK[TEXT]<0.100>)")),
     ],
 )
@@ -212,3 +241,73 @@ def test_the_commands_the_reader_needs_pass_the_check(name, args):
 def test_any_other_command_is_refused_before_it_is_sent(name, args):
     with pytest.raises(imap.ReadOnlyViolation):
         imap._check(name, args)
+
+
+# --- mail with a calendar invite (PRD 14.3, owner Q2) ------------------------------------------------------------
+
+
+class _InviteConn:
+    """A server whose first search finds uid 1 and whose second (the invite search) finds uid 2, unless it says NO."""
+
+    def __init__(self, second: str = "OK") -> None:
+        self.searches: list[tuple] = []
+        self.fetched: list[str] = []
+        self.second = second
+
+    def login(self, user, password):
+        return "OK", []
+
+    def list(self):
+        return "OK", []
+
+    def select(self, name, readonly=False):
+        return "OK", [b"0"]
+
+    def uid(self, command, *args):
+        if command == "SEARCH":
+            self.searches.append(args)
+            if len(self.searches) == 1:
+                return "OK", [b"1"]
+            return (self.second, [b"2"] if self.second == "OK" else None)
+        self.fetched.append(args[0])
+        uids = [int(n) for n in args[0].split(",")]
+        return "OK", [
+            item for n in uids for item in (
+                (f"{n} (UID {n} BODY[HEADER.FIELDS (DATE FROM)] {{20}}".encode(), b"From: a@b.example\r\n\r\n"), b")")]
+
+
+def _gmail_inbox(monkeypatch, conn):
+    monkeypatch.setattr(imap, "_SecureIMAP", lambda *args, **kwargs: conn)
+    return imap.Inbox(SimpleNamespace(host="imap.example.test", port=993, username="me", password="secret"))
+
+
+def test_invite_search_asks_for_mail_with_an_ics_attachment_from_the_day_given():
+    assert imap.invite_search(date(2026, 11, 7)) == "after:2026/11/07 filename:ics"
+
+
+def test_a_gmail_style_server_is_asked_a_second_search_for_invites_and_its_ids_are_fetched_and_remembered(monkeypatch):
+    conn = _InviteConn()
+    inbox = _gmail_inbox(monkeypatch, conn)
+    got: list = []
+    inbox.read_headers(date(2026, 11, 7), lambda raw, ref: got.append(ref), flavour=imap.X_GM_RAW, words=("interview",))
+    assert [s[0] for s in conn.searches] == ["X-GM-RAW", "X-GM-RAW"]
+    assert "filename:ics" in conn.searches[1][1] and "filename:ics" not in conn.searches[0][1]
+    for s in conn.searches:
+        imap._check("UID", ("SEARCH", *s))  # the read-only guard lets both through
+    assert {ref[1] for ref in got} == {1, 2}
+    assert inbox.invites == {("INBOX", 2)}
+
+
+def test_when_the_invite_search_is_refused_the_main_read_is_exactly_as_it_was(monkeypatch):
+    conn = _InviteConn(second="NO")
+    inbox = _gmail_inbox(monkeypatch, conn)
+    got: list = []
+    inbox.read_headers(date(2026, 11, 7), lambda raw, ref: got.append(ref), flavour=imap.X_GM_RAW, words=("interview",))
+    assert [ref[1] for ref in got] == [1] and inbox.invites == set()
+
+
+def test_a_general_imap_server_is_asked_one_search_only(monkeypatch):
+    conn = _InviteConn()
+    inbox = _gmail_inbox(monkeypatch, conn)
+    inbox.read_headers(date(2026, 11, 7), lambda raw, ref: None, stems=("interview",))
+    assert len(conn.searches) == 1 and inbox.invites == set()

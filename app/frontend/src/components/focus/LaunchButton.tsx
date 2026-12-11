@@ -4,16 +4,14 @@ import { LaunchIcon } from "./icons";
 /** Where Launch in Browser is, in words, while it runs or once it ended. */
 export function launchWords(went: ApplyGo | null): string | null {
   if (!went || went.phase === "idle") return null;
-  if (went.phase === "asked" || went.phase === "checking") return "Checking today's roles";
-  if (went.phase === "building") {
-    const count = `Building packets: ${went.built} of ${went.total}`;
-    const now = went.current;
-    if (!now) return count;
-    const role = now.company ? `${now.title} at ${now.company}` : now.title;
-    return `${count} · ${now.step ? `${role}: ${now.step}` : role}`;
-  }
-  if (went.phase === "opening") return `Opening tabs: ${went.opened.length} of ${went.total}`;
-  if (went.phase === "stopped") return went.notes[0] ?? "Launch stopped";
+  if (went.phase === "asked") return "Checking today's roles";
+  const now = went.current;
+  const role = now ? (now.company ? `${now.title} at ${now.company}` : now.title) : null;
+  const withRole = (count: string) => (role ? `${count} · ${now?.step ? `${role}: ${now.step}` : role}` : count);
+  if (went.phase === "checking") return withRole(`Checking ${went.checked ?? 0}`);
+  if (went.phase === "building") return withRole(`Packets ${went.built} of ${went.total}`);
+  if (went.phase === "opening") return `Opening ${went.total} ${went.total === 1 ? "tab" : "tabs"}`;
+  if (went.phase === "stopped") return went.notes[went.notes.length - 1] ?? "Launch stopped";
   const n = went.opened.length;
   return n ? `Opened ${n} ${n === 1 ? "role" : "roles"} in your browser` : (went.notes[0] ?? "Nothing to open");
 }

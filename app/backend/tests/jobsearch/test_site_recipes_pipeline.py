@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from app import db
 from app.jobsearch import actions
 from app.jobsearch.browser import code as browser_code
+from app.jobsearch.browser import handback as bh
 from app.jobsearch.browser import pace as bp
 from app.jobsearch.browser import queue as bq
 from app.jobsearch.browser import reader as br
@@ -27,14 +28,16 @@ from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.jobs import parse as role_parse
 from app.jobsearch.models import BrowserItem, JobPosting, ParseJob, RawPosting
 from app.jobsearch.postings import site_reads
+from app.jobsearch.profile import schema as profile_schema
 from app.jobsearch.work import session_kinds
 from app.settings import settings
 from app.sites import recipes
 from app.sites.models import Site, SiteRecipe, SiteRecording
 from tests.builders import MINUTE, browser_world, parse_runner
+from tests.jobsearch.text_layers import raw_texts
 from tests.support import DEFAULT_OWNER, OWNER, TOKEN
 
-pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out")
+pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "map_window_open")
 
 NOW = datetime(2026, 10, 9, 22, 0, tzinfo=UTC)
 CODE = "code-test0002"
@@ -301,7 +304,7 @@ async def test_a_block_cools_the_site_and_asks_for_no_other_way(js, monkeypatch)
     assert got["result"] == bp.BLOCKED and "429" in got["note"]
 
 
-async def test_a_browser_that_is_not_there_is_a_failed_try_never_a_hand_over_to_a_session(js, monkeypatch):
+async def test_a_browser_that_is_not_there_uses_no_try_and_is_never_a_hand_over_to_a_session(js, monkeypatch):
     await browser_world()
     site = await _site(DEFAULT_OWNER)
     async with db.session_factory()() as session:
@@ -315,7 +318,73 @@ async def test_a_browser_that_is_not_there_is_a_failed_try_never_a_hand_over_to_
     await browser_code.code_once(DEFAULT_OWNER, CODE, NOW)
     async with db.session_factory()() as session:
         item = await session.scalar(select(BrowserItem).where(BrowserItem.kind == "record"))
-    assert (item.state, item.tries, item.last_result) == ("waiting", 1, "failed") and "not connected" in item.last_note
+    # a try that could not look at the page uses no try and waits a quarter of an hour (PRD 5518, 9602), as a source, a
+    # read and a listing do; it was a counted try, so a browser that was down for three tries gave the recording up
+    assert (item.state, item.tries, item.last_result) == ("waiting", 0, "failed") and "not connected" in item.last_note
+    assert item.next_at == NOW + bh.TAB_RETRY
+
+
+async def test_a_recording_is_never_given_up_for_a_browser_that_was_not_there(js, monkeypatch):
+    await browser_world()
+    site = await _site(DEFAULT_OWNER)
+    async with db.session_factory()() as session:
+        await recipe_record.request(session, DEFAULT_OWNER, site)
+        await session.commit()
+
+    async def down(url, tools=None, keyword=None):
+        raise browser_code.BrowserUnavailable("not connected")
+
+    monkeypatch.setattr(recipe_record, "capture_page", down)
+    for turn in range(profile_schema.UNREADABLE_TRIES + 2):
+        await browser_code.code_once(DEFAULT_OWNER, CODE, NOW + turn * bh.TAB_RETRY + timedelta(seconds=turn))
+    async with db.session_factory()() as session:
+        item = await session.scalar(select(BrowserItem).where(BrowserItem.kind == "record"))
+        rec = await session.scalar(select(SiteRecording))
+    assert (item.state, item.tries) == ("waiting", 0) and rec.state == "requested"
+
+
+async def _tries_of_a_recording(monkeypatch, fault):
+    await browser_world()
+    site = await _site(DEFAULT_OWNER)
+    async with db.session_factory()() as session:
+        await recipe_record.request(session, DEFAULT_OWNER, site)
+        await session.commit()
+
+    async def broken(url, tools=None, keyword=None):
+        raise fault
+
+    monkeypatch.setattr(recipe_record, "capture_page", broken)
+    for turn in range(profile_schema.UNREADABLE_TRIES + 2):
+        await browser_code.code_once(DEFAULT_OWNER, CODE, NOW + timedelta(hours=25 * turn))
+    async with db.session_factory()() as session:
+        item = await session.scalar(select(BrowserItem).where(BrowserItem.kind == "record"))
+        rec = await session.scalar(select(SiteRecording))
+    return item, rec
+
+
+@pytest.mark.parametrize("fault", [
+    browser_code.BrowserUnavailable("the page could not be asked: Page.evaluate: Target crashed"),
+    browser_code.PageCrashed("a tab of the page browser crashed"),
+])
+async def test_a_recording_whose_page_fails_the_browser_is_given_up_after_the_usual_tries(js, monkeypatch, fault):
+    item, rec = await _tries_of_a_recording(monkeypatch, fault)
+    # stuck, then dropped by the queue's next refresh once nothing asks for the recording any more
+    assert (item.state, item.tries) == ("dropped", profile_schema.UNREADABLE_TRIES)
+    assert rec.state == "failed" and rec.note  # the request ends with its reason: the site needs a new map
+
+
+async def test_a_recording_whose_page_cannot_be_loaded_waits_for_a_later_day_and_is_never_given_up(js, monkeypatch):
+    """Was a counted try, the request ending as failed after the usual tries; now (the owner, 2026-12-08: "yes count
+    it like a site that's down"; PRD 28.5, 28.5c, 48.14) it uses no try and waits for a later day, however often."""
+    fault = browser_code.PageUnloadable(
+        "a page of the page browser would not load: Page.goto: Timeout 60000ms exceeded")
+    item, rec = await _tries_of_a_recording(monkeypatch, fault)
+    assert (item.state, item.tries) == ("waiting", 0) and rec.state == "requested"
+
+
+async def test_a_recording_that_takes_too_long_is_given_up_after_the_usual_tries(js, monkeypatch):
+    item, rec = await _tries_of_a_recording(monkeypatch, TimeoutError())
+    assert (item.state, item.tries) == ("dropped", profile_schema.UNREADABLE_TRIES) and rec.state == "failed"
 
 
 async def test_a_record_item_that_used_its_tries_ends_the_request_as_failed(js):
@@ -527,7 +596,7 @@ async def test_a_live_recipe_reads_its_site_into_the_index_with_the_detail_text_
     assert counts["sites"] == 1 and counts["new"] == 3 and counts["failed"] == 0
     found = await _postings()
     assert [p.ext_id for p in found] == ["R0", "R1", "R2"] and all(p.is_open for p in found)
-    assert "The whole text of R1." in (found[1].text or "")
+    assert "The whole text of R1." in (await raw_texts([found[1]]))["R1"]  # old: the column; new: the raw row
     async with db.session_factory()() as session:
         raws = (await session.scalars(select(RawPosting))).all()
     assert {r.reader for r in raws} == {f"recipe:request:{row.id}"}
@@ -644,7 +713,7 @@ async def test_a_recipe_request_goes_through_the_polite_fetcher_so_robots_txt_is
         counts = await site_reads.refresh(session, OWNER, fetch, reads, NOW)
         await fetch.close()
         await session.commit()
-    assert counts["failed"] == 0 and counts["new"] == 0
+    assert counts["failed"] == 1 and counts["new"] == 0  # a robots refusal read nothing: failed, never a read of zero
 
 
 # --- asking for a recording ---------------------------------------------------------------------------------------

@@ -30,7 +30,7 @@ If a filter doesn't exist, write: "<Filter>: not offered."
 - Next page: <how to page>
 - Full posting: <where the whole text appears, and how to expand it>
 - Posting address: <the stable address for one posting>
-- Apply link: <where it is and where it leads; read it, never click Apply>
+- Apply link: <where it is and where it leads; read it from the page's data; when the data has none, click Apply once to see where it leads, close the tab, begin no application>
 
 ## 6. Finding the original posting
 - From a listing to the employer's own posting: <follow the Apply link to the employer's site | the employer site link on the posting | search the employer's career site for the title | none: Easy Apply only, so this listing is the source>

@@ -3,9 +3,10 @@
 
 Read-only: the mail reader (`app.mailmine.imap`, derived from another project's code, see app/PROVENANCE.md) is the only
 way in, and it sends
-nothing that can change a mailbox. One read covers every role Go checks: the mail of the last `DAYS` days that carries
-an application word, then the text of the messages that look like a confirmation ("Thank you for applying", "application
-received", or a job system's or job board's confirmation sender ("your application was sent").
+nothing that can change a mailbox. One read covers every role Go checks: the mail of the last days the owner set
+(`Settings.email_lookback_days`) that carries an application word, then the text of the messages that look like a
+confirmation ("Thank you for applying", "application received", or a job system's or job board's confirmation sender
+("your application was sent").
 
 A role is matched against each confirmation by its employer (the role's company, and its employer record's name and
 aliases) and its title: both, and it is a sure match (`SURE`: the role moves to Applied); the employer with only part of
@@ -23,18 +24,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from app.mailmine import imap, message
+from app.mailmine import imap, message, providers
 from app.mailmine.message import Seen
 from app.sites import registry
 
-#: How far back the mail is read, in days.
-DAYS = 60
 #: The most confirmations whose text is read in one check.
 MOST_MESSAGES = 400
 #: How long one read of the mail may take, in seconds.
 READ_SECONDS = 90.0
-#: The words the server is asked for (a server matches part of a word, so "appl" forms are found by these).
-STEMS = ("applying", "application", "applied")
+#: The most employers a search names.
+MOST_SENDERS = 40
+#: The words the server is asked for: whole words (a provider's search matches whole words only).
+STEMS = ("applying", "applied", "application", "applications")
 SURE, UNSURE = "sure", "unsure"
 #: What a confirmation says.
 CONFIRMS = re.compile(
@@ -120,15 +121,35 @@ def _holds_the_role(hay: str, title: str) -> bool:
     return bool(words) and sum(f" {w} " in hay for w in words) >= min(2, len(words))
 
 
-def match(seen: Seen, names: Names, title: str) -> str | None:
+def _said_is(said: str | None, names: Names) -> bool:
+    """Whether the employer the model read in the message is one of these names (whole words, either holding the
+    other: "Globex" is "Globex Corporation")."""
+    phrase = _fold(said)
+    return phrase.strip() != "" and any(phrase in _fold(k) or _fold(k) in phrase for k in (*names.keys, *names.loose))
+
+
+def match(seen: Seen, names: Names, title: str, *, employer_said: str | None = None,
+          title_said: str | None = None) -> str | None:
     """How a confirmation matches a role: `SURE` (its employer and its whole title), `UNSURE` (its employer, and part
     of the title or none), or None (not this employer). The employer is named by a whole name, in the message or in the
-    sender's address; an alias of one word names it only with the role beside it."""
+    sender's address; an alias of one word names it only with the role beside it.
+
+    A name counts only where it stands as the employer (docs/PRD.md 14.5). `title_said`, the job title the model read,
+    is taken out of the text first, so a name inside a title ("(Northfield Transformation)") names no employer. When the
+    model read an employer (`employer_said`), the message names this one only if that is one of its names, or the
+    sender's address is: a name or a one-word alias elsewhere in the text ("MS Teams", "Talent Acquisition") is not
+    it."""
     hay = _fold(f"{seen.subject} {seen.sender_name} {seen.text}")
+    said_title = _fold(title_said).strip()
+    named_in = hay.replace(f" {said_title} ", " ") if said_title else hay
     sender = seen.sender_key.replace("-", "")
-    named = any(f" {k} " in hay for k in names.keys) or any(
-        len(k.replace(" ", "")) >= 4 and k.replace(" ", "") in sender for k in names.keys)
-    if not named and not (any(f" {k} " in hay for k in names.loose) and _holds_the_role(hay, title)):
+    in_sender = any(len(k.replace(" ", "")) >= 4 and k.replace(" ", "") in sender for k in names.keys)
+    if employer_said and employer_said.strip():
+        named = _said_is(employer_said, names) or in_sender
+    else:
+        named = any(f" {k} " in named_in for k in names.keys) or in_sender or (
+            any(f" {k} " in named_in for k in names.loose) and _holds_the_role(hay, title))
+    if not named:
         return None
     wanted = _fold(title).strip()
     return SURE if wanted and f" {wanted} " in hay else UNSURE
@@ -150,10 +171,31 @@ def best(mails: list[Seen], names: Names, title: str) -> tuple[str | None, Seen 
 open_inbox: Callable[[Login], imap.Inbox] = imap.Inbox
 
 
-def read_confirmations(who: Login, today: date) -> list[Seen]:
-    """The confirmations in the owner's mail of the last `DAYS` days. Blocking (run it in a thread); raises
-    `imap.MailReadError` in plain words when the mailbox cannot be read."""
-    since = today - timedelta(days=DAYS)
+def sender_terms(employer_keys: Sequence[str]) -> tuple[str, ...]:
+    """The employers of the roles in play as search terms (docs/PRD.md 14.3): each name squeezed of its spaces and
+    lower-cased, four letters or more as `kinds.worth_reading` takes them, at most `MOST_SENDERS`."""
+    out: dict[str, None] = {}
+    for key in employer_keys:
+        squeezed = key.replace(" ", "").lower()
+        if len(squeezed) >= 4:
+            out.setdefault(squeezed)
+    return tuple(out)[:MOST_SENDERS]
+
+
+def search_of(who: Login, words: Sequence[str], senders: Sequence[str] = ()) -> dict:
+    """How the mailbox is asked for the mail that matters: a server that answers its own search language (the provider
+    entry's `search`, `x_gm_raw`) is asked in it, with `words`; any other gets the general IMAP search (no extra
+    arguments); `senders` (`sender_terms`) widen either search to mail from those employers."""
+    provider = providers.for_address(who.username)
+    asked = {"flavour": imap.X_GM_RAW, "words": tuple(words)} if provider and provider.search == imap.X_GM_RAW else {}
+    return {**asked, "senders": tuple(senders)} if senders else asked
+
+
+def read_confirmations(who: Login, today: date, days: int, leave_out: Sequence[str] = ()) -> list[Seen]:
+    """The confirmations in the owner's mail of the last `days` days. Blocking (run it in a thread); raises
+    `imap.MailReadError` in plain words when the mailbox cannot be read. `leave_out` is the owner's mail tabs to skip
+    (`Settings.mail_leave_out_tabs`)."""
+    since = today - timedelta(days=days)
     wanted: dict[str, list[int]] = {}
     count = 0
     out: list[Seen] = []
@@ -162,6 +204,8 @@ def read_confirmations(who: Login, today: date) -> list[Seen]:
         nonlocal count
         seen = message.from_bytes(raw)
         if seen is None or ref is None or seen.day < since or count >= MOST_MESSAGES or not might_confirm(seen):
+            return
+        if seen.address and seen.address == who.username.strip().lower():  # the owner's own sent mail
             return
         wanted.setdefault(ref[0], []).append(ref[1])
         count += 1
@@ -172,7 +216,7 @@ def read_confirmations(who: Login, today: date) -> list[Seen]:
             out.append(seen)
 
     with open_inbox(who) as inbox:
-        inbox.read_headers(since, header, stems=STEMS)
+        inbox.read_headers(since, header, stems=STEMS, leave_out=leave_out, **search_of(who, STEMS))
         if wanted:
             inbox.read_bodies(wanted, body)
     return out

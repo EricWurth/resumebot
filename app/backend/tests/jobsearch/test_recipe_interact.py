@@ -1,6 +1,6 @@
 """Working a listing page the way a visitor would while a recording is made (`jobsearch/browser/recipes/interact.py`,
 and
-`recipe_record.capture_page` with it). The browser is scripted: no network, no Chrome, a made-up site."""
+`recipe_record.capture_page` with it). The browser is scripted: no network, no browser, a made-up site."""
 
 import json
 
@@ -105,19 +105,8 @@ ALL = {"search": BOX, "next": _link(f"https://{HOST}/search?from=4"), "filter": 
        "open": _link(f"https://{HOST}/job/J0")}
 
 
-class _AllowAll:
-    """The polite fetcher's robots.txt check, with no network: every address is allowed."""
-
-    async def allows(self, address: str) -> bool:
-        return True
-
-    async def close(self) -> None:
-        pass
-
-
 @pytest.fixture(autouse=True)
 def quick(monkeypatch):
-    monkeypatch.setattr(recipe_record, "Fetcher", _AllowAll)
     async def no_wait(_seconds):
         return None
 
@@ -208,22 +197,22 @@ async def test_a_refusal_after_a_step_stops_the_recording():
     assert out.stop == 403 and out.done == ["search", "next"]
 
 
-# --- a cookie banner (the owner, 2026-11-04: deny the tracking cookies and move on) ---------------------------------
+# --- a cookie banner (the owner, 2026-11-24: accept cookies per night, clear them between nights) -----------------
 
 
-async def test_a_cookie_banner_is_declined_first_and_takes_none_of_the_recordings_actions():
+async def test_a_cookie_banner_is_accepted_first_and_takes_none_of_the_recordings_actions():
     page = Page(ALL)
-    page.banner = ["Manage preferences", "Accept all", "Reject all"]
+    page.banner = ["Manage preferences", "Reject all", "Accept all"]
     out = await _work(page)
-    assert page.declined == [2] and out.declined is True, "the one control that refuses cookies, once"
+    assert page.declined == [2] and out.accepted is True, "the one control that accepts cookies, once"
     assert out.done == ["search", "next", "filter", "open"] and page.clicks == out.done
 
 
-async def test_a_banner_that_offers_only_accept_is_never_accepted_and_the_steps_go_on_under_it():
+async def test_a_banner_that_offers_no_accept_is_left_alone_and_the_steps_go_on_under_it():
     page = Page(ALL)
-    page.banner = ["Accept all cookies", "Accept", "Cookie settings"]
+    page.banner = ["Reject all", "Necessary only", "Cookie settings"]
     out = await _work(page)
-    assert page.declined == [] and out.declined is False
+    assert page.declined == [] and out.accepted is False
     assert out.done == ["search", "next", "filter", "open"]
 
 
@@ -232,7 +221,7 @@ async def test_a_page_with_no_banner_or_a_look_that_gave_nothing_is_left_as_it_i
     page = Page(ALL)
     page.banner = banner
     out = await _work(page)
-    assert page.declined == [] and out.declined is False and len(out.snapshots) == 5
+    assert page.declined == [] and out.accepted is False and len(out.snapshots) == 5
 
 
 async def test_a_tab_that_went_away_while_the_banner_was_looked_for_is_no_banner():
@@ -242,28 +231,28 @@ async def test_a_tab_that_went_away_while_the_banner_was_looked_for_is_no_banner
                 raise browser_code.BrowserUnavailable("the tab went")
             return await super().call(method, params, session_id)
 
-    assert await recipe_interact.decline_consent(Gone(ALL), "s") is False
+    assert await recipe_interact.accept_consent(Gone(ALL), "s") is False
 
 
-async def test_declining_the_banner_lets_the_page_settle_before_the_steps_begin():
+async def test_accepting_the_banner_lets_the_page_settle_before_the_steps_begin():
     settled: list[float] = []
 
     async def settle(seconds: float) -> None:
         settled.append(seconds)
 
     page = Page(ALL)
-    page.banner = ["Decline"]
+    page.banner = ["Accept all"]
     await recipe_interact.work(page, "s", PAGE, new_traffic=lambda: [], settle=settle)
     assert page.declined == [0] and len(settled) == 5, "one wait for the banner, one after each of the four steps"
 
 
-async def test_a_page_whose_cookie_banner_names_recaptcha_is_no_bot_check_and_the_banner_is_declined():
+async def test_a_page_whose_cookie_banner_names_recaptcha_is_no_bot_check_and_the_banner_is_accepted():
     """A consent manager lists reCAPTCHA among the cookies it explains, and a short page that was only
     its banner read as a bot check, so the recording stopped the site."""
     html = ('<html><body><div id="onetrust-consent-sdk"><p>We use cookies. Boardfour reCAPTCHA keeps bots out.</p>'
-            "<button>Reject all</button></div></body></html>")
+            "<button>Accept all</button></div></body></html>")
     page = Page(ALL, html=html)
-    page.banner = ["Reject all"]
+    page.banner = ["Accept all"]
     raw, stop = await recipe_record.capture_page(PAGE, page)
     assert stop is None and page.declined == [0] and page.clicks == ["search", "next", "filter", "open"]
 
@@ -383,17 +372,16 @@ def test_a_careers_path_is_taken_only_when_there_is_no_job_board_and_a_social_or
     assert recipe_interact.board_link(html, "https://x.test/") is None
 
 
-async def test_a_page_with_no_listing_is_followed_to_the_board_it_names_and_not_without_robots_txt(monkeypatch):
+async def test_a_page_with_no_listing_is_followed_to_the_board_it_names_whatever_its_robots_txt_says(monkeypatch):
     board = "https://boards.example.test/job-board/acme"
     page = Page({}, html=f'<html><a href="{board}">jobs</a></html>')
     raw, stop = await recipe_record.capture_page(PAGE, page)
     assert stop is None and page.navigated == [PAGE, board]
 
-    class Never(_AllowAll):
-        async def allows(self, address: str) -> bool:
-            return False
 
-    monkeypatch.setattr(recipe_record, "Fetcher", Never)
-    page = Page({}, html=f'<html><a href="{board}">jobs</a></html>')
-    await recipe_record.capture_page(PAGE, page)
-    assert page.navigated == [PAGE]
+def test_the_enter_fallback_of_a_search_with_no_form_or_button_fires_no_synthetic_keypress():
+    from app.jobsearch.browser.recipes import interact, page_run
+
+    for script in (interact._CLICK, page_run.click("#go", "#box")):
+        assert "keypress" not in script
+        assert "'keydown', 'keyup'" in script

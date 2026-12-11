@@ -18,7 +18,7 @@ from app.sites import read_probe, where
 from app.sites.models import Site
 from tests.support import OWNER, load_profile
 
-pytestmark = pytest.mark.usefixtures("the_clock_says_noon")
+pytestmark = pytest.mark.usefixtures("the_clock_says_noon", "map_window_open")
 
 URL = "https://board.example.test/jobs"
 SIGN_IN = "It asks for a sign-in."

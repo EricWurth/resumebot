@@ -169,7 +169,7 @@ INBOX_WRITES = {
     "POST /api/v1/tasks/{task_id}/snooze",
     "POST /api/v1/notifications/read-all",
     "POST /api/v1/notifications/{note_id}/read",
-    "POST /api/v1/profile/fits-none/{subject_id}/dismiss",
+    "POST /api/v1/profile/fits-none/{subject_id}/gate",
 }
 
 
@@ -233,7 +233,7 @@ async def test_a_write_on_the_page_reaches_the_open_stream_with_no_engine_and_no
     assert ("task", task_id) in [(kind, data.get("id")) for _, kind, data in sent]
 
 
-async def test_marking_a_role_fine_on_the_page_stores_it_and_counts_on_a_reader(page_http, rang, monkeypatch):
+async def test_gating_a_role_on_the_page_stores_version_and_mark_and_counts_on_a_reader(page_http, rang, monkeypatch):
     async with db.session_factory()() as session:
         role = Opportunity(owner=OWNER, slug="fits-1", company="Company 1", title="Role Title 1",
                            status="ready_to_launch", fit=3, match_key="company 1|role title 1", origin="scout")
@@ -243,9 +243,21 @@ async def test_marking_a_role_fine_on_the_page_stores_it_and_counts_on_a_reader(
     before = (await page_http.get("/api/v1/profile/fits-none")).json()
     assert before["pursued"]["count"] == 1
     pursued_on_a_reader = readers_of(monkeypatch, fits_none, "counts")
-    done, imported = await write(page_http, "POST", f"/api/v1/profile/fits-none/{role_id}/dismiss")
+    asked = []
+
+    async def ask(session, owner, name, args, wait_s):  # the engine is another program: the page only leaves the ask
+        asked.append((name, args["kind"]))
+        await session.commit()
+
+    monkeypatch.setattr(engine_calls, "ask", ask)
+    done, imported = await write(page_http, "POST", f"/api/v1/profile/fits-none/{role_id}/gate")
+    assert asked == [("profile.after_save", "gates")], "the new Hard pass is checked by the engine"
     assert done.status_code == 200, done.text
-    assert done.json() == {"id": role_id, "kind": "role", "dismissed": True, "pursued": 0, "this_week": 0}
+    body = done.json()
+    keys = ("id", "kind", "title", "added", "gated", "pursued", "this_week")
+    assert {k: body[k] for k in keys} == {
+        "id": role_id, "kind": "role", "title": "Role Title 1", "added": True, "gated": True,
+        "pursued": 0, "this_week": 0}
     assert imported == []
     assert pursued_on_a_reader == [True], "the new counts are read on a reader, after the commit"
     async with db.session_factory()() as session:

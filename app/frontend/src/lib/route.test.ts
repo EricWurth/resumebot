@@ -5,6 +5,8 @@ describe("parseRoute", () => {
     expect(parseRoute("")).toEqual(blankRoute("board"));
     expect(parseRoute("#")).toEqual(blankRoute("board"));
     expect(parseRoute("#/nonsense/here")).toEqual(blankRoute("board"));
+    expect(parseRoute("#/")).toEqual(blankRoute("board"));
+    expect(parseRoute("#/nonsense/deeper")).toEqual(blankRoute("board"));
     expect(parseRoute("#/board")).toEqual(blankRoute("board"));
     expect(blankRoute()).toEqual(blankRoute("board"));
     // The screens that no longer exist land on the front page too.
@@ -29,6 +31,7 @@ describe("parseRoute", () => {
     expect(parseRoute("#/profile")).toEqual(blankRoute("profile"));
     expect(parseRoute("#/profile").profilePart).toBe("where");
     expect(parseRoute("#/profile/gates")).toEqual(gates);
+    expect(parseRoute("#/profile/where")).toEqual(routeFor("profile", { profilePart: "where" }));
     expect(parseRoute("#/profile/nonsense").profilePart).toBe("where");
     expect(serializeRoute(gates)).toBe("#/profile/gates");
     expect(serializeRoute(blankRoute("profile"))).toBe("#/profile");
@@ -66,8 +69,8 @@ describe("parseRoute", () => {
   });
 
   it("the Settings tab is gone: no Profile address makes it", () => {
-    // In the order the tabs are shown: Where to look, What to look for, Hard pass, Prioritization, Also sent to agents, About (the ids are the documents').
-    expect(PROFILE_TABS).toEqual(["where", "criteria", "gates", "scoring", "also", "about"]);
+    // In the order the tabs are shown: Where to look, Schedule, What to look for, Hard pass, Prioritization, About (the ids are the documents').
+    expect(PROFILE_TABS).toEqual(["where", "schedule", "criteria", "gates", "scoring", "about"]);
     expect(parseRoute("#/profile/about")).toEqual(routeFor("profile", { profilePart: "about" }));
     expect(parseRoute("#/profile/scoring").profilePart).toBe("scoring");
   });
@@ -85,12 +88,6 @@ describe("parseRoute", () => {
     expect(r).toEqual(routeFor("employers", { employerId: "e 1" }));
     expect(serializeRoute(r)).toBe("#/employers/e%201");
     expect(serializeRoute(routeFor("board", { employerId: "e1" }))).toBe("#/board");
-  });
-
-  it("where to look is the Profile's first tab: #/profile is it", () => {
-    expect(serializeRoute(routeFor("profile", { profilePart: "where" }))).toBe("#/profile");
-    expect(parseRoute("#/profile")).toEqual(routeFor("profile", { profilePart: "where" }));
-    expect(parseRoute("#/profile/where")).toEqual(routeFor("profile", { profilePart: "where" }));
   });
 
   it("a role on the board has its own address that round-trips", () => {
@@ -159,21 +156,13 @@ describe("parseRoute", () => {
     expect(serializeRoute(routeFor("me", { mePart: "resume-rules", importJob: "x" }))).toBe("#/me/resume-rules");
   });
 
-  it("Notifications keeps the address #/inbox", () => {
-    expect(parseRoute("#/inbox")).toEqual(blankRoute("inbox"));
-  });
-
   it("the old addresses keep working under the new names: #/me, #/profile, #/inbox, #/agents, #/missions", () => {
     expect(parseRoute("#/me").tab).toBe("me");
     expect(parseRoute("#/profile").tab).toBe("profile");
     expect(parseRoute("#/inbox").tab).toBe("inbox");
+    expect(parseRoute("#/inbox")).toEqual(blankRoute("inbox"));
     expect(parseRoute("#/agents").tab).toBe("agents");
     expect(parseRoute("#/missions").tab).toBe("missions");
-  });
-
-  it("the front page is the Pipeline: an empty address and an unknown one open it", () => {
-    for (const hash of ["", "#", "#/", "#/nonsense", "#/nonsense/deeper"]) expect(parseRoute(hash)).toEqual(blankRoute("board"));
-    expect(blankRoute().tab).toBe("board");
   });
 
   it("Notifications' parts have addresses that round-trip; an unknown part is the first", () => {

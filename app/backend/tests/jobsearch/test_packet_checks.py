@@ -275,6 +275,12 @@ def test_the_places_of_the_older_checks_name_the_role_by_its_words_and_keep_thei
     assert run(long)["Bullets are short"]["blocking"] is False
 
 
+def test_a_bullet_with_no_citation_and_a_cited_id_the_master_lacks_each_fail_the_claims_check_and_block():
+    for cited in ([], ["b-invented"]):
+        row = run(packet(**bullets(("Did one thing", cited))))["Every claim cites the master"]
+        assert row["ok"] is False and row["blocking"] is True, cited
+
+
 def test_the_words_bullet_one_and_achievement_and_the_summary_stay_in_the_details():
     sub = packet(summary="Leveraging programs.", summary_from=[],
                  achievements=[{"text": "Leveraged it", "from": []}, {"text": "Led programs", "from": []}])
@@ -391,6 +397,14 @@ async def test_a_packet_citing_a_line_marked_never_in_writing_is_held(js):
     assert "b-secret" not in failed[NEVER]["detail"] and ROLE in failed[NEVER]["detail"]
 
 
+async def test_a_packet_with_an_uncited_summary_is_held_with_the_claims_check_among_the_failed_blocking_rows(js):
+    packet_id = await _start(await _with_master())
+    held = await _held(packet_id, compose=compose_reply(summary="Builds programs that people use.", summary_from=[]))
+    failed = {c["check"]: c for c in held.checks if c["blocking"] and not c["ok"]}
+    assert held.status == "held" and "Every claim cites the master" in failed
+    assert "the summary cites no master line" in failed["Every claim cites the master"]["detail"]
+
+
 async def test_a_style_breach_is_found_in_the_filed_packets_checks(js):
     packet_id = await _start(await _with_master())
     held = await _held(packet_id, compose=compose_reply(headline="Leader — Programs"))
@@ -416,7 +430,7 @@ async def test_a_clean_packet_is_filed_ready_with_the_four_new_rows_passing(js):
     assert all(rows[n]["ok"] and rows[n]["blocking"] for n in NEW)
 
 
-# --- the letter's length, from the owner's own letter rules --------------------------------------------------------
+# --- the letter's length, from the owner's own limits (Cover Letter Rules) ---------------------------------------
 
 def _letter_of(words: int) -> Made:
     sub = packet()
@@ -424,25 +438,75 @@ def _letter_of(words: int) -> Made:
     return sub
 
 
-def _length_docs(*says: str) -> documents.Documents:
-    return docs(writing={"letter_global": [{"id": f"r{i}", "says": s} for i, s in enumerate(says)]})
+def _length_docs(**limits: int) -> documents.Documents:
+    return docs(writing={"limits": limits})
 
 
 def test_the_letter_length_check_reads_the_owners_range_and_refuses_a_letter_outside_it():
-    d = _length_docs("The letter must be about 250 to 400 words long. Verify: the count is about 250 to 400.")
+    d = _length_docs(letter_words_fewest=250, letter_words_most=400)
     assert run(_letter_of(300), d)["The letter's length"]["ok"]
     for n in (200, 450):
         row = run(_letter_of(n), d)["The letter's length"]
         assert not row["ok"] and row["blocking"] and f"{n} words" in row["detail"] and "250 to 400" in row["detail"]
 
 
-def test_the_letter_length_check_reads_a_ceiling_and_a_floor_in_the_owners_words():
-    d = _length_docs("Never more than 350 words.", "At least 100 words.")
+def test_the_letter_length_check_reads_a_ceiling_and_a_floor_the_owner_set():
+    d = _length_docs(letter_words_most=350, letter_words_fewest=100)
     assert run(_letter_of(200), d)["The letter's length"]["ok"]
     assert not run(_letter_of(351), d)["The letter's length"]["ok"]
     assert not run(_letter_of(99), d)["The letter's length"]["ok"]
 
 
-def test_no_letter_length_check_when_the_owner_sets_no_number():
-    assert "The letter's length" not in run(_letter_of(900), _length_docs("Keep the letter short."))
+def test_no_letter_length_check_when_the_owner_sets_no_number_and_a_sentence_sets_none():
+    sentence = docs(writing={"letter_global": [{"id": "r", "says": "Never more than 350 words. At least 100 words."}]})
+    assert "The letter's length" not in run(_letter_of(900), sentence)
     assert "The letter's length" not in run(_letter_of(900))
+
+
+def test_the_letter_length_has_a_ceiling_alone_or_a_floor_alone():
+    assert not run(_letter_of(351), _length_docs(letter_words_most=350))["The letter's length"]["ok"]
+    assert run(_letter_of(9), _length_docs(letter_words_most=350))["The letter's length"]["ok"]
+    assert not run(_letter_of(99), _length_docs(letter_words_fewest=100))["The letter's length"]["ok"]
+
+
+def _letter_with(body_words: int, *, greeting: bool = True, sign_off: bool = False) -> Made:
+    sub = packet()
+    sub.paragraphs = (["Dear Hiring Manager,"] if greeting else []) + [" ".join(["word"] * body_words)] + (
+        ["Sincerely,", "Pat Doe"] if sign_off else [])
+    return sub
+
+
+def test_a_body_at_exactly_the_most_passes_with_its_greeting_and_sign_off_and_one_over_fails():
+    """writer-r1-8: the owner's limit is on the letter's body; the greeting and the closing are not words of it."""
+    d = _length_docs(letter_words_most=330, letter_words_fewest=250)
+    assert run(_letter_with(330), d)["The letter's length"]["ok"]
+    named = d.model_copy(update={"about": documents.About(name="Pat Doe")})
+    assert run(_letter_with(330, sign_off=True), named)["The letter's length"]["ok"]
+    assert not run(_letter_with(331), d)["The letter's length"]["ok"]
+
+
+def test_a_body_of_the_least_minus_three_fails_though_the_greeting_would_have_made_up_the_difference():
+    d = _length_docs(letter_words_fewest=250)
+    assert not run(_letter_with(247), d)["The letter's length"]["ok"]
+    assert run(_letter_with(250), d)["The letter's length"]["ok"]
+
+
+async def test_a_held_packet_task_is_skipped_when_a_newer_version_goes_ready(js):
+    """writer-r2-3: the 'A packet needs you' task of a packet a newer version replaced is closed."""
+    from app.inbox import service as inbox
+    from app.models.work import TASK_OPEN, TASK_SKIPPED
+
+    role_id = await _with_master()
+    async with db.session_factory()() as session:
+        old = await packets.start(session, OWNER, role_id, "")
+        await packets.action_held(session, None, {"owner": OWNER, "packet": str(old.id)})
+        key = f"packet-held-{old.id}"
+        assert (await inbox.get_task_by_key(session, OWNER, key)).state == TASK_OPEN
+        new = Packet(owner=OWNER, role_id=role_id, version=old.version + 1, status="writing", brief={}, resume={},
+                     letter={}, comp={}, reasoning={}, checks=[])
+        session.add(new)
+        await session.flush()
+        await packets.action_ready(session, None, {"owner": OWNER, "packet": str(new.id)})
+        task = await inbox.get_task_by_key(session, OWNER, key)
+        assert old.status == "replaced"
+        assert task.state == TASK_SKIPPED and "newer version replaced it" in (task.note or "")

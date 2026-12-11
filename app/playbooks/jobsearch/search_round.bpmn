@@ -206,7 +206,7 @@ What the owner sees: Nothing at this step.</bpmn:documentation>
       <bpmn:documentation>Actor: Analyst (the scout agent), through the job-search MCP tools jobs.analysis and jobs.analysis_submit, one role at a time, each in its own run of "Research a role".
 Trigger: Finds were sent to the analyst.
 Rules:
-1. The search waits here until none of its finds is with the analyst: each was researched, failed (the analyst never sent it) or was sent back to the research queue (the night was stopped). The schedule's next look at the clock ends the step. The next search of the night starts after it.
+1. The search waits here until none of its finds is with the analyst: each was researched, failed (the analyst never sent it) or was sent back to the research queue (the day's block of hours ended). The schedule's next look at the clock ends the step. The next search of the day starts after it.
 2. A find the analyst researches is gated again on the facts and can reach Ready to Launch, where it counts toward the Scout the boards mission's number of matches.
 3. It never applies, fills a form or sends anything.
 Outputs: `researched.count`: how many of the search's finds were researched.

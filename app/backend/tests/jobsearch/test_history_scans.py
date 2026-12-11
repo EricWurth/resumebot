@@ -181,9 +181,9 @@ async def test_the_moves_are_asked_by_role_for_a_few_roles_and_for_the_whole_own
     asked: list[set[uuid.UUID] | None] = []
     real = placement._hand_lines
 
-    async def noted(session, owner, role_ids=None):
+    async def noted(session, owner, role_ids=None, **kw):
         asked.append(None if role_ids is None else set(role_ids))
-        return await real(session, owner, role_ids)
+        return await real(session, owner, role_ids, **kw)
 
     monkeypatch.setattr(placement, "_hand_lines", noted)
     async with db.session_factory()() as session:
@@ -260,7 +260,13 @@ async def test_the_moves_a_hand_since_asks_for_are_read_through_the_same_line_in
 
     ids = await _seed()
     plans = await _plans(lambda session: quiet.hand_since(session, OWNER, [ids["placed"], ids["packet"]]))
-    assert len(plans) == 1 and "ix_trail_events_person_lines" in plans[0], plans
+    # Accepted on purpose (2D): the planner takes the role lines' index here, and quiet.hand_since on 200 roles went
+    # from 1.7 to 11.6 ms in the quiet pass; INDEXED BY the person index was tried and SQLite finds no plan for it. The
+    # test still fails on a scan.
+    # Either index on the role: the person lines' (`ix_trail_events_person_lines`) or, since migration 0215, the role
+    # lines' (`ix_trail_events_role_lines`), which the planner takes for a short list of roles; neither is a scan.
+    assert len(plans) == 1 and re.search(r"ix_trail_events_(person|role)_lines", plans[0]), plans
+    assert not _scans(plans[0]), plans
 
 
 
@@ -308,5 +314,25 @@ async def test_the_count_of_postings_each_rule_stopped_is_read_through_the_index
     async def ask(session):
         await profile_routes.gates_stopped(session)
 
-    plans = [p for p in await _plans(ask, drop=("ix_js_postings_opportunity_id",)) if "js_postings" in p]
-    assert len(plans) == 1 and "ix_js_postings_owner_stopped" in plans[0], plans
+    every = await _plans(ask, drop=("ix_js_postings_opportunity_id",))
+    plans = [p for p in every if "ix_js_postings_owner_stopped" in p]
+    assert len(plans) == 1 and "SCAN js_postings" not in plans[0], plans
+
+
+# --- the night summary's count of stopped postings reads only the night's stopped postings ---------------------
+
+
+async def test_the_night_summarys_count_of_stopped_postings_is_read_through_the_index_made_for_it(js):
+    from app.jobsearch.owner_actions.reads import NightArgs, night_summary
+    from app.jobsearch.owner_actions.registry import Ctx
+    from app.settings import settings
+    from app.timeutil import utc_now
+
+    day = utc_now().date()
+
+    async def ask(session):
+        await night_summary(Ctx(session, settings.owner), NightArgs(night=day))
+
+    every = await _plans(ask, drop=("ix_js_postings_opportunity_id",))
+    plans = [p for p in every if "ix_js_postings_owner_night_stopped" in p]
+    assert len(plans) == 1 and "SCAN js_postings" not in plans[0], every

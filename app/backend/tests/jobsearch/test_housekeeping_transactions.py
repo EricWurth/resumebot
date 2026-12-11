@@ -53,7 +53,7 @@ async def test_a_housekeeping_pass_is_a_short_transaction_for_each_of_its_parts(
     monkeypatch.setattr(session_kinds, "pull", pull)
     transactions.clear()
     did = await settle_housekeeping(OWNER)
-    assert {"search_steps", "jobs", "browser", "tagging", "catch_up", "queued", "claims", "tabs"} <= set(did), did
+    assert {"search_steps", "jobs", "browser", "tagging", "catch_up", "queued", "claims"} <= set(did), did
     assert free == [True], "the search the first part picked up again was not still locked when the pull began"
     ran = [t for t in transactions.ended if not any("FOR UPDATE NOWAIT" in s for s in t)]
     assert len(ran) >= 7, f"{len(ran)} transactions for 8 parts: each part ends its own"
@@ -72,7 +72,7 @@ async def test_a_part_that_fails_is_logged_and_the_parts_before_it_are_kept_and_
     async with db.session_factory()() as session:
         did = await housekeeping.settle(session, OWNER)
         await session.rollback()  # whatever the pass left open: the parts before are already committed
-    assert "queued" not in did and "claims" in did and "tabs" in did, did
+    assert "queued" not in did and "claims" in did, did
     assert "housekeeping: queued failed" in caplog.text
     async with db.session_factory()() as session:
         assert (await session.get(SearchRun, search_id)).session_id is None

@@ -165,3 +165,64 @@ def test_a_mail_naming_no_employer_the_owner_has_finds_nothing_whoever_sent_it()
     found = mail_match.match(seen("digest@jobnews.example", text="Initech Systems has openings."),
                              [candidate(GLOBEX, "Product Lead")])
     assert found.role is None and found.candidates == [] and not found.unverified
+
+
+#: A hiring system the app does not know, and the title as a rejection from it names it (made-up names).
+UNKNOWN_SYSTEM = "no-reply@hiring-unknown.example"
+
+
+@pytest.mark.parametrize("kind", [mail_kinds.CONFIRMATION, mail_kinds.REJECTION, mail_kinds.INTERVIEW,
+                                  mail_kinds.OFFER])
+def test_a_mail_about_the_application_naming_the_employer_and_the_whole_title_is_that_role_from_any_sender(kind):
+    one = candidate(GLOBEX, "Manager, Risk Management - AI Transformation")
+    other = candidate(GLOBEX, "Product Lead")
+    said = seen(UNKNOWN_SYSTEM, "Update on your application", "Globex Corporation: thank you for applying to "
+                "Manager, Risk Management - AI Transformation.", name="Recruiting")
+    found = mail_match.match(said, [other, one], kind, employer_said=GLOBEX,
+                             title_said="Manager, Risk Management - AI Transformation")
+    assert found.role is one.role and not found.unverified
+
+
+@pytest.mark.parametrize("status", [stages.GATED_OUT, stages.REJECTED, stages.WITHDREW])
+def test_the_whole_title_names_a_role_out_of_play_too(status):
+    one = candidate(GLOBEX, "Product Lead", status=status)
+    one.in_play = False
+    said = seen(UNKNOWN_SYSTEM, "Your application", "We have decided to move forward without you for Product Lead.")
+    assert mail_match.match(said, [one], mail_kinds.REJECTION, employer_said=GLOBEX).role is one.role
+
+
+
+def test_a_role_out_of_play_is_never_found_without_its_whole_title_or_by_a_mail_that_is_no_application():
+    out = candidate(GLOBEX, "Product Lead", status=stages.GATED_OUT)
+    out.in_play = False
+    said = seen(UNKNOWN_SYSTEM, "Your application", "Globex has made a decision about your application.")
+    assert mail_match.match(said, [out], mail_kinds.REJECTION, employer_said=GLOBEX) == mail_match.Match()
+    alert = seen(UNKNOWN_SYSTEM, "New jobs", "Globex is hiring: Product Lead.")
+    assert mail_match.match(alert, [out], mail_kinds.OTHER, employer_said=GLOBEX) == mail_match.Match()
+    assert mail_match.match(alert, [out], None, employer_said=GLOBEX) == mail_match.Match()
+
+
+def test_a_job_boards_mail_that_does_not_speak_of_an_application_is_not_found_by_its_title():
+    one = candidate(GLOBEX, "Product Lead", sites=())
+    digest = seen(f"jobalerts@{JOB_SYSTEMS[2]}", "Product Lead at Globex and 4 more new jobs",
+                  "Globex: Product Lead, the position has been filled.")
+    found = mail_match.match(digest, [one], mail_kinds.REJECTION, employer_said=GLOBEX, title_said="Product Lead")
+    assert found.role is None
+
+
+def test_a_closed_old_posting_of_the_same_title_does_not_hide_the_live_role():
+    live = candidate(GLOBEX, "Product Lead")
+    old = candidate(GLOBEX, "Product Lead", status=stages.REJECTED)
+    old.in_play = False
+    said = seen(UNKNOWN_SYSTEM, "Your application", "Globex: thank you for applying to Product Lead.")
+    found = mail_match.match(said, [old, live], mail_kinds.CONFIRMATION, employer_said=GLOBEX,
+                             title_said="Product Lead")
+    assert found.role is live.role
+
+
+def test_two_live_roles_of_the_same_title_are_still_not_guessed():
+    one, two = candidate(GLOBEX, "Product Lead"), candidate(GLOBEX, "Product Lead")
+    said = seen(UNKNOWN_SYSTEM, "Your application", "Globex: thank you for applying to Product Lead.")
+    found = mail_match.match(said, [one, two], mail_kinds.CONFIRMATION, employer_said=GLOBEX,
+                             title_said="Product Lead")
+    assert found.role is None

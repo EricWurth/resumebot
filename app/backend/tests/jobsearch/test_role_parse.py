@@ -101,10 +101,10 @@ async def test_any_sign_of_life_counts_as_checked_in_the_idle_heartbeat_and_what
     assert (await _ready(NOW))[0] is True, "the runner's idle heartbeat"
     await parse_runner(seen=5 * 60 * MINUTE, declared=2 * MINUTE, now=NOW)
     assert (await _ready(NOW))[0] is True, "it declared itself on start"
-    await parse_runner(seen=9 * MINUTE, now=NOW)
+    await parse_runner(seen=29 * MINUTE, now=NOW)
     assert (await _ready(NOW))[0] is True
-    await parse_runner(seen=11 * MINUTE, now=NOW)
-    assert (await _ready(NOW))[0] is False, "ten minutes is as long as a silent runner counts"
+    await parse_runner(seen=31 * MINUTE, now=NOW)
+    assert (await _ready(NOW))[0] is False, "thirty minutes (the stuck minutes) is as long as a silent runner counts"
 
 
 async def test_a_paused_agent_cannot_take_it_a_busy_one_queues_it_and_a_session_that_never_ended_is_not_busy(js):
@@ -119,7 +119,7 @@ async def test_a_paused_agent_cannot_take_it_a_busy_one_queues_it_and_a_session_
     assert await _ready(NOW) == (True, None)
     assert await _queued(NOW) == QUEUED_BEHIND_RESEARCH, "a role's research is the one session whose length is told"
     # The kind is set but its session stopped saying it is alive (the runner died): not busy, only quiet.
-    await parse_runner(seen=MINUTE, checked_in=30 * MINUTE, kind="reader", now=NOW)
+    await parse_runner(seen=MINUTE, checked_in=31 * MINUTE, kind="reader", now=NOW)
     assert await _ready(NOW) == (True, None) and await _queued(NOW) is None
     await parse_runner(seen=MINUTE, checked_in=MINUTE, now=NOW)  # between two sessions
     assert await _ready(NOW) == (True, None) and await _queued(NOW) is None
@@ -127,7 +127,7 @@ async def test_a_paused_agent_cannot_take_it_a_busy_one_queues_it_and_a_session_
 
 async def test_ready_is_false_in_claudes_peak_hours_and_says_until_when_without_the_missions_hint(js):
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, settings={})  # the default: peak hours avoided
+        await load_profile(session, OWNER, settings={"avoid_peak": True})  # peak hours avoided
         await session.commit()
     await parse_runner(seen=MINUTE, now=IN_PEAK)
     ok, why = await _ready(IN_PEAK)
@@ -151,7 +151,7 @@ async def test_the_ready_route_says_ready_or_why_not(client, monkeypatch):
         "ready": False, "why": "No agent has checked in for 2 hours."}
     await parse_runner(seen=MINUTE)
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, settings={})
+        await load_profile(session, OWNER, settings={"avoid_peak": True})
         await session.commit()
     monkeypatch.setattr(night, "peak_ends", lambda s, now=None: datetime.now(UTC) + timedelta(hours=2))
     got = (await client.get("/api/v1/agent/ready")).json()

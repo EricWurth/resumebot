@@ -14,6 +14,7 @@ READS = (
     "GET /api/v1/profile",
     "GET /api/v1/profile/comp-example",
     "GET /api/v1/profile/gates/stopped",
+    "GET /api/v1/profile/schedule",
     "GET /api/v1/profile/roles/{role_id}/trend",
     "GET /api/v1/profile/{kind}/history",
     "GET /api/v1/profile/{kind}/versions/{number}",

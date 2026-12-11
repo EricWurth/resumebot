@@ -1,12 +1,10 @@
-"""The quiet pass reads in slices and apart from the writer's turn, and takes the turn for its moves only (SQLite port
-round 4; docs/PRD.md 14.7, 15.1.8). Found on a large database: the pass held the file's one turn for a long time
-over many statements (the reads of the roles and of every unlinked posting among them) and stalled the loop
-building the postings at once. Now the reads are made in a reader's session in slices, the decision is made in memory,
-and the writer's turn is taken for each rule's moves, after the cheap evidence is read again under it. Synthetic data
+"""The quiet pass reads apart from the writer's turn, and takes the turn for its moves only (SQLite port round 4;
+docs/PRD.md 14.7, 15.1.8). The reads are made in a reader's session, the decision is made in memory, and the writer's
+turn is taken for the moves, after the evidence is read again under it. Only the no-reply rule is left: a closed posting
+moves no role (the owner, 2026-11-24). Synthetic data
 only: every employer, title and address here is made up (reserved example domains)."""
 
 import asyncio
-import itertools
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -20,8 +18,6 @@ from app.jobsearch.mail import kinds as mail_kinds
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import JobPosting, MailMessage, Opportunity, StageMove
 from app.jobsearch.pipeline import quiet
-from app.jobsearch.postings import coop as cooperating
-from app.jobsearch.postings.coop import EVERY
 from app.models.work import TrailEvent
 from app.settings import settings
 from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
@@ -156,59 +152,45 @@ async def test_the_pass_writes_the_same_rows_in_the_same_order_as_inside_a_savep
         async with session.begin_nested():  # the old path: the caller's transaction is the whole
             theirs = await quiet.run(session, OTHER, today=TODAY)
         await session.commit()
-    assert (mine.went, mine.silent, mine.days) == (theirs.went, theirs.silent, theirs.days) == (3, 1, 30)
+    assert (mine.silent, mine.days) == (theirs.silent, theirs.days) == (2, 30)
     states, lines = await _snapshot(OWNER)
     assert states == (await _snapshot(OTHER))[0]
     assert lines == (await _snapshot(OTHER))[1]
     assert {slug: s for slug, (s, _) in states.items()} == {
-        "went": "gone_quiet", "tie": "gone_quiet", "hand": "second_impression", "open": "ready_to_launch",
-        "unlinked": "gone_quiet", "silent": "gone_quiet", "heard": "applied"}
-    moves = [(event, slug) for event, slug, *_ in lines if event in (quiet.POSTING_WENT_EVENT, quiet.NO_REPLY_EVENT)]
-    assert moves == [(quiet.POSTING_WENT_EVENT, "went"), (quiet.POSTING_WENT_EVENT, "tie"),
-                     (quiet.POSTING_WENT_EVENT, "unlinked"), (quiet.NO_REPLY_EVENT, "silent")]
+        "went": "followup_needed", "tie": "gone_quiet", "hand": "second_impression", "open": "ready_to_launch",
+        "unlinked": "landing_zone", "silent": "gone_quiet", "heard": "applied"}, "closed postings move no role"
+    moves = [(event, slug) for event, slug, *_ in lines if event == quiet.NO_REPLY_EVENT]
+    assert moves == [(quiet.NO_REPLY_EVENT, "tie"), (quiet.NO_REPLY_EVENT, "silent")]
 
 
-async def test_two_postings_of_one_role_closing_at_one_instant_tie_as_before(js):
-    await _world(OWNER)
-    await _world(OTHER)
-    async with db.session_factory()() as session:
-        await quiet.run(session, OWNER, today=TODAY)
-        await session.commit()
-    async with db.session_factory()() as session:
-        async with session.begin_nested():
-            await quiet.run(session, OTHER, today=TODAY)
-        await session.commit()
-    lines = {owner: [line for line in (await _snapshot(owner))[1] if line[1] == "tie"] for owner in (OWNER, OTHER)}
-    assert lines[OWNER] == lines[OTHER] != []
 
 
 # --- no read on the writer's turn --------------------------------------------------------------------------------
 
 
-async def test_no_read_of_the_roles_or_the_postings_runs_in_a_writer_transaction(js, transactions):
+async def test_no_read_of_the_roles_runs_in_a_writer_transaction(js, transactions):
     await _world(OWNER, unlinked=50)
     transactions.clear()
     async with db.session_factory()() as session:
         result = await quiet.run(session, OWNER, today=TODAY)
         await session.commit()
-    assert (result.went, result.silent) == (3, 1)
+    assert result.silent == 2
     writers = [t for t in transactions.ended if transactions.writes(t)]
     readers = [t for t in transactions.ended if not transactions.writes(t)]
     assert writers and readers
-    wide = ("opportunity_id IS NULL", "ORDER BY js_opportunities.created_at")
-    assert not [s for t in writers for s in t if any(mark in s for mark in wide)], "the wide reads are not on a turn"
-    assert [s for t in readers for s in t if "opportunity_id IS NULL" in s], "they ran in a reader's session"
-    assert [s for t in readers for s in t if "ORDER BY js_opportunities.created_at" in s]
+    wide = "ORDER BY js_opportunities.created_at"
+    assert not [s for t in writers for s in t if wide in s], "the wide read is not on a turn"
+    assert [s for t in readers for s in t if wide in s], "it ran in a reader's session"
 
 
-async def test_a_rule_one_and_a_rule_two_that_both_move_roles_take_at_most_three_turns(js, turns):
+async def test_a_pass_that_moves_roles_takes_at_most_two_turns(js, turns):
     await _world(OWNER)
     turns.clear()
     async with db.session_factory()() as session:
         result = await quiet.run(session, OWNER, today=TODAY)
         await session.commit()
-    assert (result.went, result.silent) == (3, 1)
-    assert 1 <= len([held for _, held in turns if held is not None]) <= 3
+    assert result.silent == 2
+    assert 1 <= len([held for _, held in turns if held is not None]) <= 2
 
 
 async def test_a_pass_that_moves_nothing_takes_no_turn(js, turns):
@@ -217,60 +199,11 @@ async def test_a_pass_that_moves_nothing_takes_no_turn(js, turns):
         await session.commit()
     turns.clear()
     async with db.session_factory()() as session:
-        assert (await quiet.run(session, OWNER, today=TODAY)).went == 0
+        assert (await quiet.run(session, OWNER, today=TODAY)).silent == 0
         await session.commit()
     assert [t for t in turns if t[1] is not None] == [], "a pass with nothing to move reads only"
 
 
-async def test_a_pass_gives_the_loop_back_while_it_builds_thousands_of_unlinked_postings(js, monkeypatch):
-    await _world(OWNER, unlinked=3000)
-    ticks = 0
-    stop = False
-    seen: list[int] = []  # the turns the loop had had when each posting's links were read
-    real = quiet.same_role.posting_links
-
-    def links_of(posting):
-        seen.append(ticks)
-        return real(posting)
-
-    monkeypatch.setattr(quiet.same_role, "posting_links", links_of)
-
-    class Clock:  # the give-back's clock, injected: each read moves it a quarter of EVERY, whatever the machine's load
-        now = 0.0
-
-        def perf_counter(self) -> float:
-            self.now += EVERY / 4
-            return self.now
-
-    monkeypatch.setattr(cooperating, "time", Clock())
-
-    async def ticker() -> None:
-        nonlocal ticks
-        while not stop:
-            ticks += 1
-            await asyncio.sleep(0)
-
-    watching = asyncio.create_task(ticker())
-    try:
-        async with db.session_factory()() as session:
-            result = await quiet.run(session, OWNER, today=TODAY)
-            await session.commit()
-    finally:
-        stop = True
-        await watching
-    assert result.went == 3
-    # The stretch in which the unlinked postings are built (the last 3000 reads of links; the reads before it and the
-    # writes after are other work). The pass gives the loop back once EVERY has gone by on its clock; with the clock
-    # injected that is every few postings, so the ticker gets a turn at least every ten. A pass that never gave the
-    # loop back leaves 0 turns.
-    assert len(seen) >= 3000
-    stretch = seen[-3000:]
-    assert stretch[-1] - stretch[0] >= 1, "the loop got no turn while the postings were built"
-    longest = run = 0
-    for before, after in itertools.pairwise(stretch):
-        run = 0 if after > before else run + 1
-        longest = max(longest, run)
-    assert longest < 10, f"{longest} postings in a row were built with no turn for the loop"
 
 
 # --- what changes between the read and the lock -------------------------------------------------------------------
@@ -313,78 +246,14 @@ async def _run_with(monkeypatch, stage_list, act) -> quiet.Result:
     return result
 
 
-async def test_a_role_the_owner_moved_by_hand_between_the_read_and_the_lock_stays(js, monkeypatch):
-    keep, _ = await _pair()
-
-    async def act(other):
-        await other.execute(update(Opportunity).where(Opportunity.id == keep).values(status=stages.ACTIVE_DISCUSSION))
-
-    result = await _run_with(monkeypatch, quiet.RULE_ONE_STAGES, act)
-    assert result.went == 1
-    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.ACTIVE_DISCUSSION, stages.GONE_QUIET)
 
 
-async def test_a_posting_that_reopens_between_the_read_and_the_lock_does_not_move_its_role(js, monkeypatch):
-    keep, _ = await _pair()
-
-    async def act(other):
-        await other.execute(update(JobPosting).where(JobPosting.opportunity_id == keep).values(closed_at=None))
-
-    result = await _run_with(monkeypatch, quiet.RULE_ONE_STAGES, act)
-    assert result.went == 1
-    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.SECOND_IMPRESSION, stages.GONE_QUIET)
 
 
-async def test_a_repost_linked_between_the_read_and_the_lock_does_not_move_its_role(js, monkeypatch):
-    keep, _ = await _pair()
-
-    async def act(other):
-        acme = await _employer(other, OWNER)
-        other.add(JobPosting(
-            owner=OWNER, employer_id=acme.id, ats=EXAMPLE_SYSTEM, ext_id="repost", company="Acme",
-            title="Analyst again",
-            match_key=match_key("Acme", "Analyst again"), first_seen=READ, last_seen=READ, links=[],
-            opportunity_id=keep, url=_url("repost")))
-
-    result = await _run_with(monkeypatch, quiet.RULE_ONE_STAGES, act)
-    assert result.went == 1
-    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.SECOND_IMPRESSION, stages.GONE_QUIET)
 
 
-async def test_an_unlinked_repost_carrying_the_roles_link_between_the_read_and_the_lock_does_not_move_its_role(
-        js, monkeypatch):
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER, settings={**PROFILE["settings"], "no_reply_days": 30})
-        acme = await _employer(session, OWNER)
-        keep = _role(OWNER, "keep", stages.SECOND_IMPRESSION, acme.id, url=_url("role-keep"))
-        go = _role(OWNER, "go", stages.SECOND_IMPRESSION, acme.id, url=_url("role-go"))
-        session.add_all([keep, go])
-        await session.flush()
-        session.add_all([_posting(OWNER, acme.id, "keep-1", role=keep, closed=CLOSED),
-                         _posting(OWNER, acme.id, "go-1", role=go, closed=CLOSED)])
-        await session.commit()
-
-    async def act(other):
-        acme = await _employer(other, OWNER)
-        other.add(_posting(OWNER, acme.id, "reposted", url=_url("role-keep")))
-
-    result = await _run_with(monkeypatch, quiet.RULE_ONE_STAGES, act)
-    assert result.went == 1
-    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.SECOND_IMPRESSION, stages.GONE_QUIET)
-    _, lines = await _snapshot(OWNER)
-    assert [slug for event, slug, *_ in lines if event == quiet.POSTING_WENT_EVENT] == ["go"]
 
 
-async def test_a_hand_line_arriving_between_the_read_and_the_lock_keeps_the_role(js, monkeypatch):
-    keep, _ = await _pair()
-
-    async def act(other):
-        other.add(TrailEvent(owner=OWNER, at=READ, actor="person", who="Tester", event="packet_asked",
-                             sentence="You asked for a packet.", link_kind="opportunity", link_id=keep))
-
-    result = await _run_with(monkeypatch, quiet.RULE_ONE_STAGES, act)
-    assert result.went == 1
-    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.SECOND_IMPRESSION, stages.GONE_QUIET)
 
 
 async def test_a_matched_mail_arriving_between_the_read_and_the_lock_keeps_the_applied_role(js, monkeypatch):
@@ -404,7 +273,7 @@ async def test_a_matched_mail_arriving_between_the_read_and_the_lock_keeps_the_a
             day=TODAY - timedelta(days=2), kind=mail_kinds.CONFIRMATION, role_id=keep_id))
 
     result = await _run_with(monkeypatch, (stages.APPLIED,), act)
-    assert (result.went, result.silent) == (0, 1)
+    assert result.silent == 1
     assert (await _stage_of("keep"), await _stage_of("go")) == (stages.APPLIED, stages.GONE_QUIET)
 
 
@@ -425,7 +294,7 @@ async def test_a_second_run_is_told_busy_after_the_lock_wait_and_changes_nothing
     assert (await _stage_of("keep"), await _stage_of("go")) == (stages.SECOND_IMPRESSION, stages.SECOND_IMPRESSION)
 
 
-async def test_rule_two_failing_after_rule_one_committed_returns_rule_ones_counts(js, monkeypatch, caplog):
+async def test_a_failing_rule_is_logged_and_the_run_answers_none_moved(js, monkeypatch, caplog):
     await _pair()
 
     async def fails(*args, **more):
@@ -435,65 +304,9 @@ async def test_rule_two_failing_after_rule_one_committed_returns_rule_ones_count
     async with db.session_factory()() as session:
         result = await quiet.run(session, OWNER, today=TODAY)
         await session.commit()
-    assert (result.went, result.silent) == (2, 0)
+    assert (result.silent, result.days) == (0, None)
     assert "heard nothing failed" in caplog.text
-    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.GONE_QUIET, stages.GONE_QUIET)
+    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.SECOND_IMPRESSION, stages.SECOND_IMPRESSION)
 
 
-async def test_an_unlinked_repost_with_the_roles_exact_link_under_another_employer_keeps_the_role(js, monkeypatch):
-    keep, _ = await _pair()
-    async with db.session_factory()() as session:
-        await session.execute(update(Opportunity).where(Opportunity.id == keep).values(url=_url("role-keep")))
-        await session.commit()
 
-    async def act(other):
-        elsewhere = await employers.find_or_make(other, OWNER, "Elsewhere")
-        other.add(JobPosting(
-            owner=OWNER, employer_id=elsewhere.id, ats=EXAMPLE_SYSTEM, ext_id="moved", company="Elsewhere",
-            title="Analyst moved", match_key=match_key("Elsewhere", "Analyst moved"), first_seen=SEEN, last_seen=SEEN,
-            links=[], url=_url("role-keep")))
-
-    result = await _run_with(monkeypatch, quiet.RULE_ONE_STAGES, act)
-    assert result.went == 1
-    assert (await _stage_of("keep"), await _stage_of("go")) == (stages.SECOND_IMPRESSION, stages.GONE_QUIET)
-    _, lines = await _snapshot(OWNER)
-    assert [slug for event, slug, *_ in lines if event == quiet.POSTING_WENT_EVENT] == ["go"]
-
-
-async def test_the_recheck_under_the_turn_does_not_scan_the_postings_table(js, monkeypatch):
-    await _pair()
-    async with db.session_factory()() as session:  # roles with a link and no employer record: no index by company text
-        await session.execute(update(Opportunity).where(Opportunity.owner == OWNER).values(
-            employer_id=None, url=_url("role-any")))
-        await session.commit()
-    statements: list[tuple[str, object]] = []
-    real = quiet._evidence_again
-
-    async def watched(session, owner, *args):
-        from sqlalchemy import event
-        sync = session.sync_session.get_bind()
-
-        def note(conn, cursor, statement, parameters, context, executemany):
-            statements.append((statement, parameters))
-
-        event.listen(sync, "before_cursor_execute", note)
-        try:
-            return await real(session, owner, *args)
-        finally:
-            event.remove(sync, "before_cursor_execute", note)
-
-    monkeypatch.setattr(quiet, "_evidence_again", watched)
-
-    async def act(other):
-        pass
-
-    await _run_with(monkeypatch, quiet.RULE_ONE_STAGES, act)
-    assert statements
-    async with db.session_factory()() as session:
-        connection = await session.connection()
-        for statement, parameters in statements:
-            plan = (await connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, tuple(parameters))).all()
-            # no scan of the table, and no search of all of the owner's rows either (what a scan is on a small copy)
-            wide = [row for row in plan if str(row[-1]).startswith("SCAN js_postings")
-                    or (str(row[-1]).startswith("SEARCH js_postings") and str(row[-1]).endswith("(owner=?)"))]
-            assert not wide, (statement, plan)

@@ -6,6 +6,7 @@ import { json, render, stubFetch } from "../../test-utils";
 import { ToastProvider } from "../toast/ToastProvider";
 import MeScreen from "./MeScreen";
 import { BANNED_LINE, CHECKED_LINE, FOLD_OVER_LINES, QA_LINE, REVIEW_LINE } from "./meParts";
+import { WRITING_SETTINGS } from "./writingSettingsFixture";
 
 // Nothing in this file waits: every test draws the whole master resume (about a hundred fields) and queries it by role,
 // which is CPU. A test takes 0.2 to 0.3 s alone, 0.6 to 0.9 s in a full run and 2 s or more with several runs at once, which
@@ -64,7 +65,7 @@ const DOCS: Documents = {
     resume_experience: [],
     resume_education: [],
     role_rules: {},
-    page_margin_inches: null,
+    page_margin_inches: null, ...WRITING_SETTINGS,
     letter_global: [{ id: "three", says: "A letter is three paragraphs at most." }],
     letter_header: [],
     letter_greeting: [],
@@ -644,19 +645,19 @@ describe("Me: the facts forms ask for, the first part of the master resume", () 
   });
 });
 
-const DOCUMENT_SECTIONS = ["Rules for your voice", "Rules for ATS screening", "Rules for interviews", "Settings for QA of documentation"];
+const DOCUMENT_SECTIONS = ["Rules for your voice", "Rules for ATS screening", "Rules for interviews", "Settings for QA of documentation", "How the resume looks", "Where packets are saved"];
 /** A section of the writing rules, by its name. */
 const section = (title: string) => within(screen.getByRole("heading", { level: 2, name: new RegExp(`^${title}`) }).closest("section") as HTMLElement);
 const sections = () => screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
 
 describe("Me: writing rules, in three pages", () => {
-  it("Resume Rules holds the resume rules by section and the page margins, and nothing else", async () => {
+  it("Resume Rules holds the resume rules by section and the line lengths, and nothing else", async () => {
     serve();
     open("resume-rules");
     await screen.findByRole("heading", { level: 1, name: "My Resume" });
     expect(screen.getByRole("region", { name: "Resume Rules" })).toBeInTheDocument();
     expect(sections()).toEqual([
-      "How a resume works", "Global", "Header", "Summary", "Core Competencies", "Selected Achievements", "Experience", "Education",
+      "How a resume works", "Global", "Line lengths and pages", "Header", "Summary", "Core Competencies", "Selected Achievements", "Experience", "Education",
       "The resume as built",
     ]);
     expect(section("Global").getAllByRole("textbox").map((t) => (t as HTMLTextAreaElement).value)).toEqual([
@@ -673,7 +674,7 @@ describe("Me: writing rules, in three pages", () => {
     await screen.findByRole("heading", { level: 1, name: "My Resume" });
     expect(screen.getByRole("region", { name: "Cover Letter Rules" })).toBeInTheDocument();
     expect(sections()).toEqual([
-      "How a cover letter works", "Global", "Header", "Greeting", "Opening", "Body", "Closing", "Sign-off",
+      "How a cover letter works", "Global", "Letter shape", "Header", "Greeting", "Opening", "Body", "Closing", "Sign-off",
       "The cover letter as built",
     ]);
     expect(section("Global").getAllByRole("textbox").map((t) => (t as HTMLTextAreaElement).value)).toEqual([
@@ -681,8 +682,8 @@ describe("Me: writing rules, in three pages", () => {
     ]);
     expect(screen.queryByRole("textbox", { name: "Voice rule 1" })).toBeNull();
     expect(screen.queryByDisplayValue("Name the problem first.")).toBeNull();
-    // The margin is set once, on Resume Rules: this page has no field for it.
-    expect(screen.queryByRole("spinbutton")).toBeNull();
+    // The margin is set once, on Document Creation Rules: this page has no field for it.
+    expect(screen.queryByRole("spinbutton", { name: "Page margins (inches)" })).toBeNull();
   });
 
   it("Document Creation Rules holds voice, ATS, interviews and QA in the owner's order, each a band, with its rules one to a line", async () => {
@@ -924,34 +925,34 @@ describe("Me: writing rules, in three pages", () => {
 
   describe("page margins", () => {
     const field = () => screen.getByRole("spinbutton", { name: "Page margins (inches)" });
-
-    it("is one small field at the top of Global, above its rules, empty while none is set", async () => {
-      serve();
-      open("resume-rules");
+    /** Document Creation Rules, with the look opened (it starts folded). */
+    async function openLook() {
+      open("document-rules");
       await screen.findByRole("heading", { level: 1, name: "My Resume" });
-      const format = section("Global");
-      expect(format.getByRole("spinbutton", { name: "Page margins (inches)" })).toHaveValue(null);
-      expect(format.getByText(/Leave empty for the default margins/)).toBeInTheDocument();
-      expect(field().compareDocumentPosition(format.getByRole("textbox", { name: "Global rule 1" }))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-      // Nothing else of the writing rules has one, and a margin is no rule: the section still counts its three.
-      expect(screen.getAllByRole("spinbutton")).toHaveLength(1);
-      expect(screen.getByText("3 rules")).toBeInTheDocument();
+      fireEvent.click(head("How the resume looks"));
+    }
+
+    it("is one small field in the resume's look, empty while none is set, and no other part holds one", async () => {
+      serve();
+      await openLook();
+      const look = section("How the resume looks");
+      expect(look.getByRole("spinbutton", { name: "Page margins (inches)" })).toHaveValue(null);
+      expect(look.getByText(/Leave empty for 0.7 on the sides and 0.6 at the top and bottom/)).toBeInTheDocument();
+      expect(field()).toHaveAttribute("placeholder", "0.7 and 0.6");
       expect(bar()).toBeNull();
     });
 
     it("shows the margin that is saved", async () => {
       serve({ ...DOCS, writing: { ...DOCS.writing, page_margin_inches: 0.5 } });
-      open("resume-rules");
-      await screen.findByRole("heading", { level: 1, name: "My Resume" });
+      await openLook();
       expect(field()).toHaveValue(0.5);
     });
 
     it("saves a margin with the page's one save, as a number, and the rest of the writing as it was", async () => {
       const puts = serve();
-      open("resume-rules");
-      await screen.findByRole("heading", { level: 1, name: "My Resume" });
+      await openLook();
       fireEvent.change(field(), { target: { value: "0.5" } });
-      expect(bar()).toHaveTextContent("Unsaved changes to Global");
+      expect(bar()).toHaveTextContent("Unsaved changes to How the resume looks");
       fireEvent.click(within(bar()!).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(puts).toHaveLength(1));
       await waitFor(() => expect(bar()).toBeNull());
@@ -964,10 +965,9 @@ describe("Me: writing rules, in three pages", () => {
 
     it("saves an emptied box as no margin, so the export keeps its own", async () => {
       const puts = serve({ ...DOCS, writing: { ...DOCS.writing, page_margin_inches: 0.5 } });
-      open("resume-rules");
-      await screen.findByRole("heading", { level: 1, name: "My Resume" });
+      await openLook();
       fireEvent.change(field(), { target: { value: "" } });
-      expect(bar()).toHaveTextContent("Unsaved changes to Global");
+      expect(bar()).toHaveTextContent("Unsaved changes to How the resume looks");
       fireEvent.click(within(bar()!).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(puts).toHaveLength(1));
       expect(puts[0].body.data?.page_margin_inches).toBeNull();
@@ -975,8 +975,7 @@ describe("Me: writing rules, in three pages", () => {
 
     it("puts a margin back with Undo", async () => {
       serve({ ...DOCS, writing: { ...DOCS.writing, page_margin_inches: 0.5 } });
-      open("resume-rules");
-      await screen.findByRole("heading", { level: 1, name: "My Resume" });
+      await openLook();
       fireEvent.change(field(), { target: { value: "1.25" } });
       expect(field()).toHaveValue(1.25);
       fireEvent.click(within(bar()!).getByRole("button", { name: "Undo" }));
@@ -984,19 +983,26 @@ describe("Me: writing rules, in three pages", () => {
       expect(field()).toHaveValue(0.5);
     });
 
-    it("says why in the save bar when the margin is out of range, and keeps what was typed", async () => {
-      const refusal = "the writing don't fit: page_margin_inches: page margins must be between 0.25 and 1.5 inches";
+    it("says why in the save bar when the margin is too small, and keeps what was typed; a big one is sent as typed", async () => {
+      const refusal = "the writing don't fit: page_margin_inches: page margins must be at least 0.25 inches";
+      const sent: unknown[] = [];
       stubFetch((input: string, init?: RequestInit) => {
-        if (init?.method === "PUT") return json({ detail: refusal }, 422);
+        if (init?.method === "PUT") {
+          sent.push(JSON.parse(String(init.body)).data.page_margin_inches);
+          return sent.length === 1 ? json({ saved: true, version: 2 }) : json({ detail: refusal }, 422);
+        }
         if (input.endsWith("/api/v1/documents")) return json(DOCS);
         return json({}, 404);
       });
-      open("resume-rules");
-      await screen.findByRole("heading", { level: 1, name: "My Resume" });
+      await openLook();
       fireEvent.change(field(), { target: { value: "3" } });
       fireEvent.click(within(bar()!).getByRole("button", { name: "Save" }));
-      expect(await within(bar()!).findByText(/page margins must be between 0.25 and 1.5 inches/)).toBeInTheDocument();
-      expect(field()).toHaveValue(3);
+      await waitFor(() => expect(bar()).toBeNull());
+      expect(sent).toEqual([3]);
+      fireEvent.change(field(), { target: { value: "0.1" } });
+      fireEvent.click(within(bar()!).getByRole("button", { name: "Save" }));
+      expect(await within(bar()!).findByText(/page margins must be at least 0.25 inches/)).toBeInTheDocument();
+      expect(field()).toHaveValue(0.1);
     });
   });
 
@@ -1047,7 +1053,7 @@ describe("Me: Resume Rules, by section and by role", () => {
     open("resume-rules");
     await screen.findByRole("heading", { level: 2, name: /^Global/ });
     expect(partNames()).toEqual([
-      "Global", "Header", "Summary", "Core Competencies", "Selected Achievements", "Experience", "Education",
+      "Global", "Line lengths and pages", "Header", "Summary", "Core Competencies", "Selected Achievements", "Experience", "Education",
     ]);
     expect(section("Summary").getByText("Three or four lines written for this posting, with no \"I\".")).toBeInTheDocument();
     expect(section("Global").getByText(/One to two pages, one common font/)).toBeInTheDocument();
@@ -1171,7 +1177,7 @@ describe("Me: Cover Letter Rules, by part and by role", () => {
     open("letter-rules");
     await screen.findByRole("heading", { level: 2, name: /^Global/ });
     expect(partNames()).toEqual([
-      "Global", "Header", "Greeting", "Opening", "Body", "Closing", "Sign-off",
+      "Global", "Letter shape", "Header", "Greeting", "Opening", "Body", "Closing", "Sign-off",
     ]);
     expect(section("Global").getByText(/when a letter is written at all/)).toBeInTheDocument();
     expect(section("Opening").getByText(/the problem the employer is hiring to solve/)).toBeInTheDocument();

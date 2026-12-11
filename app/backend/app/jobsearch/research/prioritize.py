@@ -81,7 +81,7 @@ def known_of(role: Opportunity, profile: Profile, employer: Employer | None,
     years asked, the degree, the distance from home ...; `gating.job_facts`). A fact not stated is left out, so the ask
     that reads it earns nothing (docs/PRD.md 46.7)."""
     today = owner_today()
-    known = employers.facts(employer, today)
+    known = employers.facts(employer, today, profile.settings.layoff_window_days)
     if not any(a.fact in dials.JOB_FACTS for item in profile.items_for(role.target_role)
                for a in (item.members if isinstance(item, Group) else [item])):
         return known  # no ask reads the posting's own facts: nothing to work out

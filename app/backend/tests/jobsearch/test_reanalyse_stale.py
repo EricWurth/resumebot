@@ -9,6 +9,7 @@ from sqlalchemy import select
 from app import db
 from app.jobsearch import stages
 from app.jobsearch.models import Employer, JobPosting, Opportunity
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import analysis, requeue
 from app.models.work import TrailEvent
@@ -56,9 +57,12 @@ async def test_a_text_saved_after_the_research_queues_the_role_again(js):
         employer = Employer(owner=OWNER, key="acme", name="Acme", ats=EXAMPLE_SYSTEM, board={"slug": "acme"})
         session.add(employer)
         await session.flush()
-        session.add(JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id="4012", company="Acme",
-                               title="Role a", match_key="co a|role a", url=LINK, first_seen=LATER, last_seen=LATER,
-                               links=[], opportunity_id=role_id, text=WHOLE_TEXT, detail_at=LATER))
+        made = JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id="4012", company="Acme",
+                          title="Role a", match_key="co a|role a", url=LINK, first_seen=LATER, last_seen=LATER,
+                          links=[], opportunity_id=role_id, detail_at=LATER)
+        session.add(made)
+        await session.flush()
+        await raw_copies.keep_text(session, made, WHOLE_TEXT, LATER)
         await session.commit()
     async with db.session_factory()() as session:
         role = await session.get(Opportunity, role_id)

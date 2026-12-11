@@ -19,9 +19,9 @@ const BOX: Group = {
   members: [level("part-a", "Owned by a nonprofit", 0, { section: "company" }), level("part-b", "Owned by a university", 0, { section: "company" })],
 };
 
-const FIRST_MATCH = "First match (top wins)";
-const HINT = "The first one that is true counts. Put the best at the top.";
-const BOX_HINT = "Earns its points once, when any one of these is true.";
+const FIRST_MATCH = "Tiers";
+const HINT = "The best one that is met counts once. Put the best at the top.";
+const BOX_HINT = "Earns its weight once, when any one of these is true.";
 const NOTE = "A statement lower down is worth more than the one above it. The first true one from the top still counts.";
 const LEVEL = "The statement, one sentence about a posting";
 const PART = "The statement, one sentence about a posting";
@@ -55,13 +55,13 @@ const list = (extra: Extra = {}) => render(<Held start={LIST} as={FirstMatchRow}
 const box = (extra: Extra = {}) => render(<Held start={BOX} as={AnyOfRow} {...extra} />);
 const sentences = () => screen.getAllByLabelText(LEVEL).map((e) => (e as HTMLTextAreaElement).value);
 const parts = () => screen.getAllByLabelText(PART).map((e) => (e as HTMLTextAreaElement).value);
-const rowOf = (says: string) => screen.getByLabelText(`Points for ${says}`).closest("li") as HTMLElement;
+const rowOf = (says: string) => screen.getByLabelText(`Weight for ${says}`).closest("li") as HTMLElement;
 /** The names of the things the keyboard stops on, in the order it stops on them. */
 const stops = (root: HTMLElement) =>
   Array.from(root.querySelectorAll<HTMLElement>("input, textarea, select, button")).map((e) => e.getAttribute("aria-label") ?? e.textContent ?? "");
 
 describe("a first match row", () => {
-  it("is a named block headed First match (top wins), with its one plain line and nothing else on it but its rows and two buttons", () => {
+  it("is a named block headed Tiers, with its one plain line and nothing else on it but its rows and two buttons", () => {
     list();
     const block = screen.getByRole("group", { name: FIRST_MATCH });
     expect(within(block).getByRole("heading", { level: 3, name: FIRST_MATCH })).toBeInTheDocument();
@@ -80,12 +80,12 @@ describe("a first match row", () => {
     list();
     expect(sentences()).toEqual(["The role is mostly building", "The role is partly building", "The role touches building"]);
     expect(screen.getAllByRole("spinbutton").map((e) => [e.getAttribute("aria-label"), (e as HTMLInputElement).value])).toEqual([
-      ["Points for The role is mostly building", "4"],
-      ["Points for The role is partly building", "3"],
-      ["Points for The role touches building", "2"],
+      ["Weight for The role is mostly building", "4"],
+      ["Weight for The role is partly building", "3"],
+      ["Weight for The role touches building", "2"],
     ]);
     for (const field of screen.getAllByLabelText(LEVEL)) expect(field).not.toHaveAttribute("maxlength"); // no limit on a sentence
-    expect(screen.getByLabelText("Points for The role is mostly building")).toHaveAttribute("data-sign", "plus");
+    expect(screen.getByLabelText("Weight for The role is mostly building")).toHaveAttribute("data-sign", "plus");
   });
 
   it("edits a statement's sentence and points in place, a number kept as a whole one, and tells the page", () => {
@@ -94,10 +94,10 @@ describe("a first match row", () => {
     fireEvent.change(screen.getAllByLabelText(LEVEL)[1], { target: { value: "The role is half building" } });
     expect((seen.mock.lastCall![0] as Group).members[1]).toMatchObject({ id: "lvl-b", says: "The role is half building", points: 3 });
     // Edited 2026-10-27 (PRD 30.10): typing -2 saved -2 (and showed a minus); Prioritization only adds points, so it is 0.
-    fireEvent.change(screen.getByLabelText("Points for The role is half building"), { target: { value: "-2" } });
+    fireEvent.change(screen.getByLabelText("Weight for The role is half building"), { target: { value: "-2" } });
     expect((seen.mock.lastCall![0] as Group).members[1]).toMatchObject({ id: "lvl-b", points: 0 });
-    expect(screen.getByLabelText("Points for The role is half building")).toHaveAttribute("min", "0");
-    fireEvent.change(screen.getByLabelText("Points for The role is half building"), { target: { value: "2.7" } });
+    expect(screen.getByLabelText("Weight for The role is half building")).toHaveAttribute("min", "0");
+    fireEvent.change(screen.getByLabelText("Weight for The role is half building"), { target: { value: "2.7" } });
     expect((seen.mock.lastCall![0] as Group).members[1]).toMatchObject({ points: 2 });
   });
 
@@ -160,7 +160,7 @@ describe("a first match row", () => {
   it("is reached by the keyboard in reading order: a statement's points, its sentence, then its buttons, statement by statement, then the row's two", () => {
     list();
     expect(stops(rowOf("The role is partly building"))).toEqual([
-      "Points for The role is partly building",
+      "Weight for The role is partly building",
       LEVEL,
       "Answer from the company record instead: The role is partly building",
       "Move up: The role is partly building",
@@ -168,9 +168,9 @@ describe("a first match row", () => {
       "Remove The role is partly building",
     ]);
     expect(stops(screen.getByRole("group"))).toEqual([
-      "Points for The role is mostly building", LEVEL, "Answer from the company record instead: The role is mostly building", "Move down: The role is mostly building", "Remove The role is mostly building",
-      "Points for The role is partly building", LEVEL, "Answer from the company record instead: The role is partly building", "Move up: The role is partly building", "Move down: The role is partly building", "Remove The role is partly building",
-      "Points for The role touches building", LEVEL, "Answer from the company record instead: The role touches building", "Move up: The role touches building", "Remove The role touches building",
+      "Weight for The role is mostly building", LEVEL, "Answer from the company record instead: The role is mostly building", "Move down: The role is mostly building", "Remove The role is mostly building",
+      "Weight for The role is partly building", LEVEL, "Answer from the company record instead: The role is partly building", "Move up: The role is partly building", "Move down: The role is partly building", "Remove The role is partly building",
+      "Weight for The role touches building", LEVEL, "Answer from the company record instead: The role touches building", "Move up: The role touches building", "Remove The role touches building",
       "Add a statement to the row: The role is mostly building", "Remove this row: The role is mostly building",
     ]);
   });
@@ -225,10 +225,10 @@ describe("a first match row", () => {
   it("says in one quiet line, not as an error, when a statement lower down is worth more than the one above it, and not otherwise", () => {
     list();
     expect(screen.queryByText(NOTE)).toBeNull();
-    fireEvent.change(screen.getByLabelText("Points for The role touches building"), { target: { value: "6" } });
+    fireEvent.change(screen.getByLabelText("Weight for The role touches building"), { target: { value: "6" } });
     expect(screen.getByText(NOTE)).toHaveAttribute("role", "note");
     expect(screen.queryByRole("alert")).toBeNull();
-    fireEvent.change(screen.getByLabelText("Points for The role touches building"), { target: { value: "1" } });
+    fireEvent.change(screen.getByLabelText("Weight for The role touches building"), { target: { value: "1" } });
     expect(screen.queryByText(NOTE)).toBeNull();
   });
 
@@ -266,7 +266,7 @@ describe("an any-of row", () => {
     expect(block).toHaveAccessibleDescription(BOX_HINT);
     // One points box, on the row: a statement of an "any of" row has none of its own.
     expect(screen.getAllByRole("spinbutton")).toHaveLength(1);
-    expect(screen.getByLabelText("Points for the row: Owned by a nonprofit")).toHaveValue(2);
+    expect(screen.getByLabelText("Weight for the row: Owned by a nonprofit")).toHaveValue(2);
     expect(parts()).toEqual(["Owned by a nonprofit", "Owned by a university"]);
     expect(within(block).getByRole("button", { name: "Add a statement to the row: Owned by a nonprofit" })).toHaveClass("fi-link");
     expect(within(block).getByRole("button", { name: "Remove this row: Owned by a nonprofit" })).toHaveClass("fi-link", "is-danger");
@@ -275,7 +275,7 @@ describe("an any-of row", () => {
   it("changes the row's points and a statement's sentence, and tells the page", () => {
     const seen = vi.fn();
     box({ seen });
-    fireEvent.change(screen.getByLabelText("Points for the row: Owned by a nonprofit"), { target: { value: "3" } });
+    fireEvent.change(screen.getByLabelText("Weight for the row: Owned by a nonprofit"), { target: { value: "3" } });
     expect(seen).toHaveBeenLastCalledWith(expect.objectContaining({ points: 3 }));
     fireEvent.change(screen.getAllByLabelText(PART)[1], { target: { value: "Owned by a college" } });
     expect((seen.mock.lastCall![0] as Group).members[1]).toMatchObject({ id: "part-b", says: "Owned by a college", points: 0 });
@@ -317,7 +317,7 @@ describe("an any-of row", () => {
   it("is reached by the keyboard in reading order: the row's points, then each statement's sentence and Remove, then the row's two buttons", () => {
     box();
     expect(stops(screen.getByRole("group"))).toEqual([
-      "Points for the row: Owned by a nonprofit",
+      "Weight for the row: Owned by a nonprofit",
       PART, "Answer from the company record instead: Owned by a nonprofit", "Remove Owned by a nonprofit",
       PART, "Answer from the company record instead: Owned by a university", "Remove Owned by a university",
       "Add a statement to the row: Owned by a nonprofit", "Remove this row: Owned by a nonprofit",

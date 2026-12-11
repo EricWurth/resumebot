@@ -8,10 +8,9 @@ import time
 import httpx
 import pytest
 
-from app.jobsearch.adapters import ADAPTERS, html_to_text
+from app.jobsearch.adapters import html_to_text
 from app.jobsearch.adapters._common import _from_jsonld
 from app.jobsearch.fetch.polite import Fetcher
-from app.sites import registry
 
 
 async def test_html_to_text_makes_lines_and_bullets():
@@ -136,14 +135,5 @@ def test_a_page_too_long_to_read_is_not_read_in_part():
     assert page_text("<p>" + "word " * (HTML_TEXT_MAX // 5 + 10) + "</p>") is None
     assert page_text("<script>" + "x" * (HTML_TEXT_MAX * 2) + "</script><p>The posting.</p>") == "The posting."
 
-
-# --- asking an open feed whether a board by a name exists (docs/PRD.md 28.2) -----------------------------------------
-
-def test_the_feeds_that_name_an_employer_are_asked_before_the_ones_that_never_do_and_each_in_its_place():
-    asked = {named: [k for k, a in ADAPTERS.items() if a.probe_names is named] for named in (True, False, None)}
-    in_order = {key: at for at, key in enumerate(registry.order())}
-    for named in (True, False):
-        assert asked[named], "both kinds of feed are there"
-        assert asked[named] == sorted(asked[named], key=in_order.__getitem__), "each in its runbook's place"
 
 

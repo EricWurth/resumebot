@@ -95,17 +95,22 @@ def pdf_view(data: bytes) -> dict:
 
 
 @functools.cache
-def render_all() -> dict:
-    out: dict = {}
-    for key, (resume, margin) in RESUME_CASES.items():
-        out[f"resume:{key}"] = {"docx": docx_view(docs_render.resume_docx(resume, margin_inches=margin)),
-                                "pdf": pdf_view(docs_render.resume_pdf(resume, margin_inches=margin))}
-    for key, (letter, resume, company, role, margin) in LETTER_CASES.items():
-        args = (LETTERS[letter], resume, company, DAY)
-        kw = {"margin_inches": margin, "role_title": role}
-        out[f"letter:{key}"] = {"docx": docx_view(docs_render.letter_docx(*args, **kw)),
-                                "pdf": pdf_view(docs_render.letter_pdf(*args, **kw))}
-    return out
+def render_case(key: str) -> dict:
+    """The docx and pdf views of one golden case, `resume:<name>` or `letter:<name>`."""
+    kind, name = key.split(":")
+    if kind == "resume":
+        resume, margin = RESUME_CASES[name]
+        return {"docx": docx_view(docs_render.resume_docx(resume, margin_inches=margin)),
+                "pdf": pdf_view(docs_render.resume_pdf(resume, margin_inches=margin))}
+    letter, resume, company, role, margin = LETTER_CASES[name]
+    args = (LETTERS[letter], resume, company, DAY)
+    kw = {"margin_inches": margin, "role_title": role}
+    return {"docx": docx_view(docs_render.letter_docx(*args, **kw)),
+            "pdf": pdf_view(docs_render.letter_pdf(*args, **kw))}
+
+
+def case_keys() -> list[str]:
+    return sorted([f"resume:{k}" for k in RESUME_CASES] + [f"letter:{k}" for k in LETTER_CASES])
 
 
 _GOLDEN = json.loads(GOLDEN.read_text(encoding="utf-8")) if GOLDEN.exists() else {}
@@ -113,14 +118,15 @@ _GOLDEN = json.loads(GOLDEN.read_text(encoding="utf-8")) if GOLDEN.exists() else
 
 @pytest.mark.parametrize("case", sorted(_GOLDEN))
 def test_the_document_renders_as_it_always_has(case):
-    assert render_all()[case] == _GOLDEN[case]
+    assert render_case(case) == _GOLDEN[case]
 
 
 def test_every_case_has_a_golden_entry():
-    assert sorted(render_all()) == sorted(_GOLDEN)
+    assert case_keys() == sorted(_GOLDEN)
 
 
 if __name__ == "__main__" and "--write" in sys.argv:
     GOLDEN.parent.mkdir(exist_ok=True)
-    GOLDEN.write_text(json.dumps(render_all(), indent=1, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    rendered = {k: render_case(k) for k in case_keys()}
+    GOLDEN.write_text(json.dumps(rendered, indent=1, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
     print("wrote", GOLDEN)

@@ -9,13 +9,18 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import db
+from app.jobsearch import off_turn
 from app.jobsearch.doors import tools
 from app.jobsearch.employers import core as employers
 from app.jobsearch.employers import employer_list
 from app.jobsearch.employers import pairs as employer_pairs
 from app.jobsearch.imports import tracker
 from app.jobsearch.missions import catch_up
+from app.jobsearch.missions.catch_up import READ_AT_ONCE
 from app.jobsearch.models import Employer
+from app.jobsearch.research import analysis
+from app.timeutil import utc_now
 
 
 @dataclass
@@ -40,7 +45,11 @@ async def tracker_file(session: AsyncSession, owner: str, source, *, dry_run: bo
 
     With `dry_run` the same reading is done and the catch-up is not started: `would_research` says how many roles it
     would research. The caller rolls the session back."""
-    counts = await tracker.import_tracker(session, owner, source)
+    if dry_run:
+        return await _dry_run(session, owner, source)
+    counts = await tracker.import_tracker(session, owner, source)  # its own short turns, a batch at a time
+    await db.release_if_free(session)
+    # Settling the employers is a turn of its own, and the catch-up another: neither waits for the file's batches.
     await employers.settle(session, owner)
     notes: list[str] = []
     # The import stands whatever the duplicate check finds (docs/PRD.md 36.5).
@@ -50,10 +59,27 @@ async def tracker_file(session: AsyncSession, owner: str, source, *, dry_run: bo
         counts |= {f"employers {k}": v for k, v in duplicates.items()}
     except Exception as exc:
         notes.append(f"the employers were not checked for duplicates ({type(exc).__name__})")
-    if dry_run:
-        wanted = await catch_up.plan(session, owner, ordered=False)
-        return TrackerBrought(counts, notes, would_research=len(wanted.picked))
+    await db.release_if_free(session)
     return TrackerBrought(counts, notes, started=await catch_up.start(session, owner))
+
+
+async def _dry_run(session: AsyncSession, owner: str, source) -> TrackerBrought:
+    """The reading of `tracker_file` with nothing written and no writer's turn taken: the file's counts, and how many
+    roles the catch-up would research (the roles it would have, the file's new ones included). The employers are not
+    settled, which writes, so the duplicate employers' counts are not in a dry run's answer."""
+    rows = tracker.read_tracker(source)
+    async with off_turn.reading(session) as reader:
+        plan = await tracker.plan_import(reader, owner, rows, utc_now())
+        wanted = await catch_up.plan(reader, owner, ordered=False)
+        updated = {role_id: fields for role_id, fields, _ in plan.updates}
+        # A role the file brings up to date may enter or leave the stages the catch-up reads.
+        picked = {r.id for r in wanted.picked if r.id not in updated or updated[r.id]["status"] in READ_AT_ONCE}
+        for r in wanted.brought:
+            if r.id in updated and r.analysis_state in (None, analysis.FAILED):
+                if updated[r.id]["status"] in READ_AT_ONCE:
+                    picked.add(r.id)
+        would = len(picked) + sum(1 for v in plan.new if v["status"] in READ_AT_ONCE)
+    return TrackerBrought(plan.would_count(), [], would_research=would)
 
 
 @dataclass

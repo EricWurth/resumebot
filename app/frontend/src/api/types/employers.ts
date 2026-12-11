@@ -40,7 +40,7 @@ export interface Employer {
   fetch_note?: string | null;
   open_roles?: number | null;
   /** How fast it is hiring, counted from its board (the app's own count). */
-  hiring?: { open: number; opened: number; closed: number; days: number; since: string | null } | null;
+  hiring?: { found: number; newest: string | null; days: number } | null;
   /** Its own site (docs/PRD.md 29.1): the watch switch, set on this page. Null when no address is known. `status` is
    * Where to look's words for it, and says "Off: <system> is switched off" when the owner switched its job system off.
    * `watched_for` is `in_play` while the watch is on because the app switched it on for a role in play (29.9). */

@@ -46,28 +46,82 @@ def _kind(name: str) -> str:
     raise ReadError(WRONG_KIND)
 
 
+_SKIPPED = ("Fallback", "del", "moveFrom")  # a text box: its choice, not its fallback; deleted text is gone
+
+
+def _paragraph_text(paragraph_element) -> str:
+    """A paragraph's text from every `w:t` under it in document order (so a tracked insertion, a hyperlink and a
+    content control inside it count), a tab as a tab and a break as a newline; deleted text is left out."""
+    from docx.oxml.ns import qn
+
+    skipped = {qn(f"w:{n}") if n != "Fallback" else n for n in _SKIPPED}
+    parts: list[str] = []
+
+    def walk(node) -> None:
+        for child in node:
+            tag = child.tag
+            if not isinstance(tag, str):
+                continue
+            if tag in skipped or tag.endswith("}Fallback"):
+                continue
+            if tag == qn("w:t"):
+                parts.append(child.text or "")
+            elif tag == qn("w:noBreakHyphen"):
+                parts.append("-")  # a soft hyphen (w:softHyphen) is only a break hint, and is left out
+            elif tag == qn("w:tab"):
+                parts.append("\t")
+            elif tag == qn("w:p"):
+                parts.append("\n")  # a paragraph inside a text box is a line of its own
+                walk(child)
+            elif tag in (qn("w:br"), qn("w:cr")):
+                parts.append("\n")
+            else:
+                walk(child)
+
+    walk(paragraph_element)
+    return "".join(parts)
+
+
 def _docx_blocks(container) -> list[str]:
     """The lines of a Word container (the document, a page header or a table cell) in page order: a paragraph is a line,
-    and a table is a line for each row, its cells divided by ` | `."""
+    and a table is a line for each row, its cells divided by ` | `. A content control's paragraphs and tables are
+    read in place; a cell merged down several rows shows on its first row only."""
+    from docx.oxml.ns import qn
     from docx.table import Table
 
+    root = getattr(container, "_element", None)
+    if root is None:
+        root = container._tc
+    body = root.find(qn("w:body")) if root.tag == qn("w:document") else root
+
     lines: list[str] = []
-    for block in container.iter_inner_content():
-        if isinstance(block, Table):
-            for row in block.rows:
-                cells: list[str] = []
-                seen = set()
-                for cell in row.cells:
-                    if id(cell._tc) in seen:  # a merged cell shows once for each column it spans
-                        continue
-                    seen.add(id(cell._tc))
-                    text = " ".join(line.strip() for line in _docx_blocks(cell) if line.strip())
-                    if text:
-                        cells.append(text)
-                if cells:
-                    lines.append(" | ".join(cells))
-        else:
-            lines.append(block.text)
+
+    def blocks(node) -> None:
+        for child in node:
+            if child.tag == qn("w:p"):
+                lines.append(_paragraph_text(child))
+            elif child.tag == qn("w:tbl"):
+                table(Table(child, container))
+            elif child.tag == qn("w:sdt"):
+                content = child.find(qn("w:sdtContent"))
+                if content is not None:
+                    blocks(content)
+
+    def table(grid) -> None:
+        seen: set = set()  # the cells themselves, so a horizontal span and a vertical merge each show once
+        for row in grid.rows:
+            cells: list[str] = []
+            for cell in row.cells:
+                if cell._tc in seen:
+                    continue
+                seen.add(cell._tc)
+                text = " ".join(line.strip() for line in _docx_blocks(cell) if line.strip())
+                if text:
+                    cells.append(text)
+            if cells:
+                lines.append(" | ".join(cells))
+
+    blocks(body)
     return lines
 
 

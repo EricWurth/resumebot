@@ -20,33 +20,49 @@ class _Result:
 
 
 class _Session:
-    def __init__(self, kept, dropped):
-        self.answers = [kept, dropped]
+    """Answers each read with the next EXPORT_SLICE rows of `rows` (a row's first value is its place in the table)."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.asked = 0
 
     async def execute(self, _statement):
-        return _Result(self.answers.pop(0))
+        start = self.asked * tracker.EXPORT_SLICE
+        self.asked += 1
+        return _Result(self.rows[start:start + tracker.EXPORT_SLICE])
 
 
-def _kept(n):
-    status_at = tracker.COLUMNS.index("status")
+def _wanted():
+    shown = [tracker.ATTR[c] for c in tracker.COLUMNS]
+    return list(dict.fromkeys([*shown, "screened_out_reason", "created_at"]))
+
+
+def _table(n):
+    """n made-up rows in the shape `export_rows` reads: place, then the wanted columns; every other one screened out."""
+    wanted = _wanted()
     rows = []
     for i in range(n):
-        values = [f"v{i}-{c}" for c in tracker.COLUMNS]
-        values[status_at] = stages.GATED_OUT if i % 2 else next(iter(stages.LABELS))
-        rows.append(tuple(values))
+        values = {name: f"v{i}-{name}" for name in wanted}
+        values["status"] = stages.GATED_OUT if i % 2 else next(iter(stages.LABELS))
+        values["created_at"] = datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC) + datetime.timedelta(minutes=i)
+        rows.append((i + 1, *[values[name] for name in wanted]))
     return rows
 
 
 def test_sliced_rows_equal_the_unsliced_rows_and_the_loop_is_yielded_to():
-    kept = _kept(ROWS)
-    dropped = [tuple(f"d{i}-{j}" for j in range(8)) for i in range(ROWS)]
+    table = _table(ROWS)
+    wanted = _wanted()
+    shown = [tracker.ATTR[c] for c in tracker.COLUMNS]
     status_at = tracker.COLUMNS.index("status")
-    want_kept = []
-    for values in kept:
-        row = [tracker._cell(v) for v in values]
-        row[status_at] = stages.LABELS.get(values[status_at], values[status_at])
-        want_kept.append(row)
-    want_dropped = [[tracker._cell(v) for v in values] for values in dropped]
+    want_kept, want_dropped = [], []
+    for _place, *values in table:
+        by = dict(zip(wanted, values, strict=True))
+        if by["status"] == stages.GATED_OUT:
+            want_dropped.append([tracker._cell(by[n]) for n in tracker.SCREENED_ATTRS])
+        else:
+            row = [tracker._cell(by[n]) for n in shown]
+            row[status_at] = stages.LABELS.get(by["status"], by["status"])
+            want_kept.append(row)
 
     ticks = 0
 
@@ -58,14 +74,16 @@ def test_sliced_rows_equal_the_unsliced_rows_and_the_loop_is_yielded_to():
 
     async def run():
         task = asyncio.create_task(ticker())
-        out = await tracker.export_rows(_Session(kept, dropped), "owner")
+        session = _Session(table)
+        out = await tracker.export_rows(session, "owner")
         task.cancel()
-        return out
+        return out, session.asked
 
-    got_kept, got_dropped = asyncio.run(run())
+    (got_kept, got_dropped), asked = asyncio.run(run())
     assert got_kept == want_kept
     assert got_dropped == want_dropped
-    assert ticks >= 6  # three slices of each sheet, each yielding once
+    assert asked == 3  # 2 * EXPORT_SLICE + 7 roles: three reads of a slice each, none of the whole table
+    assert ticks >= 5  # a yield between the reads and after each slice built
 
 
 def test_the_turn_log_makes_its_folder_once_and_retries_after_a_failure(tmp_path, monkeypatch):

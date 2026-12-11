@@ -42,6 +42,30 @@ export function topicsOf(topics: readonly LiveTopic[]): OpenLive {
   return (onEvent, onState) => liveHub.subscribe(topics, onEvent, onState);
 }
 
+/** How long a reload the live stream asked for waits for others the stream asks for in the meantime: one read answers
+ * them all (the owner's own clicks and his own changes do not wait). */
+export const LIVE_COALESCE_MS = 1200;
+
+/** A trailing coalesce of reads the live stream asks for. `ask` starts one wait if none is running; every `ask` while it
+ * runs joins it, and `run` is called once when it ends. It is not a poll: nothing runs unless the stream asked. */
+export function coalesced(run: () => void, ms: number = LIVE_COALESCE_MS) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    ask(): void {
+      if (timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        run();
+      }, ms);
+    },
+    cancel(): void {
+      if (timer === null) return;
+      clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
 /** A start that is counted: `begin` runs when the first screen starts the store, and what it returns runs when the last
  * one stops. */
 export function counted(begin: () => () => void) {

@@ -17,6 +17,7 @@ from app.jobsearch.fit import freshness, scoring
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import JobPosting, Opportunity
 from app.jobsearch.pipeline import row as role_row
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.profile import schema as p
 from app.jobsearch.profile import scoring as ps
 from app.jobsearch.profile import store as profile_store
@@ -77,12 +78,14 @@ async def _role(session, profile, company, said=("met", "met", "not"), *, resear
     elif researched:
         prioritize.work_out(role, profile, employer=employer, version=version)
     if posting:
-        session.add(JobPosting(
+        made = JobPosting(
             owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=f"R-{company}", company=company,
             title=title, match_key=match_key(company, title), url=role.url, location="Remote", work_mode="remote",
-            text=f"The whole posting for {company}." + FILLER,
             route=route, judged_by=judged.TITLE_CHECK, first_seen=NOW,
-            last_seen=NOW, filtered_at=NOW, links=[], fit_prob=prob, opportunity_id=role.id, target_role=target))
+            last_seen=NOW, filtered_at=NOW, links=[], fit_prob=prob, opportunity_id=role.id, target_role=target)
+        session.add(made)
+        await session.flush()
+        await raw_copies.keep_text(session, made, f"The whole posting for {company}." + FILLER, NOW)
     return role
 
 
@@ -377,8 +380,8 @@ async def test_a_save_that_moves_no_percent_says_none_changed_and_a_restored_ver
         profile = await _profile(session)
         await _role(session, profile, "Fabrikam", researched=True)
         await session.commit()
-    notes = {"notes": [{"id": "n", "text": "A note.", "source": "somewhere"}]}
-    saved = await client.put("/api/v1/profile/scoring", json={"data": {**FIVE, **notes}})
+    weight = {"match_weight": 0.6}
+    saved = await client.put("/api/v1/profile/scoring", json={"data": {**FIVE, **weight}})
     assert bare(saved.json()) == {"saved": True, "version": 2, "said": "Worked out 1 score again: none changed."}
     bigger = {"asks": [{**FIVE["asks"][0], "points": 4}, *FIVE["asks"][1:]]}
     await client.put("/api/v1/profile/scoring", json={"data": bigger})

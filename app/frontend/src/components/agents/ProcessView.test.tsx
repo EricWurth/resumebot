@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import { OVERVIEW } from "./how.fixture";
-import { ProcessView, comparePathNumbers, embedCondition, FLOW_MIN_ZOOM, isDefaultPath, seedForWideBoard } from "process-view";
+import { ProcessView, comparePathNumbers, embedCondition, isDefaultPath, seedForWideBoard } from "process-view";
 import { harnessToProcess } from "./harnessProcess";
 
 // The search for roles, as How they work feeds it: a start, three tasks, a call to a sub-process, one question and an end.
@@ -131,12 +131,6 @@ describe("ProcessView", () => {
 });
 
 describe("the Process flow board's framing", () => {
-  it("lets a tall graph be fitted below React Flow's default 0.5 zoom", () => {
-    // A 23-step chain is ~1400px tall on a 600px board: it needs about 0.3. The default floor of 0.5
-    // made fitView stop early and clip both ends.
-    expect(FLOW_MIN_ZOOM).toBeLessThan(0.3);
-  });
-
   it("turns a tall seed on its side for the wide board, and leaves a wide one alone", () => {
     const block = (id: string, x: number, y: number) => ({ id, position: { x, y }, data: {} });
     const column = [block("a", 0, 0), block("b", 0, 300), block("c", 0, 600)];

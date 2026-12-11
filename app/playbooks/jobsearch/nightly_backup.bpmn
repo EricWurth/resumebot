@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Job search: "Back up after the night" (docs/PRD.md path 17.11). The last thing the day does: one compressed backup of
+     the database in the data folder, the old ones deleted. Nothing leaves the computer. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                  xmlns:porter="http://porter.local/bpmn/ext"
+                  id="Definitions_jobsearch_nightly_backup" targetNamespace="http://porter.local/bpmn">
+  <bpmn:process id="Process_jobsearch_nightly_backup" name="Back up after the night" porter:key="jobsearch_nightly_backup" isExecutable="true">
+    <bpmn:documentation>One backup, made after the day's runs have finished and nothing is working (no mission run open, no runner busy, no hand-out held, no packet being written, no browser item leased), once for each day, at the end of the last block of ticked hours of the day's reading missions (even when that is midnight); if the day's work runs past that block, at the first quiet moment after it, before the next day. It runs only while "Back up every night" in Agent Settings is on. The backup is SQLite's own online backup, which reads a snapshot while the app goes on writing, so no write waits for it. It is checked before it is kept, compressed, written under a temporary name and moved into place when whole, in the data folder's backups folder and nowhere else; only then are the backups older than "Days of backups kept" deleted, of every kind, never the new one. A backup that fails its check keeps nothing and deletes nothing, and is tried again an hour later. Nothing is sent off the computer.</bpmn:documentation>
+    <bpmn:extensionElements>
+      <porter:dataModel>
+        <porter:field path="owner" type="string" description="Whose backup this is."/>
+        <porter:field path="night" type="string" description="The day this backup covers: the owner's calendar day."/>
+        <porter:field path="written" type="object" description="The backup that was written."/>
+        <porter:field path="written.name" type="string" description="The file's name in the backups folder."/>
+        <porter:field path="written.bytes" type="number" description="The file's size in bytes."/>
+        <porter:field path="pruned" type="object" description="What the pruning did."/>
+        <porter:field path="pruned.days" type="number" description="The days of backups kept, as the owner set them."/>
+        <porter:field path="pruned.deleted" type="number" description="How many older backups were deleted."/>
+      </porter:dataModel>
+    </bpmn:extensionElements>
+    <bpmn:laneSet id="LaneSet_jobsearch_nightly_backup">
+      <bpmn:lane id="Lane_backup_app" name="Job search: write, prune, say so (code)">
+        <bpmn:flowNodeRef>Start_backup</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Write_backup</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Prune_old</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Record_backup</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>End_backup</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="Start_backup" name="The day's work has stopped">
+      <!-- code: backend/app/jobsearch/work/night_backup.py, backend/app/jobsearch/work/queue/handlers.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: The minute tick finds the last block of ticked hours of a day over, nothing working, and no backup made for that day, with "Back up every night" on.
+Rules:
+1. One backup for each day: the day is marked covered when the run has ended well, so a restart makes no second one and a computer that was asleep through the block makes the backup when it wakes.
+2. One run at a time; a run left open by an app that stopped is closed by the next.
+Outputs: A run of this process.
+What the owner sees: Nothing yet.</bpmn:documentation>
+      <bpmn:outgoing>S_Start_backup__Write_backup</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="Write_backup" name="Write the compressed backup" porter:action="jobs.backup_write" porter:output="written">
+      <!-- code: backend/app/jobsearch/work/night_backup.py, backend/app/backups.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: The night's work has stopped.
+Rules:
+1. The copy is SQLite's online backup of the database, made while the app goes on writing; it holds no write lock.
+2. It is checked (quick_check and foreign_key_check) before it is kept. A copy that fails keeps nothing, deletes nothing and ends the run.
+3. It is compressed under a temporary name and moved into the data folder's backups folder when whole, readable by this user only.
+Outputs: `written.name` and `written.bytes`.
+What the owner sees: Nothing at this step.</bpmn:documentation>
+      <bpmn:incoming>S_Start_backup__Write_backup</bpmn:incoming>
+      <bpmn:outgoing>S_Write_backup__Prune_old</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="Prune_old" name="Delete the backups older than the days kept" porter:action="jobs.backup_prune" porter:output="pruned">
+      <!-- code: backend/app/jobsearch/work/night_backup.py, backend/app/backups.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: The backup was written and checked.
+Rules:
+1. Every backup in the backups folder whose name says it is older than "Days of backups kept" is deleted, of every kind the app or the old scripts made (compressed, plain, old dumps), never the one just written.
+2. Nothing outside the backups folder is touched.
+Outputs: `pruned.days` and `pruned.deleted`.
+What the owner sees: Nothing at this step.</bpmn:documentation>
+      <bpmn:incoming>S_Write_backup__Prune_old</bpmn:incoming>
+      <bpmn:outgoing>S_Prune_old__Record_backup</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="Record_backup" name="Say so in Activity" porter:action="jobs.backup_record">
+      <!-- code: backend/app/jobsearch/work/night_backup.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: The old backups were deleted.
+Rules:
+1. One line in Activity with the backup's size and the days kept.
+Outputs: Nothing.
+What the owner sees: a line in Activity: the nightly backup was made.</bpmn:documentation>
+      <bpmn:incoming>S_Prune_old__Record_backup</bpmn:incoming>
+      <bpmn:outgoing>S_Record_backup__End_backup</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="End_backup" name="The night is backed up">
+      <bpmn:documentation>Actor: Job search.
+Trigger: The backup was recorded.
+Outputs: Nothing.
+What the owner sees: Nothing more.</bpmn:documentation>
+      <bpmn:incoming>S_Record_backup__End_backup</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="S_Start_backup__Write_backup" sourceRef="Start_backup" targetRef="Write_backup"/>
+    <bpmn:sequenceFlow id="S_Write_backup__Prune_old" sourceRef="Write_backup" targetRef="Prune_old"/>
+    <bpmn:sequenceFlow id="S_Prune_old__Record_backup" sourceRef="Prune_old" targetRef="Record_backup"/>
+    <bpmn:sequenceFlow id="S_Record_backup__End_backup" sourceRef="Record_backup" targetRef="End_backup"/>
+  </bpmn:process>
+</bpmn:definitions>

@@ -6,6 +6,7 @@ from datetime import date
 
 from app.jobsearch.interviews import coach_checks
 from app.jobsearch.profile.documents import Resume, Writing
+from app.jobsearch.profile.schema import Settings
 
 TODAY = date(2026, 10, 29)
 SOURCE = {"url": "https://news.example.test/acme-board", "title": "Acme names a board chair",
@@ -39,7 +40,8 @@ def context(**changes) -> coach_checks.Context:
     resume = Resume.model_validate(MASTER)
     base = dict(
         resume=resume, writing=Writing(), stories={"risk": "The risk group"}, people=copy.deepcopy(PEOPLE),
-        round_kind="hiring_manager", today=TODAY, has_interview_rules=False)
+        round_kind="hiring_manager", today=TODAY, has_interview_rules=False,
+        budget=coach_checks.budget_of(Settings()))
     return coach_checks.Context.make(**{**base, **changes})
 
 

@@ -69,3 +69,17 @@ def test_the_other_ranges_a_posting_gives_are_noted_beside_the_first_one():
             "In New York the pay range is $130,000 - $160,000 per year.")
     pay = sf.fill(text, listing_title="").fields["pay"]
     assert pay.value == "$100,000-$120,000" and pay.also == ("$130,000-$160,000",)
+
+
+def test_the_records_years_follow_the_gates_reading():
+    from app.jobsearch.gating import posting_facts as pf
+    for text in ("Founded 25 years ago, we value experience.",
+                 "We have 20 years in business and need experience in widgets.",
+                 "Requires 99 years of experience.",
+                 "Requires 41 years of experience."):
+        assert "years" not in sf.fill(text, listing_title="").fields, text
+        assert pf.extract(text).experience is None, text
+    text = "20 years in business." + chr(10) + "3 years of experience required."
+    years = sf.fill(text, listing_title="").fields["years"]
+    assert (years.value, years.quote) == (3, "3 years of experience required.")
+    assert str(years.value) == pf.extract(text).experience.value

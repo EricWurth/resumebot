@@ -20,8 +20,13 @@ from tests.split.test_page_reads_take_no_write_lock import turns_recorded
 from tests.support import NOON, OWNER, load_profile, pin_clock
 
 TOKEN = "js_owner_token_page_1234567890"
-READS = ["health", "mail.state", "night.summary", "onboarding.state", "postings.sample", "profile.read", "queues",
-         "reanalysis.compare", "resume.read", "role.state", "stops.list"]
+READS = ["boards.reads", "data.rules", "followup.count", "health", "launch.kpis", "mail.state", "night.summary",
+         "night.verdict",
+         "onboarding.state",
+         "packets.outcomes",
+         "postings.sample",
+         "profile.read", "queues", "reanalysis.compare", "resume.read", "role.state", "sites.sample", "stops.list",
+         "writers.check"]
 
 
 PACKAGE = "app.jobsearch.owner_actions"
@@ -54,7 +59,7 @@ def test_the_door_module_loads_no_engine_module():
     assert _engine_modules_in(with_door) == []
 
 
-def test_the_actions_that_only_read_are_these_eleven():
+def test_the_actions_that_only_read_are_these_seventeen():
     assert sorted(name for name, action in REGISTRY.items() if not action.writes) == READS
 
 

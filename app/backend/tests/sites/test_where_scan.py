@@ -9,6 +9,8 @@ from app import db
 from app.jobsearch import ats
 from app.jobsearch.models import Opportunity
 from app.sites import avoid, where, where_view
+from app.sites.models import Site
+from app.timeutil import utc_now
 from tests.sites.builders import SYSTEM_A, SYSTEM_B, SYSTEM_C, UNREAD, board_link, posting_link
 from tests.sites.test_where_sources import _linked, _role, _world
 from tests.support import OWNER
@@ -29,7 +31,12 @@ async def _fill(session) -> dict:
     await _linked(session, "https://golf.example.test/jobs/10", "Gated", hours=10, status="gated_out")
     await _linked(session, "not a link at all", "No host", hours=11)
     await _linked(session, posting_link(SYSTEM_B, "cirrus", 3), "Second system link", hours=12)
-    sites["shared"] = await where.add(session, OWNER, board_link(SYSTEM_A, "acme"))
+    # A second site on a board the owner already watches: adding the address would now return the watched site
+    # (PRD 30.3, 2026-11-25), so the row is made directly.
+    sites["shared"] = Site(owner=OWNER, url=board_link(SYSTEM_A, "acme"), kind="job_board", on=True,
+                           added_by=where.OWNER_ADDED, created_at=utc_now(), turned_on_at=utc_now(),
+                           read_by=where.BY_APP)
+    session.add(sites["shared"])
     await session.flush()
     return world
 
@@ -39,8 +46,8 @@ EXPECTED = {
     "golf": ["Employer site"], "hotel": [], "board": ["Front", "Subdomain"], "bad": ["Avoided"],
     "shared": ["Shared acme"],
 }
-EXPECTED_SYSTEMS = {SYSTEM_A: ["Shared acmeco", "Shared acme", "Posting acme"],
-                    SYSTEM_B: ["Second system link"], UNREAD: [], SYSTEM_C: []}
+#: A job system's roles are the open postings its boards read: a link on its host brings none (PRD 30.3, 2026-11-19).
+EXPECTED_SYSTEMS = {SYSTEM_A: ["Posting acme"], SYSTEM_B: [], UNREAD: [], SYSTEM_C: []}
 
 
 async def _names(session, found):
@@ -90,4 +97,4 @@ async def test_whole_page_sends_no_more_statements_than_before(client, transacti
     assert (await client.get("/api/v1/sites")).status_code == 200
     sent = [s for s in transactions.open + [q for t in transactions.ended for q in t]
             if s.lstrip().upper().startswith("SELECT")]
-    assert len(sent) <= 30
+    assert len(sent) <= 32  # 30, a count of bot checks (PRD 28.5b), a read of Cloudflare hosts (PRD 28.5c)

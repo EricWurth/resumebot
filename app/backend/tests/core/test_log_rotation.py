@@ -167,7 +167,8 @@ def test_a_program_is_started_as_the_server_was_through_the_launcher_that_follow
     cfg = stack.Config(tmp_path, {})
     command = stack.program_command(cfg, "page", "app.jobsearch.page:app", cfg.port)
     assert command[:4] == [str(cfg.python), str(STACK), "serve", str(cfg.logs / "page.log")]
-    server = ["app.jobsearch.page:app", "--host", "127.0.0.1", "--port", "8430", "--no-server-header"]
+    server = ["app.jobsearch.page:app", "--host", "127.0.0.1", "--port", "8430", "--no-server-header",
+              "--timeout-graceful-shutdown", str(stack.SERVER_GRACE)]
     assert command[4:] == server
     ran: list[tuple] = []
     monkeypatch.setattr(sys, "argv", list(sys.argv))

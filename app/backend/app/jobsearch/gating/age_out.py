@@ -35,6 +35,7 @@ against today's date (`years_since_founded`, `years_since_layoff`, `layoffs_in_2
 years and months of the employer's record, not the days since a role was posted, so it is not covered here: it moves at
 most monthly and the next re-gate or research settles it. Services flush; the caller commits what is left open."""
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import date
@@ -43,12 +44,11 @@ from typing import cast
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import db
+from app import db, night_log
 from app.jobsearch import as_read, off_turn, stages
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.fit import freshness, scoring
 from app.jobsearch.gating import check as gating
-from app.jobsearch.gating import regate
 from app.jobsearch.measures.pay_place import age_in_days
 from app.jobsearch.models import Opportunity
 from app.jobsearch.pipeline import placement
@@ -90,10 +90,22 @@ def fails(line: Gate, days: int) -> bool:
     return scoring.dial_gate(line, {"posted_days": days})[0] == gating.FAIL
 
 
+def _night(cause: str, rules: gating.Rules, *, checked: int, over: int, closed: int, left: int) -> None:
+    """One night line `regate.age` for a look that found roles past the pass: the cause, the rule versions it judged
+    under, and how many roles it read, found over, stopped and could not take up. Never raises."""
+    try:
+        logging.getLogger(f"{night_log.LOGGER}.regate").info(night_log.line(
+            "regate.age", cause=cause, hard_pass=str(rules.hard_pass), criteria=str(rules.criteria),
+            checked=str(checked), over=str(over), stopped=str(closed), locked=str(left)))
+    except Exception:  # a log that fails says nothing
+        return
+
+
 async def run(session: AsyncSession, owner: str, *, today: date | None = None, cause: str = CAUSE) -> Aged:
     """Stop every role before the application whose days since it was posted now fail the owner's pass, as the re-gate
     would stop it. `today` is the owner's day the days are counted to (the dispatcher's clock, in a test). Nothing is
     read of the roles while no such pass is set."""
+    from app.jobsearch.gating import regate  # local: the page program must not load the engine's regate
     today = today or owner_today()
     # The whole read (the profile, every role before the application with its posting dates, and the rules for the roles
     # that fail) is a reader's, which takes no writer turn: it would hold the turn for seconds at every hour tick that
@@ -150,4 +162,5 @@ async def run(session: AsyncSession, owner: str, *, today: date | None = None, c
                                      copy=copies.get(row.id)) and row.status == stages.GATED_OUT:
                 closed += 1
         await db.release_if_free(session)
+    _night(cause, rules, checked=checked, over=len(over), closed=closed, left=left)
     return Aged(checked, closed, left)

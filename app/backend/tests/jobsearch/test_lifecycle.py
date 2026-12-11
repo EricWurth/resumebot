@@ -17,7 +17,7 @@ from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPo
 from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.pipeline import lifecycle
 from app.jobsearch.pipeline.lifecycle import Facts, stage_of
-from app.jobsearch.postings import cleansed
+from app.jobsearch.postings import cleansed, hold, raw_copies
 from app.jobsearch.research import analysis
 from app.models.work import TrailEvent
 from app.timeutil import owner_today
@@ -33,10 +33,12 @@ WHOLE, THIN = cleansed.MIN_TEXT, cleansed.MIN_TEXT - 1
 HOLDABLE = (stages.CLEANSED_DATA, stages.FIRST_IMPRESSION, stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH)
 
 
-EVERY = [Facts(status=s, copy=c, raw=raw, no_text=nt, ranked=rk, read=rd, graded=gr, held=held)
-         for s, c, raw, nt, rk, rd, gr, held in itertools.product(
+EVERY = [Facts(status=s, copy=c, raw=raw, no_text=nt, ranked=rk, read=rd, graded=gr, held=held, has_text=text,
+               reading=reading)
+         for s, c, raw, nt, rk, rd, gr, held, text, reading in itertools.product(
              lifecycle.LOOKED_AT, (None, THIN, WHOLE), (False, True), (False, True), (False, True), (False, True),
-             (False, True), (False, True)) if (s in HOLDABLE or not held) and (rd or not gr)]
+             (False, True), (False, True), (False, True), (False, True)) if (s in HOLDABLE or not held) and (
+             rd or not gr)]
 
 
 def test_every_combination_of_facts_gets_one_stage_and_the_stage_is_stable():
@@ -52,15 +54,18 @@ def test_a_role_with_no_next_step_is_never_left_in_a_stage():
         if f.held:
             assert now == f.status
             continue
-        if now == stages.LANDING_ZONE:  # only for the moment between a raw copy and its cleansed copy
-            assert f.raw and f.copy is None and not f.no_text and not f.ranked and not f.read, f
+        if now == stages.LANDING_ZONE and f.reading and not f.has_text:  # waits while its employer's page is read
+            assert f.status == stages.LANDING_ZONE and not f.read, f
+        elif now == stages.LANDING_ZONE:  # only for the moment between a raw copy and its cleansed copy
+            assert f.raw and f.copy is None and not f.no_text and not f.ranked and not f.read and f.has_text, f
         if now == stages.CLEANSED_DATA:  # waiting for the rank: a whole copy and no rank
             assert f.copy is not None and f.copy >= WHOLE and not f.ranked and not f.read and not f.no_text, f
+            assert f.has_text, f"a role with no text of its posting is never at Cleansed Data: {f}"
         if now == stages.FOLLOWUP_NEEDED:  # waiting for a read: no usable text, and not ranked or read
-            assert not f.ranked and not f.read, f
-            assert f.no_text or f.copy is None or f.copy < WHOLE, f
+            assert not f.read and (f.ranked <= (not f.has_text)), f
+            assert not f.has_text or f.no_text or f.copy is None or f.copy < WHOLE, f
         if now == stages.FIRST_IMPRESSION:
-            assert f.ranked or f.read, f
+            assert (f.ranked and f.has_text) or f.read, f
         if now in (stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH):
             assert f.status == now and f.read, f"a place at the top needs a read or a hold: {f}"
         if now == stages.READY_TO_LAUNCH:
@@ -76,6 +81,11 @@ def test_the_facts_that_matter_decide_the_stage():
     assert g(Facts(stages.FOLLOWUP_NEEDED, copy=WHOLE)) == stages.CLEANSED_DATA, "its read brought the text"
     assert g(Facts(stages.CLEANSED_DATA, copy=WHOLE, no_text=True)) == stages.FOLLOWUP_NEEDED
     assert g(Facts(stages.CLEANSED_DATA, copy=WHOLE, ranked=True)) == stages.FIRST_IMPRESSION
+    # No score and no First Impression without the posting's text (the owner, 2026-11-30, docs/PRD.md 24.24)
+    assert g(Facts(stages.FIRST_IMPRESSION, copy=WHOLE, ranked=True, has_text=False)) == stages.FOLLOWUP_NEEDED
+    assert g(Facts(stages.CLEANSED_DATA, copy=WHOLE, has_text=False)) == stages.FOLLOWUP_NEEDED, "a blurb's copy"
+    assert g(Facts(stages.CLEANSED_DATA, copy=WHOLE, ranked=True, has_text=True)) == stages.FIRST_IMPRESSION
+    assert g(Facts(stages.FIRST_IMPRESSION, copy=WHOLE, read=True, has_text=False)) == stages.FIRST_IMPRESSION, "a read"
     assert g(Facts(stages.READY_TO_LAUNCH, copy=WHOLE, ranked=True)) == stages.FIRST_IMPRESSION, "unread: not Ready"
     assert g(Facts(stages.READY_TO_LAUNCH, copy=WHOLE, ranked=True, held=True)) == stages.READY_TO_LAUNCH, "held"
     assert g(Facts(stages.READY_TO_LAUNCH, ranked=True, held=True)) == stages.READY_TO_LAUNCH, "an import's own place"
@@ -88,6 +98,11 @@ def test_the_facts_that_matter_decide_the_stage():
     assert g(Facts(stages.FIRST_IMPRESSION, copy=WHOLE, read=True)) == stages.FIRST_IMPRESSION
     assert g(Facts(stages.FIRST_IMPRESSION, copy=WHOLE, ranked=True, held=True)) == stages.FIRST_IMPRESSION
     assert g(Facts(stages.APPLIED, ranked=True)) == stages.APPLIED, "not this function's stage"
+    # A role Sourced to the employer's own posting whose page is being read waits in Landing Zone, never in Followup
+    # needed (the owner, 2026-11-30, docs/PRD.md 32.6a); once its text is in, the rule is as it was
+    assert g(Facts(stages.LANDING_ZONE, has_text=False, reading=True)) == stages.LANDING_ZONE
+    assert g(Facts(stages.FOLLOWUP_NEEDED, has_text=False, reading=True)) == stages.FOLLOWUP_NEEDED, "tries spent"
+    assert g(Facts(stages.LANDING_ZONE, copy=WHOLE, reading=True)) == stages.CLEANSED_DATA, "its text came"
 
 
 def _role(slug: str, status: str = stages.LANDING_ZONE, **more) -> Opportunity:
@@ -100,23 +115,29 @@ def _posting(role: Opportunity, source: uuid.UUID, text: str | None) -> JobPosti
     now = datetime.now(UTC)
     return JobPosting(owner=OWNER, employer_id=source, ats="scout", ext_id=str(role.id), company=role.company,
                       title=role.title, match_key=role.match_key, first_seen=now, last_seen=now, links=[],
-                      opportunity_id=role.id, text=text)
+                      opportunity_id=role.id)
 
 
-async def test_landing_zone_roles_are_cleansed_from_stored_text_or_sent_to_a_read(js):
+async def test_landing_zone_roles_are_cleansed_from_their_postings_rows_or_sent_to_a_read(js):
+    """A role whose posting has a raw row and no copy is cleansed from it (`recleanse`); one whose posting holds a
+    text in its raw row and copy already has it; a role with no text, or a snippet, is sent to a read. (Old: a role
+    holding a text only in a column, or only as its own description, was given a `legacy` copy by `advance`; the column
+    is gone and every writer enters the raw row with the text: PRD 58.)"""
     words = "A whole posting with real duties, asks and a place. " * 12
     source = uuid.uuid4()
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, settings={**PROFILE["settings"], "apply_per_day": 3})
-        text = _role("text", description=words)  # text on the role and the posting, no raw copy (legacy)
-        on_role = _role("onrole", description=words)  # text only on the role
+        text = _role("text", description=words)  # the posting holds the text in its raw row and copy
         none = _role("none")  # no text at all
         thin = _role("thin", description="Lead role.")
         raw = _role("raw")  # a raw copy of the posting and no cleansed copy
-        session.add_all([text, on_role, none, thin, raw])
+        session.add_all([text, none, thin, raw])
         await session.flush()
-        session.add_all([_posting(text, source, words), _posting(on_role, source, None), _posting(none, source, None),
-                         _posting(thin, source, "Lead role."), _posting(raw, source, None)])
+        held, snippet = _posting(text, source, None), _posting(thin, source, None)
+        session.add_all([held, _posting(none, source, None), snippet, _posting(raw, source, None)])
+        await session.flush()
+        await raw_copies.keep_text(session, held, words)
+        await raw_copies.keep_text(session, snippet, "Lead role.")
         session.add(RawPosting(
             owner=OWNER, source_id=source, ext_id=str(raw.id), reader="scout", kind="item",
             fetched_at=datetime.now(UTC), body=b"x", body_sha256=uuid.uuid4().hex + uuid.uuid4().hex, body_bytes=1,
@@ -124,43 +145,45 @@ async def test_landing_zone_roles_are_cleansed_from_stored_text_or_sent_to_a_rea
         await session.commit()
 
     async with db.session_factory()() as session:
-        assert await pipeline.advance(session, OWNER) == 5
+        assert await pipeline.advance(session, OWNER) == 4
         await session.commit()
         by_slug = {r.slug: r.status for r in await session.scalars(select(Opportunity))}
-        assert by_slug == {"text": stages.CLEANSED_DATA, "onrole": stages.CLEANSED_DATA, "raw": stages.CLEANSED_DATA,
+        # "raw" was Cleansed Data: its only row is a scout's item (a listing's blurb), which is no posting text
+        # (the owner, 2026-11-30, PRD 24.24), so it waits in Followup needed though its copy is made
+        assert by_slug == {"text": stages.CLEANSED_DATA, "raw": stages.FOLLOWUP_NEEDED,
                            "none": stages.FOLLOWUP_NEEDED, "thin": stages.FOLLOWUP_NEEDED}
         assert not [r for r in await session.scalars(select(Opportunity)) if r.status == stages.LANDING_ZONE]
         copies = list(await session.scalars(select(CleansedPosting)))
-        assert len(copies) == 4 and sorted(c.no_raw for c in copies) == [False, True, True, True]
+        assert len(copies) == 3 and sorted(c.no_raw for c in copies) == [False, True, True]
         assert await pipeline.advance(session, OWNER) == 0, "settled"
         assert await lifecycle.settle(session, OWNER, set()) == 0
 
 
 async def test_a_role_whose_posting_got_its_whole_text_after_a_snippet_copy_takes_it_and_moves_on(js):
     """Found in use: browser postings held thousands of characters while their roles sat in Followup needed, because the
-    role's copy had been made from the listing's snippet and nothing made a new one when the page was read."""
+    role's copy had been made from the listing's snippet and nothing made a new one when the page was read. The page's
+    read is a new raw row and a new copy (`hold`): the pointer moves to the whole one and the role moves on."""
     words = "A whole posting with real duties, asks and a place. " * 12
     source = uuid.uuid4()
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, settings={**PROFILE["settings"], "apply_per_day": 3})
-        read, unopened = _role("read", stages.FOLLOWUP_NEEDED), _role("unopened", stages.FOLLOWUP_NEEDED)
-        session.add_all([read, unopened])
+        read = _role("read", stages.FOLLOWUP_NEEDED)
+        session.add(read)
         await session.flush()
-        for role in (read, unopened):
-            session.add(replace_ats(_posting(role, source, "Lead role."), "browser"))
+        posting = replace_ats(_posting(read, source, None), "browser")
+        session.add(posting)
+        await session.flush()
+        await raw_copies.keep_text(session, posting, "Lead role.")
         await session.commit()
         assert await pipeline.advance(session, OWNER) == 0, "a snippet is no text"
         await session.commit()
-        for posting in await session.scalars(select(JobPosting)):
-            posting.text = words
-            posting.detail_at = datetime.now(UTC) if posting.opportunity_id == read.id else None
+        await hold.hold(session, posting, hold.plain("browser:page"), put=hold.Put(words, datetime.now(UTC)),
+                        now=datetime.now(UTC))
         await session.commit()
     async with db.session_factory()() as session:
         assert await pipeline.advance(session, OWNER) == 1
         await session.commit()
-        by_slug = {r.slug: r.status for r in await session.scalars(select(Opportunity))}
-        assert by_slug == {"read": stages.CLEANSED_DATA, "unopened": stages.FOLLOWUP_NEEDED}, (
-            "the page that was opened gave the text; a listing never opened is a snippet however long")
+        assert await _statuses() == {"read": stages.CLEANSED_DATA}, "the page that was opened gave the text"
         assert await pipeline.advance(session, OWNER) == 0, "settled"
 
 
@@ -169,42 +192,11 @@ def replace_ats(posting: JobPosting, system: str) -> JobPosting:
     return posting
 
 
-async def test_a_role_that_holds_a_whole_description_while_its_only_copy_is_a_snippet_takes_it_and_moves_on(js):
-    """Roles in Followup needed held a whole description
-    and their only copy was the listing's snippet, because `keep_whole_text` read the posting's text and
-    never the role's description. A posting never opened (a browser listing) stays a snippet however it is read; a
-    description under `MIN_TEXT` is no text."""
-    words = "A whole posting with real duties, asks and a place. " * 12
-    source = uuid.uuid4()
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER, settings={**PROFILE["settings"], "apply_per_day": 3})
-        described, short = _role("described", stages.FOLLOWUP_NEEDED), _role("short", stages.FOLLOWUP_NEEDED)
-        session.add_all([described, short])
-        await session.flush()
-        for role in (described, short):
-            session.add(replace_ats(_posting(role, source, "Lead role."), "browser"))
-        await session.commit()
-        assert await pipeline.advance(session, OWNER) == 0, "a snippet is no text"
-        await session.commit()
-        for role in await session.scalars(select(Opportunity)):
-            role.description = words if role.slug == "described" else "Lead role at Firm, in Town."
-        await session.commit()
-    async with db.session_factory()() as session:
-        assert await pipeline.advance(session, OWNER) == 1
-        await session.commit()
-        assert await _statuses() == {"described": stages.CLEANSED_DATA, "short": stages.FOLLOWUP_NEEDED}
-        role_id = await session.scalar(select(Opportunity.id).where(Opportunity.slug == "described"))
-        current = (await cleansed.current_for_roles(session, OWNER))[role_id]
-        copy = (await cleansed.copies(session, OWNER, [current]))[current]
-        assert copy.text_clean.strip() == words.strip(), "word for word, none cut"
-        assert await pipeline.advance(session, OWNER) == 0, "settled"
-
-
 WORDS = "A whole posting with real duties, asks and a place. " * 12
 
 
 async def _legacy_roles(*slugs: str, status: str = stages.FOLLOWUP_NEEDED, text: str | None = WORDS) -> None:
-    """Roles at `status` that hold their posting's text and no raw or cleansed copy yet (`advance` makes them)."""
+    """Roles at `status` whose posting holds a raw row with `text` and no cleansed copy yet (`advance` makes it)."""
     source = uuid.uuid4()
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, settings={**PROFILE["settings"], "apply_per_day": 3})
@@ -212,6 +204,11 @@ async def _legacy_roles(*slugs: str, status: str = stages.FOLLOWUP_NEEDED, text:
         session.add_all(roles)
         await session.flush()
         session.add_all([_posting(role, source, text) for role in roles])
+        if text:
+            session.add_all([RawPosting(
+                owner=OWNER, source_id=source, ext_id=str(role.id), reader="scout", kind="item",
+                fetched_at=datetime.now(UTC), body=b"x", body_sha256=uuid.uuid4().hex + uuid.uuid4().hex,
+                body_bytes=1, parsed={"title": role.title, "company": role.company, "text": text}) for role in roles])
         await session.commit()
 
 
@@ -276,8 +273,7 @@ async def test_the_copies_a_pass_makes_are_committed_in_batches_and_a_settled_pa
 
 
 async def test_the_current_copy_is_read_once_in_a_steady_turn(js, transactions):
-    """A role with no text at all lacks a copy every turn, and a role in Followup needed whose copy is a snippet is
-    asked about every turn (`keep_whole_text`): neither makes anything, so the copies are not read a second time."""
+    """A role with no text at all lacks a copy every turn: it makes nothing, so the copies are not read twice."""
     await _legacy_roles("whole")
     await _legacy_roles("thin", text="Lead role.")
     await _legacy_roles("none", text=None)
@@ -349,9 +345,9 @@ async def test_the_roles_and_copies_are_read_without_the_writers_turn_and_the_mo
             got = False
             if db.is_reader(session):
                 async with db.session_factory()() as other:
-                    try:
+                    try:  # 10 s: the turn is not given back while this read waits, so a long wait only slows a failure
                         await asyncio.wait_for(other.execute(update(Opportunity).where(Opportunity.slug == "c")
-                                                             .values(slug="c")), 1)
+                                                             .values(slug="c")), 10)
                         got = True
                     except TimeoutError:  # queued behind the settle: it still holds the writer's turn
                         pass
@@ -362,7 +358,7 @@ async def test_the_roles_and_copies_are_read_without_the_writers_turn_and_the_mo
         monkeypatch.setattr(owner_module, name, wrapper)
 
     spied(placement, "load")
-    spied(cleansed, "current_for_roles")
+    spied(lifecycle, "_copies_of_looked_at")
     spied(cleansed, "short_ids")
     async with db.session_factory()() as session:
         assert await pipeline.advance(session, OWNER) == 3

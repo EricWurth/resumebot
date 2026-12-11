@@ -187,6 +187,28 @@ class Registry:
         return bool(getattr(settings, ROBOTS_EXEMPT_SETTING, False)) and any(
             r.robots and r.follow_to_employer for r in self.runbooks)
 
+    def read_times(self) -> tuple[str, ...]:
+        """The times of day the runbooks say a board's search is read (`read_times`), each once, in order."""
+        return tuple(sorted({at for r in self.runbooks if r.kind == "board" for at in r.read_times}))
+
+    def read_time_hosts(self) -> tuple[str, ...]:
+        """The hosts of the boards whose runbook names times to read them at: their page reads are taken until the
+        queue of that board is empty, at any hour (`takeable`)."""
+        return tuple(h for r in self.runbooks if r.kind == "board" and r.read_times for h in r.hosts)
+
+    def own_browser_hosts(self) -> tuple[str, ...]:
+        """The hosts (and the hosts their hooks read from) of a board whose own code reads it in a browser of its own
+        (a board runbook with a `reader` hook): no page of theirs is loaded by the page browser's shared tabs, by code
+        or by a session. Its own reader reads it, or nothing does."""
+        return tuple(dict.fromkeys(h for r in self.runbooks if r.kind == "board" and r.reader
+                                   for h in (*r.hosts, *r.read_hosts)))
+
+    def own_browser(self, address: str | None) -> bool:
+        """Whether a link, or a bare host, is on a board only its own browser reads (`own_browser_hosts`): no Claude
+        session is handed a page of it and no code read opens it in the page browser."""
+        found = _host_of(address or "")
+        return bool(found) and any(_under(found, h) for h in self.own_browser_hosts())
+
     def robots_runbooks(self) -> tuple[Runbook, ...]:
         """The runbooks read though robots.txt asks automated readers not to (restricted folder only)."""
         return tuple(r for r in self.runbooks if r.robots)
@@ -260,7 +282,7 @@ class Registry:
 
     def stop_key(self, host: str | None) -> str:
         """What a stop is kept and asked under: the host (`key_of`), but one key, the domain's, for every host of a
-        domain whose stop ends at the owner's off hours, so a refusal at one of its hosts stops all of them."""
+        domain whose stop ends (a day after the refusal), so a refusal at one of its hosts stops all of them."""
         key = key_of(host)
         self._check(key)
         for domain in self._until_night:
@@ -268,12 +290,24 @@ class Registry:
                 return domain
         return key
 
+    def stop_scope_of(self, host: str | None) -> str | None:
+        """How a refusal at this host is scoped (`stop_scope` of its runbook: `board` or `first_path_segment`), or None
+        when the host is one employer's and its stop is its own."""
+        runbook = self.for_host(host)
+        return runbook.stop_scope if runbook is not None else None
+
     def ends_with_the_night(self, host: str | None) -> bool:
-        """Whether a stop of this host ends at the owner's next off hours start, not for good: a runbook's host that
-        says so, or the host of a site the owner added (`sites/added.py`, the overlay; a host a runbook covers is the
-        runbook's and is not asked there). Any other host is stopped for good."""
+        """Whether a stop of this host ends a day after the refusal (two for an added site), not for good: a runbook's
+        host that says so, or the host of a site the owner added (`sites/added.py`, the overlay; a host a runbook covers
+        is the runbook's and is not asked there). Any other host is stopped for good."""
         key = self.stop_key(host)
-        return key in self._until_night or (self.for_host(key) is None and added.has(key))
+        return key in self._until_night or (self.for_host(key) is None and self.added_covers(key))
+
+    @staticmethod
+    def added_covers(key: str) -> bool:
+        """Whether this host is a site the owner added, or a host under one (a neighbour of it, the owner, 2026-12-07:
+        its refusal pauses it for 48 hours like the added host's, never for good)."""
+        return added.has(key) or any(_under(key, h) for h in added.hosts())
 
     def pace_for_domain(self, domain: str | None) -> float:
         """The most seconds between two requests that any host of this registrable domain is held to: the largest pace
@@ -291,6 +325,17 @@ class Registry:
         self._check(found)
         runbook = self.for_host(found)
         return runbook.pace_seconds if runbook and runbook.pace_seconds is not None else default
+
+    def natural_for(self, host: str | None) -> Any:
+        """The natural-pace profile (`fetch/natural.Profile`) of the runbook that owns this host or domain: its own
+        `natural` pace, else None (the callers' default, today's constants)."""
+        from app.jobsearch.fetch import natural
+
+        runbook = self.for_host(host)
+        n = runbook.natural if runbook is not None else None
+        if n is None:
+            return None
+        return natural.Profile(n.gap, n.break_every, n.break_, n.dwell_steps, n.dwell_pause)
 
     def slow_statuses_for(self, host: str | None) -> tuple[int, ...]:
         """The statuses of an answer that says "not now" for this host: its runbook's, else the generic ones."""
@@ -387,8 +432,29 @@ def board_reader(part: str | None = None) -> ModuleType | None:
     return current().board_reader(part)
 
 
+def read_times() -> tuple[str, ...]:
+    return current().read_times()
+
+
+def read_time_hosts() -> tuple[str, ...]:
+    return current().read_time_hosts()
+
+
+def own_browser_hosts() -> tuple[str, ...]:
+    return current().own_browser_hosts()
+
+
+def own_browser(address: str | None) -> bool:
+    """Whether a link, or a bare host, is on a board only its own browser reads (`Registry.own_browser_hosts`)."""
+    return current().own_browser(address)
+
+
 def stop_key(host: str | None) -> str:
     return current().stop_key(host)
+
+
+def stop_scope_of(host: str | None) -> str | None:
+    return current().stop_scope_of(host)
 
 
 def ends_with_the_night(host: str | None) -> bool:
@@ -401,6 +467,10 @@ def pace_for_domain(domain: str | None) -> float:
 
 def pace_for_host(host: str | None, default: float = DEFAULT_PACE_SECONDS) -> float:
     return current().pace_for_host(host, default)
+
+
+def natural_for(host: str | None) -> Any:
+    return current().natural_for(host)
 
 
 def slow_statuses_for(host: str | None) -> tuple[int, ...]:

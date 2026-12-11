@@ -1,5 +1,5 @@
-<!-- Used by: the browser worker, a session of the app's pool that works the queue of small browser items (the browser work spec), as the shape of one `browser.postings` call and one `browser.hand_back` call (handed over with the session's first `browser.next_item`).
-     Loaded: by browser.next_item (backend/app/jobsearch/browser_work.py).
+<!-- Used by: the browser worker, a session of the app's pool that works the queue of small browser items (the browser work spec), as the shape of one `browser.postings` call and one `browser.hand_back` call (part of the session's system prompt; `browser.next_item` sends it only as the fallback when the prompt lacks it).
+     Loaded: into the system prompt, or by browser.next_item as the fallback (backend/app/jobsearch/browser/items.py).
      Placeholders: none. Context keys: none. -->
 postings:   # a browser.postings call, for the scan item you hold: at most the item's batch; each is one listing you read
   - site: "the item's site, exactly as it gave it"
@@ -12,7 +12,7 @@ postings:   # a browser.postings call, for the scan item you hold: at most the i
     posted: "2 days ago"                  # as written
     snippet: "The text the listing shows"
     # description: "The whole posting text, copied exactly" # only when it is the whole posting; a preview or a cut-off text is left out
-    apply_url: "https://... the address behind Apply, read but never clicked"
+    apply_url: "https://... the address behind Apply, read from the listing's data"
 
 # A browser.hand_back call: what came of the item you hold. Only the fields its result needs.
 item_id: "as browser.next_item gave it"

@@ -185,3 +185,21 @@ def test_settle_returns_when_every_task_is_done_before_its_discard_has_run(seen)
 
     threading.Thread(target=run, daemon=True).start()
     assert finished.wait(2), "settle did not return with only finished tasks in the set"
+
+
+async def test_a_lost_track_wakes_every_waiter_to_read_its_row_now(hub):
+    from app import notice
+
+    waiter = notice.waiters.wait_for("ask", ["lost"])
+    hub.lost_track()
+    assert await waiter.wait(1) is True
+
+
+async def test_a_datagram_from_a_new_engine_wakes_the_waiters(hub):
+    from app import notice
+
+    gaps = notice.Gaps()
+    live_hub.heard(hub, gaps, notice.Message("boot-1", 1, OWNER, [], None, {}))
+    waiter = notice.waiters.wait_for("ask", ["after-restart"])
+    live_hub.heard(hub, gaps, notice.Message("boot-2", 1, OWNER, [], None, {}))
+    assert await waiter.wait(1) is True

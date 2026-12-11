@@ -6,7 +6,11 @@ owner's waiting jobs (a check of the roles, a posting to split), the catch-up's 
 night, the Agents page's health line and the health read. This module knows the reasons, once each: the lanes' drain
 (a restart), the global pause, Claude's peak hours when the owner avoids them, Claude's usage limit, and, for the jobs
 the owner waits at the screen for, no runner that has checked in lately. How a reason is known is written once (a
-`_drain`, `_pause`, `_peak`, `_blackout`, `_absent` or `_limit` check); what an asker asks is one row of `_ROWS`.
+`_drain`, `_pause`, `_peak`, `_blackout`, `_absent` or `_limit` check); what an
+asker asks is one row of `_ROWS`. The one exception is the browser worker's
+drain, which is read where items
+are handed out (`draining`, in `browser/items.py`, `handback.py` and `queue.py`), not through `_ROWS[Question.WORKER]`:
+a worker's hand-back must still be taken during a drain.
 
 The askers differ on purpose, and the table is where they are seen to differ: a row is the tuple of checks one
 `Question` asks, in the order it asks them, each with the words that asker is told in. `barred` gives the first check
@@ -43,7 +47,7 @@ keeps its own sentence: the pause is the column `AgentConnection.paused` (read b
 session to stop, `doors/tools.py`; by `search_run.start_round` to refuse a search; by the site plans' checkout,
 `sites/completion.py`), peak hours are `hours.in_peak` and `hours.blackout` (read by the schedule's pass, the round's
 plan, the stuck sweep, the search's heartbeat and `hours.refuse_in_blackout`, each with the settings in hand), and the
-paused kind (`pool.paused_kinds`), the nightly budget (`pool/budget.py`) and the off hours (`hours.in_off_hours`) have
+paused kind (`pool.paused_kinds`), the nightly budget (`pool/budget.py`) and the ticked hours (`hours.in_ticked`) have
 one home each. When one of those facts changes meaning, `roster` or `hours` is the edit; when one of the sentences
 changes, it is the edit of that caller, since it is that caller's voice. Claude's usage limit is named once
 (`USAGE_LIMIT`) wherever a sentence says it."""
@@ -61,10 +65,12 @@ from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import hours
 from app.timeutil import aware, utc_now
 
-#: When Claude's usage limit gave no time it lifts, the work asks again after this long (a failed session costs
-#: nothing); and the furthest a time it was given is believed (a limit lasts a week at most).
-RETRY_AFTER = timedelta(minutes=30)
+#: The furthest a time Claude's usage limit gave is believed (a limit lasts a week at most). When it gave no time, the
+#: work asks again after the owner's `usage_limit_retry_minutes` (Agent Settings; a failed session costs nothing).
 LONGEST_LIMIT = timedelta(days=8)
+#: How long a limit read with no time is held in memory before any database call (the owner's own
+#: `usage_limit_retry_minutes`, 30 by default, replaces it when the word is kept: `limit_met`).
+_MEMORY_RETRY = timedelta(minutes=30)
 #: How long a drain lasts unless the lanes start again first.
 DRAIN_FOR = timedelta(minutes=5)
 #: What Claude's usage limit is called, wherever a sentence names it.
@@ -80,6 +86,7 @@ class Reason(enum.StrEnum):
     PEAK = "peak"  # the owner avoids Claude's peak hours and the window is open
     USAGE = "usage"  # Claude's usage limit, from either store
     ABSENT = "absent"  # no runner has checked in lately (only the owner's waiting jobs care)
+    DAY = "day"  # outside the owner's ticked hours (only the catch-up asks: what an import brings in waits for them)
 
 
 class Question(enum.StrEnum):
@@ -135,26 +142,47 @@ def draining(owner: str, now: datetime | None = None) -> bool:
 # --- the usage limit -------------------------------------------------------------------------------------------------
 
 
-def _reset_time(said: dict, moment: datetime) -> datetime:
+def _reset_time(said: dict, moment: datetime, retry: timedelta) -> datetime:
     """When the limit lifts, from what the runner read of Claude's words: that time when it is ahead and within a week
-    and a day, else `RETRY_AFTER` from now."""
+    and a day, else `retry` (the owner's `usage_limit_retry_minutes`) from now."""
     try:
         when = aware(datetime.fromisoformat(str(said.get("resets_at"))))
     except (TypeError, ValueError):
         when = None
     if when is None or when <= moment or when - moment > LONGEST_LIMIT:
-        return moment + RETRY_AFTER
+        return moment + retry
     return when
+
+
+def hold_limit_in_memory(owner: str, word: object, *, now: datetime | None = None) -> datetime | None:
+    """An `ended` word read Claude's usage limit: hold it in the process at once, before any database call, because the
+    word may be refused as busy and sent again, and the pool must not start sessions into the limit meanwhile
+    (found in the 2026-12-01 code review, pool-spend-06). `word` is the heartbeat's body. The time is the runner's
+    when it is ahead, else the default retry from now; `limit_met` later keeps the same or a later time in both stores,
+    and the column is written then. Nothing for a word that says no limit. Never moves a hold earlier."""
+    if not isinstance(word, dict):
+        return None
+    said = word.get("limit")
+    text = word.get("usage_limit")
+    if not isinstance(said, dict) and not (isinstance(text, str) and text.strip()):
+        return None
+    moment = now or utc_now()
+    until = _reset_time(said if isinstance(said, dict) else {}, moment, _MEMORY_RETRY)
+    kept = _limit_memory.get(owner)
+    if kept is None or kept <= moment or until > kept:
+        _limit_memory[owner] = until
+    return until
 
 
 async def limit_met(session: AsyncSession, owner: str, said: dict, *, now: datetime | None = None) -> datetime:
     """A session ended at Claude's usage limit: `said` is what the runner's heartbeat read of Claude's words
     (`resets_at`, `text`; anything but a dict counts as none). Returns when it lifts: Claude's time when it is ahead and
-    within `LONGEST_LIMIT`, else `RETRY_AFTER` from now. Both stores note it, and neither is ever moved earlier, so a
-    session that read a shorter time cannot cut a hold short. Flushes and commits nothing: the caller owns the
-    transaction, and locks any running catch-ups first (`catch_up.note_usage_limit`)."""
+    within `LONGEST_LIMIT`, else the owner's `usage_limit_retry_minutes` from now. Both stores note it, and neither is
+    ever moved earlier, so a session that read a shorter time cannot cut a hold short. Flushes and commits nothing:
+    the caller owns the transaction, and locks any running catch-ups first (`catch_up.note_usage_limit`)."""
     moment = now or utc_now()
-    until = _reset_time(said if isinstance(said, dict) else {}, moment)
+    retry = timedelta(minutes=(await profile_store.current(session, owner)).settings.usage_limit_retry_minutes)
+    until = _reset_time(said if isinstance(said, dict) else {}, moment, retry)
     kept = _limit_memory.get(owner)
     if kept is None or kept <= moment or until > kept:
         _limit_memory[owner] = until
@@ -173,7 +201,7 @@ def _limit_end(conn: roster.AgentConnection | None, owner: str) -> datetime | No
 
 async def limit_until(session: AsyncSession, owner: str, *, now: datetime | None = None) -> datetime | None:
     """When Claude's usage limit lifts, while that is still ahead, or None when it holds none. The time is the one
-    Claude gave, else the half hour work waits before it asks again (`RETRY_AFTER`)."""
+    Claude gave, else the minutes work waits before it asks again (`usage_limit_retry_minutes`)."""
     return _ahead(await _Reads(session, owner).conn(), owner, now or utc_now())
 
 
@@ -188,7 +216,7 @@ def _ahead(conn: roster.AgentConnection | None, owner: str, moment: datetime) ->
 async def counts_from(session: AsyncSession, owner: str, *, now: datetime | None = None) -> datetime | None:
     """The moment the stuck sweeps count waiting time from, or None: the later of the end of the last peak window the
     owner avoids and the usage limit's last end, ahead or behind. While either held, no session could start, so that is
-    not time work sat stuck: the sweep waits `stuck_minutes` from the moment it lifted."""
+    not time work sat stuck: the sweep waits the owner's `silent_run_minutes` from the moment it lifted."""
     settings = (await profile_store.current(session, owner)).settings
     conn = await roster.connection_by_slug(session, owner, roster.SCOUT)
     ends = [e for e in (hours.last_peak_end(settings, now), _limit_end(conn, owner)) if e is not None]
@@ -267,6 +295,30 @@ def _peak(words: str = "busy hours", *, until: bool = False) -> _Check:
     return check
 
 
+def _ticked_only(mission: str, words: str = "your hours") -> _Check:
+    """It is not a ticked hour of the mission's grid (`Reason.DAY`, read as `hours.in_ticked`): the answer carries when
+    the next one begins (`hours.next_ticked`; None when no hour is ticked). For work the schedule starts that reads
+    pages and is not the owner's urgent ask."""
+
+    async def check(reads: _Reads, now: datetime | None) -> Barred | None:
+        # The grid as the owner ticked it: the peak-hours mask is its own reason (`_peak`), not this one.
+        settings = (await reads.settings()).model_copy(update={"avoid_peak": False})
+        if hours.in_ticked(settings, mission, now):
+            # The nightly backup's deadline holds the new scheduled work of Analyse the finds and Research employers
+            # (`schedule_gate.running`): the catch-up's hand-out is such work (deep review 2, item 62; the owner,
+            # 2026-12-07). Until nothing says when: the hold lasts at most an hour and renews each minute.
+            # late import: the gate reads the backup's memory, which reads the app
+            from app.jobsearch.work import schedule_gate
+
+
+            if mission == "analyse_finds" and not schedule_gate.rung_open(settings, "analysis", now):
+                return Barred(Reason.DAY, None, "the nightly backup, which is due")
+            return None
+        return Barred(Reason.DAY, hours.next_ticked(settings, mission, now), words)
+
+    return check
+
+
 def _blackout(*, hint: bool = True) -> _Check:
     """The same reason as the owner's own asks meet it (`hours.blackout`): the sentence that refuses the owner's work,
     with when the window ends. `hint` False leaves off how to run the work anyway, for a screen with no such box."""
@@ -290,7 +342,7 @@ def _absent() -> _Check:
         heard = roster.last_heard(conn) if conn is not None else None
         if heard is None:
             return Barred(Reason.ABSENT, None, "No agent has checked in yet.")
-        if clock - heard > roster.LIVE_FOR:
+        if clock - heard > roster.clocks_of(await reads.settings()).stuck:
             return Barred(Reason.ABSENT, None, f"No agent has checked in for {_ago(clock - heard)}.")
         return None
 
@@ -323,8 +375,17 @@ _ROWS: dict[Question, tuple[_Check, ...]] = {
         _pause("The agent is paused: it is handed no work until you resume it."),
         _limit(lambda when: f"{USAGE_LIMIT} is reached; it resets at {when}. Try again after that."),
     ),
-    Question.CATCH_UP: (_pause(), _limit(), _peak(until=True)),
+    Question.CATCH_UP: (_pause(), _limit(), _peak(until=True), _ticked_only("analyse_finds")),
 }
+
+
+def _note_hold(question: Question, stop: Barred, now: datetime | None) -> None:
+    """The pool is held for Claude's usage limit or the peak hours: the hour is counted for the day's figure of the
+    sessions (`figures.sessions.note_hold`). Only the pool's own question is the pool held."""
+    if question is Question.POOL and stop.reason in (Reason.USAGE, Reason.PEAK):
+        from app.jobsearch.figures import sessions as figure  # a late import: the figures read the pool
+
+        figure.note_hold(stop.reason.value, now)
 
 
 async def barred(session: AsyncSession, owner: str, question: Question, *,
@@ -335,6 +396,7 @@ async def barred(session: AsyncSession, owner: str, question: Question, *,
     reads = _Reads(session, owner)
     for check in _ROWS[question]:
         if (stop := await check(reads, now)) is not None:
+            _note_hold(question, stop, now)
             return stop
     return None
 
@@ -349,4 +411,6 @@ async def standing(session: AsyncSession, owner: str, question: Question, *,
     for check in _ROWS[question]:
         if (stop := await check(reads, now)) is not None:
             out.append(stop)
+    for stop in out:
+        _note_hold(question, stop, now)
     return out

@@ -1,6 +1,7 @@
 """Tests of what local/stack.py's `setup` runs. Standard library only. Nothing here makes an environment, installs a
 package or reaches the network: the steps are recorded, never run."""
 
+import os
 import random
 import socket
 import subprocess
@@ -26,6 +27,7 @@ class SetupLeavesTheCommand(unittest.TestCase):
         found = SimpleNamespace(stdout=f"{purelib}\n", returncode=0)
         with mock.patch.object(stack, "run_step", lambda command, cwd=None, label="", env=None: ran.append(command)), \
                 mock.patch.object(stack, "only_me", lambda path: None), \
+                mock.patch.object(stack, "ensure_camoufox_build", lambda config: None), \
                 mock.patch.object(stack, "taken_ports", lambda config: []), \
                 mock.patch.object(stack, "say", lambda text: None), \
                 mock.patch.object(subprocess, "run", lambda *a, **k: found):
@@ -138,6 +140,7 @@ class PortsAreFree(unittest.TestCase):
         found = SimpleNamespace(stdout=f"{purelib}\n", returncode=0)
         with mock.patch.object(stack, "run_step", lambda command, cwd=None, label="", env=None: None), \
                 mock.patch.object(stack, "only_me", lambda path: None), \
+                mock.patch.object(stack, "ensure_camoufox_build", lambda config: None), \
                 mock.patch.object(stack, "say", lambda text: None), \
                 mock.patch.object(subprocess, "run", lambda *a, **k: found):
             stack.setup(config, dev=False, page=False)  # raises nothing
@@ -183,17 +186,72 @@ class PortsAreFree(unittest.TestCase):
         found = stack.taken_ports(config)
         self.assertTrue(any("65535" in line for line in found), found)
 
-    def test_postgres_port_is_listed_only_when_the_stack_runs_its_postgres(self):
-        env = {"RESUMEBOT_PG_PORT": "5999"}
-        own = stack.Config(self.data, {**env, "JOBSEARCH_DATABASE_URL": "postgresql://x"})
-        other = stack.Config(self.data, {**env, "JOBSEARCH_DATABASE_URL": "sqlite+aiosqlite:///x"})
-        self.assertIn(5999, [use.port for use in stack.install_ports(own)])
-        self.assertNotIn(5999, [use.port for use in stack.install_ports(other)])
-
-    def test_the_default_postgres_port_is_the_one_pg_py_uses(self):
-        import pg
-        self.assertEqual(stack.DEFAULT_PG_PORT, pg.DEFAULT_PORT)
-
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheEnvironmentIsMadeFromTheRealInterpreter(unittest.TestCase):
+    """uv's managed Python is reached through a junction on Windows; every file access through it leaks kernel memory
+    (the 2026-11-25 finding), so an environment's home must be the real folder."""
+
+    def make_cfg(self, folder: Path, home: str) -> stack.Config:
+        config = stack.Config(folder / "data", {"RESUMEBOT_VENV": str(folder / "venv")})
+        config.venv.mkdir(parents=True)
+        (config.venv / "pyvenv.cfg").write_text(f"home = {home}\nversion = 3.12.16\n", encoding="utf-8")
+        return config
+
+    def test_an_environment_whose_home_is_behind_a_junction_is_not_current(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = self.make_cfg(Path(folder), "C:/uv/cpython-3.12-windows")
+
+            def real(path):
+                return "C:/uv/cpython-3.12.16-windows" if str(path) == "C:/uv/cpython-3.12-windows" else str(path)
+
+            with mock.patch.object(stack.os.path, "realpath", real):
+                self.assertFalse(stack.home_is_real(config))
+
+    def test_an_environment_whose_home_is_the_real_folder_is_current(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = self.make_cfg(Path(folder), "C:/uv/cpython-3.12.16-windows")
+            with mock.patch.object(stack.os.path, "realpath", lambda path: str(path)):
+                self.assertTrue(stack.home_is_real(config))
+
+    def test_no_pyvenv_cfg_counts_as_current(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = stack.Config(Path(folder) / "data", {"RESUMEBOT_VENV": str(Path(folder) / "venv")})
+            self.assertTrue(stack.home_is_real(config))
+
+    def run_make_environment(self, folder: str, current: bool):
+        config = self.make_cfg(Path(folder), "some-home")
+        said: list[str] = []
+        ran: list[list[str]] = []
+        config.secrets.mkdir(parents=True)
+        with mock.patch.object(stack, "home_is_real", lambda config: current), \
+                mock.patch.object(stack, "venv_state", lambda config: ("ok", "3.51.3")), \
+                mock.patch.object(stack, "run_step", lambda command, **kw: ran.append(command)), \
+                mock.patch.object(stack, "only_me", lambda path: None), \
+                mock.patch.object(stack, "say", said.append), \
+                mock.patch.object(stack, "real_interpreter", lambda: "the-real-python"), \
+                mock.patch.object(stack, "site_packages", lambda config: Path(folder) / "sp"), \
+                mock.patch.object(stack, "ensure_camoufox_build", lambda config: None), \
+                mock.patch.object(stack, "ensure_wireproxy", lambda config: None):
+            stack.make_environment(config, dev=False, page=False)
+        return config, said, ran
+
+    def test_setup_makes_the_environment_again_when_its_home_is_behind_a_junction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config, said, ran = self.run_make_environment(folder, current=False)
+            self.assertTrue(any("junction" in line for line in said), said)
+            self.assertIn(["the-real-python", "-m", "venv", str(config.venv)], ran)
+
+    def test_setup_keeps_an_environment_whose_home_is_the_real_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config, said, ran = self.run_make_environment(folder, current=True)
+            self.assertFalse([step for step in ran if step[1:3] == ["-m", "venv"]], ran)
+            self.assertTrue((config.venv / "pyvenv.cfg").exists())
+
+    def test_real_interpreter_resolves_the_running_python(self):
+        with mock.patch.object(stack.sys, "executable", "via-junction"), \
+                mock.patch.object(stack.os.path, "realpath", lambda path: "real-" + os.fsdecode(path)):
+            self.assertEqual(stack.real_interpreter(), "real-via-junction")

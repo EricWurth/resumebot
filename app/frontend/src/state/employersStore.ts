@@ -111,6 +111,9 @@ export function createEmployersStore(opts: { api?: EmployersApi; openLive?: Open
   const set = core.set;
   const current = () => core.getState();
   let listSeq = 0;
+  /** The question the rows shown last answered: a failed read of another question must not leave them under its heading. */
+  let answered: string | null = null;
+  const askKey = (s: EmployersState) => JSON.stringify(query(s));
   let openSeq = 0;
   let recountTimer: ReturnType<typeof setTimeout> | null = null;
   let findTimer: ReturnType<typeof setTimeout> | null = null;
@@ -129,10 +132,12 @@ export function createEmployersStore(opts: { api?: EmployersApi; openLive?: Open
   /** The first page of the view as it stands (again, when asked again). */
   async function load(): Promise<void> {
     const seq = ++listSeq;
+    const key = askKey(current());
     if (current().status !== "ready") set({ status: "loading", error: null });
     try {
       const page = await api.employers(query(current()));
       if (seq !== listSeq) return;
+      answered = key;
       set({
         status: "ready",
         error: null,
@@ -145,7 +150,10 @@ export function createEmployersStore(opts: { api?: EmployersApi; openLive?: Open
       });
     } catch (err) {
       if (seq !== listSeq) return;
-      set({ status: "error", error: errorMessage(err, "Couldn't load the employers.") });
+      const error = errorMessage(err, "Couldn't load the employers.");
+      // Another question than the rows answered: they are not this view's, so the error shows instead of them.
+      if (key !== answered) set({ status: "error", error, rows: [], next: null, total: 0 });
+      else set({ status: "error", error });
     }
   }
 

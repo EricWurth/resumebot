@@ -48,9 +48,9 @@ from app.jobsearch.work import hand_outs, housekeeping, job_queue, session_kinds
 from app.jobsearch.work import hours as night
 from app.jobsearch.work.session_kinds import AGENT_KINDS, SESSION_KINDS, kind, of_runner
 from app.jobsearch.writing import packets, seats
-from app.sites import projects, where
+from app.sites import oversight, projects, where
 from app.sites import tools as site_tools
-from app.sites.models import Site
+from app.sites.models import PlanItemAction, PlanTask, PlanTaskMode, PlanTaskStatus, Site
 from tests.builders import (
     analysis_setup,
     browser_world,
@@ -61,9 +61,9 @@ from tests.builders import (
     settle_after_the_queue,
 )
 from tests.employer_builders import make_employer, make_role
-from tests.support import DEFAULT_OWNER, OWNER, PROFILE, load_profile
+from tests.support import DEFAULT_OWNER, OWNER, PROFILE, load_profile, ticked_except
 
-pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out")
+pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "map_window_open")
 
 #: The page's own order of the agent kinds (Agents, `pool.listing`).
 PAGE_ORDER = ["learner", "pathfinder", "researcher", "writer", "browser_reader", "title_checker", "search"]
@@ -249,7 +249,7 @@ async def test_research_comes_before_title_checks_and_a_site_before_everything_b
     await _all_of_it_waits(search=False)
     await _clear(parse=True, packet=True)
 
-    async def a_site_waits(session, owner, own=frozenset()):
+    async def a_site_waits(session, owner, own=frozenset(), **_):
         return [{"project": SimpleNamespace(id=uuid.uuid4()), "waiting": ["plan"], "open": 1}]
 
     async with db.session_factory()() as session:
@@ -320,7 +320,7 @@ async def test_a_pool_session_takes_a_launch_packet_in_peak_hours_by_day(js, mon
     from app.jobsearch.work import hours as night
 
     monkeypatch.setattr(night, "in_peak", lambda *a, **k: True)  # the owner's busy hours: every model session waits
-    monkeypatch.setattr(night, "in_off_hours", lambda *a, **k: False)  # and it is the day
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))  # and it is the day
     await _launch_world(launched=True)
     assert await _asks() == [session_kinds.SEAT], (
         "Launch is the owner's own action: a pool session takes it ahead of the busy hours")
@@ -343,7 +343,7 @@ async def test_launch_waits_while_the_agents_are_paused_and_for_a_session_past_t
     from app.agents import roster
     from app.jobsearch.work import hours as night
 
-    monkeypatch.setattr(night, "in_off_hours", lambda *a, **k: False)  # by day the limit holds a session back
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))  # by day the limit holds a session back
 
     await _launch_world(launched=True)
     async with db.session_factory()() as session:
@@ -357,6 +357,59 @@ async def test_launch_waits_while_the_agents_are_paused_and_for_a_session_past_t
         conn.paused = True
         await session.commit()
     assert await _asks() == [None], "the owner's pause still stops every session"
+
+
+async def test_while_a_launch_run_prepares_any_free_session_takes_a_launch_packet_whatever_the_limit(js, monkeypatch):
+    """The owner, 2026-12-01: "use all 5 sessions for launch". With a limit of one session, three launch packets are
+    taken by three sessions at once while a run of Launch is checking or building; any other kind still waits for
+    the limit (a parse job waits for the fourth, which is past it by day)."""
+    from app.jobsearch.browser import go_status
+    from app.jobsearch.models import GoRun
+    from app.jobsearch.work import hours as night
+    from app.jobsearch.writing import seats
+
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))  # by day the limit holds a session back
+    # This test is about the session limit; the stagger of Launch's compose seats (2026-12-01, `seats.LAUNCH_STAGGER`)
+    # has its own test (test_packet_writer.py), so here the others may start at once.
+    monkeypatch.setattr(seats, "LAUNCH_STAGGER", timedelta(0))
+    await _launch_world(launched=True, slug="one")
+    await _launch_world(launched=True, slug="two", setup=False)
+    await _launch_world(launched=True, slug="three", setup=False)
+    await parse_job()
+    async with db.session_factory()() as session:
+        await pool.set_active_sessions(session, OWNER, 1)
+        session.add(GoRun(owner=OWNER, state={**go_status.fresh(), "phase": "building", "done": False}))
+        await session.commit()
+    claims = []
+    for runner in ("session-2", "session-3", "session-4"):
+        async with db.session_factory()() as session:
+            reply = await session_kinds.hand_out(session, OWNER, runner)
+            await session.commit()
+        claims.append((reply["next"], reply.get("claim")))
+        if reply["next"] == session_kinds.SEAT:  # the session takes its seat at once, as the runner does
+            async with db.session_factory()() as session:
+                assert (await seats.take(session, OWNER, runner, claim=reply["claim"]))["seat"] is not None
+                await session.commit()
+    assert [kind_ for kind_, _ in claims] == [session_kinds.SEAT] * 3, "three launch packets, three sessions at once"
+    assert len({claim for _, claim in claims}) == 3
+    async with db.session_factory()() as session:
+        assert await session_kinds.next_kind(session, OWNER, "session-5") is None, "the parse job still waits"
+        assert await session_kinds.next_kind(session, OWNER, "session-1") == session_kinds.PARSER
+
+
+async def test_a_launch_run_that_is_not_preparing_does_not_lift_the_limit(js, monkeypatch):
+    from app.jobsearch.browser import go_status
+    from app.jobsearch.models import GoRun
+    from app.jobsearch.work import hours as night
+
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))
+    await _launch_world(launched=True)
+    async with db.session_factory()() as session:
+        await pool.set_active_sessions(session, OWNER, 1)
+        session.add(GoRun(owner=OWNER, state={**go_status.fresh(), "phase": "opening", "done": False}))
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert await session_kinds.next_kind(session, OWNER, "session-2") is None, "opening: nothing is being built"
 
 
 async def test_launch_waits_for_a_restarts_drain_and_for_claudes_usage_limit(js):
@@ -389,24 +442,26 @@ async def test_a_session_is_handed_launchs_packet_before_an_older_one_of_the_nig
         assert packet is not None and packets.launched(packet)
 
 
-async def test_the_walk_reads_every_rung_of_the_order_launchs_too(js, monkeypatch):
-    """Launch's rung is a rung like the rest (its gate is what puts it in front of the hold): taking it out of `ORDER`
-    takes out Launch's packet and nothing else (the walk once skipped the first rung by its place, so this dropped the
-    owner's ask for a posting to split), and putting it last still answers Launch in peak hours."""
+async def test_the_walk_reads_every_rung_of_the_owners_order_launchs_too(js, monkeypatch):
+    """Launch's rung is a rung like the rest (its gate is what puts it in front of the hold): taking it out of the
+    owner's order (`Settings.work_order`, Agent Settings) takes out Launch's packet and nothing else (the walk once
+    skipped the first rung by its place, so this dropped the owner's ask for a posting to split), and putting it last
+    still answers Launch in peak hours."""
+    from app.jobsearch.profile import work_order
     from app.jobsearch.work import hours as night
+    from tests.support import save_settings
 
-    launch = next(r for r in session_kinds.ORDER if r.gate == session_kinds.LAUNCH)
-    rest = tuple(r for r in session_kinds.ORDER if r is not launch)
+    rest = [k for k in work_order.DEFAULT if k != "launch"]
     await _all_of_it_waits()
-    monkeypatch.setattr(session_kinds, "ORDER", rest)
+    await save_settings(OWNER, work_order=rest)
     assert await _asks() == [session_kinds.PARSER], "the owner's ask is still the first rung left"
     await _clear(parse=True)
     await _launch_world(launched=True, slug="launched", setup=False)
     assert await _asks() == [session_kinds.SEAT], "the nightly packet is still handed out; Launch's rung is gone"
-    monkeypatch.setattr(session_kinds, "ORDER", (*rest, launch))
+    await save_settings(OWNER, work_order=[*rest, "launch"])
     monkeypatch.setattr(night, "in_peak", lambda *a, **k: True)
     assert await _asks() == [session_kinds.SEAT], "Launch's rung answers in peak hours wherever it stands"
-    monkeypatch.setattr(session_kinds, "ORDER", rest)
+    await save_settings(OWNER, work_order=rest)
     assert await _asks() == [None], "and with no rung for it, peak hours hold everything"
 
 
@@ -447,7 +502,7 @@ async def test_a_seat_claim_is_the_seat_the_decision_saw(js, monkeypatch):
     """The walk chose a seat among the owner's own (by day, outside the nightly room),
     and the claim then read every seat, so with an older nightly seat and a newer one the owner asked for, the claim
     was the nightly one."""
-    monkeypatch.setattr(night, "in_off_hours", lambda *a, **k: False)  # the day: only the owner's own seats go
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))  # the day: only the owner's own seats go
     await analysis_setup()
     async with db.session_factory()() as session:
         await _asked_packet(session, "older-nightly", BY_APP)
@@ -518,9 +573,9 @@ async def test_the_one_off_tagging_is_handed_as_titles_only_with_room_and_no_sea
         for run_ in (await session.scalars(select(SearchRun))).all():
             run_.status = "done"
         await session.commit()
-    monkeypatch.setattr(night, "in_off_hours", lambda *a, **k: False)
-    assert await _asks() == [None], "by day it is not handed out"
-    monkeypatch.setattr(night, "in_off_hours", lambda *a, **k: True)
+    monkeypatch.setattr(night, "in_ticked", ticked_except("analyse_finds"))  # outside the hours of the tagging's grid
+    assert await _asks() == [None], "outside its ticked hours it is not handed out"
+    monkeypatch.setattr(night, "in_ticked", lambda *a, **k: True)
 
     async def spent(session, owner, now=None):
         return "the nightly budget is reached"
@@ -670,7 +725,7 @@ async def test_an_ask_the_limit_or_the_hold_turned_away_or_launch_answered_is_no
     """Only an ask that reaches the pool's order is a free session that is there to take what `pull` starts: one the
     owner's limit or the hold turned away, or one that Launch's packet answered, is not (the old `_pool_next` stamped
     the ask after those checks, not before)."""
-    monkeypatch.setattr(night, "in_off_hours", lambda *a, **k: False)  # by day the limit holds a session back
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))  # by day the limit holds a session back
     # three sourced roles that a started job would queue for research (and, for Launch, a packet the owner launched)
     await (_launch_world(launched=True) if why == "launch" else analysis_setup())
     async with db.session_factory()() as session:
@@ -925,7 +980,7 @@ async def _w_pathfinder() -> list[set[str]] | None:
     async with db.session_factory()() as session:
         for host in ("jobs.otherboard.test", "jobs.thirdboard.test"):
             session.add(Site(owner=DEFAULT_OWNER, url=f"https://{host}/", kind="job_board", read_by="browser",
-                             created_at=datetime.now(UTC)))
+                             created_at=datetime.now(UTC), added_by="owner"))  # the owner's maps: any hour
         await pool.pause(session, DEFAULT_OWNER, pool.BROWSER_READER)  # the board's own scan is not this kind's
         await session.commit()
     return None  # the two sites' map items
@@ -1092,3 +1147,60 @@ async def test_a_session_decides_what_it_takes_after_an_ask_that_is_claiming_its
     got = await take("b")
     claimed = {world.shown(i) for i in first["item"]["ids"]}
     assert got and not got & claimed, "with the ask committed it takes an item that is not the ask's"
+
+
+async def _a_review_waits_for(project) -> None:
+    """The project's Act is the stronger agent's review (`loop._create_act_task` with `oversee`), still to do."""
+    async with db.session_factory()() as session:
+        session.add(PlanTask(
+            owner=OWNER, project_id=project.id, plan_id=None, plan_version=1, position=1, item_key="act-v1",
+            title="Learn from the review", group_label="Act", action=PlanItemAction.act, mode=PlanTaskMode.plan,
+            status=PlanTaskStatus.todo, context={},
+            data={"oversight": {"causes": ["Postings with no title"], "model": "claude-opus-5-5"}}))
+        await session.commit()
+
+
+async def _the_review(project) -> PlanTask:
+    async with db.session_factory()() as session:
+        return await oversight.review_act(session, await session.get(type(project), project.id))
+
+
+async def test_a_site_claim_made_while_the_review_waits_records_its_id_and_carries_the_stronger_model(js):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await roster.ensure_roster(session, OWNER)
+        project = await _project(session, "https://one.example.test/jobs")
+        await session.commit()
+    await _a_review_waits_for(project)
+    async with db.session_factory()() as session:
+        reply = await session_kinds.hand_out(session, OWNER, "session-1")
+        await session.commit()
+    assert reply["next"] == session_kinds.SITE and reply["model"] == "claude-opus-5-5"
+    assert (await _the_review(project)).data["oversight"]["claim"] == reply["claim"]
+    # the same claim, asked for again before its session took it, is answered the same way
+    async with db.session_factory()() as session:
+        again = await session_kinds.hand_out(session, OWNER, "session-1")
+    assert (again["claim"], again["model"]) == (reply["claim"], "claude-opus-5-5")
+
+
+async def test_an_earlier_site_claim_and_any_other_site_claim_carry_no_model(js):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await roster.ensure_roster(session, OWNER)
+        project = await _project(session, "https://one.example.test/jobs")
+        other = await _project(session, "https://two.example.test/jobs")
+        await session.commit()
+    async with db.session_factory()() as session:  # a claim made before there was a review
+        earlier = await session_kinds.hand_out(session, OWNER, "session-1")
+        await session.commit()
+    assert earlier["next"] == session_kinds.SITE and "model" not in earlier
+    await _a_review_waits_for(project if earlier["item"]["id"] == str(project.id) else other)
+    reviewed = project if earlier["item"]["id"] == str(project.id) else other
+    plain = other if reviewed is project else project
+    async with db.session_factory()() as session:
+        assert "model" not in await session_kinds.hand_out(session, OWNER, "session-1"), "the earlier claim"
+        assert (await _the_review(reviewed)).data["oversight"].get("claim") is None
+        second = await session_kinds.hand_out(session, OWNER, "session-2")  # the project that has no review
+        await session.commit()
+    assert second["item"]["id"] == str(plain.id) and "model" not in second
+    assert (await _the_review(reviewed)).data["oversight"].get("claim") is None

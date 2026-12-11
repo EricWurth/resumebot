@@ -16,7 +16,9 @@ from app.agents import roster
 from app.db import ReadSession, Session
 from app.errors import NotFound
 from app.jobsearch.actors import actor_name
+from app.jobsearch.profile import store as profile_store
 from app.settings import VERSION, settings
+from app.timeutil import owner_zone
 from app.trail import service as trail
 
 router = APIRouter(prefix="/api/v1", tags=["agents"])
@@ -33,9 +35,11 @@ def _limit(limit: int) -> int:
 
 
 @router.get("/me")
-async def me() -> dict:
-    # The owner's zone rides along, so the page writes every time on the clock the server's own words use.
-    return {"version": VERSION, "timezone": settings.timezone or "UTC"}
+async def me(session: ReadSession) -> dict:
+    # The owner's zone (Agent Settings) rides along, so the page writes every time on the clock the server's own
+    # words use.
+    await profile_store.current(session, settings.owner)  # the profile's read notes the zone it names
+    return {"version": VERSION, "timezone": owner_zone().key}
 
 
 @router.get("/agents")

@@ -13,7 +13,6 @@ from sqlalchemy.orm.base import PASSIVE_NO_INITIALIZE
 
 from app import db
 from app.jobsearch import as_read, stages
-from app.jobsearch.browser import tabs
 from app.jobsearch.models import JobPosting, Opportunity
 from app.jobsearch.pipeline import live
 from app.jobsearch.work.queue import watch
@@ -54,7 +53,6 @@ def _attribute_states_left() -> list:
 
 
 async def test_the_hooks_leave_no_attribute_state_cycle_on_the_rows_they_touch(js, collector, monkeypatch):
-    monkeypatch.setattr(tabs, "_go_rows", True)  # the departures hook looks only once a Launch tab was registered
     async with db.session_factory()() as session:
         session.add_all([*(_role(n) for n in range(1, ROWS + 1)), *(_posting(n) for n in range(1, ROWS + 1))])
         await session.commit()
@@ -62,7 +60,7 @@ async def test_the_hooks_leave_no_attribute_state_cycle_on_the_rows_they_touch(j
         roles = list(await session.scalars(select(Opportunity)))
         postings = list(await session.scalars(select(JobPosting)))
         for role in roles:
-            role.status = stages.READY_TO_LAUNCH  # the stage move, a status read in the live and tabs hooks
+            role.status = stages.READY_TO_LAUNCH  # the stage move, a status read in the live hooks
         for posting in postings:
             posting.last_seen = NOW + timedelta(days=1)  # the day follows its time
             posting.first_seen = NOW - timedelta(days=1)

@@ -18,7 +18,7 @@ from app.jobsearch.research import analysis, requeue, staleness
 from app.jobsearch.writing import packets
 from app.models.work import TrailEvent
 from tests.builders import save_documents
-from tests.support import OWNER, fake_go_window, load_profile
+from tests.support import OWNER, fake_open_links, load_profile
 
 STALE, FRESH, UNKNOWN = "stale", "fresh", "unknown"
 #: The place question is answered, so the final gates do not send the role to the analyst for that; the research is
@@ -89,7 +89,7 @@ async def test_go_marks_a_stale_ready_role_to_be_read_again_keeps_its_place_and_
     """Replaced behaviour (1.137.1, the owner): the pipeline Go runs first (`pipeline.mark_for_reads`) used to put a
     role with research made under older inputs back on deck. A read still stands on its fit in the best-of queue, so the
     role keeps its Ready place, marked to be read again, and Go asks no packet for it and goes on with the fresh one."""
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window([]))
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links([]))
     ids = await _setup(("a", 4, STALE), ("b", 2, FRESH))
     await apply_go.go(OWNER, poll=0, wait=0)
     assert await _roles_with_packets() == {ids["b"]}, "a packet is asked for the fresh role only"

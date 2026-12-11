@@ -6,6 +6,7 @@ These replace what the tests of the Postgres era's migrations pinned about the s
 nothing. Everything here is made up.
 """
 
+import contextlib
 import re
 import sqlite3
 import uuid
@@ -19,17 +20,22 @@ from app import db
 from app.jobsearch import stages
 from app.jobsearch.models import Opportunity, StageMove
 from app.timeutil import owner_today
-from tests.support import OWNER
+from tests.support import OWNER, let_go
 
 LINES = text("SELECT owner, role_id FROM js_queue_dirty ORDER BY owner, role_id")
 
 
-async def let_go() -> None:
-    """Close the app's engines and forget them."""
-    await db.engine().dispose()
-    if db._lifeline_engine is not None:
-        await db._lifeline_engine.dispose()
-    db._engine = db._sessions = db._lifeline_engine = db._lifeline_sessions = None
+@pytest.fixture(scope="module")
+async def template(tmp_path_factory):
+    """This module's own file, made by `init_schema` (the shared `schema_template` is already in write-ahead log mode,
+    which would let the tests below pass without the app asking for it): each test works on a copy."""
+    path = tmp_path_factory.mktemp("template") / "app.db"
+    engine = db.configure(db.sqlite_url(path))
+    await db.init_schema(engine)
+    await let_go()
+    with contextlib.closing(sqlite3.connect(path)) as raw:  # a checkpoint cannot run inside the engine's transaction
+        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return path
 
 
 def _head() -> str:
@@ -69,6 +75,10 @@ async def test_a_start_on_no_file_or_an_empty_one_makes_the_file_from_the_models
     assert path.stat().st_size > 0
     assert db.OWNED_TABLES <= tables
     assert stamped == [_head()], "one row: the head, as a start that migrates would find it"
+    from process_engine.base import Base as EngineBase
+
+    not_ours = set(EngineBase.metadata.tables) - db.OWNED_TABLES
+    assert not not_ours & tables, "the engine's own tables that are not this app's are not made"
 
 
 async def test_the_file_is_in_write_ahead_log_mode_once_the_app_has_opened_it_for_any_program_that_opens_it_after(
@@ -89,7 +99,7 @@ async def test_the_file_is_in_write_ahead_log_mode_once_the_app_has_opened_it_fo
 # --- the PRAGMAs ---------------------------------------------------------------------------------------------------
 
 
-async def test_each_connection_of_a_pool_in_use_has_foreign_keys_on_wal_and_its_own_engines_wait(lite):
+async def test_each_connection_of_a_pool_in_use_has_foreign_keys_on_wal_normal_sync_and_its_own_engines_wait(lite):
     """Three sessions open at once hold three connections only as readers: a session that may write takes the file's
     one turn at its first statement (the writer turn, `db._guard`), and the second would wait for the first. So each
     is a reader (`db.read_only`), which takes no turn."""
@@ -101,13 +111,13 @@ async def test_each_connection_of_a_pool_in_use_has_foreign_keys_on_wal_and_its_
             for session in sessions:
                 await db.read_only(session)
                 row = []
-                for name in ("foreign_keys", "journal_mode", "busy_timeout"):
+                for name in ("foreign_keys", "journal_mode", "synchronous", "busy_timeout"):
                     row.append((await session.execute(text(f"PRAGMA {name}"))).scalar_one())
                 seen.append(tuple(row))
         finally:
             for session in sessions:
                 await session.close()
-        assert seen == [(1, "wal", wait)] * 3
+        assert seen == [(1, "wal", 1, wait)] * 3
 
 
 # --- foreign keys --------------------------------------------------------------------------------------------------
@@ -156,3 +166,25 @@ def test_the_ranked_lists_partial_index_names_exactly_the_stages_the_lanes_rank_
     where = str(index.dialect_options["sqlite"]["where"])
     assert sorted(re.findall(r"'([^']*)'", where)) == sorted(stages.RANKED_LIST)
     assert where.count("'") == 2 * len(stages.RANKED_LIST), "nothing else is quoted in it"
+
+
+async def test_a_start_that_dies_while_making_the_file_leaves_no_half_schema_for_the_next_start_to_trust(tmp_path,
+                                                                                                         monkeypatch):
+    """Deep review 2, item 64: the tables were made one statement at a time, each its own commit, so a start killed
+    after some of them left a file that was no longer empty (the next start ran the migrations on it, never made the
+    rest). The tables and the stamp are one transaction: a start that dies in it leaves the file empty."""
+    from app.jobsearch.pipeline import queue_triggers
+
+    def die(connection):
+        raise RuntimeError("killed while the triggers were made")
+
+    monkeypatch.setattr(queue_triggers, "make", die)
+    path = tmp_path / "app.db"
+    engine = db.configure(db.sqlite_url(path))
+    try:
+        with pytest.raises(Exception, match="killed while the triggers were made"):
+            await db.init_schema(engine)
+        async with engine.connect() as conn:
+            assert await conn.run_sync(db.is_empty), "not one table of the half-made schema is left"
+    finally:
+        await let_go()

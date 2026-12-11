@@ -36,11 +36,12 @@ async def prune(now: datetime | None = None) -> dict[str, int]:
     """Delete every to-do older than `KEEP`; returns how many of each topic went, and logs them in one line."""
     cutoff = (now or utc_now()) - KEEP
     keep = consume.consumed_topics()
-    async with db.session_factory()() as session:
-        gone = {topic: n for topic, n in (await session.execute(counts_statement(cutoff, keep))).all()}
-        if gone:
+    async with db.read_session_factory()() as reader:  # the count is a look on a reader: none old, no turn
+        gone = {topic: n for topic, n in (await reader.execute(counts_statement(cutoff, keep))).all()}
+    if gone:
+        async with db.session_factory()() as session:
             await session.execute(delete_statement(cutoff, keep))
-        await session.commit()
+            await session.commit()
     if gone:
         log.info("work-queue to-dos posted in the last hour: %s (%d in all)",
                  ", ".join(f"{topic}={n}" for topic, n in sorted(gone.items())), sum(gone.values()))

@@ -29,7 +29,9 @@ from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import analysis
 from app.timeutil import iso_utc
 from tests.builders import analysis_setup, findings, put_in_line, submit_findings
-from tests.support import EXAMPLE_SYSTEM, OWNER
+from tests.jobsearch.made_up_sites_b import made_up_boards  # noqa: F401 (used through usefixtures)
+from tests.jobsearch.text_layers import enter_texts, holding, raw_texts, role_text
+from tests.support import CHECK_PAGE, EXAMPLE_SYSTEM, OWNER
 
 SEEN = datetime(2026, 10, 8, 5, 0, tzinfo=UTC)
 
@@ -107,11 +109,12 @@ async def _employer_and_posting(role_id, *, text=None) -> tuple[uuid.UUID, uuid.
         role = await session.get(Opportunity, role_id)  # the posting on the employer's job system is the role's source
         assert role is not None
         # The posting names the role's own employer, as the gates read the cleansed copy's (`gating.role_subject`).
-        posting = JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id="4012",
-                             company=role.company, title="Programs Lead", match_key="acme|programs lead",
-                             url=FEEDONE_PAGE, first_seen=SEEN, last_seen=SEEN, links=[], opportunity_id=role_id,
-                             text=text, detail_at=SEEN if text else None)
+        posting = holding(JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id="4012",
+                                     company=role.company, title="Programs Lead", match_key="acme|programs lead",
+                                     url=FEEDONE_PAGE, first_seen=SEEN, last_seen=SEEN, links=[],
+                                     opportunity_id=role_id, detail_at=SEEN if text else None), text)
         session.add(posting)
+        await enter_texts(session, posting, now=SEEN)
         role.url = role.source_url = FEEDONE_PAGE
         await session.commit()
         return employer.id, posting.id
@@ -134,13 +137,16 @@ async def test_the_app_reads_a_postings_text_from_its_job_system_and_the_analyst
     await put_in_line(ids["Fabrikam"])
     assert [r.url.path for r in seen.pages] == ["/v1/boards/acme/jobs/4012"]
     role, posting = await _role(ids["Fabrikam"]), await _posting(posting_id)
-    assert role.description == WHOLE and posting.text == WHOLE and posting.detail_at is not None
-    assert posting.posted == date(2026, 9, 30)
+    # old: the role's description and the posting's column were WHOLE; new: the posting's raw row and copy are, and the
+    # role names the posting for its text
+    assert role.description is None and role.text_posting_id == posting_id
+    assert await role_text(ids["Fabrikam"]) == WHOLE and (await raw_texts([posting]))[posting.ext_id] == WHOLE
+    assert posting.detail_at is not None and posting.posted == date(2026, 9, 30)
     async with db.session_factory()() as session:
         task = await analysis.analysis_reply(session, OWNER)
     assert task["role"]["posting_text_kept"] == WHOLE
     assert (await submit_findings(findings(ids["Fabrikam"], posting_text=SUMMARY)))["taken"] is True
-    assert (await _role(ids["Fabrikam"])).description == WHOLE, "the analyst's summary replaced nothing"
+    assert await role_text(ids["Fabrikam"]) == WHOLE, "the analyst's summary replaced nothing"
 
 
 async def test_the_app_gives_a_role_the_text_a_posting_holds_without_reading_anything(js, monkeypatch):
@@ -150,8 +156,10 @@ async def test_the_app_gives_a_role_the_text_a_posting_holds_without_reading_any
     await put_in_line(ids["Fabrikam"])
     assert seen.pages == [] and seen.robots == []
     role = await _role(ids["Fabrikam"])
-    assert role.description == WHOLE and role.description_at == SEEN, "the text and the day it was read"
-    assert (await _posting(posting_id)).text == WHOLE
+    assert (role.description, role.text_posting_id, role.description_at) == (None, posting_id, SEEN), (
+        "the role names the posting that holds the text, and the day it was read")
+    posting = await _posting(posting_id)
+    assert (await raw_texts([posting]))[posting.ext_id] == WHOLE == await role_text(ids["Fabrikam"])
 
 
 async def test_a_role_listed_without_its_text_is_given_the_text_a_posting_holds(js, monkeypatch):
@@ -163,7 +171,7 @@ async def test_a_role_listed_without_its_text_is_given_the_text_a_posting_holds(
                                     .options(defer(Opportunity.description)))
         await analysis.start(session, OWNER, role)
         await session.commit()
-    assert (await _role(ids["Fabrikam"])).description == WHOLE
+    assert await role_text(ids["Fabrikam"]) == WHOLE
 
 
 async def test_a_text_the_role_holds_is_kept_whoever_wrote_it_and_nothing_is_read(js, monkeypatch):
@@ -184,7 +192,8 @@ async def test_a_snippet_the_role_holds_is_not_its_text_and_its_source_is_read_f
     seen = web(monkeypatch, feedone)
     await put_in_line(ids["Fabrikam"], description="Programs Lead\n6 Locations", description_at=SEEN)
     assert [r.url.path for r in seen.pages] == ["/v1/boards/acme/jobs/4012"]
-    assert (await _role(ids["Fabrikam"])).description == WHOLE and (await _posting(posting_id)).text == WHOLE
+    posting = await _posting(posting_id)
+    assert await role_text(ids["Fabrikam"]) == WHOLE and (await raw_texts([posting]))[posting.ext_id] == WHOLE
 
 
 BOARD_ANSWERS = {
@@ -309,7 +318,7 @@ async def test_a_job_systems_answer_is_kept_whatever_its_text_says_of_the_roles_
     await _employer_and_posting(ids["Fabrikam"])
     web(monkeypatch, feedone)
     await put_in_line(ids["Fabrikam"], title="Platform Engineer")
-    assert (await _role(ids["Fabrikam"])).description == WHOLE
+    assert await role_text(ids["Fabrikam"]) == WHOLE
 
 
 async def test_a_role_added_by_its_link_is_not_checked_against_its_title_which_is_the_link(js, monkeypatch):
@@ -338,6 +347,9 @@ async def test_a_page_read_with_no_title_to_check_is_kept_as_it_always_was(monke
     assert got.text is not None and got.facts["title"] == "Warehouse Associate"
 
 
+# The boards are made known to the registry: an Apply link to one posting on a host that is no known job board is the
+# employer's own and is followed (app 2.53.0, PRD 32.3), so "a job board" must be one the app knows.
+@pytest.mark.usefixtures("made_up_boards")
 @pytest.mark.parametrize("link", [
     "https://www.boardone.test/jobs/view/1001", "https://uk.boardone.test/jobs/view/1001",
     "https://www.boardtwo.test/viewjob?jk=abc", "https://www.boardthree.test/job-detail/abc"])
@@ -383,10 +395,12 @@ async def test_the_analysts_text_is_kept_on_no_posting_at_all(js):
         await session.commit()
     await put_in_line(ids["Fabrikam"])
     assert (await submit_findings(findings(ids["Fabrikam"], posting_text=SUMMARY)))["taken"] is True
-    assert (await _posting(posting_id)).text is None, "the job system's own read fills it, never an agent's summary"
+    posting = await _posting(posting_id)
+    texts = await raw_texts([posting])
+    assert not texts[posting.ext_id], "the job system's own read fills it, never an agent's summary"
     async with db.session_factory()() as session:
         reported = await session.scalar(select(JobPosting).where(JobPosting.ext_id == "s1"))
-    assert reported.text is None, "nor does a posting nothing reads keep it"
+    assert not (await raw_texts([reported]))[reported.ext_id], "nor does a posting nothing reads keep it"
 
 
 async def test_the_role_page_shows_the_text_a_posting_holds_when_the_role_has_none(js, client):
@@ -484,7 +498,7 @@ async def test_a_job_systems_404_for_the_posting_ends_the_role(js, monkeypatch):
 @pytest.mark.parametrize("status", [403, 429, 500, 503])
 async def test_a_block_a_rate_limit_or_a_server_error_leaves_the_role_waiting(js, monkeypatch, status):
     ids = await analysis_setup(text=None)
-    web(monkeypatch, lambda request: httpx.Response(status, text="Try later"))
+    web(monkeypatch, lambda request: httpx.Response(status, text=CHECK_PAGE if status == 403 else "Try later"))
     await put_in_line(ids["Fabrikam"], url=CAREER_PAGE, source_url=CAREER_PAGE)
     role = await _role(ids["Fabrikam"])
     assert role.status != "gone_quiet" and role.ended_reason is None
@@ -499,3 +513,26 @@ async def test_a_job_systems_server_error_leaves_the_role_waiting(js, monkeypatc
     await put_in_line(ids["Fabrikam"])
     role = await _role(ids["Fabrikam"])
     assert role.ended_reason is None and role.analysis_state == analysis.NO_TEXT
+
+
+async def test_a_waiting_role_a_posting_at_another_address_holds_a_whole_text_for_is_given_it_and_put_in_line(
+        js, monkeypatch):
+    """Found when two roles above the bar showed "Waiting for its text" with a whole cleansed copy on file and no read
+    queued (2026-11-29): the text sat at a posting that was not at the role's source, so no read was listed (a posting
+    holds text) and the fetch step read the source, got nothing and sent the role back to wait, every night."""
+    ids = await analysis_setup(text=None)
+    _, posting_id = await _employer_and_posting(ids["Fabrikam"], text=WHOLE)
+    async with db.session_factory()() as session:
+        posting = await session.get(JobPosting, posting_id)
+        posting.url = posting.apply_url = "https://boards.feedone.test/acme/jobs/other-address"
+        role = await session.get(Opportunity, ids["Fabrikam"])
+        role.analysis_state = analysis.NO_TEXT
+        await session.commit()
+    seen = web(monkeypatch, lambda request: httpx.Response(500))
+    async with db.session_factory()() as session:
+        assert await analysis.resume_waiting(session, OWNER) == 1
+        await session.commit()
+    role = await _role(ids["Fabrikam"])
+    assert role.analysis_state != analysis.NO_TEXT, "the role is in line, not waiting for text"
+    assert await role_text(ids["Fabrikam"]) == WHOLE and role.text_posting_id == posting_id
+    assert seen  # the source was tried first and said nothing

@@ -19,10 +19,11 @@ from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import JobPosting, Opportunity, RoleTagJob
 from app.jobsearch.pipeline import from_posting as role_from_posting
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import prioritize
 from app.jobsearch.work import tagging
-from tests.support import EXAMPLE_SYSTEM, FIVE, OWNER, PROFILE, bare, load_profile, waiting_count
+from tests.support import EXAMPLE_SYSTEM, FIVE, NO_SCREEN, OWNER, PROFILE, bare, load_profile, waiting_count
 
 NOW = datetime(2026, 10, 9, 5, 30, tzinfo=UTC)
 BUILDERS = PROFILE["criteria"]["target_roles"][0]
@@ -53,11 +54,13 @@ async def _posting(session, title, **fields):
     row = {"owner": OWNER, "employer_id": employer.id, "ats": EXAMPLE_SYSTEM, "ext_id": title, "company": employer.name,
            "title": title, "match_key": match_key(employer.name, title), "location": "Remote", "work_mode": "remote",
            "url": "https://jobs.example.test/" + title.replace(" ", "-"), "first_seen": NOW, "last_seen": NOW,
-           "filtered_at": NOW, "links": [], "route": "titles", "text": f"The start of the posting for {title}.",
-           **fields}
+           "filtered_at": NOW, "links": [], "route": "titles", **fields}
+    text = row.pop("text", f"The start of the posting for {title}.")
     posting = JobPosting(**row)
     session.add(posting)
     await session.flush()
+    if text:
+        await raw_copies.keep_text(session, posting, text, NOW)
     return posting
 
 
@@ -129,7 +132,8 @@ async def test_every_posting_through_the_gates_becomes_a_role_the_very_unlikely_
     titles_in = [*LIKED[:3], "Governance Director", "Risk Programs Lead", "Quantum Basket Weaver", "Payroll Clerk",
                  "Forklift Operator", "Store Sales Associate", "Packing Associate"]
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, settings={**PROFILE["settings"], "classifier_min_examples": 6})
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN},
+                           settings={**PROFILE["settings"], "classifier_min_examples": 6})
         session.add_all(_history())
         for title in titles_in:
             await _posting(session, title, filtered_at=None, route=None, text=None)
@@ -154,7 +158,8 @@ async def test_a_posting_the_classifier_rates_unlikely_is_not_stopped_and_become
     likely one, and the rank puts it where it belongs."""
     unlikely, likely = "Payroll Clerk", "Director of Governance and Risk"
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, criteria=TWO, settings={**PROFILE["settings"], "classifier_min_examples": 6})
+        await load_profile(session, OWNER, criteria={**TWO, **NO_SCREEN},
+                           settings={**PROFILE["settings"], "classifier_min_examples": 6})
         session.add_all(_history())
         await _posting(session, unlikely, filtered_at=None, route=None, text=None)
         await _posting(session, likely, filtered_at=None, route=None, text=None)

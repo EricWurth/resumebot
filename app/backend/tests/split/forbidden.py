@@ -10,7 +10,9 @@ The lists are the loops and the starters only. Library modules the page's routes
 Later lanes change this file on purpose, and only these three ways:
 - the lane that adds the helper pool's backend module (compute-boundary) adds it to FORBIDDEN;
 - the lane that adds the notice receiver (notice-wire) adds its task to ALLOWED_TASKS, written "module:coroutine";
-- a lane that adds a new loop or a new starter to the engine adds it to FORBIDDEN or STARTERS.
+- a lane that adds a new loop or a new starter to the engine adds it to FORBIDDEN or STARTERS;
+- the resources lane (2.48.0) adds the log-only sampler task each program runs (`work/resources.py`): it reads the
+  machine and writes night-log lines, takes no write turn and does no engine work.
 Nothing is ever taken off a list to get a page through: make the page stop reaching it.
 """
 
@@ -46,10 +48,10 @@ STARTERS: tuple[tuple[str, str], ...] = (
     ("app.jobsearch.work.queue.loop", "Dispatcher.run"),
     ("app.jobsearch.browser.code", "start"),
     ("app.jobsearch.missions.boards_night", "start_in_background"),
-    ("app.jobsearch.browser.tabs", "reconcile_at_app_start"),
     ("app.jobsearch.loops.startup", "run_startup_fixups"),
 )
 
-#: Tasks that may be running after the page has started, each "module:coroutine qualified name". None today: the
-#: page's server (uvicorn) is not part of this test, and the notice receiver does not exist yet.
-ALLOWED_TASKS: tuple[str, ...] = ()
+#: Tasks that may be running after the page has started, each "module:coroutine qualified name". The
+#: page's server (uvicorn) is not part of this test, and the notice receiver does not exist yet. One log-only task runs
+#: in both programs (2.48.0): the resource sampler (it also writes the page's 15-minute window).
+ALLOWED_TASKS: tuple[str, ...] = ("app.jobsearch.work.resources:run",)

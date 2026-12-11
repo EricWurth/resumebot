@@ -81,6 +81,10 @@ Conflict = Callable[[AsyncSession, str, Any], Awaitable[str | None]]
 Follow = Callable[[AsyncSession, Any], Awaitable[None]]
 
 
+#: The seconds a job of an action that is not `long` may run (it answers inside 20 seconds, so this is generous).
+QUICK_LIMIT = 120.0
+
+
 @dataclass(frozen=True)
 class Action:
     name: str
@@ -97,6 +101,13 @@ class Action:
     one_at_a_time: bool = False
     conflict: Conflict | None = None
     follow: Follow | None = None
+    #: The most seconds a job of it may run before it is stopped and ends failed (`runner._work`). None: no limit for a
+    #: `long` action (made to run as long as its work takes); an action that is not `long` has `QUICK_LIMIT`.
+    limit: float | None = None
+
+    @property
+    def max_seconds(self) -> float | None:
+        return self.limit if self.limit is not None else (None if self.long else QUICK_LIMIT)
 
     def listed(self) -> dict[str, Any]:
         """The action as `actions.list` shows it: name, what it does, its inputs, whether it writes and is long."""
@@ -113,14 +124,14 @@ REGISTRY: dict[str, Action] = {}
 
 def register(name: str, does: str, inputs: type[Args] = NoArgs, *, writes: bool = False, long: bool = False,
              refuses: str = "", one_at_a_time: bool = False, conflict: Conflict | None = None,
-             follow: Follow | None = None) -> Callable[[Run], Run]:
+             follow: Follow | None = None, limit: float | None = None) -> Callable[[Run], Run]:
     """Register `fn(ctx, args) -> Outcome` as the action `name`."""
 
     def add(fn: Run) -> Run:
         if name in REGISTRY:
             raise ValueError(f"two actions are named {name}")
         REGISTRY[name] = Action(name, does, inputs, fn, writes=writes, long=long, refuses=refuses,
-                                one_at_a_time=one_at_a_time, conflict=conflict, follow=follow)
+                                one_at_a_time=one_at_a_time, conflict=conflict, follow=follow, limit=limit)
         return fn
 
     return add

@@ -21,6 +21,7 @@ from app.agents import roster
 from app.errors import DomainError
 from app.jobsearch import ats
 from app.jobsearch.models import ADDED_LINK, JobPosting, RoleTagJob
+from app.jobsearch.postings import role_postings
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import hand_outs, tagging
 
@@ -73,7 +74,7 @@ def short_id(posting: JobPosting) -> str:
 
 def item(posting: JobPosting) -> dict:
     """One posting as a title session is handed it: what a title is judged by, and nothing more."""
-    start = " ".join((posting.text or "").split())[:TEXT_CHARS]
+    start = " ".join(role_postings.working_of(posting).split())[:TEXT_CHARS]
     place = " · ".join(x for x in (posting.location, posting.work_mode) if x)
     out = {"id": short_id(posting), "title": posting.title, "employer": posting.company, "place": place, "text": start}
     return {k: v for k, v in out.items() if v}

@@ -33,7 +33,7 @@ CI runs the shape rules.
   a site: the names are not listed here but derived at run time from app/backend/app/sites/site_terms.json and from
   every runbook's name, key and hosts (shipped, restricted and pending). Where a name may stand:
     - site_terms.json, the restricted folder (app/backend/restricted_runbooks/), a shipped runbook for its own site, the
-      plugin (plugins/resumebot/) and the extension (resumebot-browser-plugin/);
+      plugin (plugins/resumebot/);
     - the code (not the comments or docstrings) of the released migrations frozen in scripts/site-names-allow.txt, each
       by the digest of check_migrations.code_of: change the code and the check fails;
     - what scripts/site-names-allow.txt suppresses: a path, with the hash of its content, and the reason.
@@ -65,9 +65,9 @@ from pathlib import Path
 EXEMPT = {"scripts/check_no_one.py", "scripts/test_check_no_one.py"}
 #: Not text to read: generated lock files.
 SKIP_NAMES = {"package-lock.json", "requirements.lock", "requirements-dev.lock"}
-#: Other people's code and the plugin's and extension's own examples are not the shared app: the private terms are not
+#: Other people's code and the plugin's own examples are not the shared app: the private terms are not
 #: sought there (the shape rules still are, outside .claude/).
-TERMS_SKIP_PREFIXES = (".claude/", "plugins/", "resumebot-browser-plugin/")
+TERMS_SKIP_PREFIXES = (".claude/", "plugins/")
 SHAPE_SKIP_PREFIXES = (".claude/",)
 #: The Census Bureau's places file is public data about every US place, so a town name of yours is in it by right. So is
 #: a city of yours in Unicode's table of every Windows time zone and its standard name (rows only, no code).
@@ -76,6 +76,7 @@ TERMS_SKIP_FILES = {"app/backend/app/jobsearch/measures/data/us_places.csv", "ap
 PUBLIC_MAILBOX_FILES = {
     "app/backend/tests/mailmine/test_mail_reader.py",
     "app/backend/tests/jobsearch/test_mail_login.py",
+    "app/backend/tests/jobsearch/test_mail_sync.py",
     "app/backend/tests/split/test_page_writes.py",
     "app/frontend/src/components/agents/MailLogin.test.tsx",
 }
@@ -203,7 +204,7 @@ RESTRICTED_DIR = "app/backend/restricted_runbooks/"
 RUNBOOK_DIRS = (SHIPPED_RUNBOOKS, RESTRICTED_DIR + "runbooks/", RESTRICTED_DIR + "pending/")
 #: Where any site's name may stand (the owner's list, 2026-11-15). The slash after the plugin's name keeps its setup
 #: sibling out; .claude/, evals/, the docs and the specs are not here on purpose.
-SITE_FREE_PREFIXES = (RESTRICTED_DIR, "plugins/resumebot/", "resumebot-browser-plugin/")
+SITE_FREE_PREFIXES = (RESTRICTED_DIR, "plugins/resumebot/")
 #: Fields only a runbook in the restricted folder may carry; a kept (exported) runbook must not.
 RESTRICTED_FIELDS = ("reader", "robots", "signed_in", "extras")
 ALLOW_FILE = "scripts/site-names-allow.txt"

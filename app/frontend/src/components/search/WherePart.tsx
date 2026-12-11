@@ -14,6 +14,8 @@ import { effectiveRead } from "../../lib/sites";
 import { lowercaseFirst } from "../../lib/text";
 import { useSearch, useSearchStore } from "../../state/searchStore";
 import { FactStrip, ListHead, Pane, PaneHead, Row, Sheet, Switch } from "../focus/parts";
+import ReadingLimits from "./ReadingLimits";
+import WhereMeasures from "./WhereMeasures";
 import RolesFound from "./RolesFound";
 import { TermsNote, termsFor, termsForHosts } from "./termsNote";
 import type { PartProps } from "./SearchScreen";
@@ -26,7 +28,7 @@ const READ_BY: { key: SiteReadBy; label: string; line: string }[] = [
     line: "Tried directly first, which uses no Claude allowance; if that doesn't work, read in your browser, which does.",
   },
   { key: "app", label: "From the server", line: "Its public pages, read directly, using no Claude allowance. For sites anyone can see without signing in." },
-  { key: "browser", label: "In my browser", line: "Read in your own signed-in Chrome by an agent, so it uses your Claude allowance and your computer has to be on." },
+  { key: "browser", label: "In my browser", line: "Read in the app's page browser by an agent, so it uses your Claude allowance and your computer has to be on." },
 ];
 
 const href = (url: string) => (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`);
@@ -39,10 +41,11 @@ function statusOf(site: Site): string {
   return site.status;
 }
 
+const botChecks = (n: number) => `Bot checks: ${n.toLocaleString()} in the last 14 days`;
 const roles = (n: number) => (n === 1 ? "1 role found" : `${n.toLocaleString()} roles found`);
 
 /** The open item: a site, a job system, or the form that adds a site. */
-type Open = { kind: "site"; site: Site } | { kind: "system"; system: JobSystem } | { kind: "add" } | null;
+type Open = { kind: "site"; site: Site } | { kind: "system"; system: JobSystem } | { kind: "add" } | { kind: "limits" } | null;
 
 export default function WherePart({ open, onOpen, narrow }: PartProps) {
   const store = useSearchStore();
@@ -90,6 +93,7 @@ export default function WherePart({ open, onOpen, narrow }: PartProps) {
   const find = (key: string | null): Open => {
     if (!key) return null;
     if (key === "add") return { kind: "add" };
+    if (key === "limits") return { kind: "limits" };
     const [kind, id] = [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)];
     if (kind === "system") {
       const system = page.job_systems.find((j) => j.key === id);
@@ -114,6 +118,8 @@ export default function WherePart({ open, onOpen, narrow }: PartProps) {
           : [
               statusOf(s) && <span key="status">{statusOf(s)}</span>,
               <span key="roles">{roles(s.roles)}</span>,
+              s.bot_checks > 0 && <span key="checks">{botChecks(s.bot_checks)}</span>,
+              s.cloudflare_seen_at && <span key="cloudflare">Behind Cloudflare</span>,
               <TermsNote key="terms" entry={termsFor(s.url, terms)} />,
             ].filter(Boolean)
       }
@@ -154,6 +160,7 @@ export default function WherePart({ open, onOpen, narrow }: PartProps) {
           )}
         </ListHead>
         <ul className="fi-rows">
+          <WhereMeasures />
           <li className="fi-ss-line">
             <span id="fi-ss-watch">Watch the job board of every employer with a role in play</span>
             <Switch
@@ -162,6 +169,12 @@ export default function WherePart({ open, onOpen, narrow }: PartProps) {
               onChange={(on) => void store.setWatchInPlay(on)}
             />
           </li>
+          <Row
+            title="How sites are read"
+            meta={<span>How often, what a site may cost in a day, when one is switched off and which websites the browser may work on</span>}
+            current={openKey === "limits"}
+            onOpen={() => onOpen("limits")}
+          />
           {head("Sites to search", own.length)}
           {own.length === 0 && <li className="fi-ss-none">{t ? "None match." : "No sites yet. Add one, or watch an employer from Employers."}</li>}
           {own.map(siteRow)}
@@ -191,7 +204,7 @@ export default function WherePart({ open, onOpen, narrow }: PartProps) {
       {(!narrow || open) && (
         <Pane
           openKey={openKey ?? "none"}
-          label={item?.kind === "site" ? item.site.label : item?.kind === "system" ? item.system.name : item?.kind === "add" ? "Add a site" : "Where to look"}
+          label={item?.kind === "site" ? item.site.label : item?.kind === "system" ? item.system.name : item?.kind === "add" ? "Add a site" : item?.kind === "limits" ? "How sites are read" : "Where to look"}
           backLabel="Where to look"
           onBack={() => onOpen(null)}
         >
@@ -199,6 +212,8 @@ export default function WherePart({ open, onOpen, narrow }: PartProps) {
             <SitePane site={item.site} terms={terms} />
           ) : item?.kind === "system" ? (
             <SystemPane system={item.system} terms={terms} />
+          ) : item?.kind === "limits" ? (
+            <ReadingLimits />
           ) : item?.kind === "add" ? (
             <AddSite terms={terms} onAdded={(site) => onOpen(`site:${site.id}`)} onCancel={() => onOpen(null)} />
           ) : (

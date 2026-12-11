@@ -16,10 +16,10 @@ from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.research import analysis
 from app.jobsearch.research import employer as employer_research
 from app.jobsearch.work import hours as night
-from app.jobsearch.work import session_kinds
+from app.jobsearch.work import schedule_gate, session_kinds
 from tests.builders import analysis_setup
 from tests.jobsearch.test_pool_queue import _asks, _count
-from tests.support import OWNER
+from tests.support import OWNER, ticked_except
 
 
 @pytest.fixture(autouse=True)
@@ -28,8 +28,9 @@ def deck_research_on(monkeypatch):
 
 
 def _by_day(monkeypatch, *, peak: bool = False) -> None:
-    """Outside the owner's off hours, and inside Claude's peak hours when `peak`."""
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    """Outside the owner's off hours and the ticked hours of the searching grids (research stays ticked: its grids tick
+    every hour), and inside Claude's peak hours when `peak`."""
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*schedule_gate.SEARCHING))
     monkeypatch.setattr(night, "in_peak", lambda s, now=None: peak)
 
 
@@ -43,8 +44,8 @@ async def test_by_day_the_deck_is_read_on_need_and_the_search_waits_for_the_off_
         await session.commit()
     assert await _asks(2) == [None, None], "the scheduled lookup (a search) is not started by day"
     assert await _count(SearchRun) == 0
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: True)
-    assert await _asks() == [session_kinds.SEARCH], "in the off hours the scheduled lookup starts"
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)
+    assert await _asks() == [session_kinds.SEARCH], "in the ticked hours the scheduled lookup starts"
 
 
 async def test_by_day_the_decks_employer_is_researched_on_need_before_its_read(js, monkeypatch):
@@ -72,13 +73,13 @@ async def test_in_peak_hours_no_model_session_starts_and_off_peak_it_does(js, mo
 async def test_peak_hours_hold_nothing_when_the_owner_turned_them_off_and_the_setting_is_avoid_peak(js, monkeypatch):
     from app.jobsearch.profile.schema import Settings
 
-    assert Settings().avoid_peak is True, "the existing setting: on by default"
+    assert Settings().avoid_peak is False, "off by default for a new install (the owner, 2026-11-24)"
     assert night.in_peak(Settings(avoid_peak=False)) is False, "off: never peak, whatever the hour"
     when = datetime(2026, 10, 21, 13, 0, tzinfo=UTC)  # a Wednesday morning in the Pacific window
     assert night.in_peak(Settings(avoid_peak=True), when) is True
     assert night.in_peak(Settings(avoid_peak=True), when + timedelta(hours=8)) is False
     await analysis_setup()
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))
     real = night.in_peak
     monkeypatch.setattr(night, "in_peak", lambda s, now=None: real(Settings(avoid_peak=False), when))
     assert await _asks() == [session_kinds.ANALYSIS]

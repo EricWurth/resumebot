@@ -14,10 +14,7 @@ from app.jobsearch.models import ProfileVersion
 from app.jobsearch.profile.schema import Settings
 from app.sites import loader, registry
 
-
-@pytest.fixture(autouse=True)
-def _no_real_documents(monkeypatch, tmp_path):
-    monkeypatch.setattr(setup_cli, "documents_folder", lambda: tmp_path / "Docs")
+pytestmark = pytest.mark.usefixtures("copy_schema")
 
 
 def _keys() -> list[str]:

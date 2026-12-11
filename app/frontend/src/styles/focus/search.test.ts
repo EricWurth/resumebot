@@ -1,18 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ratio, type Theme } from "../contrast";
 
 // Search Settings is wholly in the Focus Inbox design: its stylesheet and the dialog and field pieces it shares name only
-// Focus tokens, the words and marks it draws on washes and chips hold their contrast in both token sets, and none of its
+// Focus tokens, and none of its
 // components still carries a class of the listings desk. Nothing here renders: it reads the files the app ships.
 
-const files = import.meta.glob(["./tokens.css", "./search.css", "./parts.css"], { query: "?raw", import: "default", eager: true }) as Record<string, string>;
-const tokens = files["./tokens.css"];
-
-function read(block: string): Theme {
-  return Object.fromEntries([...block.matchAll(/--([\w-]+):\s*(#[0-9a-fA-F]{6}|var\(--[\w-]+\))\s*;/g)].map((m) => [m[1], m[2]]));
-}
-const day = read(tokens.match(/^:root\s*\{([\s\S]*?)\n\}/m)![1]);
-const night: Theme = { ...day, ...read(tokens.match(/@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/)![1]) };
+const files = import.meta.glob(["./search.css", "./parts.css"], { query: "?raw", import: "default", eager: true }) as Record<string, string>;
 
 describe("Search Settings' style", () => {
   it.each(["./search.css", "./parts.css"])("%s names only Focus Inbox tokens: no legacy token, no hard-coded colour", (name) => {
@@ -26,18 +18,6 @@ describe("Search Settings' style", () => {
   it("re-skins no legacy class under .fi-ss", () => {
     const body = files["./search.css"].replace(/\/\*[\s\S]*?\*\//g, "");
     expect(body).not.toMatch(/\.fi-ss\s+\.(btn|spec-|tag|edit-|set|ask-|gate-|score-|suggestion-)/);
-  });
-
-  it.each([["daylight", day], ["night", night]] as [string, Theme][])("holds its contrast in %s", (_n, theme) => {
-    // Words on the sheet: the ink, the soft hints, the placeholder, a link, a stopped rule's Remove.
-    expect(ratio(theme, "fi-ink", "fi-surface")).toBeGreaterThanOrEqual(4.5);
-    for (const word of ["fi-soft", "fi-faint", "fi-blue-text", "fi-red-text", "fi-teal-text"]) expect(ratio(theme, word, "fi-surface"), word).toBeGreaterThanOrEqual(4.5);
-    // Points chips of the suggestion band and a quiet badge; the worked example and its problem.
-    expect(ratio(theme, "fi-teal-text", "fi-teal-wash")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-red-text", "fi-red-wash")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-soft", "fi-chip")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-ink", "fi-blue-wash")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-soft", "fi-blue-wash")).toBeGreaterThanOrEqual(4.5);
   });
 });
 

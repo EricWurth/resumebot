@@ -20,9 +20,10 @@ from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.missions import boards_night
 from app.jobsearch.models import JobPosting, Opportunity
-from app.jobsearch.postings import cleansed, read_progress, whole
+from app.jobsearch.postings import cleansed, list_text, raw_copies, read_progress, whole
 from app.jobsearch.postings import index as postings
 from app.sites import where
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
 
 NOW = datetime.now(UTC)
@@ -59,6 +60,9 @@ def _fetch() -> Fetcher:
 def board(monkeypatch):
     reader = Board()
     monkeypatch.setattr(adapters, "ADAPTERS", {EXAMPLE_SYSTEM: reader})
+    # A stand-in for a job system whose list carries no texts: its owed texts are read one by one (one whose list
+    # carries them waits for its board: `list_text`, PRD 28.8a).
+    monkeypatch.setattr(list_text, "carries", lambda system: False)
     monkeypatch.setattr(polite, "make", _fetch)
     return reader
 
@@ -67,9 +71,10 @@ def _post(source, ext_id: str, **more) -> JobPosting:
     more.setdefault("ats", EXAMPLE_SYSTEM)
     more.setdefault("filtered_at", SEEN)
     more.setdefault("route", "titles")
-    return JobPosting(owner=OWNER, employer_id=source, ext_id=ext_id, company="Acme", title=ext_id,
-                      match_key=match_key("Acme", ext_id), first_seen=SEEN, last_seen=SEEN, links=[],
-                      url=f"https://jobs.example.test/{ext_id}", **more)
+    text = more.pop("text", None)
+    return holding(JobPosting(owner=OWNER, employer_id=source, ext_id=ext_id, company="Acme", title=ext_id,
+                              match_key=match_key("Acme", ext_id), first_seen=SEEN, last_seen=SEEN, links=[],
+                              url=f"https://jobs.example.test/{ext_id}", **more), text)
 
 
 async def _acme(session):
@@ -84,7 +89,9 @@ async def _the_set(session) -> set[str]:
 
 
 async def _texts(session) -> dict[str, str | None]:
-    return {p.ext_id: p.text for p in (await session.scalars(select(JobPosting))).all()}
+    """The text each posting holds: its raw rows' (a read writes the raw row and the copy)."""
+    return {p.ext_id: await raw_copies.raw_text(session, p) or None
+            for p in (await session.scalars(select(JobPosting))).all()}
 
 
 async def _every_kind(session, acme) -> None:
@@ -96,13 +103,13 @@ async def _every_kind(session, acme) -> None:
         # the set: open, through the code gates, no text, a job system to ask
         _post(acme.id, "passed"),
         _post(acme.id, "a-tab-said-yes", route="reader", judged_by="titles"),
-        _post(acme.id, "title-check-stopped", filtered_by="not your kind of job: sales", judged_by="titles",
-              route=None),
         _post(acme.id, "a-role-now", route=None, opportunity_id=role.id),
         _post(acme.id, "tried-long-ago", detail_at=NOW - timedelta(days=postings.DETAIL_RETRY_DAYS + 1)),
         _post(acme.id, "empty-text", text=""),
         _post(acme.id, "a-snippet", text="The board gave it."),  # under cleansed.MIN_TEXT: not a posting's text
         # not the set
+        _post(acme.id, "title-check-stopped", filtered_by="not your kind of job: sales", judged_by="titles",
+              route=None),
         _post(acme.id, "code-gate-stopped", filtered_by="the place", judged_by="gate", route=None),
         _post(acme.id, "stopped-before-steps-were-recorded", filtered_by="the place", route=None),
         _post(acme.id, "not-filtered-yet", filtered_at=None, route=None),
@@ -113,7 +120,7 @@ async def _every_kind(session, acme) -> None:
         *[_post(acme.id, f"read-by-{system}", ats=system) for system in ("browser", "job_site", "scout",
                                                                          "import")],
     ])
-    await session.flush()
+    await enter_texts(session)
 
 
 async def test_a_snippet_padded_with_white_space_is_a_snippet_to_the_set_and_to_the_read(js):
@@ -124,13 +131,13 @@ async def test_a_snippet_padded_with_white_space_is_a_snippet_to_the_set_and_to_
     async with db.session_factory()() as session:
         acme = await _acme(session)
         session.add_all([_post(acme.id, "padded", text=padded), _post(acme.id, "has-its-text", text="It. " * 100)])
-        await session.flush()
+        await enter_texts(session)
         assert await _the_set(session) == {"padded"}
         plan = await postings.plan_details(session, list((await session.scalars(select(JobPosting))).all()))
         assert [p.ext_id for p in plan.todo] == ["padded"]
 
 
-THE_SET = {"passed", "a-tab-said-yes", "title-check-stopped", "a-role-now", "tried-long-ago", "empty-text", "a-snippet"}
+THE_SET = {"passed", "a-tab-said-yes", "a-role-now", "tried-long-ago", "empty-text", "a-snippet"}
 
 
 async def test_the_set_is_every_open_posting_the_code_gates_let_through_that_has_no_text_and_a_system_to_ask(js):
@@ -147,7 +154,7 @@ async def test_unlimited_a_night_reads_the_text_of_every_posting_in_the_set_and_
     assert done == {"filled": len(THE_SET), "left": 0}
     assert set(board.asked) == THE_SET
     assert {n for n, t in texts.items() if t == f"The whole posting for {n}."} == THE_SET
-    assert texts["has-its-text"] == "The board gave it. " * 20 and texts["code-gate-stopped"] is None
+    assert texts["has-its-text"] == ("The board gave it. " * 20).strip() and texts["code-gate-stopped"] is None
     assert texts["not-checked"] is None and texts["closed"] is None and texts["tried-an-hour-ago"] is None
 
 
@@ -244,6 +251,7 @@ async def test_the_pool_reads_the_text_roles_lack_by_code_at_any_hour_newest_fir
             session.add(posting)
             rows[name] = role
         session.add(_post(acme.id, "no-role", route=None))
+        await enter_texts(session)
         await session.commit()
     assert await pool.queue_details(OWNER) == 2
     assert board.asked == ["new", "mid"], "the newest first, two a pull, none for an ended role or no role"
@@ -274,6 +282,7 @@ async def test_the_pages_a_read_gave_are_kept_a_batch_at_a_time_and_a_second_wri
             session.add(role)
             await session.flush()
             session.add(_post(acme.id, name, opportunity_id=role.id, text="A snippet.", route=None))
+            await enter_texts(session)
         await session.commit()
     monkeypatch.setattr(postings, "DETAILS_WRITE_BATCH", 2)
     let_in = []
@@ -293,7 +302,8 @@ async def test_the_pages_a_read_gave_are_kept_a_batch_at_a_time_and_a_second_wri
     assert len(let_in) == 2, "five pages in batches of two: a turn let go before the second and the third batch"
     async with db.session_factory()() as session:
         rows = {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
-    assert {n: rows[n].text for n in names} == {n: f"The whole posting for {n}." for n in names}
+        texts = await _texts(session)
+    assert {n: texts[n] for n in names} == {n: f"The whole posting for {n}." for n in names}
     assert all(rows[n].detail_at is not None for n in names)
 
 
@@ -315,7 +325,7 @@ async def test_in_peak_hours_no_model_session_starts_but_the_code_reads_the_desc
         session.add(role)
         await session.flush()
         session.add(_post(acme.id, "peak", opportunity_id=role.id, text="A snippet.", route=None))
-        await session.flush()
+        await enter_texts(session)
         assert await session_kinds.next_kind(session, OWNER) is None, "no model session in peak hours"
         assert board.asked == [], "an ask for work reads nothing: it answers at once"
         await session.commit()
@@ -383,7 +393,7 @@ async def test_a_page_that_is_another_jobs_posting_gives_an_own_site_posting_no_
     assert await pool.queue_details(OWNER) == 0
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
-        assert not posting.text, "another job's page is no text of this posting"
+        assert not await raw_copies.raw_text(session, posting), "another job's page is no text of this posting"
         assert posting.detail_at is not None, "the page was read, so the posting waits its retry"
 
 
@@ -468,7 +478,7 @@ async def test_an_ask_for_work_never_reads_a_page_or_turns_the_pipeline(js, boar
     from app.jobsearch.work import session_kinds
 
     monkeypatch.setattr(polite, "make", _fetch)
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: True)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)
     async with db.session_factory()() as session:
         acme = await _acme(session)
         role = Opportunity(owner=OWNER, slug="ask", company="Acme", title="ask", match_key="acme|ask",

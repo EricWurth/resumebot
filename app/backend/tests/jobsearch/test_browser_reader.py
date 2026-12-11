@@ -41,13 +41,14 @@ from tests.builders import (
     scan_hand_in,
 )
 from tests.jobsearch.example_world import PORTAL, PORTAL_HOST, PORTAL_KEY, example_world, portal_card  # noqa: F401
+from tests.jobsearch.text_layers import raw_text_of, raw_texts
 from tests.support import LOCATIONS, POSTING_WORDS, PROFILE, browser_recipe, learn_sites, load_profile, pin_clock
 
-pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "example_world")
+pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "map_window_open", "example_world")
 
 OWNER = "owner"
-#: What is typed into a site's location box: where the owner would work on site, then Remote.
-PLACES = [*LOCATIONS, "Remote"]
+#: What is typed into a site's location box: the owner's "Locations to search".
+PLACES = list(LOCATIONS)
 NOW = datetime(2026, 10, 9, 22, 0, tzinfo=UTC)
 #: 8 pm on 5 November in New York, which is 1 am on the 6th in UTC: the owner's day is a day behind the UTC day.
 EVENING = datetime(2026, 11, 6, 1, 0, tzinfo=UTC)
@@ -161,7 +162,7 @@ def test_a_listing_read_at_two_in_the_morning_that_says_8_hours_ago_is_dated_the
         work_mode=None, comp=None, apply_url=None, first_seen=SMALL_HOURS, last_seen=SMALL_HOURS)
     sighting = {"location": None, "work_mode": None, "comp": None, "apply_url": None, "posted_text": "8 hours ago",
                 "description": None, "snippet": None, "url": "https://jobs.example.test/1"}
-    br._fill(posting, sighting, SMALL_HOURS, reopen=False)
+    br._fill(posting, sighting, SMALL_HOURS, reopen=False, have="")
     assert posting.posted == date(2026, 11, 6)
 
 
@@ -175,7 +176,7 @@ async def test_a_scan_item_carries_the_site_its_runbook_the_search_and_the_links
     assert (item["site"], item["name"], item["start_urls"]) == (ONE, "Listings", [f"https://www.{ONE}/jobs/"])
     assert item["runbook"]["start_url"] == f"https://www.{ONE}/jobs"
     assert item["search"] == {"phrases": ["Director of Programs", "Operations", "Program Operations"],
-                              "places": PLACES, "window_hours": 24}, (
+                              "places": PLACES, "window_hours": 48}, (
         "the example titles of each target role, one role at a time; the old search plan is not read")
     assert item["seen_recently"] == [] and item["batch"] == 25 and item["results"] == ["done", "blocked", "failed"]
     assert "Easy Apply" in got["instructions"] and "never" in got["instructions"].lower()
@@ -183,7 +184,18 @@ async def test_a_scan_item_carries_the_site_its_runbook_the_search_and_the_links
     assert payload_chars(got) < AGENT_PAYLOAD_BUDGET_CHARS
 
 
-async def test_without_target_roles_there_are_no_phrases_and_remote_is_added_when_it_counts(js):
+async def test_a_scan_item_asks_for_the_owners_days_posted_within_as_hours(js):
+    """Old: the item always said 24 hours (`WINDOW_HOURS`). New: the owner's "Posted within" in days times 24: 48 by
+    default (two days, so a night that was missed is not lost), and 168 for seven (PRD 30.5)."""
+    await browser_world()
+    assert (await offered("scan", ONE))["item"]["search"]["window_hours"] == 48
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], "posted_within_days": 7})
+        await session.commit()
+    assert (await offered("scan", ONE))["item"]["search"]["window_hours"] == 168
+
+
+async def test_without_target_roles_there_are_no_phrases_and_without_locations_to_search_no_places(js):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, criteria={"company": "A small agency.", "search_plan": ["no longer read"]})
         await missions.resume(session, await mission_of(session, OWNER, missions.BROWSER), by="Tester")
@@ -192,10 +204,10 @@ async def test_without_target_roles_there_are_no_phrases_and_remote_is_added_whe
         await session.flush()
         await learn_sites(session, site)
         await session.commit()
-    assert (await offered("scan", ONE))["item"]["search"] == {"phrases": [], "places": PLACES, "window_hours": 24}
+    assert (await offered("scan", ONE))["item"]["search"] == {"phrases": [], "places": [], "window_hours": 48}
 
 
-async def test_remote_is_left_out_when_the_work_location_gate_turns_remote_off_and_the_places_come_from_it(js):
+async def test_the_places_are_the_search_locations_whatever_the_work_location_gate_says(js):
     location = {**PROFILE["gates"]["location"], "remote": {"on": False, "locations": []}}
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, gates={**PROFILE["gates"], "location": location})
@@ -206,7 +218,7 @@ async def test_remote_is_left_out_when_the_work_location_gate_turns_remote_off_a
         await learn_sites(session, site)
         await session.commit()
     assert (await offered("scan", ONE))["item"]["search"]["places"] == [
-        "Oakfield", "Riverton", "Maple Heights", "Springdale", "Lakeside, IL"], "the locations they would work from"
+        "Oakfield", "Riverton", "Maple Heights", "Springdale", "Lakeside, IL"], "Locations to search"
 
 
 async def test_the_worker_is_never_sent_to_a_site_the_owner_avoids(js):
@@ -224,20 +236,20 @@ async def test_the_worker_is_never_sent_to_a_site_the_owner_avoids(js):
                            now=NOW)
 
 
-async def test_a_scan_lists_links_seen_lately_newest_first_and_leaves_out_old_ones_and_other_sites(js):
+async def test_a_scan_lists_the_links_the_app_holds_by_first_seen_newest_first_and_leaves_out_other_sites(js):
     ids = await browser_world()
     async with db.session_factory()() as session:
-        for n, age in enumerate((1, 3, 20)):  # the third was last seen over SEEN_DAYS ago
+        for n, age in enumerate((1, 3, 20)):  # no window: the oldest is listed too (the owner, 2026-11-24)
             session.add(JobPosting(
                 owner=OWNER, employer_id=ids[ONE], ats="browser", ext_id=f"k{n}", match_key=f"c{n}|t",
-                company=f"C{n}", title="T", url=f"https://{ONE}/jobs/view/{n}", first_seen=NOW - timedelta(days=30),
-                last_seen=NOW - timedelta(days=age), links=[]))
+                company=f"C{n}", title="T", url=f"https://{ONE}/jobs/view/{n}", first_seen=NOW - timedelta(days=age),
+                last_seen=NOW, links=[]))
         session.add(JobPosting(  # another site's: not this site's links
             owner=OWNER, employer_id=ids[TWO], ats="browser", ext_id="o", match_key="o|t", company="O", title="T",
             url=f"https://{TWO}/job/1", first_seen=NOW, last_seen=NOW, links=[]))
         await session.commit()
     assert (await offered("scan", ONE))["item"]["seen_recently"] == [
-        f"https://{ONE}/jobs/view/0", f"https://{ONE}/jobs/view/1"]
+        f"https://{ONE}/jobs/view/0", f"https://{ONE}/jobs/view/1", f"https://{ONE}/jobs/view/2"]
 
 
 async def test_a_long_list_of_seen_links_is_cut_to_what_an_item_may_hold(js):
@@ -245,8 +257,8 @@ async def test_a_long_list_of_seen_links_is_cut_to_what_an_item_may_hold(js):
     async with db.session_factory()() as session:
         session.add_all(JobPosting(
             owner=OWNER, employer_id=ids[ONE], ats="browser", ext_id=f"k{n}", match_key=f"c{n}|t", company="C",
-            title="T", url=f"https://{ONE}/jobs/view/{'9' * 300}{n}", first_seen=NOW,
-            last_seen=NOW - timedelta(minutes=n), links=[]) for n in range(400))
+            title="T", url=f"https://{ONE}/jobs/view/{'9' * 300}{n}",
+            first_seen=NOW - timedelta(minutes=n), last_seen=NOW, links=[]) for n in range(400))
         await session.commit()
     got = await offered("scan", ONE)
     assert 0 < len(got["item"]["seen_recently"]) <= br.SEEN_SHOWN
@@ -257,14 +269,14 @@ async def test_a_long_list_of_seen_links_is_cut_to_what_an_item_may_hold(js):
 
 
 def test_the_instructions_name_the_item_loop_every_result_and_the_template_loads():
-    text = hi.read("instructions", "browser.reader")
+    text = hi.read("instructions", "browser.reader.page")
     for rule in ("register or manage an account", "Easy Apply", "CAPTCHA", "do not fill in forms", "seen_recently",
                  "open_these", "just text", "never judge whether a role fits"):
         assert rule.lower() in text.lower(), rule
     for tool in ("browser.next_item", "browser.hand_back", "browser.heartbeat", "browser.postings", "wait_seconds",
                  "`stop`", "`found`", "`easy_apply`", "`not_found`", "`gone`", "`blocked`", "`text`",
                  "`unreadable`", "`done`", "`failed`", "added_by_link", "`batch`", "`url=`",
-                 "browser.page_digest", "take_snapshot", "timebox_minutes", "timed out"):
+                 "browser.page_digest", "browser.page_snapshot", "timebox_minutes", "timed out"):
         assert tool in text, tool
     for gone in ("browser.plan", "browser.runbook", "browser.more_roles", "browser.texts", "browser.source",
                  "postings_left", "to_source", "read_in_full", "read_at_source", "off_recipe", "slowed",
@@ -274,11 +286,11 @@ def test_the_instructions_name_the_item_loop_every_result_and_the_template_loads
     assert "never sign in" not in text and "log in" not in text.lower()  # sign-in rules dropped, 2026-10-28
     assert hi.placeholders(text) == set() and hi.placeholders(hi.read("templates", "browser.reader.postings")) == set()
     assert hi.word_count(text) <= hi.REVIEW_WORDS
-    learner = hi.read("instructions", "browser.learner")
+    learner = hi.read("instructions", "browser.learner.page")
     for rule in ("Sign up", "Easy Apply", "CAPTCHA", "fill in or submit a form", "real stop", "seen_recently",
                  "open_these", "browser.skill", "browser.next_item", "browser.hand_back", "browser.heartbeat",
                  "page_says", "lessons", "learn_note", "`done`", "`blocked`", "`failed`", "runbook_template",
-                 "browser.page_digest", "take_snapshot", "no time box"):
+                 "browser.page_digest", "browser.page_snapshot", "no time box"):
         assert rule.lower() in learner.lower(), rule
     for gone in ("browser.plan", "browser.runbook", "off_recipe", "`slowed`"):
         assert gone not in learner, gone
@@ -300,31 +312,27 @@ def test_the_instructions_name_the_item_loop_every_result_and_the_template_loads
 
 def test_the_rules_the_cookie_notice_change_trimmed_the_text_around_are_all_still_there():
     """Found in review, 2026-11-04: making room for the cookie-notice rule under `REVIEW_WORDS` dropped three rules with
-    the explanations; the room comes from the explanations only."""
-    reader = hi.read("instructions", "browser.reader").lower()
-    assert "never select, navigate or close a page you did not open" in reader
-    assert "never open a new page per posting" in reader
-    learner = hi.read("instructions", "browser.learner").lower()
-    assert "never open a new page per posting" in learner
-    assert "with `evaluate_script` and a `settimeout` promise), its only use" in learner
-    assert "no time box or turn limit" in learner
+    the explanations; the room comes from the explanations only. The page tools' texts keep the one-tab rules."""
+    reader = hi.read("instructions", "browser.reader.page").lower()
+    assert "open every address in it; never ask for a second one" in reader
+    learner = hi.read("instructions", "browser.learner.page").lower()
+    assert "one tab of your own" in learner and "no time box" in learner
 
 
 def test_both_sessions_are_told_to_keep_the_apps_pace_and_never_to_disguise_the_browser():
     """The pace of a polite visitor (docs/PRD.md 37.14), kept by the app (the owner, 2026-10-16: one page every 5 to 12
     seconds per site): both texts call browser.heartbeat before every page load and wait what it says, one tab, one
     page at a time. Nothing in either text hides that a program is driving the browser."""
-    for name in ("browser.reader", "browser.learner"):
+    for name in ("browser.reader.page", "browser.learner.page"):
         text = hi.read("instructions", name).lower()
-        for rule in ("browser.heartbeat", "wait_ms", "one tab", "evaluate_script", "internal apis", "rate-limit",
-                     "unusual activity", "never use `isolatedcontext`", "never save a snapshot", "close any extra tab"):
+        for rule in ("browser.heartbeat", "wait_ms", "one tab", "internal apis", "rate-limit", "unusual activity"):
             assert rule in text, (name, rule)
         for hiding in ("user agent", "user-agent", "fingerprint", "proxy", "random mouse", "stealth", "evade"):
             assert hiding not in text, (name, hiding)
-    reader = hi.read("instructions", "browser.reader").lower()
-    for rule in ("50-150 ms", "don't retry", "rather than paging to the end", "one item at a time"):
+    reader = hi.read("instructions", "browser.reader.page").lower()
+    for rule in ("don't retry", "rather than paging to the end", "one item at a time"):
         assert rule in reader, rule
-    learner = hi.read("instructions", "browser.learner").lower()
+    learner = hi.read("instructions", "browser.learner.page").lower()
     for rule in ("no page limit", "real stop", "is not a stop: try another way", "one page at a time",
                  "fully loaded"):
         assert rule in learner, rule
@@ -356,7 +364,7 @@ async def test_a_batch_with_bad_postings_is_refused_whole_with_every_problem_nam
         assert fragment in words, fragment
     async with db.session_factory()() as session:
         assert await session.scalar(select(func.count()).select_from(JobPosting)) == 0, "refused whole: none stored"
-    for batch in ([browser_card(n) for n in range(26)], [], "x"):
+    for batch in ([], "x"):
         with pytest.raises(br.BrowserError):
             await scan_hand_in(batch, now=NOW)
 
@@ -429,13 +437,29 @@ async def test_new_postings_enter_the_index_like_a_boards_with_the_link_the_site
     assert one.match_key == "initech 1|programs director 1" and one.company == "Initech 1"
     assert (one.work_mode, one.comp, one.location) == ("hybrid", "$120,000 - $150,000 a year", "Springdale")
     assert one.posted == date(2026, 10, 7) and one.apply_url == "https://apply.example.test/a?b=1"
-    assert one.text == "Lead the programs team, number 1." and one.detail_at is None
-    assert two.text == POSTING_WORDS and two.detail_at is not None, "kept whole, its blank runs folded"
+    texts = await raw_texts([one, two, three])  # each posting's text is its raw row's (and its copy's)
+    assert (texts[one.ext_id], one.detail_at) == ("Lead the programs team, number 1.", None)
+    assert texts[two.ext_id] == POSTING_WORDS and two.detail_at is not None, "kept whole, its blank runs folded"
     assert one.first_seen == one.last_seen == NOW and one.closed_at is None
     assert one.filtered_at is None and one.route is None, "left for the filter, like any posting"
-    assert three.text is None and three.work_mode is None
+    assert not texts[three.ext_id] and three.work_mode is None
     # a new posting with no description is worth opening; one handed in with its description is not
     assert reply["open_these"] == [one.url, three.url] and "open_these" in reply["next"]
+
+
+async def test_a_new_card_of_an_employer_whose_own_board_is_read_is_stored_and_not_worth_opening(js):
+    """The employer screen (the owner, 2026-11-25; PRD 30.1 step 3b): the session is not told to open its page."""
+    from tests.jobsearch.test_employer_screen import _read_employer
+
+    await browser_world()
+    async with db.session_factory()() as session:
+        await _read_employer(session, "Initech 1", aliases=("Initech One",), owner=OWNER)
+        await session.commit()
+    reply = await hand([browser_card(1), browser_card(2, company="Initech One"), browser_card(3)])
+    assert (reply["handed"], reply["new"]) == (3, 3), "every card is stored"
+    async with db.session_factory()() as session:
+        rows = {p.title: p for p in (await session.scalars(select(JobPosting))).all()}
+    assert reply["open_these"] == [rows["Programs Director 3"].url], "only the card of an employer not read is opened"
 
 
 async def test_the_same_posting_again_is_known_keeps_its_first_sighting_and_grows_its_text(js):
@@ -447,32 +471,34 @@ async def test_the_same_posting_again_is_known_keeps_its_first_sighting_and_grow
     async with db.session_factory()() as session:
         [posting] = (await session.scalars(select(JobPosting))).all()
     assert (reply["new"], reply["known"], reply["open_these"]) == (0, 1, [])
-    assert posting.first_seen == NOW and posting.last_seen == later, "first seen stays, last seen moves"
-    assert posting.text == POSTING_WORDS and posting.detail_at == later
+    assert posting.first_seen == NOW and posting.last_seen == NOW, "first seen stays, and no sighting is stamped"
+    assert (await raw_texts([posting]))[posting.ext_id] == POSTING_WORDS
+    assert posting.detail_at == later
     assert (posting.location, posting.comp) == ("Springdale", "$100 an hour"), "what it had is not overwritten"
 
 
-async def test_links_already_held_are_dropped_before_the_role_lookups_a_new_posting_needs(js, monkeypatch):
+async def test_handing_in_postings_makes_no_same_role_lookup_at_all(js, monkeypatch):
+    """The owner, 2026-11-22: "we need to be efficient with our reads and writes". The hand-in stores by link; the
+    same-role check is the filter's (`sift`), once."""
     from app.jobsearch.postings import same_role
 
     await browser_world()
-    await hand([browser_card(1), browser_card(2)])
     looked: list[str] = []
-    real = same_role.known_roles
 
-    async def known_roles(*a, **k):
-        looked.append("roles")
-        return await real(*a, **k)
+    async def never(*a, **k):
+        looked.append("lookup")
+        raise AssertionError("the hand-in looked for the same role")
 
-    monkeypatch.setattr(same_role, "known_roles", known_roles)
+    monkeypatch.setattr(same_role, "known_roles", never)
+    monkeypatch.setattr(same_role, "same_posting", never)
+    await hand([browser_card(1), browser_card(2)])
     later = NOW + timedelta(days=1)
-    again = await hand([browser_card(1), browser_card(2)], now=later)
-    assert (again["new"], again["known"]) == (0, 2) and looked == [], "all known: no owner-role lookup at all"
     mixed = await hand([browser_card(1), browser_card(3)], now=later)
-    assert (mixed["new"], mixed["known"]) == (1, 1) and looked == ["roles"], "one new: the lookup runs once"
+    assert (mixed["new"], mixed["known"]) == (1, 1) and looked == []
     async with db.session_factory()() as session:
         seen = {p.title: p.last_seen for p in (await session.scalars(select(JobPosting))).all()}
-    assert seen["Programs Director 1"] == later and seen["Programs Director 2"] == later
+    assert seen["Programs Director 1"] == NOW and seen["Programs Director 2"] == NOW, "a known one is not stamped"
+    assert seen["Programs Director 3"] == later, "a new one is stamped as it is made"
 
 
 async def test_a_snippet_does_not_replace_a_description_and_a_longer_description_does(js):
@@ -480,17 +506,20 @@ async def test_a_snippet_does_not_replace_a_description_and_a_longer_description
     await hand([browser_card(1, description=POSTING_WORDS)])
     await hand([browser_card(1, snippet="A different snippet.")])
     async with db.session_factory()() as session:
-        assert (await session.scalar(select(JobPosting))).text == POSTING_WORDS
+        assert await raw_text_of(session, await session.scalar(select(JobPosting))) == POSTING_WORDS
     longer = POSTING_WORDS + "\n\nBenefits\nHealth cover, a pension and four weeks off every year."
     await hand([browser_card(1, description=longer)])
     async with db.session_factory()() as session:
-        assert (await session.scalar(select(JobPosting))).text == longer
+        assert await raw_text_of(session, await session.scalar(select(JobPosting))) == longer
 
 
-async def test_the_same_company_and_title_from_another_source_is_one_posting_with_one_more_link(js):
+async def test_the_same_company_and_title_under_another_link_is_stored_and_left_to_the_filter(js):
+    """Old: the hand-in merged it into the posting another source held (one posting, one more link). New: ingestion
+    stores by link only, so it is a posting of its own (docs/PRD.md path 28, the posting index; the owner,
+    2026-11-22)."""
     ids = await browser_world()
     async with db.session_factory()() as session:
-        session.add(JobPosting(  # the employer's own board read it first, and it has since closed there
+        session.add(JobPosting(
             owner=OWNER, employer_id=uuid.uuid4(), ats="feedsys", ext_id="gh1",
             match_key="initech 1|programs director 1", company="Initech 1", title="Programs Director 1",
             url="https://boards.example.test/initech/1", first_seen=NOW - timedelta(days=9),
@@ -498,32 +527,47 @@ async def test_the_same_company_and_title_from_another_source_is_one_posting_wit
             links=["https://boards.example.test/initech/1"]))
         await session.commit()
     reply = await hand([browser_card(1, description=POSTING_WORDS)])
-    assert (reply["new"], reply["known"]) == (0, 1)
+    assert (reply["new"], reply["known"]) == (1, 0)
     async with db.session_factory()() as session:
-        [posting] = (await session.scalars(select(JobPosting))).all()
-    assert posting.ats == "feedsys" and posting.employer_id != ids[ONE]
-    assert posting.links == ["https://boards.example.test/initech/1", f"https://{ONE}/jobs/view/1001"]
-    assert posting.last_seen == NOW and posting.first_seen == NOW - timedelta(days=9)
-    assert posting.closed_at is not None, "another site still listing it does not reopen what its board closed"
-    assert posting.text == POSTING_WORDS
+        rows = {p.ats: p for p in (await session.scalars(select(JobPosting))).all()}
+    board = rows["feedsys"]
+    assert board.links == ["https://boards.example.test/initech/1"] and board.closed_at is not None
+    assert board.last_seen == NOW - timedelta(days=3), "the other source's posting is left as it was"
+    ours = next(p for a, p in rows.items() if a != "feedsys")
+    assert ours.employer_id == ids[ONE] and (await raw_texts([ours]))[ours.ext_id] == POSTING_WORDS
+    assert ours.filtered_at is None
 
 
-async def test_a_role_the_owner_already_has_is_known_and_not_stored_again(js):
+async def test_a_role_the_owner_already_has_under_another_link_is_stored_then_marked_by_the_filter(js, caplog):
+    """Old: the hand-in dropped it as known (stored nothing). New: it is stored, and the filter says it is already a
+    role, with its reason, before any gate or score (docs/PRD.md path 28; the owner, 2026-11-22)."""
+    import logging
+
     await browser_world()
     async with db.session_factory()() as session:
         session.add(Opportunity(owner=OWNER, slug="initech-1", company="Initech 1", title="Programs Director 1",
                                 match_key="initech 1|programs director 1", origin="scout"))
         await session.commit()
     reply = await hand([browser_card(1)])
-    assert (reply["new"], reply["known"]) == (0, 1)
+    assert (reply["new"], reply["known"]) == (1, 0)
     async with db.session_factory()() as session:
-        assert await session.scalar(select(func.count()).select_from(JobPosting)) == 0
+        [posting] = (await session.scalars(select(JobPosting))).all()
+        assert posting.filtered_at is None and posting.opportunity_id is None and posting.route is None
+        role = await session.scalar(select(Opportunity.id))
+        with caplog.at_level(logging.INFO, logger="app.night"):
+            result = await sift.sift(session, OWNER, await profile_store.current(session, OWNER), now=NOW)
+        await session.refresh(posting)
+    assert result["stopped"] == {"already a role": 1} and result["candidates"] == []
+    assert posting.opportunity_id == role and posting.filtered_at == NOW
+    assert posting.filtered_by is None and posting.route is None, "linked before any gate or score"
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("sift.run")]
+    assert any("looked_at=1" in x and "same_role=1" in x for x in lines), "the night log counts it as the same role"
 
 
-async def test_a_role_the_owner_has_in_other_words_or_by_its_link_is_known_and_another_job_is_not(js):
-    """The match key is exact, so a site's "Programs Director 1" was a new posting beside the owner's "Programs,
-    Director 1" at "Initech 1, Inc."; a link with the same id at the same employer is the same posting whatever the
-    title says, and the same id at another employer is not (a tracker row can carry the wrong employer's link)."""
+async def test_the_filter_knows_a_role_in_other_words_or_by_its_link_and_another_job_is_not(js):
+    """The hand-in stores all five by their links (old: it dropped the two it knew); the filter links the same words
+    and the same link at the same employer to the owner's roles, and not the same id at another employer (a tracker
+    row can carry the wrong employer's link)."""
     await browser_world()
     async with db.session_factory()() as session:
         session.add_all([
@@ -542,16 +586,20 @@ async def test_a_role_the_owner_has_in_other_words_or_by_its_link_is_known_and_a
         browser_card(4, url=f"https://www.{ONE}/jobs/view/500002"),  # another job, another id
         browser_card(5, company="Initech 1", title="Senior Programs Director 1"),  # not the owner's title
     ])
-    assert (reply["new"], reply["known"]) == (3, 2)
+    assert (reply["new"], reply["known"]) == (5, 0)
     async with db.session_factory()() as session:
-        assert sorted(p.title for p in (await session.scalars(select(JobPosting))).all()) == [
-            "Another Title", "Programs Director 4", "Senior Programs Director 1"]
+        result = await sift.sift(session, OWNER, await profile_store.current(session, OWNER), now=NOW)
+        rows = [(p.company, p.title, p.opportunity_id is not None)
+                for p in (await session.scalars(select(JobPosting))).all()]
+    assert result["stopped"].get("already a role") == 2
+    assert sorted(c for c, _, linked in rows if linked) == ["Initech 1", "Other Co, Inc."]
 
 
-async def test_a_job_the_owner_added_by_its_link_is_known_by_its_id_until_research_names_it(js):
+async def test_a_job_the_owner_added_by_its_link_is_stored_and_the_filter_knows_it_by_its_id(js):
     """The owner pasted a job's link and the analyst has not read it, so the role has no employer and no title but the
-    link. The site lists the same job under its employer's name: it is the owner's role, not stored as a new posting
-    (docs/PRD.md 24.10). Another job on the site, and the same id on another host, are new."""
+    link. The site lists the same job under its employer's name: the hand-in stores it (old: it dropped it as known)
+    and the filter says it is the owner's role (docs/PRD.md 24.10). Another job, and the same id on another host,
+    are not."""
     from app.jobsearch.models import ADDED_LINK, ORIGIN_OWNER
 
     await browser_world()
@@ -566,13 +614,15 @@ async def test_a_job_the_owner_added_by_its_link_is_known_by_its_id_until_resear
         browser_card(2, url=f"https://www.{ONE}/jobs/view/500002"),  # another job
         browser_card(3, site=TWO, url=f"https://{TWO}/jobs/view/500001"),  # the same id, another host
     ])
-    assert (reply["new"], reply["known"]) == (2, 1)
+    assert (reply["new"], reply["known"]) == (3, 0)
     async with db.session_factory()() as session:
-        assert sorted(p.title for p in (await session.scalars(select(JobPosting))).all()) == [
-            "Programs Director 2", "Programs Director 3"]
+        await sift.sift(session, OWNER, await profile_store.current(session, OWNER), now=NOW)
+        rows = {p.title: p for p in (await session.scalars(select(JobPosting))).all()}
+    assert sorted(t for t, p in rows.items() if p.opportunity_id is not None) == ["Programs Director 1"]
 
 
-async def test_the_same_company_and_title_in_other_words_from_another_source_is_one_posting(js):
+async def test_the_same_company_and_title_in_other_words_from_another_source_is_stored_beside_it(js):
+    """Old: it was folded into the other source's posting. New: stored by its link, a posting of its own."""
     ids = await browser_world()
     async with db.session_factory()() as session:
         session.add(JobPosting(
@@ -582,14 +632,14 @@ async def test_the_same_company_and_title_in_other_words_from_another_source_is_
             last_seen=NOW - timedelta(days=3), links=["https://boards.example.test/initech/1"]))
         await session.commit()
     reply = await hand([browser_card(1, description=POSTING_WORDS), browser_card(2)])
-    assert (reply["new"], reply["known"]) == (1, 1)
+    assert (reply["new"], reply["known"]) == (2, 0)
     async with db.session_factory()() as session:
         rows = {p.title: p for p in (await session.scalars(select(JobPosting))).all()}
-    assert set(rows) == {"Programs, Director 1", "Programs Director 2"}
+    assert set(rows) == {"Programs, Director 1", "Programs Director 1", "Programs Director 2"}
     board = rows["Programs, Director 1"]
-    assert board.ats == "feedsys" and board.links == ["https://boards.example.test/initech/1",
-                                                          f"https://{ONE}/jobs/view/1001"]
-    assert board.text == POSTING_WORDS and rows["Programs Director 2"].employer_id == ids[ONE]
+    assert board.ats == "feedsys" and board.links == ["https://boards.example.test/initech/1"]
+    assert not (await raw_texts([board]))[board.ext_id]
+    assert rows["Programs Director 2"].employer_id == ids[ONE]
 
 
 async def test_a_posting_twice_in_one_batch_is_stored_once(js):
@@ -611,6 +661,21 @@ async def test_a_reappearing_posting_of_its_own_site_reopens(js):
         assert (await session.scalar(select(JobPosting))).closed_at is None
 
 
+async def test_a_reopened_posting_the_filter_had_stopped_is_judged_again(js):
+    await browser_world()
+    await hand([browser_card(1)])
+    async with db.session_factory()() as session:
+        posting = await session.scalar(select(JobPosting))
+        posting.closed_at = NOW
+        posting.filtered_at, posting.filtered_by = NOW, "an old gate"
+        await session.commit()
+    await hand([browser_card(1)])
+    async with db.session_factory()() as session:
+        posting = await session.scalar(select(JobPosting))
+        assert posting.closed_at is None
+        assert (posting.filtered_at, posting.filtered_by) == (None, None)
+
+
 async def test_every_new_posting_without_its_description_is_worth_opening_with_no_cap(js):
     await browser_world()
     reply = await hand([browser_card(n) for n in range(1, 21)])
@@ -625,7 +690,8 @@ async def test_a_description_that_is_not_whole_is_not_kept_with_a_new_posting(js
                                                                             "omitted ...]")], now=NOW)
     assert reply["not_kept"][0]["url"] == f"https://{ONE}/jobs/view/1001"
     async with db.session_factory()() as session:
-        assert (await session.scalar(select(JobPosting))).text == "Lead the programs team, number 1."
+        kept = await session.scalar(select(JobPosting))
+        assert await raw_text_of(session, kept) == "Lead the programs team, number 1."
 
 
 # --- handing in a runbook -----------------------------------------------------------------------------------------
@@ -771,10 +837,10 @@ async def test_a_runbook_whose_search_is_an_address_is_kept_and_a_scan_is_sent_i
     assert written == search and recipe["notes"] == notes
 
 
-async def test_a_site_that_cannot_be_mapped_is_tried_five_times_and_then_the_app_switches_it_off_and_says_so(js):
+async def test_a_site_that_cannot_be_mapped_is_tried_twice_and_then_the_app_switches_it_off_and_says_so(js):
     ids = await browser_world(learned=False, extra_sites=False)
     why = "the results never load"
-    for day in range(4):
+    for day in range(1):
         at = NOW + timedelta(days=day)
         item_id = await mapping(ONE, at)
         await hand_back(PATHFINDER, item_id, "failed", now=at, note=why)
@@ -784,11 +850,11 @@ async def test_a_site_that_cannot_be_mapped_is_tried_five_times_and_then_the_app
     async with db.session_factory()() as session:
         [row] = await where_view.listing(session, OWNER, ids[ONE])
         assert row["status"] == f"Learning in your browser: {why}" and row["on"] is True
-    at = NOW + timedelta(days=4)
+    at = NOW + timedelta(days=1)
     await hand_back(PATHFINDER, await mapping(ONE, at), "failed", now=at, note=why)
     async with db.session_factory()() as session:
         site = await session.get(Site, ids[ONE])
-        assert (site.on, site.learn_tries, site.off_by) == (False, 5, "app")
+        assert (site.on, site.learn_tries, site.off_by) == (False, 2, "app")
         assert site.off_note == f"couldn't learn how to read it in your browser ({why})"
         assert (await session.scalars(select(Notification))).all() == [], "nothing the owner could do about it"
         assert await session.scalar(select(func.count()).select_from(Task)) == 0, "nothing is asked of the owner"
@@ -803,7 +869,12 @@ async def test_a_site_that_cannot_be_mapped_is_tried_five_times_and_then_the_app
         assert list(await br.to_learn(session, OWNER)) == [ONE]
 
 
-async def test_a_map_run_shows_on_the_missions_page_as_one(js):
+async def test_a_map_run_shows_on_the_missions_page_as_one(js, monkeypatch):
+    # The page reads the run by the lease's clock (a run silent for three leases is closed as silent): set it at the
+    # runs' moment, or the real date makes the fixed-date runs look abandoned.
+    later = NOW + timedelta(seconds=30)
+    monkeypatch.setattr(bl, "datetime", SimpleNamespace(now=lambda tz=None: later.astimezone(tz),
+                                                         fromisoformat=datetime.fromisoformat))
     await browser_world(learned=False)
     item_id = await mapping(ONE)
     await map_postings([browser_card(1)])
@@ -962,11 +1033,11 @@ async def test_the_session_is_never_sent_to_a_portal_on_a_site_the_owner_avoids(
 
 
 async def test_the_sites_never_tried_are_mapped_first_then_the_one_tried_longest_ago(js):
-    await browser_world(learned=False, extra_sites=False)  # Listings: never tried
+    await browser_world(learned=False, extra_sites=False, added_by="owner")  # Listings: never tried
     day = timedelta(days=1)
     async with db.session_factory()() as session:
         for name, tried in (("failed-a", 2), ("failed-b", 5), ("fresh", None)):
-            await a_site(session, f"{name}.example.test", kind="employer",
+            await a_site(session, f"{name}.example.test", kind="employer", added_by="owner",
                          learn_tried_at=None if tried is None else NOW - tried * day)
         await session.commit()
     got = []
@@ -1042,14 +1113,48 @@ async def test_a_browser_posting_with_no_text_is_not_fetched_by_the_app(js, monk
     await hand([browser_card(1, snippet="")])
     async with db.session_factory()() as session:
         [posting] = (await session.scalars(select(JobPosting))).all()
+        assert not await raw_text_of(session, posting)
         posting.filtered_at = NOW  # passed the filter with no text: a board's would be waiting for its description
-        assert posting.text is None
         asked = []
 
         async def fill(_session, _fetch, waiting):
             asked.extend(waiting)
-            return 0
+            return actions.postings.DetailsTold()
 
-        monkeypatch.setattr(actions.postings, "fill_details", fill)
+        monkeypatch.setattr(actions.postings, "fill_details_told", fill)
         await actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": 5})
     assert asked == [], "it would sit at the front of every night's list and keep the others out"
+
+
+CODE_READ_PAGE = "https://boards.feedsys.test/acme"
+
+
+async def _site_at(url: str) -> uuid.UUID:
+    async with db.session_factory()() as session:
+        site = Site(owner=OWNER, url=url, kind="employer", read_by="browser", created_at=NOW, added_by="app")
+        session.add(site)
+        await session.commit()
+        return site.id
+
+
+async def test_a_page_on_a_job_system_that_code_reads_queues_no_map_and_a_waiting_one_is_dropped(js):
+    await browser_world(learned=False, extra_sites=False)
+    async with db.session_factory()() as session:
+        await bq.refresh(session, OWNER, NOW)
+        await session.commit()
+    assert await _site_at(CODE_READ_PAGE)
+    async with db.session_factory()() as session:
+        assert await session.scalar(select(func.count()).select_from(BrowserItem).where(
+            BrowserItem.kind == "map", BrowserItem.state == "waiting")) == 1
+        assert sorted(await br.to_learn(session, OWNER)) == [ONE], "read by system, not mapped"
+        await bq.refresh(session, OWNER, NOW)
+        await session.commit()
+        maps = (await session.scalars(select(BrowserItem).where(BrowserItem.kind == "map"))).all()
+    assert [(m.target, m.state) for m in maps] == [(ONE, "waiting")], "no map for the code-read host"
+
+
+async def test_a_page_on_a_job_system_code_reads_is_left_out_of_the_sites_to_map_and_another_host_is_not(js):
+    await browser_world(learned=False, extra_sites=False)
+    await _site_at(CODE_READ_PAGE)
+    async with db.session_factory()() as session:
+        assert list(await br.to_learn(session, OWNER)) == [ONE]

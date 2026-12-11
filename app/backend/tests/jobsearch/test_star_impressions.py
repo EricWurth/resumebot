@@ -288,7 +288,7 @@ async def test_an_unread_star_that_fails_a_gate_at_cleansed_data_is_gated_out_by
     assert role.status == stages.GATED_OUT and role.screened_out_reason.startswith("Pay must be at least $95,000")
 
 
-async def test_the_pipeline_turn_asks_the_research_of_a_ranked_star_nobody_has_asked_for(world, client):
+async def test_the_pipeline_turn_asks_the_research_of_a_ranked_star_nobody_has_asked_for(world):
     star = await _role("star", stages.FIRST_IMPRESSION, favorited_at=datetime.now(UTC))
     async with db.session_factory()() as session:
         await rank_roles(session, {star: 55})
@@ -301,7 +301,7 @@ async def test_the_pipeline_turn_asks_the_research_of_a_ranked_star_nobody_has_a
     assert (await _row(star)).analysis_asked_at == role.analysis_asked_at
 
 
-async def test_a_starred_role_in_ready_with_no_research_goes_back_to_be_read(world, client):
+async def test_a_starred_role_in_ready_with_no_research_goes_back_to_be_read(world):
     star = await _role("star", stages.READY_TO_LAUNCH, favorited_at=datetime.now(UTC))
     async with db.session_factory()() as session:
         await rank_roles(session, {star: 55})

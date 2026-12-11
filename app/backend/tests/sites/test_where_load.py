@@ -16,7 +16,7 @@ from tests.support import OWNER
 
 def _every_posting(_owner, _sites, _systems):
     """The posting statement as it was: every posting of the owner that became a role, gated out or not."""
-    return (select(JobPosting.opportunity_id, JobPosting.employer_id, JobPosting.ats)
+    return (select(JobPosting.opportunity_id, JobPosting.employer_id, JobPosting.ats, JobPosting.closed_at)
             .where(JobPosting.owner == OWNER, JobPosting.opportunity_id.is_not(None)))
 
 
@@ -67,13 +67,13 @@ async def test_the_posting_statement_reads_no_posting_of_a_gated_out_role_and_no
         gated = set((await session.scalars(select(Opportunity.id).where(Opportunity.status == GATED_OUT))).all())
         assert gated
         everyone = (await session.execute(_every_posting(OWNER, [], []))).all()
-        assert any(role_id in gated for role_id, _, _ in everyone)
+        assert any(role_id in gated for role_id, _, _, _ in everyone)
         board = world["sites"]["board"]
         rows = (await session.execute(where_view._postings_of(OWNER, [board], []))).all()
-        assert rows and not any(role_id in gated for role_id, _, _ in rows), "a gated-out role's postings are not read"
-        assert {source for _, source, _ in rows} == {board.id}, "one site reads the postings under its own id only"
+        assert rows and not any(row[0] in gated for row in rows), "a gated-out role's postings are not read"
+        assert {source for _, source, _, _ in rows} == {board.id}, "one site reads the postings under its own id only"
         rows = (await session.execute(where_view._postings_of(OWNER, [], [SYSTEM_B]))).all()
-        assert rows and {system for _, _, system in rows} == {SYSTEM_B}, "one job system reads its own postings only"
+        assert rows and {system for _, _, system, _ in rows} == {SYSTEM_B}, "one job system reads its own postings only"
         assert len(rows) < len(everyone)
 
 

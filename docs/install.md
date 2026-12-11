@@ -7,11 +7,10 @@ install by following a skill; this page says what it does, where everything goes
 
 - Claude Code, installed and signed in, on a paid Claude subscription.
 - A Windows or macOS account of your own. The install touches only your user's folders and settings.
-- `git`, `uv` (with its own Python 3.12), Node 22 or newer, and Chrome. The install checks each and installs the missing
+- `git`, `uv` (with its own Python 3.12) and Node 22 or newer. The install checks each and installs the missing
   ones with `winget` (git, uv and Node). If `winget` is missing, Claude tells you to install "App Installer" from the
   Microsoft Store and carries on when you have. On a Mac it uses Homebrew (`brew install uv node git`); install
-  Homebrew yourself first if it is missing. Chrome is needed only for the optional browser jobs
-  ([`browser-reader.md`](browser-reader.md)).
+  Homebrew yourself first if it is missing.
 
 The app uses uv's own Python and no other. A Python from python.org, the Store or the system can carry an older SQLite
 with a known bug that can damage a database, and the install refuses to go on with one.
@@ -88,21 +87,48 @@ You may see coloured text and a warning about a large page file while the page b
 The install never starts the app from inside the Claude session, because an app started there stops when Claude updates
 or closes. It never reads or asks for your token: the sign-in window reads it off its own screen and stores it without passing it through Claude.
 
+## When the app works
+
+A new install runs everything the schedule starts, and only that, between 1 and 7 AM every day (the grids on Search
+Settings, then Schedule: one 7 x 24 table of hours for each scheduled mission). Reading boards, the scout and the browser
+queue start there; research and analysis may work at any hour; the mail is read at 5 AM and 5 PM; opening your apply tabs
+is off until you tick a cell. Nothing wakes the computer, and an hour it was asleep is not made up, so tick the hours it is
+awake. What you start yourself (Run now, Wake up, Launch) runs at any time, and the "Pause search activity" button under
+the grids holds everything the schedule runs until you press Resume (docs/PRD.md 25.14).
+
+## The Camoufox browser
+
+The page browser is Camoufox, a privacy-focused Firefox. It is not packaged with the app: no release carries its
+binary, and the install fetches it from its upstream release (the owner, 2026-11-20: "we aren't packaging it with our
+build. Our build instructions should include where to find it and what version specifically").
+
+| What | Value |
+|---|---|
+| Python package | `camoufox` 0.5.9 (in the app's locked dependencies) |
+| Browser build | `official/152.0.4-beta.31` (the package's own default, 158.0.1-beta.41, does not start on this Windows) |
+| Source | https://github.com/daijro/camoufox/releases/tag/font-bundle-v1, asset `camoufox-152.0.4-beta.31-win.x86_64.zip` (493,147,697 bytes) |
+| sha256 | `ed63ea51d2a07f99bacdae0f43b9ff5518bfc9ac2f15d84e2251fe06c7141e81` |
+| Put at | `%LOCALAPPDATA%\camoufox\camoufox\Cache\browsers\official\152.0.4-beta.31-ed63ea51` (938 MB unpacked) |
+
+Step 6 (`stack.py setup`) already fetches it when it is missing and stops unless the installed build records that sha256.
+To get it by hand, with the app environment's Python and outside the Claude desktop app (its AppData writes are
+virtualised): `app\backend\.venv\Scripts\python.exe -m camoufox fetch official/152.0.4-beta.31`, then run setup again to
+check it. Only Windows has a pinned build; on macOS the page browser is not fetched yet. More:
+[`local-instance.md`](local-instance.md).
+
 ## Where everything goes
 
 | What | Where |
 |---|---|
 | The app's code (replaced at an update) | `%LOCALAPPDATA%\Programs\resumebot` |
 | Your data (never replaced) | `%LOCALAPPDATA%\resumebot` |
-| Resumes and cover letters it builds | `Documents\resumebot`, one folder per role (made on the first save) |
+| Resumes and cover letters it builds | The folder you name on Document Creation Rules, one folder per role (made on the first save) |
 
-On macOS the code is in `~/.local/share/resumebot-app`, the data in `~/.local/share/resumebot`, the documents in
-`~/Documents/resumebot`, and the `resumebot` command at `~/.local/share/resumebot-app/app/backend/.venv/bin/resumebot`.
+On macOS the code is in `~/.local/share/resumebot-app`, the data in `~/.local/share/resumebot`, and the `resumebot` command at `~/.local/share/resumebot-app/app/backend/.venv/bin/resumebot`.
 Wherever this page writes a Windows path, read the macOS one.
 
 The data folder holds `.env` (your name, time zone, the database address and a few settings), `resumebot.db` (the
-database, one SQLite file), `secrets\` (the doors' tokens and the agents' sign-in), `logs\`, and `browser-profile\` if you
-use the browser jobs. The two folders are separate: neither is inside the other.
+database, one SQLite file), `secrets\` (the doors' tokens and the agents' sign-in), `logs\`, and the page browser's own profile. The two folders are separate: neither is inside the other.
 
 The page listens on `127.0.0.1:8430`, this machine only; the engine behind it is on 8530. To use another port, set
 `RESUMEBOT_APP_URL` in the data folder's `.env` (the engine takes that port plus 100). `stack.py setup` first tests every port the install will use (the page's, the engine's, their UDP notice ports, the five lanes' and, if the stack runs its own Postgres, its port); when one is taken it stops and says which port, what holds it and which setting moves it.
@@ -178,9 +204,13 @@ opens the page. On Windows it opens no console window; on macOS the file is a sh
 Finder runs it in a Terminal window you can close afterwards. Pin it to the taskbar or the Start menu if you like. If it fails, the reason is written
 to `logs\open.log` in the data folder.
 
-Nothing starts the app at sign-in. `resumebot start` starts the app and the five lanes now, outside the Claude session,
-and waits until the app answers; `resumebot smoke --lanes` runs the read-only checks. An older install that had the
-sign-in task has it removed the next time `resumebot start` or `resumebot shortcut` runs.
+After a restart the app starts itself once, when you sign in (the owner, 2026-12-10): `resumebot start` registers its start
+task, `resumebot-start`, with one sign-in trigger for your Windows account (nothing repeats and nothing watches; if the
+app is already up, the sign-in start does nothing). `resumebot start` also starts the app and the five lanes now, outside
+the Claude session, and waits until the app answers; `resumebot smoke --lanes` runs the read-only checks. An older install that had the
+old `resumebot` sign-in task (the removed `autostart` verb) has it removed the next time `resumebot start` or `resumebot shortcut` runs.
+
+**The watch task (removed 2.54.0).** 2.53.0 registered a second scheduled task, `resumebot-start-watch`, that ran `stack.py revive` every 5 minutes to start the supervisor again. The owner ruled it circular on 2026-12-04 ("Adding a watcher to watch the watcher"; the answer to a supervisor that ends is a crash log that says why, then a fix for that). `resumebot start` and `resumebot open` no longer register it, `stack.py revive` and the files `run\wanted-down` and `run\last-mode` are gone, and `resumebot start` and the desktop shortcut's setup remove one that a 2.53.0 install left for this data folder (never another install's). This changed install code, so the release is rehearsed from scratch (docs/qa.md).
 
 Two installs on one PC (a second data folder) do not take over each other: the start task `resumebot-start` and the desktop
 shortcut `resumebot.lnk` are machine-wide, so an install whose task or shortcut already starts another data folder leaves
@@ -222,8 +252,8 @@ not signed in. If the script is interrupted, run it again: it picks up where it 
 yours to delete when you are happy with the update.
 
 To go back after an update, stop the app (`stack.py --data "<data folder>" stop`) and copy the newest backup's contents
-over the data folder. Between updates, `scriptsackup_local.py --data-dir "<data folder>"` (run from the code folder with
-the app's own Python) makes a database backup of its own in `backups\` in the data folder.
+over the data folder. Between updates, `scriptsbackup_local.py --data-dir "<data folder>"` (run from the code folder with
+the app's own Python) makes a compressed database backup of its own in `backups\` in the data folder (the app makes one itself after each night's run and keeps 7 days; both are settings in Agent Settings, under Backups).
 
 ## Removing it
 
@@ -236,7 +266,7 @@ the app's own Python) makes a database backup of its own in `backups\` in the da
    claude mcp remove resumebot-browser --scope user
    ```
 
-4. Delete the code folder, the data folder and `Documents\resumebot`. The data folder holds your work: your master
+4. Delete the code folder, the data folder and the packet folder you named. The data folder holds your work: your master
    resume, every role and your settings. Keep a backup if you may come back.
 5. If you or the install set `RESUMEBOT_DATA_DIR` or added the app's folder to your user PATH, remove those in Windows'
    environment variables settings.

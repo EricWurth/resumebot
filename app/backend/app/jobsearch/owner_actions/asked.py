@@ -14,8 +14,9 @@ re-gate). So `act.do` on the page is a row, a bell and a wait for the notice:
    the job's row changes its end (`runner._tell_ended`); the page then reads the row once, on a reader. When no notice
    comes in `WAIT_SECONDS` it reads the row once anyway and answers the job as it stands.
 
-`job` reads one job, or the last `JOBS_LISTED`, on a reader. A job still `running` is first brought up to date by the
-engine (the ask `owner_action.follow`: a mission's run follows what it started).
+`job` reads one job, or the last `JOBS_LISTED`, on a reader. A job still `running` whose action follows what it
+started (a mission's run) is first brought up to date by the engine (the ask `owner_action.follow`); any other is read
+as it stands.
 
 This module imports nothing of the engine: it is what the page's door loads."""
 
@@ -30,6 +31,7 @@ from app import db, notice
 from app.errors import DomainError, NotFound
 from app.jobsearch import actors
 from app.jobsearch.models import ActionRun
+from app.jobsearch.owner_actions.registry import REGISTRY
 from app.jobsearch.work import engine_calls
 from app.timeutil import iso_or_none, utc_now
 
@@ -42,6 +44,17 @@ JOBS_LISTED = 50
 #: The names of the asks the engine answers (`runner` registers both with `engine_asks`).
 ASK_DO = "owner_action"
 ASK_FOLLOW = "owner_action.follow"
+#: The actions whose running job is settled only by `ASK_FOLLOW` (the ones registered with `follow`, `writes.py`; a test
+#: holds this to the registry). Any other job ends itself (`runner._work`, which tells the page), so a look at it needs
+#: no ask, which would write a fact and take the writer's turn.
+FOLLOWED = frozenset({"mission.run"})
+
+
+def _follows(name: str) -> bool:
+    """Whether a running job of the action `name` is settled by the follow ask: the registry's word when the page has
+    the action loaded (`Action.follow`), else the names in `FOLLOWED`."""
+    action = REGISTRY.get(name)
+    return name in FOLLOWED if action is None else action.follow is not None
 
 
 class Refused(DomainError):
@@ -123,7 +136,8 @@ async def do(session: AsyncSession, owner: str, name: str, raw: dict[str, Any] |
 
 async def job(session: AsyncSession, owner: str, job_id: str | None) -> dict[str, Any]:
     """One job, or with no id the last `JOBS_LISTED`, read on a reader. A job that is `running` is first brought up to
-    date by the engine (`ASK_FOLLOW`), which can write its row; with no engine the row is shown as it stands."""
+    date by the engine (`ASK_FOLLOW`), which can write its row, only when its action follows what it started
+    (`FOLLOWED`); any other job is read as it stands and the look takes no writer's turn."""
     async with db.read_session_factory()() as reader:
         if not job_id:
             return await listed(reader, owner)
@@ -134,7 +148,7 @@ async def job(session: AsyncSession, owner: str, job_id: str | None) -> dict[str
         row = await reader.get(ActionRun, key)
         if row is None or row.owner != owner:
             raise NotFound("no such job")
-        if row.state != "running":
+        if row.state != "running" or not _follows(row.action):
             return view(row)
     await engine_calls.ask(session, owner, ASK_FOLLOW, {"job": str(key)}, ASK_SECONDS)
     async with db.read_session_factory()() as reader:

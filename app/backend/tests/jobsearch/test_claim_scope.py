@@ -97,3 +97,31 @@ def test_a_scope_line_that_repeats_the_printed_descriptor_blocks():
     assert row["ok"] is False and row["blocking"] is True
     assert "scope line under Senior Manager at Northwind Labs" in row["detail"]
     assert _run(intro="Three-month consulting engagement.")[cs.REPEAT_CHECK]["ok"], "no descriptor, nothing to repeat"
+
+
+@pytest.mark.parametrize("source", [
+    "Planning to reduce churn",
+    "Planned to reduce churn",
+    "Hoping to cut churn",
+    "Hoped to cut churn",
+])
+def test_planning_to_reduce_churn_is_an_aim_not_a_delivered_result(source):
+    got = cs.inflation("Reduced churn", source)
+    assert any("a result (reduce)" in g for g in got), got
+
+
+@pytest.mark.parametrize("text, source", [
+    ("Cutting intake time", "Cut intake time"),
+    ("Running the review board", "Ran the review board"),
+    ("Led the review board", "Running the review board, assisting the chair"),
+])
+def test_an_inflected_form_of_a_stem_is_the_same_word(text, source):
+    assert cs.inflation(text, source) == []
+
+
+def test_a_result_verb_in_the_source_s_inflected_form_backs_the_text():
+    assert cs.inflation("Reduced intake time", "Cutting intake time") == []
+
+
+def test_a_leading_verb_in_the_source_s_inflected_form_backs_the_text_but_assisting_does_not_lead():
+    assert cs.inflation("Led the review board", "Running the review board, assisting the team") == []

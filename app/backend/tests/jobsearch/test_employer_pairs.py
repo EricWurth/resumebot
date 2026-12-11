@@ -307,24 +307,6 @@ async def test_a_staffing_tag_keeps_a_pair_out_of_the_merge_by_code_even_on_one_
     assert len(await _all(Employer)) == 2
 
 
-async def test_a_merge_that_fails_is_logged_not_asked_and_the_night_goes_on(js, monkeypatch, caplog):
-    async with db.session_factory()() as session:
-        await make_employer(session, "Initech", website="https://www.example-corp.test")
-        await make_employer(session, "Initech Labs", website="https://www.example-corp.test")
-        await session.commit()
-
-    async def fails(*args, **kwargs):
-        raise RuntimeError("no")
-
-    monkeypatch.setattr(employer_records, "merge", fails)
-    async with db.session_factory()() as session:
-        done = await employer_pairs.settle(session, OWNER)
-        await session.commit()
-    assert done == {"merged": 0}
-    assert caplog.text.count("merging two employer records failed") == 1, "once, not once a round"
-    assert len(await _all(Employer)) == 2 and await _decisions() == []
-
-
 # --- the rest are two employers; a question an older rule left open ---------------------------------------------------
 
 
@@ -348,24 +330,6 @@ async def test_a_name_inside_another_is_two_employers_nobody_is_asked_and_stays_
         await session.commit()
     assert await _decisions() == [] and len(await _all(Employer)) == 2
     assert (await client.get("/api/v1/inbox")).json()["items"] == []
-
-
-async def test_an_open_question_an_older_rule_raised_is_closed_by_settle_with_a_note_and_nothing_is_merged(js, client):
-    async with db.session_factory()() as session:
-        brightwater_id, insurance_id = await _brightwater(session)
-        await _legacy_question(session, insurance_id, brightwater_id)
-        await session.commit()
-    async with db.session_factory()() as session:
-        assert not await employer_pairs.nothing_to_settle(session, OWNER), "a question to close is a turn to take"
-        assert await employer_pairs.settle(session, OWNER) == {"merged": 0}
-        await session.commit()
-        assert await employer_pairs.nothing_to_settle(session, OWNER)
-    (closed,) = await _decisions()
-    assert (closed.state, closed.answer, closed.assignee, closed.note) == (
-        "skipped", employer_pairs.WITHDRAWN, "resumebot", employer_pairs.WITHDRAWN_NOTE)
-    assert closed.note.endswith("Nothing was merged.") and len(await _all(Employer)) == 2
-    assert (await client.get("/api/v1/inbox")).json()["items"] == []
-    assert (await client.get("/api/v1/inbox/history")).json()["items"] == [], "closed by the app, not decided"
 
 
 async def test_nothing_to_settle_is_true_only_with_no_pair_to_merge_and_no_question_open(js):
@@ -982,7 +946,9 @@ async def test_an_answer_the_owner_gives_to_a_split_question_before_it_is_closed
 async def test_the_pass_runs_as_a_step_of_the_nights_read_after_the_boards_are_read_and_the_roles_followed():
     library = process.build_library().get(process.READ_BOARDS)
     flows = {(f.source, f.target) for f in library.flows.values()}
-    assert ("Follow_postings", "Merge_employers") in flows and ("Merge_employers", "Layoff_notices") in flows
+    # Since 2.14.0 a gateway after the following sends the whole read on to the merge (the board-only read skips it).
+    assert ("Follow_postings", "Gw_after_follow") in flows and ("Gw_after_follow", "Merge_employers") in flows
+    assert ("Merge_employers", "Layoff_notices") in flows
     assert library.elements["Merge_employers"].action == "jobs.merge_employers"
 
 

@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 
 from app import db
-from app.jobsearch import stages
+from app.jobsearch import off_turn, stages
 from app.jobsearch.missions import catch_up
 from app.jobsearch.models import Opportunity
 from app.jobsearch.pipeline import built_out, deck, favorites, quiet
@@ -29,7 +29,11 @@ CALLERS = {
 
 
 @pytest.mark.parametrize("which", sorted(CALLERS))
-async def test_a_pass_that_reads_roles_to_lock_them_reads_in_id_order_and_asks_for_no_lock(js, which):
+async def test_a_pass_that_reads_roles_to_lock_them_reads_in_id_order_and_asks_for_no_lock(js, which, monkeypatch):
+    async def a_role_is_owed(session, *where):
+        return False  # the passes look on a reader first and read their roles only when one is owed: one is
+
+    monkeypatch.setattr(off_turn, "no_role", a_role_is_owed)
     with reads_on("js_opportunities") as reads:
         async with db.session_factory()() as session:
             await CALLERS[which](session)

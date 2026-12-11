@@ -107,9 +107,9 @@ async def test_the_writer_turn_is_free_while_the_batch_works_out_what_each_role_
     ids = await twenty_five()
     real, probes = gate_facts._extract, []
 
-    def extract(role, text_):
+    def extract(role, text_, *currency):
         probes.append(role.id)
-        return real(role, text_)
+        return real(role, text_, *currency)
 
     monkeypatch.setattr(gate_facts, "_extract", extract)
     open_in_loop: list[bool] = []
@@ -340,10 +340,10 @@ async def test_a_role_whose_facts_cannot_be_read_ahead_is_left_and_the_others_in
     ids = await world(("Fabrikam", PAY_LOW, REMOTE), ("Initech", PAY_LOW, REMOTE), ("Hooli", PAY_OK, REMOTE))
     real = gate_facts._extract
 
-    def extract(role, text):
+    def extract(role, text, *currency):
         if role.company == "Initech":
             raise ValueError("a text the reader cannot read")
-        return real(role, text)
+        return real(role, text, *currency)
 
     monkeypatch.setattr(gate_facts, "_extract", extract)
     async with db.session_factory()() as session:
@@ -431,7 +431,7 @@ def settled(role: Opportunity) -> dict:
 async def test_a_batch_leaves_every_role_as_reading_it_alone_does(js, monkeypatch):
     """Two copies of each role, one read by `process` on its own (it reads what it needs as it goes), the other by
     the batch (it was handed what was read first): the same status, facts, place, pay and stop."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     alone = await world(*((f"Alone{n}", text, {"location": "Riverton, OH"}) for n, text in COMPANIES))
     batch = await world(*((f"Batch{n}", text, {"location": "Riverton, OH"}) for n, text in COMPANIES))
     async with db.session_factory()() as session:

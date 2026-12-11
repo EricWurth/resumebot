@@ -9,6 +9,7 @@ from app.jobsearch.employers import follow
 from app.jobsearch.fit import classifier
 from app.jobsearch.gating import sift
 from app.jobsearch.models import JobPosting
+from app.jobsearch.profile import store as profile_store
 from app.sites import auto_watch, where
 from app.sites.models import AVOID, SEARCH, Site
 from app.timeutil import utc_now
@@ -124,3 +125,27 @@ async def test_settling_the_watch_still_switches_on_an_unwatched_site_of_an_empl
         acme = await _employer(session, "Acme")
         assert (await _site(session, acme)).on is True
         assert await auto_watch.plan(session, OWNER) == []
+
+
+async def test_the_hand_outs_egress_check_reads_the_profile_on_a_reader_not_under_the_turn(js, monkeypatch):
+    await browser_world(extra_sites=False)
+    real = profile_store.current
+    seen: list[tuple[bool, bool]] = []
+
+    async def current(session, owner):
+        seen.append((db.is_reader(session), db._HOLDS in session.info))
+        return await real(session, owner)
+
+    monkeypatch.setattr(browser_items.profile_store, "current", current)
+    async with db.session_factory()() as session:
+        await browser_items.code_take(session, DEFAULT_OWNER, CODE, CODE_NOW)
+        await session.commit()
+    assert seen and seen[0] == (True, False)
+
+
+async def test_a_session_that_is_already_a_reader_reads_in_itself(js):
+    from app.jobsearch import off_turn
+
+    async with db.read_session_factory()() as reader:
+        async with off_turn.reading(reader) as got:
+            assert got is reader  # no second reader opened for a look the reader can make itself

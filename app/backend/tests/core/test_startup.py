@@ -166,3 +166,62 @@ async def test_a_start_step_that_fails_loses_its_own_writes_only_and_the_others_
     assert "start-up step the roster failed" in caplog.text
     async with db.session_factory()() as session:
         assert await session.scalar(select(func.count()).select_from(Mission).where(Mission.key == "lost")) == 0
+
+
+async def test_a_start_step_that_finds_the_file_busy_is_tried_again_and_applied(js, monkeypatch, caplog):
+    """A step that raised Busy once (the page holding the file) ran no more until the next start; it is tried again."""
+    from app.agents import roster
+    from app.errors import Busy
+    from app.jobsearch.loops import startup
+
+    monkeypatch.setattr(startup, "BUSY_RETRY_SECONDS", 0)
+    calls: list[int] = []
+    real = roster.ensure_roster
+
+    async def busy_once(session, owner):
+        calls.append(1)
+        if len(calls) == 1:
+            raise Busy("the page holds the file")
+        await real(session, owner)
+
+    monkeypatch.setattr(roster, "ensure_roster", busy_once)
+    async with db.session_factory()() as session:
+        await run_startup_fixups(session, OWNER, only=("the roster",))
+    assert len(calls) == 2
+    assert "failed" not in caplog.text
+
+
+async def test_a_start_step_that_fails_for_another_reason_is_not_tried_again(js, monkeypatch):
+    from app.agents import roster
+    from app.jobsearch.loops import startup
+
+    monkeypatch.setattr(startup, "BUSY_RETRY_SECONDS", 0)
+    calls: list[int] = []
+
+    async def breaks(session, owner):
+        calls.append(1)
+        raise RuntimeError("not a busy one")
+
+    monkeypatch.setattr(roster, "ensure_roster", breaks)
+    async with db.session_factory()() as session:
+        await run_startup_fixups(session, OWNER, only=("the roster",))
+    assert calls == [1]
+
+
+async def test_a_start_step_that_stays_busy_is_given_up_after_a_few_tries(js, monkeypatch, caplog):
+    from app.agents import roster
+    from app.errors import Busy
+    from app.jobsearch.loops import startup
+
+    monkeypatch.setattr(startup, "BUSY_RETRY_SECONDS", 0)
+    calls: list[int] = []
+
+    async def always_busy(session, owner):
+        calls.append(1)
+        raise Busy("held")
+
+    monkeypatch.setattr(roster, "ensure_roster", always_busy)
+    async with db.session_factory()() as session:
+        await run_startup_fixups(session, OWNER, only=("the roster",))
+    assert len(calls) == startup.BUSY_TRIES
+    assert "start-up step the roster failed" in caplog.text

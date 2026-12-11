@@ -60,6 +60,14 @@ describe("the time a usage limit lifts", () => {
     assert.equal(limitResets("resets 3pm (Mars/Olympus_Mons)", now).toISOString(), expected);
   });
 
+  it("is null when the words name no time", () => {
+    assert.equal(resets("You've hit your weekly limit", "2026-11-06T18:00:00Z"), null);
+  });
+
+  it("is null when the time is further off than the longest limit (8 days)", () => {
+    assert.equal(resets("resets Dec 30, 9am (Asia/Kolkata)", "2026-11-06T00:00:00Z"), null);
+  });
+
   it("still takes an epoch as it is", () => {
     assert.equal(resets("Claude AI usage limit reached|1793995200", "2026-11-06T18:00:00Z"), "2026-11-06T20:00:00.000Z");
   });

@@ -16,6 +16,7 @@ from app.jobsearch.models import ADDED_LINK, JobPosting, Opportunity
 from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.pipeline import from_posting as role_from_posting
 from app.jobsearch.postings import raw_copies
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import rank
 from tests.support import EXAMPLE_SYSTEM, OWNER, gate_says, load_profile, waiting_count
 
@@ -28,6 +29,7 @@ async def _post(session, n, *, company="Fabrikam", **more) -> JobPosting:
     employer = await employers.find_or_make(session, OWNER, company)
     employer_id = employer.id if employer else uuid.uuid4()  # an unnamed added link has no employer
     title = more.pop("title", f"Programs Director {n}")
+    text = more.pop("text", None)
     row = JobPosting(**{
         "owner": OWNER, "employer_id": employer_id, "ats": EXAMPLE_SYSTEM, "ext_id": f"p{n}", "company": company,
         "title": title, "match_key": match_key(company, title), "location": "Remote", "work_mode": "remote",
@@ -35,6 +37,8 @@ async def _post(session, n, *, company="Fabrikam", **more) -> JobPosting:
         "route": "roles", "links": [], **more})
     session.add(row)
     await session.flush()
+    if text:  # the posting holds it in its raw row and cleansed copy, as a read leaves it
+        await raw_copies.keep_text(session, row, text, NOW)
     return row
 
 
@@ -91,6 +95,17 @@ async def test_a_posting_that_is_the_owners_role_already_is_linked_to_it_and_non
         assert len(await _roles(session)) == 2
 
 
+async def test_two_postings_of_one_role_written_two_ways_make_one_role(js):
+    """Ingestion stores by link alone, so both reach make_roles together (PRD path 28, the owner, 2026-11-22)."""
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        first = await _post(session, "a", title="Programs, Director 1", posted=date(2026, 10, 2))
+        second = await _post(session, "b", title="Programs Director 1", posted=date(2026, 10, 1))
+        assert await role_from_posting.make_roles(session, OWNER) == 1
+        assert len(await _roles(session)) == 1
+        assert first.opportunity_id is not None and first.opportunity_id == second.opportunity_id
+
+
 async def test_an_unnamed_added_link_waits_and_added_links_holds_only_those(js, client):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
@@ -126,9 +141,11 @@ async def test_the_role_carries_the_postings_facts_and_its_text_only_when_the_so
             date(2026, 10, 9))
         assert (role.status, role.origin, role.employer_id) == (stages.LANDING_ZONE, "scout", employer.id)
         assert role.match_key == full.match_key and role.ats == EXAMPLE_SYSTEM
-        assert role.description == TEXT.strip() and role.description_at is not None, "an ATS's own text"
-        assert roles[own.opportunity_id].description == TEXT.strip(), "an employer's own site"
-        assert roles[board.opportunity_id].description is None, "a job board's text is not the description"
+        assert (role.description, role.text_posting_id) == (None, full.id), "an ATS's own text: the role names it"
+        assert role.description_at is not None and await posting_text.own_text(session, role) == TEXT.strip()
+        assert roles[own.opportunity_id].text_posting_id == own.id, "an employer's own site"
+        assert (roles[board.opportunity_id].description, roles[board.opportunity_id].text_posting_id) == (None, None), (
+            "a job board's text is not the role's")
 
 
 #: A page read whole: markup and a skip link in front of the posting, past what a snippet is.
@@ -376,11 +393,11 @@ async def test_a_role_another_transaction_made_while_a_slice_saved_its_new_emplo
 async def test_a_role_made_from_a_posting_is_ranked_once_it_has_a_cleansed_copy(js):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
-        row = await _post(session, "rank", text=TEXT)
+        row = await _post(session, "rank")
         assert await role_from_posting.make_roles(session, OWNER) == 1
         role_id = row.opportunity_id
         assert await rank.unranked(session, OWNER, 1) == [], "no cleansed copy yet: nothing to rank"
-        await raw_copies.keep_legacy(session, OWNER)
+        await raw_copies.keep_text(session, row, TEXT, NOW)
         assert [r for r, _ in await rank.unranked(session, OWNER, 1)] == [role_id]
 
 

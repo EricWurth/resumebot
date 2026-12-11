@@ -15,7 +15,7 @@ from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import JobPosting
 from app.sites import skills, where
 from app.sites.models import Site
-from tests.support import EXAMPLE_SYSTEM, OWNER, load_profile
+from tests.support import EXAMPLE_SYSTEM, OWNER, asked_by_profile_store, load_profile
 
 SEEN = datetime(2026, 10, 8, 5, 0, tzinfo=UTC)
 RECIPE = {"kind": "adapter", "ats": EXAMPLE_SYSTEM, "board": {"slug": "lima"}}
@@ -110,6 +110,8 @@ async def test_settle_reads_the_held_boards_apart_and_marks_the_same_postings(js
 
     def watching(session, **more):
         manager = real(session, **more)
+        if asked_by_profile_store():  # in_force's look (1C), not the held set's read
+            return manager
 
         class Spy:
             async def __aenter__(self):

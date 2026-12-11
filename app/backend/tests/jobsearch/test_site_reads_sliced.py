@@ -10,6 +10,7 @@ import httpx
 from sqlalchemy import select, text
 
 from app import db
+from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.models import JobPosting
 from app.jobsearch.postings import index as postings
@@ -29,11 +30,11 @@ RECIPE = {"kind": "request", "method": "GET", "url": f"https://{HOST}/api/jobs",
           "url_prefix": f"https://{HOST}"}
 
 
-def _fetch() -> Fetcher:
+def _fetch(count: int = COUNT) -> Fetcher:
     def answer(request: httpx.Request) -> httpx.Response:
         if request.url.path != "/api/jobs":
             return httpx.Response(404)
-        rows = [{"id": n, "name": f"Programs Role {n}", "path": f"/jobs/{n}", "loc": "Remote"} for n in range(COUNT)]
+        rows = [{"id": n, "name": f"Programs Role {n}", "path": f"/jobs/{n}", "loc": "Remote"} for n in range(count)]
         return httpx.Response(200, json={"data": rows})
 
     return Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(answer)), per_host_seconds=0)
@@ -69,6 +70,7 @@ async def _snapshot() -> dict:
 
 
 async def _wipe() -> None:
+    polite.forget_robots()  # each run asks the site's robots.txt, as the first did (the app keeps it a day)
     async with db.session_factory()() as session:
         for table in TABLES:
             await session.execute(text(f"DELETE FROM {table}" + (" WHERE topic LIKE 'posting.%'"
@@ -137,3 +139,40 @@ async def test_a_slice_that_fails_keeps_the_slices_before_it_and_the_read_goes_o
     async with db.session_factory()() as session:
         kept = len((await session.scalars(select(JobPosting))).all())
     assert 0 < kept < COUNT, "the slices before the failed one stay saved"
+
+
+async def _live_world(history_rows: int) -> None:
+    """A live recipe whose last nights read `history_rows` postings each (so a small read is judged a bad night)."""
+    from app.sites.models import Site, SiteRecipe
+
+    async with db.session_factory()() as session:
+        site = Site(owner=OWNER, url=f"https://{HOST}/remote", kind="job_board", read_by="app", list_name="search",
+                    on=True, created_at=NOW)
+        session.add(site)
+        await session.flush()
+        health = [{"at": NOW.isoformat(), "rows": history_rows, "requests": 1, "details": 0, "fill": None}] * 3
+        session.add(SiteRecipe(owner=OWNER, site_id=site.id, version=1, recipe=RECIPE, state="live",
+                               created_at=NOW, health=health))
+        await session.commit()
+
+
+async def test_a_read_judged_a_bad_night_keeps_the_postings_it_read_and_its_line_says_why(js, monkeypatch):
+    """Found 2026-12-05: a visit that ended complete (12 rows, 2 texts) logged `board.read result=failed why=""` and its
+    rows were dropped, because the night's judgement against the recipe's median skipped the store (PRD 28.20)."""
+    from app.jobsearch.postings import board_log
+
+    lines: list[tuple[str, dict]] = []
+    real_write = board_log.write
+    monkeypatch.setattr(board_log, "write", lambda level, event, **f: (lines.append((event, f)),
+                                                                        real_write(level, event, **f))[1])
+    await _live_world(history_rows=200)
+    async with db.session_factory()() as session:
+        _built_in, reads = await site_reads.plan(session, OWNER, [])
+        counts = await site_reads.refresh(session, OWNER, _fetch(5), reads, NOW)
+        await session.commit()
+    async with db.session_factory()() as session:
+        kept = len((await session.scalars(select(JobPosting))).all())
+    assert kept == 5, "what the visit read is stored although the night is judged a bad one"
+    assert counts["failed"] == 1 and counts["reasons"] and "recent median" in counts["reasons"][0]["why"]
+    failed = [f for e, f in lines if e == "board.read" and f.get("result") == "failed"]
+    assert failed and "recent median" in failed[0]["why"], failed

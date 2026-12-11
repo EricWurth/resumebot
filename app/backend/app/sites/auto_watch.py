@@ -94,6 +94,8 @@ async def plan(session: AsyncSession, owner: str) -> list[tuple[uuid.UUID, str, 
             if watch_record.set_by(employer) == watch_record.BY_PLAY and (employer.gated or employer.id not in playing):
                 todo.append((site.id, employer.name, False))
         elif on and employer.id in playing and may_watch(site, employer):
+            if await where.clash_of(session, owner, site) is not None:
+                continue  # its host is on the list to avoid: `settle` could only be refused, every pass
             todo.append((site.id, employer.name, True))
     return todo
 

@@ -60,6 +60,33 @@ async def test_a_runbook_with_robots_opens_its_one_prefix_and_nothing_else(examp
     await fetch.close()
 
 
+async def test_each_further_prefix_a_runbook_names_is_opened_and_a_path_under_none_of_them_is_not(tmp_path):
+    """The owner, 2026-11-23: the exception reaches a second public path of the same host (`more_prefixes`); a path
+    under none of the prefixes is held to robots.txt as before, and a near name is not under a prefix."""
+    (tmp_path / "shipped").mkdir()
+    for sub in ("runbooks", "pending", "code"):
+        (tmp_path / "restricted" / sub).mkdir(parents=True)
+    doc = _doc(robots={"host": "feed.example.test", "path_prefix": "/open/", "more_prefixes": ["/page/"]})
+    (tmp_path / "restricted" / "runbooks" / "example_feed.json").write_text(json.dumps(doc), encoding="utf-8")
+    reg = loader.load(tmp_path / "shipped", tmp_path / "restricted", ())
+    assert reg.problems == ()
+    with registry.replaced(reg):
+        fetch = _fetcher()
+        fetch.read_exempt(reg.get("example_feed"), ON)
+        for path in ("/open/search?start=0", "/page/1234"):
+            assert await fetch.allows(f"https://feed.example.test{path}") is True, path
+        for path in ("/private/page", "/pages/1234", "/", "/open", "/page"):
+            assert await fetch.allows(f"https://feed.example.test{path}") is False, path
+        await fetch.close()
+
+
+@pytest.mark.parametrize("prefix", ["", "/", "open/", "page"])
+def test_a_prefix_that_is_not_a_path_below_the_root_is_not_a_runbook(prefix):
+    with pytest.raises(ValueError):
+        Runbook.model_validate(_doc(robots={"host": "feed.example.test", "path_prefix": "/open/",
+                                            "more_prefixes": [prefix]}))
+
+
 @pytest.mark.parametrize(("what", "change"), [
     ("a pace under 30 seconds", {"pace_seconds": 29.0}),
     ("no pace", {"pace_seconds": None}),
@@ -117,29 +144,40 @@ def test_a_shipped_runbook_that_carries_robots_does_not_load(tmp_path):
     assert [p.path for p in reg.problems] == ["example_feed.json"] and "robots" in reg.problems[0].reason
 
 
-def _calls(tree: ast.AST, name: str) -> list[int]:
-    return [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call)
+def _calls(tree: ast.AST, name: str, nodes: list[ast.AST] | None = None) -> list[int]:
+    return [n.lineno for n in (nodes if nodes is not None else ast.walk(tree)) if isinstance(n, ast.Call)
             and (getattr(n.func, "attr", None) == name or getattr(n.func, "id", None) == name)]
 
 
+def _sources_of(file: Path) -> ast.AST:
+    return ast.parse(file.read_text(encoding="utf-8"))
+
+
 def _sources(root: Path) -> dict[Path, ast.AST]:
-    return {f: ast.parse(f.read_text(encoding="utf-8")) for f in root.rglob("*.py")}
+    """The parsed files that mention `_exempt` at all: a name cannot be an attribute or a call in a file whose text
+    lacks it, so the rest are not parsed."""
+    return {f: _sources_of(f) for f in root.rglob("*.py") if "_exempt" in f.read_text(encoding="utf-8")}
 
 
 def test_the_primitive_behind_the_door_has_one_caller_and_no_hook_can_reach_it():
     polite = APP / "jobsearch" / "fetch" / "polite.py"
-    callers = {f: _calls(tree, "_exempt_robots") for f, tree in _sources(APP).items()}
-    assert {f: lines for f, lines in callers.items() if lines}.keys() == {polite}
+    reaching: list[Path] = []  # the files that name `_exempt` or `_exempt_robots` as an attribute
+    callers: dict[Path, list[int]] = {}
+    for f, tree in _sources(APP).items():  # one parse and one walk of each file, for all three questions
+        nodes = list(ast.walk(tree))
+        if any(isinstance(n, ast.Attribute) and n.attr in ("_exempt", "_exempt_robots") for n in nodes):
+            reaching.append(f)
+        if lines := _calls(tree, "_exempt_robots", nodes):
+            callers[f] = lines
+    assert callers.keys() == {polite}
     assert len(callers[polite]) == 1
-    module = ast.parse(polite.read_text(encoding="utf-8"))
+    module = _sources_of(polite)
     door = next(n for n in ast.walk(module) if isinstance(n, ast.FunctionDef) and n.name == "read_exempt")
     assert len(_calls(door, "_exempt_robots")) == 1, "the one call is inside the door"
-    writes = [n.lineno for tree in [module] for n in ast.walk(tree) if isinstance(n, ast.Subscript)
+    writes = [n.lineno for n in ast.walk(module) if isinstance(n, ast.Subscript)
               and isinstance(n.value, ast.Attribute) and n.value.attr == "_exempt" and isinstance(n.ctx, ast.Store)]
     assert len(writes) == 1, "the exempt table is written in one place"
-    others = [f for f, tree in _sources(APP).items() if f != polite and any(
-        isinstance(n, ast.Attribute) and n.attr in ("_exempt", "_exempt_robots") for n in ast.walk(tree))]
-    assert others == []
+    assert [f for f in reaching if f != polite] == []
     if RESTRICTED.is_dir():  # the hooks live outside the shipped tree; where they are present they may not reach in
         hooks = [f for f, tree in _sources(RESTRICTED).items() if any(
             isinstance(n, ast.Attribute) and n.attr in ("_exempt", "_exempt_robots") for n in ast.walk(tree))]

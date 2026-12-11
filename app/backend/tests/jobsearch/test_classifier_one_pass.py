@@ -17,7 +17,9 @@ from app.jobsearch.employers import core as employers
 from app.jobsearch.fit import classifier
 from app.jobsearch.gating import sift
 from app.jobsearch.models import JobPosting, Opportunity, StageMove
+from app.jobsearch.postings import role_postings
 from app.jobsearch.profile import store as profile_store
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
 
 NOW = datetime(2026, 11, 6, 5, 30, tzinfo=UTC)
@@ -216,7 +218,8 @@ def test_a_text_is_read_for_its_words_once_to_rate_it(monkeypatch):
 
 def test_the_filter_rates_a_posting_and_says_why_from_one_reading(monkeypatch):
     model = _golden_model()
-    posting = JobPosting(owner=OWNER, title="Governance and Risk Director", department="Finance", text=BODY)
+    posting = JobPosting(owner=OWNER, title="Governance and Risk Director", department="Finance")
+    setattr(posting, role_postings._COPY, BODY)  # the copy `stash_copies` gives it
     reads = []
     real = classifier.features
     monkeypatch.setattr(classifier, "features", lambda text: reads.append(text) or real(text))
@@ -258,8 +261,10 @@ def _role(n, title, **more):
 
 def _posting(employer, ext_id, title, **more):
     more = {"location": "Remote", "work_mode": "remote", **more}
-    return JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id, company=employer.name,
-                      title=title, first_seen=NOW, last_seen=NOW, links=[], **more)
+    text = more.pop("text", None)
+    return holding(JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id,
+                              company=employer.name, title=title, first_seen=NOW, last_seen=NOW, links=[], **more),
+                   text)
 
 
 async def _owner_with_history(session, minimum=5, background=True):
@@ -274,7 +279,7 @@ async def _owner_with_history(session, minimum=5, background=True):
     if background:
         acme = await employers.find_or_make(session, OWNER, "Fabrikam")
         session.add_all([_posting(acme, f"b{i}", f"Night Shift Nurse {i}", text=BODY) for i in range(20)])
-    await session.flush()
+    await enter_texts(session)
 
 
 async def test_a_role_that_teaches_the_model_nothing_does_not_make_it_again(js, builds):
@@ -294,7 +299,7 @@ async def test_a_posting_the_filter_stopped_does_not_make_the_model_again(js, bu
         first = await classifier.train(session, OWNER)
         acme = await employers.find_or_make(session, OWNER, "Fabrikam")
         session.add(_posting(acme, "stopped", "Night Shift Nurse", text=BODY, filtered_at=NOW, filtered_by="the place"))
-        await session.flush()
+        await enter_texts(session)
         assert await classifier.train(session, OWNER) is first, "the postings count moved; what the model reads did not"
         assert len(builds) == 1
 
@@ -305,7 +310,7 @@ async def test_a_posting_that_joins_the_background_makes_the_model_again(js, bui
         first = await classifier.train(session, OWNER)
         acme = await employers.find_or_make(session, OWNER, "Fabrikam")
         session.add(_posting(acme, "new", "Night Shift Nurse", text=BODY))
-        await session.flush()
+        await enter_texts(session)
         second = await classifier.train(session, OWNER)
         assert second is not first and len(builds) == 2
         assert second.summary()["negatives"] == first.summary()["negatives"] + 1

@@ -35,7 +35,11 @@ from tests.builders import (
 from tests.resume_files import RESUME_LINES, docx_resume, pdf_resume, scanned_pdf
 from tests.support import AUTH, OWNER, TOKEN, load_profile
 
-RESUME = "\n".join(RESUME_LINES)
+#: The resume's text also holds the lines RESUME_FIELDS reports beyond the shared file lines: a report is refused for
+#: a line that is not in the text (PRD 19.6, 2.58.1).
+RESUME_ALL = [*RESUME_LINES, "Opened a second office in a year", "Governance: Risk frameworks, Policy design",
+              "Sole leader of the practice."]
+RESUME = "\n".join(RESUME_ALL)
 #: What a session reports for RESUME: the resume's own words, divided into the master resume's fields.
 RESUME_FIELDS = {
     "summary": "Builds programs that people use and the teams that run them.",
@@ -57,6 +61,10 @@ RESUME_FIELDS = {
 EMPTY = {"summary": "", "achievements": [], "competencies": [], "roles": [], "education": [], "philosophy": "",
          "awards": [], "projects": [], "contact": {"name": "", "location": "", "address": "", "phone": "", "email": "",
                                                    "links": []}}
+
+
+EMPTY_ROLE = {"employer": "", "title": "", "location": "", "start": "", "end": "", "intro": "", "descriptor": "",
+              "bullets": []}
 
 
 @pytest.fixture
@@ -142,8 +150,8 @@ async def test_a_posting_is_still_a_posting_job_and_its_request_is_unchanged(cli
 # The file is made inside the test and the cases have fixed ids: the bytes carry a timestamp, so as parameters they gave
 # each pytest-xdist worker a different test id ("different tests collected").
 @pytest.mark.parametrize("name, make", [
-    pytest.param("My Resume.docx", docx_resume, id="docx"),
-    pytest.param("resume.pdf", pdf_resume, id="pdf"),
+    pytest.param("My Resume.docx", lambda: docx_resume(RESUME_ALL), id="docx"),
+    pytest.param("resume.pdf", lambda: pdf_resume(RESUME_ALL), id="pdf"),
     pytest.param("resume.txt", lambda: RESUME.encode(), id="txt"),
 ])
 async def test_a_chosen_file_is_read_on_the_server_and_its_text_becomes_a_resume_job(client, monkeypatch, name, make):
@@ -276,7 +284,8 @@ async def _resume_job(**more) -> str:
         return str(job.id)
 
 
-async def test_resumes_and_postings_are_taken_oldest_first_each_in_its_own_mode(client, door):
+async def test_resumes_and_postings_are_taken_oldest_first_each_in_its_own_mode(js, monkeypatch, scout_token, door):
+    monkeypatch.setattr(settings, "owner", OWNER)
     resume = await _resume_job(created_at=datetime.now(UTC) - 3 * MINUTE)
     posting = await parse_job(age=2 * MINUTE)
     first = await mcp_server.jobs_parse_next(door)
@@ -288,7 +297,10 @@ async def test_resumes_and_postings_are_taken_oldest_first_each_in_its_own_mode(
     assert (await mcp_server.jobs_parse_next(door))["done"] is True
 
 
-async def test_a_resume_report_names_every_problem_at_once_and_keeps_nothing_until_it_is_right(client, door):
+async def test_a_resume_report_names_every_problem_at_once_and_keeps_nothing_until_it_is_right(
+    js, monkeypatch, scout_token, door
+):
+    monkeypatch.setattr(settings, "owner", OWNER)
     job_id = await _resume_job()
     await mcp_server.jobs_parse_next(door)
     bad = {
@@ -313,7 +325,36 @@ async def test_a_resume_report_names_every_problem_at_once_and_keeps_nothing_unt
     assert (await mcp_server.jobs_parse_report(door, job_id, RESUME_FIELDS))["ok"] is True
 
 
-async def test_the_other_kinds_fields_are_refused_by_name(client, door):
+async def test_a_resume_report_with_a_line_that_is_not_in_the_resumes_text_is_refused_naming_the_line(
+    js, monkeypatch, scout_token, door
+):
+    monkeypatch.setattr(settings, "owner", OWNER)
+    job_id = await _resume_job()
+    await mcp_server.jobs_parse_next(door)
+    invented = "Doubled revenue across the whole region"
+    made_up = {**EMPTY, "summary": "Builds programs that people use and the teams that run them.",
+               "roles": [{**EMPTY_ROLE, "employer": "Northwind Labs", "bullets": [invented]}]}
+    reply = await mcp_server.jobs_parse_report(door, job_id, made_up)
+    assert reply["ok"] is False and invented in reply["reason"] and "roles[0].bullets[0]" in reply["reason"]
+    assert "not in the resume" in reply["reason"]
+    row = await parse_row(job_id)
+    assert row.state == "reading" and row.fields is None, "nothing of that report is offered for confirmation"
+
+
+async def test_a_resume_line_that_differs_only_in_case_punctuation_and_spacing_passes_the_text_check(
+    js, monkeypatch, scout_token, door
+):
+    monkeypatch.setattr(settings, "owner", OWNER)
+    job_id = await _resume_job()
+    await mcp_server.jobs_parse_next(door)
+    same_words = {**EMPTY, "summary": "BUILDS programs -- that people use,  and the teams that run them",
+                  "contact": {**EMPTY["contact"], "location": "oakfield ST", "phone": "555 0100"}}
+    assert (await mcp_server.jobs_parse_report(door, job_id, same_words))["ok"] is True
+    assert (await parse_row(job_id)).state == "done"
+
+
+async def test_the_other_kinds_fields_are_refused_by_name(js, monkeypatch, scout_token, door):
+    monkeypatch.setattr(settings, "owner", OWNER)
     resume = await _resume_job(created_at=datetime.now(UTC) - 2 * MINUTE)
     posting = await parse_job(age=MINUTE)
     await mcp_server.jobs_parse_next(door)
@@ -331,12 +372,27 @@ async def test_the_other_kinds_fields_are_refused_by_name(client, door):
     ({"roles": {"employer": "x"}}, "roles must be a list of objects"),
     ({"contact": "Pat Example"}, "contact must be an object"),
     ({"contact": {"links": "example.test"}}, "contact.links must be a list of text"),
-    ({"roles": [{"employer": "x"}] * 41}, "roles has 41; at most 40"),
-    ({"achievements": ["x"] * 41}, "achievements has 41; at most 40"),
 ])
 def test_the_shape_of_a_resume_report_is_checked(fields, problem):
     with pytest.raises(role_parse.ParseError, match=problem.replace("[", r"\[").replace("]", r"\]")):
         role_parse.check_resume_fields(fields)
+
+
+def test_a_long_resume_is_never_refused_for_how_many_entries_it_has():
+    """Old: a report of more than 40 roles or achievements, 15 schools, 60 competency terms, 40 bullets or 10 links was
+    refused. New: every entry the resume has is kept (the owner, 2026-11-19: no caps on what the owner brings)."""
+    clean = role_parse.check_resume_fields({
+        "achievements": [f"a{i}" for i in range(120)], "awards": [f"w{i}" for i in range(120)],
+        "projects": [f"p{i}" for i in range(120)],
+        "competencies": [{"area": f"c{i}", "items": [f"t{j}" for j in range(150)]} for i in range(60)],
+        "roles": [{"employer": f"e{i}", "bullets": [f"b{j}" for j in range(90)]} for i in range(100)],
+        "education": [{"degree": f"d{i}", "school": "s"} for i in range(40)],
+        "contact": {"links": [f"https://example.test/{i}" for i in range(30)]},
+    })
+    assert [len(clean[k]) for k in ("achievements", "awards", "projects", "competencies", "roles", "education")] == [
+        120, 120, 120, 60, 100, 40]
+    assert len(clean["competencies"][0]["items"]) == 150 and len(clean["roles"][0]["bullets"]) == 90
+    assert len(clean["contact"]["links"]) == 30
 
 
 def test_a_resume_report_is_tidied_trimmed_empties_left_out_and_every_field_there():
@@ -453,3 +509,10 @@ def test_the_resume_template_names_every_field_the_check_takes_and_no_other():
         assert not_a_part not in template, not_a_part
     # What the template shows is what the check accepts.
     assert role_parse.check_resume_fields(RESUME_FIELDS)["roles"][0]["employer"] == "Northwind Labs"
+
+
+@pytest.mark.parametrize("line", ["Led the management of a regional programme", "the financial plan"])
+def test_a_line_mended_from_a_hyphen_break_or_soft_hyphen_in_the_text_passes_the_text_check(line):
+    text = "Led the manage-\nment of a regional programme and the finan\u00adcial plan."
+    fields = {**EMPTY, "summary": line}
+    assert resume_parse.not_in_text(fields, text) == []

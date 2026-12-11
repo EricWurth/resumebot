@@ -9,12 +9,14 @@ can check this" note and a `check.by: porter` result (the scout has no tool that
 """
 
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.sites.base import PLAN_CHECK_POSITION_BASE, REPORT_FINDINGS_SUMMARY_MAX_CHARS
+from app.sites import records
+from app.sites.base import PLAN_CHECK_POSITION_BASE, REPORT_FINDINGS_SUMMARY_MAX_CHARS, SITE_DOWN
 from app.sites.connections import _content_or_none
 from app.sites.models import (
     Plan,
@@ -41,6 +43,46 @@ async def _plan_checks(session: AsyncSession, project_id: uuid.UUID, plan_id: uu
         ).order_by(PlanTask.position)
     )).all()
     return [t for t in rows if is_plan_check(t)]
+
+
+async def site_was_down(session: AsyncSession, project_id: uuid.UUID, plan_id: uuid.UUID) -> bool:
+    """Whether a plan's round failed only because the site did not answer: it has checks that ended off plan and every
+    one of them says so (`SITE_DOWN`: no answer in time, a closed connection, a 5xx). Such a round is no round of the
+    owner's `learn_rounds` (`autostart.rounds_before`) and the project rests to the first ticked hour of a later day
+    (`resting_projects`). A round with any other finding, or none, is a round as before (PRD 29.2)."""
+    off = [(t.findings or [{}])[0] for t in await _plan_checks(session, project_id, plan_id)
+           if t.status == PlanTaskStatus.done]
+    off = [f for f in off if f.get("verdict") == "issue"]
+    return bool(off) and all(f.get("cause") == SITE_DOWN for f in off)
+
+
+async def resting_projects(
+    session: AsyncSession, owner: str, project_ids: list[uuid.UUID], now: datetime | None = None,
+) -> set[uuid.UUID]:
+    """The projects whose newest round failed only because their site did not answer (`site_was_down`) and whose
+    report was written on today's date: they rest to the first ticked hour of the scout's grid on a later calendar day
+    (PRD 25.10), as a soft limit does, with no session spent on a site that was down a moment ago. A project whose
+    scout already wrote a later plan is not resting. Reads only."""
+    from app.jobsearch.profile import store as profile_store
+    from app.jobsearch.work import hours
+
+    if not project_ids:
+        return set()
+    now = now or datetime.now(UTC)
+    settings = (await profile_store.current(session, owner)).settings
+    newest = dict((await session.execute(
+        select(Plan.project_id, func.max(Plan.version)).where(Plan.project_id.in_(project_ids))
+        .group_by(Plan.project_id))).all())
+    resting: set[uuid.UUID] = set()
+    for project_id, version in newest.items():
+        report = await report_for_version(session, project_id, version)
+        if report is None or report.verdict == "accepted":
+            continue
+        plan = await session.scalar(select(Plan).where(Plan.project_id == project_id, Plan.version == version))
+        rests_to = hours.later_day_tick(settings, "scout_boards", report.updated_at)
+        if plan is not None and now < rests_to and await site_was_down(session, project_id, plan.id):
+            resting.add(project_id)
+    return resting
 
 
 async def _create_plan_checks(session: AsyncSession, project: Project, plan: Plan) -> list[PlanTask]:
@@ -167,11 +209,13 @@ async def write_check_report(session: AsyncSession, project: Project, plan: Plan
     checks = [t for t in await _plan_checks(session, project.id, plan.id) if t.status == PlanTaskStatus.done]
     on_plan = 0
     off: list[tuple[str, str]] = []
+    causes: set[str] = set()
     for task in checks:
         finding = (task.findings or [{}])[0]
         title = (task.data or {}).get("title") or task.title
         if finding.get("verdict") == "issue":
             off.append((title, finding.get("note") or "differs from the plan"))
+            causes.add(str(finding.get("cause") or "plan"))
         else:
             on_plan += 1
     total = on_plan + len(off)
@@ -201,4 +245,7 @@ async def write_check_report(session: AsyncSession, project: Project, plan: Plan
         + ("it all held up." if not off else "some of it needs another try."),
     )
     await session.flush()
+    free = await site_was_down(session, project.id, plan.id)  # a round the site's silence failed is no round of the cap
+    records.say("project.round", round=plan.version, verdict=report.verdict, on_plan=on_plan, off_plan=len(off),
+                cost="free" if free else "charged", cause=",".join(sorted(causes)[:3]) or "none")
     return report

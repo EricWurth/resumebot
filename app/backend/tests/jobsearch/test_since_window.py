@@ -2,7 +2,7 @@
 recency filter once, code finds the field of the page's request that moved with it, the recipe is kept with how the
 value is written, and each night fills it from when the board was last read well (`jobsearch/browser/recipes/
 interact.py`, `record.py`, `sites/recipes.py`, `jobsearch/postings/site_reads.py`). The browser is scripted and every
-site is made up (`*.example.test`); no network, no Chrome."""
+site is made up (`*.example.test`); no network, no browser."""
 
 import json
 from datetime import UTC, date, datetime, timedelta
@@ -26,7 +26,10 @@ from tests.support import OWNER
 
 DAY, WEEK, MONTH = 86400, 604800, 2_592_000
 NOW = datetime(2026, 11, 17, 3, 0, tzinfo=UTC)
-SEARCH = search_fill.Search(("Chef de Partie", "Sous Chef"), ("Northtown",))
+#: The owner's Posted within is a week here: these tests are about the recording changing a filter to about a week back.
+#: (Old: the recording always went about a week back. New: as far back as the owner's Posted within; see the tests of
+#: the default of two days and of other days below.)
+SEARCH = search_fill.Search(("Chef de Partie", "Sous Chef"), ("Northtown",), posted_within_days=7)
 OPTIONS = [{"value": "", "label": "Any time"}, {"value": "r86400", "label": "Past 24 hours"},
            {"value": "r604800", "label": "Past week"}, {"value": "r2592000", "label": "Past month"}]
 CHOICES = [{"value": "", "seconds": None}, {"value": "r86400", "seconds": DAY}, {"value": "r604800", "seconds": WEEK},
@@ -91,6 +94,7 @@ def _fresh(page):
 
 
 async def _work(page, **kw):
+    kw.setdefault("days", 7)
     return await recipe_interact.work(page, "s", PAGE, new_traffic=_fresh(page), settle=_settle, **kw)
 
 
@@ -104,6 +108,29 @@ async def test_the_recency_filter_is_changed_once_to_a_value_other_than_its_own_
     assert out.typed["since"] == {"format": "choices", "before": "", "after": "r604800", "choices": CHOICES}
     assert list(out.after.values()) == ["phrase", "second", "place", "since"]
     assert out.before_url == PAGE
+
+
+async def test_the_recency_filter_is_changed_to_the_choice_nearest_the_owners_posted_within():
+    """Old: always the choice nearest a week. New: nearest the owner's Posted within, two days unless they set it."""
+    for days, choice in ((2, "r86400"), (5, "r604800"), (7, "r604800"), (40, "r2592000")):
+        page = RecencyPage(_rules())
+        out = await _work(page, phrases=SEARCH.phrases, place="Northtown", days=days)
+        assert page.changed == [choice] and out.typed["since"]["after"] == choice, days
+    page = RecencyPage(_rules())
+    await recipe_interact.work(page, "s", PAGE, new_traffic=_fresh(page), settle=_settle, phrases=SEARCH.phrases)
+    assert page.changed == ["r86400"], "with no days given, the default of two days"
+
+
+async def test_a_date_and_a_number_filter_are_set_the_owners_days_back():
+    date_box = {**SELECT, "kind": "date", "options": [], "hint": "Posted after"}
+    out = await _work(RecencyPage(_rules(recency=date_box)), phrases=SEARCH.phrases, today=date(2026, 11, 17), days=3)
+    assert out.typed["since"]["after"] == "2026-11-14"
+    days_box = {**SELECT, "kind": "number", "options": [], "hint": "Posted within (days)"}
+    assert (await _work(RecencyPage(_rules(recency=days_box)), phrases=SEARCH.phrases, days=9)).typed["since"][
+        "after"] == "9"
+    secs_box = {**days_box, "hint": "Max age in seconds"}
+    assert (await _work(RecencyPage(_rules(recency=secs_box)), phrases=SEARCH.phrases, days=2)).typed["since"][
+        "after"] == str(2 * DAY)
 
 
 async def test_a_page_with_no_recency_filter_has_no_since_and_says_so():

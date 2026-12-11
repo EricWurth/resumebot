@@ -4,7 +4,8 @@ A site the user adds is read after the terms warning (the owner, 2026-11-17: "Do
 Show the warning. Run it anyway."). robots.txt Disallow and a terms clause against automated reading do not stop that
 read, but the site's own asks slow it: its robots.txt Crawl-delay and the pace its terms ask for (`js_sites.polite`),
 whichever is strictest, never lower than the app's default. A refusal of any kind (401, 403, 429, a bot check) stops
-the host until the owner's next off hours, not for good (`registry.ends_with_the_night`).
+the host for 48 hours and then to the next ticked hour of the grid (the owner, 2026-11-28: "Next block after 48 hours
+have passed"), not for good (`registry.ends_with_the_night`).
 
 This module holds what the fetcher and the registry ask, per host, from memory. The engine, the program that reads
 sites, keeps one overlay for the life of its process, built from the rows of `js_sites` as it starts (`reload`) and
@@ -66,6 +67,25 @@ def owner_added_search(site: Any) -> bool:
     return site.added_by == _OWNER_ADDED and site.list_name == _SEARCH
 
 
+def runbook_covers(host: str | None) -> bool:
+    """Whether a registry runbook covers this host, or the registry could not load one that does (`registry.refusal`):
+    the runbook's host, never an added one (docs/PRD.md 29.11 and 55.12: its terms are not read, it is not recorded)."""
+    from app.sites import registry
+
+    current = registry.current()
+    return current.for_host(host) is not None or current.refusal(host) is not None
+
+
+def learns(address: str | None) -> bool:
+    """Whether an added site's address is one the engine may learn (`site.learn`): not a host a registry runbook covers,
+    unless the address is a board of a job system (the runbook is that system's: its reader is made for the site,
+    `where.adapter_skill`, and its terms and recording are never asked)."""
+    from app.jobsearch import ats
+
+    found = ats.parse(address)
+    return not runbook_covers(host_of(address)) or bool(found and found.board)
+
+
 def get(host: str | None) -> Added | None:
     """What this host asks, when it is an added site's host; None for every other host."""
     return _hosts.get(key_of(host))
@@ -112,6 +132,14 @@ def pace_for_domain(domain: str | None) -> float:
     if not domain:
         return 0.0
     return max((a.pace_seconds for h, a in _hosts.items() if host_stops.domain_of(h) == domain), default=0.0)
+
+
+def floor_for_domain(domain: str | None) -> float:
+    """The most seconds between two page loads or requests a domain is held to: the larger of its runbooks' pace and its
+    added hosts' strictest pace (capped at `MAX_PACE_SECONDS`). A site's own slower runbook pace is never undercut."""
+    from app.sites import registry
+
+    return max(registry.pace_for_domain(domain), min(pace_for_domain(domain), MAX_PACE_SECONDS))
 
 
 def refusals_of(host: str | None) -> dict:
@@ -243,7 +271,8 @@ def follow_problem(site_url: str | None, follow: Any, boards: frozenset[str] | s
 
 
 def _reads_apply(recipe: dict) -> bool:
-    """Whether a code recipe (a data request, an html page or a page read in Chrome) says where each role's own apply
+    """Whether a code recipe (a data request, an html page or a page read in the browser) says where each role's own
+    apply
     or employer address sits (`apply`): its roles are followed to the employer's site, as a session-learned board's
     are by `follow`. The address itself is checked role by role when it is read (`skills.employer_address`)."""
     return recipe.get("kind") in ("request", "embedded", "html", "page") and bool(recipe.get("apply"))

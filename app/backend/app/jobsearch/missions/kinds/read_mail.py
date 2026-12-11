@@ -7,6 +7,7 @@ reader has answered (`settle`). A reader that had its time (`tend`) is given up 
 run whose steps of code a restart cut short is taken up again."""
 
 from datetime import datetime
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,9 +19,9 @@ from app.jobsearch.mail import sync as mail_sync
 from app.jobsearch.missions import core
 from app.jobsearch.missions.kinds.base import Kind, Seed, Start
 from app.jobsearch.missions.record import READ_MAIL, Woken
-from app.jobsearch.models import Mission, MissionRun
+from app.jobsearch.models import Mission, MissionChange, MissionRun
 from app.jobsearch.work.session_kinds import RESEARCHER
-from app.timeutil import owner_today
+from app.timeutil import owner_today, utc_now
 
 
 class ReadMail(Kind):
@@ -60,15 +61,43 @@ class ReadMail(Kind):
             await mail_sync.tend(session, entry)
         return []
 
+    async def stop(self, session: AsyncSession, entry: MissionRun, stop: Literal["finish", "usage"],
+                   note: str = "") -> bool:
+        """The run's block ended, or search activity was paused: the run ends by itself (`mail_sync.wind_down`), what
+        was not read is read by the next run. Mail needs no Claude, so a usage limit stops nothing."""
+        if stop != "finish":
+            return False
+        return await mail_sync.wind_down(session, entry, utc_now())
+
+    async def recover(self, session: AsyncSession, owner: str, now: datetime) -> int:
+        """At the start: a read the restart cut short is wound down at once (`mail_sync.wind_down`), so the next
+        scheduled read can start. Returns how many runs it was."""
+        rows = (await session.scalars(
+            select(MissionRun).join(Mission, Mission.id == MissionRun.mission_id)
+            .where(MissionRun.owner == owner, Mission.key == READ_MAIL, MissionRun.outcome == "running"))).all()
+        for entry in rows:
+            await mail_sync.wind_down(session, entry, now, restarted=True)
+        await session.flush()
+        return len(rows)
+
+
+#: Why the app pauses Read the mail when there is no mailbox; `mailbox_connected` resumes only a pause with this reason.
+NO_MAILBOX_WHY = "the mailbox was disconnected"
+
 
 async def mailbox_connected(session: AsyncSession, owner: str) -> None:
-    """A mailbox was connected: Read the mail, paused until now, goes on (once: a mission the owner paused on purpose
-    after a first run stays paused). It counts from now, so it does not run at once."""
+    """A mailbox was connected: Read the mail goes on when its newest change is the app's own pause for "no mailbox"
+    (the mission made paused on a fresh install, or `mailbox_removed`'s pause); a mission the owner paused stays paused
+    (docs/spec/backlog/p14-mail-reader.md, rule 13). It counts from now, so it does not run at once."""
     mission = await session.scalar(select(Mission).where(Mission.owner == owner, Mission.key == READ_MAIL))
-    if mission is None or mission.state == "on":
+    if mission is None or mission.state == "on" or mission.paused_until is not None:
         return
-    ever = await session.scalar(select(MissionRun.id).where(MissionRun.mission_id == mission.id).limit(1))
-    if ever is None and mission.paused_until is None:
+    newest = (await session.execute(
+        select(MissionChange.by, MissionChange.what, MissionChange.why)
+        .where(MissionChange.mission_id == mission.id).order_by(MissionChange.at.desc()).limit(1))).first()
+    if newest is None or newest.by != BY_APP:
+        return
+    if newest.why == NO_MAILBOX_WHY or newest.what.startswith("Made it, paused"):
         await core.resume(session, mission, by=BY_APP, why="a mailbox was connected")
 
 
@@ -76,7 +105,7 @@ async def mailbox_removed(session: AsyncSession, owner: str) -> None:
     """The mailbox was disconnected: with nothing to read, Read the mail is paused."""
     mission = await session.scalar(select(Mission).where(Mission.owner == owner, Mission.key == READ_MAIL))
     if mission is not None and mission.state == "on":
-        await core.pause(session, mission, by=BY_APP, why="the mailbox was disconnected")
+        await core.pause(session, mission, by=BY_APP, why=NO_MAILBOX_WHY)
 
 
 KIND = ReadMail()

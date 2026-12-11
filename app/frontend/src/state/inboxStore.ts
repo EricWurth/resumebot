@@ -113,6 +113,10 @@ export function createInboxStore(opts: { api?: InboxApi; openLive?: OpenLive } =
   let loadSeq = 0;
   /** The tasks already on the Past decisions list this visit, so an answer and its stream message add it once. */
   const recorded = new Set<string>();
+  /** The past-decisions record the last `place` added, so a refused change takes back only its own. */
+  let lastAdded: DecisionRecord | null = null;
+  /** Counts the first-page reads of Past decisions, so an older page that lands after a fresh read is dropped. */
+  let pastSeq = 0;
 
   // --- loading ----------------------------------------------------------------------------------------------------
 
@@ -146,12 +150,15 @@ export function createInboxStore(opts: { api?: InboxApi; openLive?: OpenLive } =
 
   /** The first page of past decisions (again, when asked again). */
   async function loadPast(): Promise<void> {
+    const seq = ++pastSeq;
     set((s) => ({ past: { ...s.past, status: s.past.status === "ready" ? "ready" : "loading" } }));
     try {
       const page = await api.inboxHistory({ limit: PAST_PAGE });
+      if (seq !== pastSeq) return;
       recorded.clear();
       set({ past: { status: "ready", items: page.items, next: page.next_before, loadingMore: false } });
     } catch (err) {
+      if (seq !== pastSeq) return;
       set((s) => ({ past: { ...s.past, status: "error" }, notice: errorMessage(err, "Couldn't load your past decisions.") }));
     }
   }
@@ -160,11 +167,20 @@ export function createInboxStore(opts: { api?: InboxApi; openLive?: OpenLive } =
   async function loadEarlier(): Promise<void> {
     const past = current().past;
     if (!past.next || past.loadingMore) return;
+    const seq = pastSeq;
     set((s) => ({ past: { ...s.past, loadingMore: true } }));
     try {
       const page = await api.inboxHistory({ before: past.next, limit: PAST_PAGE });
+      if (seq !== pastSeq) {
+        set((s) => ({ past: { ...s.past, loadingMore: false } }));
+        return;
+      }
       set((s) => ({ past: { ...s.past, items: [...s.past.items, ...page.items], next: page.next_before, loadingMore: false } }));
     } catch (err) {
+      if (seq !== pastSeq) {
+        set((s) => ({ past: { ...s.past, loadingMore: false } }));
+        return;
+      }
       set((s) => ({ past: { ...s.past, loadingMore: false }, notice: errorMessage(err, "Couldn't load the earlier ones.") }));
     }
   }
@@ -185,7 +201,9 @@ export function createInboxStore(opts: { api?: InboxApi; openLive?: OpenLive } =
       };
       if (!open && task.for.kind === "owner" && s.past.status === "ready" && !recorded.has(task.id)) {
         recorded.add(task.id);
-        patch.past = { ...s.past, items: [recordOf(task), ...s.past.items] };
+        const record = recordOf(task);
+        lastAdded = record;
+        patch.past = { ...s.past, items: [record, ...s.past.items] };
       }
       return patch;
     });
@@ -206,19 +224,28 @@ export function createInboxStore(opts: { api?: InboxApi; openLive?: OpenLive } =
 
   /** A change to one of the owner's tasks: shown at once, the server's task taken in its place, put back when refused. */
   async function change(task: Task, shown: Task, call: () => Promise<Task>, failed: string): Promise<boolean> {
-    const { mine: before, past: pastBefore } = current();
     const wasRecorded = recorded.has(task.id);
+    const at = current().mine.findIndex((t) => t.id === task.id);
+    let added: DecisionRecord | null = null;
     try {
       return await optimistic(
         () => {
           set({ refused: null });
           setBusy(task.id, true);
+          lastAdded = null;
           place(shown);
+          added = lastAdded;
         },
         call,
         (err) => {
           if (!wasRecorded) recorded.delete(task.id);
-          set({ mine: before, done: without(current().done, task.id), past: pastBefore });
+          // Only this task is put back; whatever the stream added meanwhile stays.
+          set((s) => {
+            const has = s.mine.some((t) => t.id === task.id);
+            const mine = has ? upsert(s.mine, task) : [...s.mine.slice(0, Math.max(0, at)), task, ...s.mine.slice(Math.max(0, at))];
+            const own = added;
+            return { mine, done: without(s.done, task.id), past: own ? { ...s.past, items: s.past.items.filter((r) => r !== own) } : s.past };
+          });
           if (err instanceof ApiError && err.status === 413) set({ refused: { taskId: task.id, words: err.message } });
           else set({ notice: errorMessage(err, failed) });
         },
@@ -313,13 +340,22 @@ export function createInboxStore(opts: { api?: InboxApi; openLive?: OpenLive } =
       );
     },
     readAll: async (): Promise<boolean> => {
-      const { notifications, unread } = current();
-      if (unread === 0) return false;
+      if (current().unread === 0) return false;
+      const unreadBefore = new Set(current().notifications.filter((n) => !n.read_at).map((n) => n.id));
       const at = now();
       return optimistic(
         () => set((s) => ({ notifications: s.notifications.map((n) => ({ ...n, read_at: n.read_at ?? at })), unread: 0 })),
         () => api.readAllNotifications(),
-        (err) => set({ notifications, unread, notice: errorMessage(err, "Couldn't mark them all read.") }),
+        (err) =>
+          set((s) => {
+            // Only what this call marked is marked unread again; the count follows the rows now held.
+            const back = s.notifications.filter((n) => unreadBefore.has(n.id) && n.read_at === at).length;
+            return {
+              notifications: s.notifications.map((n) => (unreadBefore.has(n.id) && n.read_at === at ? { ...n, read_at: null } : n)),
+              unread: s.unread + back,
+              notice: errorMessage(err, "Couldn't mark them all read."),
+            };
+          }),
       );
     },
     clearRefused: () => set({ refused: null }),

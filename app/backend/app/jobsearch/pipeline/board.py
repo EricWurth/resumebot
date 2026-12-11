@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.errors import DomainError
 from app.jobsearch import stages
 from app.jobsearch.actors import actor_name
+from app.jobsearch.browser import launch_link
 from app.jobsearch.gating import check as gating
 from app.jobsearch.models import Opportunity, StageMove
 from app.jobsearch.pipeline import deck as pipeline
@@ -33,15 +34,12 @@ ADDED_LINKS_LABEL = "Added links"
 #: The owner's starred roles as one list, whatever their stage: not a lane either.
 FAVORITES = "favorites"
 FAVORITES_LABEL = "Favorites"
-#: How many roles Ready to Launch holds, and so the day's batch, when the owner sets none
-#: (`Settings.ready_to_launch_size`).
-APPLY_BATCH_DEFAULT = pipeline.DAILY_DEFAULT
 
 
 def ready_size(settings) -> int:
-    """How many roles Ready to Launch holds, the day's batch: the owner's Ready to Launch size, else the default."""
-    size = settings.ready_to_launch_size
-    return size if size is not None and size > 0 else APPLY_BATCH_DEFAULT
+    """How many roles Ready to Launch holds, the day's batch: the owner's Ready to Launch size
+    (`Settings.ready_to_launch_size`)."""
+    return settings.ready_to_launch_size
 
 
 #: The Closed lane's key, and its reasons in the three groups the dashboard shows: a gate stopped it, how it ended, the
@@ -124,17 +122,26 @@ def unconfirmed(rows: list[Opportunity]) -> set[uuid.UUID]:
 
 async def ready_line(session: AsyncSession, owner: str) -> tuple[list[Opportunity], int]:
     """The roles of Ready to Launch in the board's order (the day's list), and how many roles the day holds
-    (`Settings.ready_to_launch_size`, else `APPLY_BATCH_DEFAULT`). What Go walks to find the roles that pass its checks
+    (`Settings.ready_to_launch_size`). What Go walks to find the roles that pass its checks
     (`go_checks.py`); a role still being re-checked (`unconfirmed`) is not in it, and neither is one with no Second
     Impression that graded its posting (the owner, 2026-11-03): Launch opens no role that is not read, and one it meets
     leaves Ready to Launch at the pipeline's next turn (`lifecycle.settle`)."""
-    rows = (await session.scalars(select(Opportunity).where(
-        Opportunity.owner == owner, Opportunity.status == stages.READY_TO_LAUNCH))).all()
-    held = unconfirmed(list(rows))
+    ordered, size, _, _ = await ready_split(session, owner)
+    return ordered, size
+
+
+async def ready_split(session: AsyncSession, owner: str) -> tuple[list[Opportunity], int, list[Opportunity],
+                                                                   list[Opportunity]]:
+    """`ready_line`, and the two kinds of Ready to Launch role it leaves out, which Launch records as passed over
+    (`go_notes`): the roles being re-checked (`unconfirmed`) and the roles no read graded the posting of."""
+    rows = list((await session.scalars(select(Opportunity).where(
+        Opportunity.owner == owner, Opportunity.status == stages.READY_TO_LAUNCH))).all())
+    held = unconfirmed(rows)
     graded = await analysis.reads_graded(session, [r.id for r in rows])
-    rows = [r for r in rows if r.id not in held and graded.get(r.id)]
-    ordered = await pipeline.ordered(session, owner, list(rows))
-    return ordered, ready_size((await profile_store.current(session, owner)).settings)
+    rechecking = [r for r in rows if r.id in held]
+    ungraded = [r for r in rows if r.id not in held and not graded.get(r.id)]
+    ordered = await pipeline.ordered(session, owner, [r for r in rows if r.id not in held and graded.get(r.id)])
+    return ordered, ready_size((await profile_store.current(session, owner)).settings), rechecking, ungraded
 
 
 async def move(session: AsyncSession, owner: str, role_id: uuid.UUID, to: str, note: str | None = None,
@@ -172,6 +179,10 @@ async def move(session: AsyncSession, owner: str, role_id: uuid.UUID, to: str, n
     done: dict = {"asked": False, "source": False, "rank": False, "research": None}
     if was == to:
         return done
+    if to == stages.READY_TO_LAUNCH and role.go_opened_at is None:
+        if not launch_link.has_link(role):  # Launch opens only a role's own link (the owner, 2026-11-21)
+            raise BoardError(f"{role.title} at {role.company} stays in {LABELS.get(was, was)}: "
+                             f"{launch_link.NO_LINK_WORDS}")
     unread = to == stages.READY_TO_LAUNCH and not (await analysis.reads_graded(session, [role.id])).get(role.id)
     target = (was if was in stages.PRE_APPLY else stages.FIRST_IMPRESSION) if unread else to
     if was == stages.GATED_OUT and role.screened_out_reason:
@@ -218,10 +229,15 @@ async def move(session: AsyncSession, owner: str, role_id: uuid.UUID, to: str, n
     return done
 
 
+MOVED_BACK_CAUSE = "Moved back from Closed"  # the words the history says when a gate closes the role again
+
+
 async def move_back(session: AsyncSession, owner: str, role_id: uuid.UUID, *, defer_reads: bool = False) -> dict:
     """Move a closed role back (the Closed review): to the first status it held before it
-    was closed, else to First Impression. Its Closed reason and a gate's stop go, so it flows on from there (a gate that
-    still stops it closes it again at its next check). Refused (409) for a role that is not closed."""
+    was closed, else to First Impression. Its Closed reason and a gate's stop go, so it flows on from there; a gate that
+    still stops it closes it again at once, in this transaction (the owner, 2026-11-19; at Followup needed the hand
+    does not hold it from the gates, `placement`). With `defer_reads` (the page) the gates are not run here: the answer
+    says `regate` True and the page asks the engine (`role.regate`). Refused (409) for a role that is not closed."""
     role = await session.get(Opportunity, role_id)
     if role is None or role.owner != owner:
         raise NoSuchRole("no such role")
@@ -232,5 +248,14 @@ async def move_back(session: AsyncSession, owner: str, role_id: uuid.UUID, *, de
                                             StageMove.from_status.is_not(None))
         .order_by(StageMove.at.desc()).limit(1))).first()
     to = left if left in stages.PRE_READY or left == stages.READY_TO_LAUNCH else stages.FIRST_IMPRESSION
-    return await move(session, owner, role_id, to, note="moved back from Closed", allowed=stages.STAGES,
+    if to == stages.READY_TO_LAUNCH and role.go_opened_at is None:
+        if not launch_link.has_link(role):  # no link to open: it goes back to Second Impression instead
+            to = stages.SECOND_IMPRESSION
+    done = await move(session, owner, role_id, to, note=placement.MOVED_BACK_NOTE, allowed=stages.STAGES,
                       defer_reads=defer_reads)
+    if defer_reads:  # the page: the gates are the engine's work, so it is asked (`role.regate`), not done here
+        return {**done, "regate": True}
+    from app.jobsearch.gating import regate  # it reads this module's stages
+
+    await regate.one_role(session, owner, role, cause=MOVED_BACK_CAUSE)
+    return {**done, "regate": False}

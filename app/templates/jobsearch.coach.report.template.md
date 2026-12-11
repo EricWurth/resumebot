@@ -1,6 +1,6 @@
 <!-- Used by: the job-search app's Coach session (kind `coach`), as the shape of one `jobs.coach_submit` call that sends a report (handed over in the `jobs.coach` reply, mode write).
      Loaded: by jobs.coach (backend/app/jobsearch/coach.py); named by the "Coach writes" step of playbooks/jobsearch/prepare_interview.bpmn.
-     Placeholders: none. Context keys: none. -->
+     Placeholders: {{opener_seconds_fewest}}, {{opener_seconds_most}}, {{opener_words_fewest}}, {{opener_words_most}} (the owner's opener length, Agent Settings, Missions). Context keys: none. -->
 id: "the prep's id from jobs.coach"
 report:
   core_need:
@@ -19,7 +19,7 @@ report:
         dont: "One thing not to do with this person"
         questions: ["Two or three questions this person is likely to ask"]
   staples:
-    opener:                              # 120 to 240 words in all, about 60 to 90 seconds spoken: present, relevant past, why this role, ending on the core need
+    opener:                              # {{opener_words_fewest}} to {{opener_words_most}} words in all, {{opener_seconds_fewest}} to {{opener_seconds_most}} seconds spoken: present, relevant past, why this role, ending on the core need
       - {text: "A sentence in the owner's voice", from: ["master line id"]}
     why_here:                            # why this company and role, one level deeper than its About page
       - {text: "An employer fact", source: {url: "https://...", title: "The page", checked_on: "YYYY-MM-DD"}}

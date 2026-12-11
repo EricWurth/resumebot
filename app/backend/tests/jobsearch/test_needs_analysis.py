@@ -49,8 +49,10 @@ async def test_a_sourced_role_waiting_for_its_text_is_not_picked_but_is_on_deck_
     card = next(c for c in columns if c["key"] == "second_impression")["cards"]
     # Old: Hooli's row said "Waiting for the posting's text" (and, as the made-up roles were posted today, "Its first
     # hours add 20"). New (docs/PRD.md 24.18): waiting is the normal run, so no row says anything; the bonus is a key.
+    # Newer still (PRD 24.24, the owner, 2026-11-30): a role with no text of its posting has no number, so Hooli, which
+    # waits for its text, has no first-hours bonus either (was 20); the two with text keep theirs.
     assert {c["company"]: (c["next"], c["first_hours_bonus"]) for c in card} == {
-        "Fabrikam": (None, 20), "Initech": (None, 20), "Hooli": (None, 20)}
+        "Fabrikam": (None, 20), "Initech": (None, 20), "Hooli": (None, 0)}
 
 
 async def test_the_researcher_takes_only_a_sourced_role_on_deck_and_has_or_failed_the_ones_it_began(js, client):

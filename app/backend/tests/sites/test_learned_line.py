@@ -29,7 +29,7 @@ def _request(**over) -> dict:
      "Read by small HTML from the page"),
     ({"kind": "html", "url": f"https://{HOST}/", "fragment_url": f"https://{HOST}/f?q={{phrase}}&start={{offset}}",
       "links": "a"}, "Read by small HTML from the page"),
-    ({"kind": "page", "url": f"https://{HOST}/", "search": "input.q", "links": "a"}, "Read by the app's Chrome"),
+    ({"kind": "page", "url": f"https://{HOST}/", "search": "input.q", "links": "a"}, "Read by the page browser"),
     ({"kind": "browser", "start_url": f"https://{HOST}/", "search": {"how": "none"}}, "Read by a browser session"),
     ({"kind": "list_page", "url": f"https://{HOST}/", "link_pattern": "x"}, "Read by the page's links"),
 ])
@@ -70,8 +70,8 @@ def test_a_failed_stage_is_named_with_its_reason_and_the_line_ends_in_one_full_s
     failed = learned_line.Failure("page's HTML", "it asks for a sign-in")
     said = learned_line.line(_request(), None, failed)
     assert said is not None and said.endswith("; the page's HTML stage failed: it asks for a sign-in.")
-    alone = learned_line.line(None, None, learned_line.Failure("app's Chrome", "no results page"))
-    assert alone == "The app's Chrome stage failed: no results page."
+    alone = learned_line.line(None, None, learned_line.Failure("page browser", "no results page"))
+    assert alone == "The page browser stage failed: no results page."
     assert learned_line.line(None, None) is None
     assert learned_line.line({"kind": "adapter", "ats": "x", "board": {}}, None) is None
 
@@ -110,7 +110,7 @@ async def test_a_failed_stage_from_the_recordings_is_said_and_a_fresh_good_learn
             _recording(site, "chain", "failed", "the page shows a sign-in wall", 2)])
         await session.flush()
         [row] = await where_view.listing(session, OWNER, site.id)
-        assert "The app's Chrome stage failed: the page shows a sign-in wall." in row["status"]
+        assert "The page browser stage failed: the page shows a sign-in wall." in row["status"]
         session.add(_recording(site, "page", "done", None, 3))
         await session.flush()
         [again] = await where_view.listing(session, OWNER, site.id)

@@ -3,26 +3,30 @@ a runbook that did not load keeps its hosts closed, that a refusal on an added h
 and not for good (docs/PRD.md 28.5, 55.12), and that a rebuild neither extends nor clears a stop. Keyed on the host,
 never on a name. Every host is made up (`example.test`); no network."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from app import db
-from app.jobsearch.fetch import host_stops
+from app.jobsearch.fetch import host_stops, polite
 from app.jobsearch.models import BrowserDomain
 from app.sites import added, registry
 from app.sites.added import Added
 from app.sites.models import Site
 from app.sites.registry import Problem, Registry
 from app.sites.schema import Runbook
-from app.timeutil import utc_now
+from app.timeutil import aware, utc_now
 from tests.support import DEFAULT_OWNER as OWNER
 
 HOST = "board.example.test"
 BY_DAY = datetime(2026, 11, 5, 14, 0, tzinfo=UTC)  # the made-up owner's off hours are 1 to 7 AM
-TONIGHT = datetime(2026, 11, 6, 1, 0, tzinfo=UTC)
+# Old: a pause ended at the start of the off hours (an added host's, the night after next). New (PRD 25.10, the owner,
+# 2026-11-28): a day from the refusal, two for an added host, and the grid picks the first ticked hour after.
+A_DAY_ON = BY_DAY + timedelta(days=1)
+TWO_DAYS_ON = BY_DAY + timedelta(days=2)
 
 
 def _row(url: str = f"https://{HOST}/jobs", **over) -> SimpleNamespace:
@@ -103,6 +107,33 @@ def test_hours_to_avoid_that_are_not_whole_hours_of_the_day_are_left_out(plain, 
     assert added.entries_of([_row(polite={"avoid_hours": hours})], plain)[HOST].avoid_hours == kept
 
 
+async def test_an_added_host_whose_terms_forbid_automated_reading_still_enters_the_overlay_and_is_read(monkeypatch):
+    """R-SIT-02 (the owner, 2026-11-17: "Run it anyway."; PRD 55.12): a terms clause against automated access does not
+    keep an added site out of the overlay, and with it installed a path robots.txt disallows is read."""
+    forbidding = Registry([], (), restricted_present=True,
+                          terms=({"hosts": [HOST], "verdict": "forbids"},))
+    assert forbidding.verdict(HOST) == "forbids", "the precondition: the terms deny this host"
+    assert forbidding.for_host(HOST) is None, "and no runbook covers it"
+    entries = added.entries_of([_row()], forbidding)
+    assert list(entries) == [HOST]
+
+    waits: list[float] = []
+
+    async def no_sleep(seconds, *args):
+        waits.append(seconds)
+    monkeypatch.setattr(polite.asyncio, "sleep", no_sleep)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /jobs")
+        return httpx.Response(200, text="the posting")
+
+    with registry.replaced(forbidding):
+        added.replace(entries)
+        fetch = polite.Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(answer)), per_host_seconds=0)
+        assert (await fetch.get(f"https://{HOST}/jobs/1")).text == "the posting"
+
+
 # --- the rows, and the datagram -----------------------------------------------------------------------------------
 
 
@@ -171,7 +202,9 @@ def test_a_refusal_on_an_added_host_ends_with_the_night_and_on_an_unknown_host_i
     assert host_stops.ends_with_the_night(f"www.{HOST}") is True
     assert host_stops.stop_key(f"www.{HOST}") == HOST
     assert host_stops.ends_with_the_night("elsewhere.example.test") is False, "not a site: stopped for good"
-    assert host_stops.ends_with_the_night(f"jobs.{HOST}") is False, "only the host that was added, not its siblings"
+    # Changed 2.58.1 (deep review 2, item 82; the owner, 2026-12-07; PRD 55.12): a host under the added host is its
+    # neighbour and ends with the night too (48 hours, never for good); it was "only the host that was added".
+    assert host_stops.ends_with_the_night(f"jobs.{HOST}") is True, "a neighbour of the added host pauses like it"
 
 
 def test_a_host_a_runbook_covers_keeps_its_runbooks_stop_not_the_overlays(plain):
@@ -186,7 +219,7 @@ async def _stopped_until(host: str):
 
 
 @pytest.mark.parametrize("answered", [403, 401, 429])
-async def test_a_refusal_stops_an_added_host_until_the_next_off_hours_and_not_for_good(js, plain, answered):
+async def test_a_refusal_stops_an_added_host_for_two_days_and_not_for_good(js, plain, answered):
     added.replace({HOST: Added()})
     host_stops._stopped = {}
     await host_stops.record_fetch_refusal(HOST, answered)
@@ -194,7 +227,7 @@ async def test_a_refusal_stops_an_added_host_until_the_next_off_hours_and_not_fo
     assert await _stopped_until(HOST) is not None, "kept with an end, never for good"
 
 
-async def test_a_bot_check_and_a_plain_refusal_stop_an_added_host_until_the_next_off_hours(js, plain):
+async def test_a_bot_check_and_a_plain_refusal_stop_an_added_host_for_two_days(js, plain):
     other = "second.example.test"
     added.replace({HOST: Added(), other: Added()})
     host_stops._stopped = {}
@@ -202,7 +235,31 @@ async def test_a_bot_check_and_a_plain_refusal_stop_an_added_host_until_the_next
         first = await host_stops.stop(session, OWNER, HOST, BY_DAY, "a Cloudflare bot check")
         second = await host_stops.stop(session, OWNER, other, BY_DAY, "the site refused automated readers")
         await session.commit()
-    assert first.stopped_until == TONIGHT and second.stopped_until == TONIGHT
+    assert first.stopped_until == TWO_DAYS_ON and second.stopped_until == TWO_DAYS_ON
+    assert first.refusals == 0 and second.refusals == 0, "never counted"
+    assert host_stops.stopped_reason(HOST, A_DAY_ON + timedelta(hours=3)), "held through the first day"
+    assert not host_stops.stopped_reason(HOST, TWO_DAYS_ON), "readable 48 hours on"
+
+
+async def test_an_added_host_refused_again_and_again_is_never_stopped_for_good(js, plain):
+    added.replace({HOST: Added()})
+    host_stops._stopped = {}
+    now = BY_DAY
+    for _ in range(4):
+        async with db.session_factory()() as session:
+            pace = await host_stops.stop(session, OWNER, HOST, now, "a bot check")
+            await session.commit()
+        assert pace.stopped_until is not None and pace.refusals == 0
+        now = aware(pace.stopped_until) + timedelta(minutes=1)
+
+
+async def test_a_runbook_host_that_ends_with_the_night_still_stops_for_a_day(js, plain):
+    with registry.replaced(_registry(_doc("known", "known.example.test", stop="until_next_off_hours"))):
+        host_stops.reset()
+        host_stops._stopped = {}
+        async with db.session_factory()() as session:
+            pace = await host_stops.stop(session, OWNER, "known.example.test", BY_DAY, "a bot check")
+    assert pace.stopped_until == A_DAY_ON and pace.refusals == 0
 
 
 async def test_a_host_that_is_no_site_is_still_stopped_for_good(js, plain):
@@ -210,7 +267,10 @@ async def test_a_host_that_is_no_site_is_still_stopped_for_good(js, plain):
     async with db.session_factory()() as session:
         pace = await host_stops.stop(session, OWNER, "elsewhere.example.test", BY_DAY, "a bot check")
         await session.commit()
-    assert pace.stopped_until is None
+    assert (pace.stopped_until, pace.refusals) == (A_DAY_ON, 1), "its first refusal: a pause"
+    async with db.session_factory()() as session:
+        again = await host_stops.stop(session, OWNER, "elsewhere.example.test", BY_DAY + timedelta(days=2), "a check")
+    assert (again.stopped_until, again.refusals) == (None, 2), "its second, after the pause: for good"
 
 
 async def test_a_rebuild_neither_extends_nor_clears_a_stop(js, plain):

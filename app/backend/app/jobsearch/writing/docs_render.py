@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from app.jobsearch.writing.doc_layout import Layout, Line, flow, load_layout
+from app.jobsearch.writing.doc_layout import Layout, Line, apply_look, flow, load_layout
 from app.timeutil import owner_today
 
 if TYPE_CHECKING:
@@ -112,8 +112,13 @@ def _docx(layout: Layout, values: dict[str, Any], margin_inches: float | None) -
     return out.getvalue()
 
 
-def resume_docx(resume: dict, *, margin_inches: float | None = None) -> bytes:
-    return _docx(RESUME_LAYOUT, resume, margin_inches)
+def _resume_layout(look: Any) -> Layout:
+    """The resume's layout, set to the owner's look (`DocumentLook`) when one is given."""
+    return RESUME_LAYOUT if look is None else apply_look(RESUME_LAYOUT, look)
+
+
+def resume_docx(resume: dict, *, margin_inches: float | None = None, look: Any = None) -> bytes:
+    return _docx(_resume_layout(look), resume, margin_inches)
 
 
 _CLOSINGS = ("sincerely", "best regards", "regards", "kind regards", "respectfully", "warm regards", "best",
@@ -142,7 +147,8 @@ def _letter_values(letter: dict, resume: dict, company: str, today: date | None,
     name = resume.get("name") or ""
     greeting, body, closing = _letter_parts(letter, name)
     return {"name": name, "contact": resume.get("contact") or [], "date": _date_line(today), "company": company,
-            "role_title": role_title, "greeting": greeting, "body": body, "closing": closing, "signature": name}
+            "role_title": role_title, "greeting": greeting, "body": body, "closing": closing, "signature": name,
+            "footer": [str(x) for x in letter.get("footer") or [] if str(x or "").strip()]}
 
 
 def letter_docx(letter: dict, resume: dict, company: str = "", today: date | None = None, *,
@@ -265,9 +271,9 @@ def _pdf(layout: Layout, values: dict[str, Any], margin_inches: float | None) ->
     return doc.bytes()
 
 
-def resume_pdf(resume: dict, *, margin_inches: float | None = None) -> bytes:
+def resume_pdf(resume: dict, *, margin_inches: float | None = None, look: Any = None) -> bytes:
     """The resume as a PDF: the lines `resume_docx` writes, in the same order."""
-    return _pdf(RESUME_LAYOUT, resume, margin_inches)
+    return _pdf(_resume_layout(look), resume, margin_inches)
 
 
 def letter_pdf(letter: dict, resume: dict, company: str = "", today: date | None = None, *,

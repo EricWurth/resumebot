@@ -245,11 +245,8 @@ async def keep(session: AsyncSession, owner: str, version: int, record: Record) 
     return row
 
 
-async def ensure(session: AsyncSession, owner: str) -> ParseJob | None:
-    """Make the one claims job the master in force still needs, as `structured_profile.ensure` does for its record:
-    none when it has no versions or nothing citable, its claims are kept, a job for it is waiting or being read, or it
-    has had `MOST_TRIES`. The job is a waiting one that a Sonnet session takes when one is free (no agent has to be
-    there now). Called when a master version is saved and whenever the pool looks for work."""
+async def needed(session: AsyncSession, owner: str) -> tuple[str, str] | None:
+    """The `(ref, text)` of the job `ensure` would make, or None when it makes none (a read)."""
     version = await profile_store.newest_version(session, owner, "resume")
     if not version or await stored(session, owner, version) is not None:
         return None
@@ -265,7 +262,19 @@ async def ensure(session: AsyncSession, owner: str) -> ParseJob | None:
         ParseJob.owner == owner, ParseJob.kind == ParseKind.CLAIMS, ParseJob.role_id == ref))
     if (tries or 0) >= MOST_TRIES:
         return None
-    job = ParseJob(owner=owner, kind=ParseKind.CLAIMS, role_id=ref, text=claims_text(resume),
+    return ref, claims_text(resume)
+
+
+async def ensure(session: AsyncSession, owner: str) -> ParseJob | None:
+    """Make the one claims job the master in force still needs, as `structured_profile.ensure` does for its record:
+    none when it has no versions or nothing citable, its claims are kept, a job for it is waiting or being read, or it
+    has had `MOST_TRIES`. The job is a waiting one that a Sonnet session takes when one is free (no agent has to be
+    there now). Called when a master version is saved and whenever the pool looks for work."""
+    wanted = await needed(session, owner)
+    if wanted is None:
+        return None
+    ref, text = wanted
+    job = ParseJob(owner=owner, kind=ParseKind.CLAIMS, role_id=ref, text=text,
                    state=ParseState.WAITING, created_at=datetime.now(UTC))
     session.add(job)
     await session.flush()
@@ -293,11 +302,15 @@ async def report(session: AsyncSession, owner: str, job: ParseJob, fields) -> tu
 
 
 async def newest(session: AsyncSession, owner: str) -> tuple[int, list[dict]] | None:
-    """The claims of the newest master version that has them, with that version; None when none are made yet."""
+    """The claims of the master version in force, with that version; None when none are made yet for it. Claims of an
+    older master version are never served (they may cite a deleted line or carry one now marked never in writing):
+    until the new version's claims exist, the master is read as before."""
     row = await session.scalar(select(StructuredRecord).where(
         StructuredRecord.owner == owner, StructuredRecord.kind == KIND, StructuredRecord.role_id.is_(None)
     ).order_by(cast(StructuredRecord.fingerprint, Integer).desc()).limit(1))
     if row is None or "claims" not in (row.fields or {}):
+        return None
+    if int(row.fingerprint) != await profile_store.newest_version(session, owner, "resume"):
         return None
     return int(row.fingerprint), list(row.fields["claims"]["value"])
 

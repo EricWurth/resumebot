@@ -18,7 +18,6 @@ from app import db, program
 from app.agents import roster
 from app.errors import Conflict
 from app.jobsearch.actors import CLAUDE
-from app.jobsearch.browser import reader
 from app.jobsearch.gating import regate
 from app.jobsearch.models import ActionRun
 from app.jobsearch.owner_actions import Action, runner
@@ -45,7 +44,6 @@ CALLS = {
     "the quiet run": lambda: quiet.run(NO_SESSION, "the-owner"),
     "the hand-out lock": lambda: hand_outs.lock(NO_SESSION, "the-owner", "parser"),
     "the hand-out decide": lambda: hand_outs.decide(NO_SESSION, "the-owner", "parser"),
-    "the browser mode check": lambda: reader.browser_mode_seen(NO_SESSION, "the-owner", "own"),
 }
 
 
@@ -140,25 +138,10 @@ async def test_an_agents_lines_at_one_instant_come_back_the_highest_id_first(js)
     assert [one["text"] for one in got] == ["line 3", "line 2", "line 1"]
 
 
-async def test_the_browser_mode_check_takes_the_highest_id_when_lines_share_an_instant(js):
-    # Stored in the order id 1 (profile), id 3 (own), id 2 (profile). The highest id says "own", so a check with mode
-    # "profile" is a change back and notes one more profile line (3 in all). A read that leaves the tie to the table
-    # takes the first stored or the last stored, both "profile": it notes nothing (2 in all).
-    await _store(_line(1, event=reader.BROWSER_PROFILE), _line(3, event=reader.BROWSER_OWN),
-                 _line(2, event=reader.BROWSER_PROFILE))
-    async with db.session_factory()() as session:
-        await reader.browser_mode_seen(session, OWNER, "profile")
-        await session.commit()
-        noted = await session.scalar(select(func.count()).select_from(TrailEvent).where(
-            TrailEvent.owner == OWNER, TrailEvent.event == reader.BROWSER_PROFILE))
-    assert noted == 3
-
-
 @pytest.mark.parametrize("path, tail", [
     (("agents", "roster.py"), ".limit(limit)"),
-    (("jobsearch", "browser", "reader.py"), ".limit(1))"),
     (("jobsearch", "owner_actions", "reads.py"), ".limit(20))).all()"),
 ])
-def test_the_three_history_reads_order_by_instant_then_id(path, tail):
+def test_the_history_reads_order_by_instant_then_id(path, tail):
     source = APP.joinpath(*path).read_text(encoding="utf-8")
     assert f".order_by(TrailEvent.at.desc(), TrailEvent.id.desc()){tail}" in source

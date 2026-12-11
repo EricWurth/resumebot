@@ -52,7 +52,7 @@ async def test_a_slice_is_judged_before_it_is_locked_and_nothing_is_written_to_a
     monkeypatch.setattr(sift, "CHUNK", 20)
     profile = await _a_hundred_postings()
     events: list[str] = []
-    real_judge, real_lock = sift._judge, as_read.lock
+    real_judge, real_lock = sift._screen, as_read.lock
 
     def judge(*args, **more):
         events.append("judge")
@@ -63,7 +63,7 @@ async def test_a_slice_is_judged_before_it_is_locked_and_nothing_is_written_to_a
         events.append("lock")
         return await real_lock(session, model, rows, **more)
 
-    monkeypatch.setattr(sift, "_judge", judge)
+    monkeypatch.setattr(sift, "_screen", judge)
     monkeypatch.setattr(as_read, "lock", lock)
     async with db.session_factory()() as session:
         result = await sift.sift(session, OWNER, profile, now=NOW)
@@ -127,7 +127,7 @@ async def test_the_known_roles_and_the_model_are_asked_for_once_a_run_not_once_a
     monkeypatch.setattr(sift, "CHUNK", 20)
     profile = await _a_hundred_postings()
     asked = {"roles": 0, "model": 0}
-    real_roles, real_train = same_role.known_roles, sift.classifier.train
+    real_roles, real_train = same_role.known_roles_for, sift.classifier.train
 
     async def roles(*args, **more):
         asked["roles"] += 1
@@ -137,7 +137,7 @@ async def test_the_known_roles_and_the_model_are_asked_for_once_a_run_not_once_a
         asked["model"] += 1
         return await real_train(*args, **more)
 
-    monkeypatch.setattr(same_role, "known_roles", roles)
+    monkeypatch.setattr(same_role, "known_roles_for", roles)
     monkeypatch.setattr(sift.classifier, "train", train)
     async with db.session_factory()() as session:
         await sift.sift(session, OWNER, profile, now=NOW)
@@ -243,12 +243,13 @@ async def test_a_filter_run_only_for_some_postings_is_one_slice_in_the_callers_t
 
 
 def test_nothing_is_judged_in_the_write_phase():
-    """A slice's verdicts are made by `_judge` from a posting's columns and written by `_write`: the judge sets no
-    attribute and the write phase makes no judgement (the one `only` filter and the sliced ones share both)."""
+    """A slice's verdicts are made by `_screen` and `_ranked` from a posting's columns and written by `_write`: the
+    judge sets no attribute and the write phase makes no judgement (`only` and the sliced filter share both)."""
     import ast
     import inspect
 
-    tree = ast.parse(inspect.getsource(sift._judge))
-    assigned = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Attribute) for t in n.targets)]
-    assert not assigned, "the judge sets no attribute"
+    for judge in (sift._screen, sift._ranked):
+        tree = ast.parse(inspect.getsource(judge))
+        assigned = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Attribute) for t in n.targets)]
+        assert not assigned, "the judge sets no attribute"

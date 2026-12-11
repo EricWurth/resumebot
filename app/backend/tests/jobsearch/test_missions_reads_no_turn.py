@@ -38,7 +38,7 @@ async def test_a_silent_browser_session_is_closed_on_a_copy_in_the_words_the_eng
         run = (await session.scalars(select(MissionRun).where(MissionRun.mission_id == mission.id))).one()
         seen = _copy_of(run)
         await missions.kind_of(missions.BROWSER).reads_as(session, seen)
-        assert seen.outcome == "failed" and "ended holding an item" in seen.summary
+        assert seen.outcome == "failed" and "ended while reading; the item went back and is tried again" in seen.summary
         held = (await session.scalars(select(BrowserItem).where(BrowserItem.leased_by == WORKER))).all()
         assert run.outcome == "running" and len(held) == 1, "the read closed the run or gave its item back"
         assert not session.dirty and not session.new, "the read left a change for the next flush"

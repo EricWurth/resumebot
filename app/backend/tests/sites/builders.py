@@ -86,15 +86,17 @@ def item(key: str, kind: str | None = "site.read", **data) -> dict:
     return {"key": key, "title": f"Read {key}", "group": "Do", "action": "do", "kind": kind, "data": data}
 
 
-async def new_site(session, url: str = "https://careers.example.test/") -> Site:
-    site = Site(owner=OWNER, url=url, kind="employer", created_at=datetime.now(UTC))
+async def new_site(session, url: str = "https://careers.example.test/", *, owner_added: bool = False) -> Site:
+    """A made-up site. `owner_added`: the owner added it (the only kind a project may ask the owner about, PRD 29.2)."""
+    site = Site(owner=OWNER, url=url, kind="employer", created_at=datetime.now(UTC),
+                added_by="owner" if owner_added else "app")
     session.add(site)
     await session.flush()
     return site
 
 
-async def new_project(session, **more) -> Project:
-    site = await new_site(session)
+async def new_project(session, *, owner_added: bool = False, **more) -> Project:
+    site = await new_site(session, owner_added=owner_added)
     return await projects.create_project(
         session, OWNER, site.id, "Learn the site", "Its listings can be read", created_by="you", **more)
 

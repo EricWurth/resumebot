@@ -56,8 +56,13 @@ def _parts(text: str) -> list[str]:
 
 def _is(word: str, stem: str) -> bool:
     """Is `word` the verb or noun of `stem` (a stem of five letters or more matches as a prefix: "reduc", "reduced")."""
-    return (word == stem or (len(stem) >= 5 and word.startswith(stem))
-            or word in (stem + "s", stem + "ed", stem + "ing"))
+    if word == stem or (len(stem) >= 5 and word.startswith(stem)):
+        return True
+    ends = ("s", "es", "ed", "d", "ing")
+    rest = word[len(stem):] if word.startswith(stem) else None
+    if rest is not None and (rest in ends or (rest[:1] == stem[-1:] and rest[1:] in ends)):  # plan, planned, planning
+        return True
+    return stem.endswith("e") and word in (stem[:-1] + "ing", stem[:-1] + "ed")  # hope, hoping
 
 
 def _numbers(text: str) -> set[str]:

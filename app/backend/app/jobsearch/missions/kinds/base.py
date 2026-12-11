@@ -123,6 +123,9 @@ class Kind:
     group: str | None = None
     #: Started by a session the user starts, never by the app.
     elsewhere = False
+    #: What Run now says when `elsewhere` is true and the work is not a session's: the kind's own words; None says
+    #: `record.RUNS_ELSEWHERE` (a session the user starts).
+    refuses_run: str | None = None
     #: First in the schedule pass (a stuck search is closed before the scout looks for an open one).
     early = False
     #: The done conditions it starts with (docs/PRD.md 25.10).
@@ -149,11 +152,26 @@ class Kind:
         """Begin the work now. Flushes; the caller commits."""
         raise NotImplementedError
 
+    def parts(self) -> dict[str, tuple[str, ...]]:
+        """The parts of the work this kind starts alone at times of their own, besides its schedule: part name to the
+        times of day ("HH:MM", the owner's zone). None by default."""
+        return {}
+
+    async def start_part(self, session: AsyncSession, owner: str, mission: Mission, by: str, part: str) -> Start:
+        """Begin one of `parts` now. Flushes; the caller commits."""
+        raise NotImplementedError
+
     async def hold(self, session: AsyncSession, owner: str, mission: Mission, now: datetime,
                    due_at: datetime) -> Literal["wait", "skip"] | None:
         """A scheduled start that is due: `wait` leaves it due for the next pass, `skip` gives the day up, None starts
         it."""
         return None
+
+    def starts_again(self, entry: MissionRun) -> bool:
+        """Whether a scheduled run of this kind that failed on the owner's calendar day is not that day's run: the
+        schedule starts it again at its next look in a ticked hour (`core._last_started`, at most `RESTARTS_A_DAY`
+        times a day)."""
+        return False
 
     async def settle(self, session: AsyncSession, entry: MissionRun) -> None:
         """Bring a running run up to date from what it started; may close it (`record.end`). The caller flushes."""

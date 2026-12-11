@@ -134,7 +134,8 @@ def test_the_qa_part_holds_always_checked_and_the_style_rules_that_are_on_beside
     assert [c["name"] for c in qa["Always checked"]] == [
         "Certifications are the master's", "Unshipped work isn't called delivered",
         "Lines marked never in writing stay out"]
-    assert qa["Style rules on"] == [{"name": r.name, "rule": style_rules.told(r)} for r in style_rules.STYLE_RULES]
+    assert qa["Style rules on"] == [
+        {"name": r.name, "rule": style_rules.told(r, Writing())} for r in style_rules.STYLE_RULES]
 
 
 def test_only_the_style_rules_that_are_on_are_listed_and_none_when_all_are_off():
@@ -157,4 +158,4 @@ async def test_the_composer_is_handed_the_checks_in_the_part_it_reads_for_review
         taken = (await seats.take(session, OWNER, "s-1"))["seat"]
         await session.commit()
     for name in [c.name for c in integrity.ALWAYS_CHECKED] + [name for _id, name in STYLE]:
-        assert name in taken["system"]
+        assert name in taken["system"] + taken["prompt"]  # the role's inputs are in the prompt (2026-12-01)

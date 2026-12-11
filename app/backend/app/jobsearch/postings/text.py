@@ -14,16 +14,16 @@ where the text comes from: `Source` (the app reads the role's own source: the st
 browser, or the app's own browser job, read from the role's source page) or `BoardCopy` (the board's copy of the
 posting, for a role whose employer's own posting could not be read: below). `ahead` makes the reads a `Source` take
 would make, with no transaction open. `take` (`_keep`) is the one writer of `Opportunity.description` once a role
-exists, bar the bridge `take_whole` below: the stores are in step when it returns (the description, the text of the
+exists: the stores are in step when it returns (the description, the text of the
 postings that take it, the raw copy that text needs), and what follows a changed text (the posted day, research queued
 again, the gate facts) is done there, so no caller says it and none can skip it.
 
 Three other kinds of writer exist, and none is `take`'s: a role is made holding a posting's own whole text
-(`whole.of_posting`: `pipeline/from_posting.py`, the scout's report in `actions.py`), a text the posting already holds
+(`whole.of_text`: `pipeline/from_posting.py`, the scout's report in `actions.py`), a text the posting already holds
 with its raw copy, before anything is researched or gated from it; the readers write a posting's own text and keep its
 raw copy in the same call (`postings.index` `store` and `keep_detail`, the browser reader's `_fill` and `_store`, and
 its sighting of a known posting), `browser/add_link.name_posting` writes one with none, which the stage turn then
-enters (`lifecycle.cleanse_missing`, `raw_copies.keep_legacy`), and the owner's read of a board posting's own page
+enters (`lifecycle.cleanse_missing`), and the owner's read of a board posting's own page
 (the board's capture: a job board's copy, which the role's own text takes the place of when it comes, `_board_copy`);
 and the repair that replaces a held description by design (`repairs.py`). The stores stay in step there by what each
 site does, each pinned by its own tests (`test_raw_and_cleansed`, `test_lifecycle`, `test_posting_text`), not by
@@ -33,13 +33,8 @@ One verb takes a text away: `let_go` (a text the analyst found is not the role's
 shell). It blanks the description and the postings that hold that very text, so the source is read again; it keeps the
 raw copies, which are what was read.
 
-Three bridges still push a text from one store to the other after the fact: `take_whole` (a deck step),
-`keep_whole_text` (in `raw_copies`) and the `thin_roles` block of `lifecycle.settle`. They stood in for writers that
-left the stores apart; the last one found (the browser reader's sighting of a known posting) kept no raw copy until it
-was closed, and every writer above is now pinned by a test that the copy follows its text. They stay because only a
-counter at zero shows nothing needs them: they run every turn and keep the count that would (a role whose description
-is a snippet while a posting passes `whole.of_posting`; a role in `lifecycle.PLACED` whose current copy is under
-`cleansed.MIN_TEXT` while a posting holds that much) at zero.
+There are no bridges that push a text from one store to the other after the fact: each writer above keeps the
+stores in step, pinned by its own tests, and the posting's old text column is gone (migration 0196).
 
 - **Usable means whole, verbatim, from a source** (`whole.py`, the owner's rule). A text is kept only when nothing says
   it is not the whole posting (`whole.why_not`: a fragment, a text cut off at "see more", a sign-in wall, a page read
@@ -75,8 +70,27 @@ is a snippet while a posting passes `whole.of_posting`; a role in `lifecycle.PLA
   (an HTTP 404 or 410 on its page or its job system's answer: `polite.gone`) ends the role (`quiet.end_gone`). A block,
   a CAPTCHA, a sign-in wall, a rate limit, a timeout or a 5xx is never that: the role waits, as before.
 
+**Two layers, one door (docs/PRD.md 58; the owner, 2026-11-25).** A posting's text lives twice: the raw row (the
+replayable record) and the cleansed copy (`cleansed.CleansedPosting.text_clean`, the working text). A role either
+holds its own `description`, or names the posting whose current copy is its text (`Opportunity.text_posting_id`, no
+foreign key, set by the clear pass once the role's description repeats that copy). `has_text`, `role_texts`,
+`role_has_text_sql` and `role_thin_sql` are the one door to what text a role has; a reader that only asks "does the role
+have text" never loads a copy. **The invariant:** a role with `text_posting_id` set has, at that posting, a current copy
+that is whole (`cleansed.whole`: non-empty, not thin by `cleansed.MIN_TEXT`, not `partial`), made from raw rows at the
+posting's own address. Code keeps it and a test checks it, so `has_text` trusts the pointer; the readers that do look
+(`role_texts`, the SQL) answer "no text" for a pointer whose posting or copy is gone, never a text that is not there.
+**Three guards keep it** (Wave 3, lane 2): housekeeping never clears a posting's newest whole copy or the rows it was
+built from (`housekeeping._kept_row`, `_kept_copy`); the posting's pointer stays on a whole copy while a thinner newer
+one is made (`raw_copies._point`, `_current_by_the_rows`); and a posting is deleted only by `delete_posting`, which
+first hands the roles that name it the twin or the held text. `heal_pointers` is the sweep for what slipped by.
+**The writers stop** (lane 4): a text a read brings is put in a posting's raw row and its copy (`hold.hold`), never in
+`JobPosting.text`; `_keep` names the posting whose whole copy holds the role's text and writes no description, and keeps
+the description only where no posting can hold the text (a mail-made role, the board's copy, a copy that is not whole);
+a role's text follows its posting's copy (`follow_copy`); a text let go is not pointed at again until a newer raw row
+comes (`let_go`).
+
 The network is one seam, `polite.make`: the module calls it, tests replace that one attribute (a `polite.Fetcher` on the
-network, one on an `httpx.MockTransport`, `reparse.Replay` for a reader's `detail`). Services flush; the process step or
+network, one on an `httpx.MockTransport`). Services flush; the process step or
 the route commits."""
 
 import asyncio
@@ -87,19 +101,21 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import NamedTuple
 
-from sqlalchemy import and_, func, inspect, select
+from sqlalchemy import ColumnElement, and_, case, exists, func, inspect, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
-from app.jobsearch import adapters, ats, off_turn
+from app.jobsearch import adapters, ats, stages
 from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.models import (
     DESCRIPTION_BOARD,
     SOURCE_KIND_BOARD_COPY,
+    CleansedPosting,
     Employer,
     JobPosting,
     Opportunity,
+    RawPosting,
     is_board_copy,
     is_unnamed,
 )
@@ -151,7 +167,8 @@ class Capture:
 
 @dataclass(frozen=True)
 class BoardCopy:
-    """The board's copy of the role's posting, as the app's Chrome read it from the posting's own page (the read-out of
+    """The board's copy of the role's posting, as the board's own browser read it from the posting's own page (the
+    read-out of
     the board's capture), for a role whose employer's own posting is out of reach (the board's copy hook decides that
     and gives this word). The description it makes is labelled (`Opportunity.description_from`), and the employer's text
     replaces it."""
@@ -162,7 +179,9 @@ class BoardCopy:
 
 
 def _text(posting: JobPosting) -> str:
-    return (posting.text or "").strip()
+    """The text the posting holds, stripped: its current copy's (`role_postings.stash_copies` gave it the copy; a
+    posting not stashed answers "")."""
+    return role_postings.working_of(posting)
 
 
 def _snippet_only(posting: JobPosting) -> bool:
@@ -173,22 +192,24 @@ def _snippet_only(posting: JobPosting) -> bool:
 
 
 async def _board_copy(session: AsyncSession, posting: JobPosting) -> bool:
-    """Whether the text a job board's posting holds is that board's page as the app's Chrome read it
+    """Whether the text a job board's posting holds is that board's page as the board's own browser read it
     (the board's capture, `raw_copies.holds_board_page`): a copy a role's own text takes the place of, as it takes the
     place of a snippet, so the gates never read the board's words once the employer's have come."""
     return ((posting.ats == ats.JOB_SITE or posting.ats in ats.OF_ROLES) and bool(_text(posting))
             and await raw_copies.holds_board_page(session, posting))
 
 
-def _fullest(rows: list[JobPosting]) -> JobPosting | None:
-    """The posting of these that holds the most text, if any holds a usable one (`whole.of_posting`)."""
-    return max((p for p in rows if whole.of_posting(p)), key=lambda p: len(_text(p)), default=None)
+def _fullest(rows: Iterable[tuple[JobPosting, str]]) -> tuple[JobPosting, str] | None:
+    """The posting of these `(posting, text)` pairs that holds the most text, if any holds a usable one
+    (`whole.of_text`), with that text."""
+    usable = [(p, t) for p, t in rows if whole.of_text(p, t)]
+    return max(usable, key=lambda pair: len(pair[1]), default=None)
 
 
 async def _loaded(session: AsyncSession, role: Opportunity) -> None:
     """The role's text and its date, loaded: a role listed without its text, in this session, has them refreshed."""
-    if {"description", "description_at"} & inspect(role).unloaded:
-        await session.refresh(role, ["description", "description_at"])
+    if {"description", "description_at", "text_posting_id"} & inspect(role).unloaded:
+        await session.refresh(role, ["description", "description_at", "text_posting_id"])
 
 
 def needs_postings(role: Opportunity) -> bool:
@@ -198,26 +219,49 @@ def needs_postings(role: Opportunity) -> bool:
     return whole.thin((role.description or "").strip()) or is_board_copy(role)
 
 
-def held_from(role: Opportunity, postings: Iterable[JobPosting]) -> Held:
-    """`held`, from the role and its postings already read: the one rule, so a caller that reads the postings of many
-    roles at once (`gate_facts.stale`) judges each on the text `held` gives it. `postings` need name only the postings
-    that could be the fullest usable one (a text under `cleansed.MIN_TEXT` characters never is) and need be given only
-    when `needs_postings`."""
+def held_from(role: Opportunity, postings: Iterable[tuple[JobPosting, str]]) -> Held:
+    """`held`, from the role and its postings already read, each with its working text (`role_postings.of_roles_texts`):
+    the one rule, so a caller that reads the postings of many roles at once (`gate_facts.stale`) judges each on the
+    text `held` gives it. The text is the role's own description when it is usable, else the current copy of the
+    posting it names (`Opportunity.text_posting_id`), else the fullest usable text of a posting of the role, else the
+    role's own snippet, else nothing. `postings` need name only the postings that could be the fullest usable one (a
+    text under `cleansed.MIN_TEXT` characters never is) and need be given only when `needs_postings`."""
     own = (role.description or "").strip()
     if own and not whole.thin(own) and not is_board_copy(role):
         return Held(own, role.description_at)
-    best = _fullest(list(postings))  # the employer's text, when a posting holds it, beats a snippet and the board's
-    # copy
+    pairs = list(postings)
+    if not own and role.text_posting_id is not None:
+        pointed = next((t for p, t in pairs if p.id == role.text_posting_id and t), "")
+        if pointed:  # the role's text is that posting's copy: dated as the role's text was, which the clear kept
+            return Held(pointed, role.description_at)
+    best = _fullest(pairs)  # the employer's text, when a posting holds it, beats a snippet and the board's copy
     if best is not None:
-        return Held(_text(best), best.detail_at)
+        return Held(best[1], best[0].detail_at)
     return Held(own, role.description_at) if own else Held("", None)
 
 
 async def held(session: AsyncSession, role: Opportunity) -> Held:
     """The text the app holds of the role's posting, whole, and when it was read: the role's own description when it is
-    usable, else the fullest usable text a posting of the role holds, else the role's own snippet if it has one (what
-    the role page shows), else nothing. Reads only."""
-    return held_from(role, await role_postings.of_role(session, role) if needs_postings(role) else [])
+    usable, else the current copy of the posting it names for its text, else the fullest usable text a posting of the
+    role holds, else the role's own snippet if it has one (what the role page shows), else nothing. Reads only."""
+    return held_from(role, await role_postings.of_role_texts(session, role) if needs_postings(role) else [])
+
+
+async def own_text(session: AsyncSession, role: Opportunity) -> str:
+    """The text the role holds as its own, stripped: its description, or, for a role that names a posting for its text,
+    that posting's current copy ("" when it has none). The one answer `take` and its readers use for "does the role hold
+    a text already"."""
+    own = (role.description or "").strip()
+    if not own and role.text_posting_id is not None:
+        own = ((await role_texts(session, [role])).get(role.id) or "").strip()
+    return own
+
+
+def role_is_thin(role: Opportunity) -> bool:
+    """Whether the role's text is thin (`whole.thin`), from the role alone: a role that names a posting for its text
+    has a whole copy there (the module's invariant), so it is not thin. `role_thin_sql` says the same in SQL."""
+    own = (role.description or "").strip()
+    return whole.thin(own) and not (role.text_posting_id is not None and not own)
 
 
 # --- keeping it -------------------------------------------------------------------------------------------------------
@@ -235,52 +279,102 @@ async def _after(session: AsyncSession, role: Opportunity) -> None:
     await gate_facts.after_text(session, role)
 
 
+async def holds_whole(session: AsyncSession, posting: JobPosting) -> bool:
+    """Whether the posting's current copy is the whole text a role may take as its own (`cleansed.whole_sql`) and its
+    text was not let go: what a role that names the posting for its text needs (the module's invariant)."""
+    return posting.text_let_go_at is None and bool(
+        await session.scalar(select(cleansed.whole_sql(posting.id, posting.owner))))
+
+
 async def _keep(session: AsyncSession, role: Opportunity, text: str, *, read_at: datetime,
                 counted_from: datetime | None = None, posted=None, fill: bool, page: bytes | None = None,
-                reader: str = "code:text", copy_of: str | None = None) -> None:
-    """The only writer of a role's text: `Opportunity.description` and its date `read_at`, and whose copy it is
-    (`description_from`: `copy_of`, which only the board's copy gives; every other text clears it, so the employer's
-    text takes the label off the copy it replaces); with `fill`, the text of each
-    posting of the role that holds none, only a listing's snippet (`_snippet_only`) or only a job board's page as the
-    app's Chrome read it (`_board_copy`), which takes it; the raw copy that
-    text needs, so the cleansed copy holds it in the same call (`hold.hold`), for the postings that took
-    the text, or, with a `page`, the page as it came for every posting of the role; the posted day
-    (`posted_dates.apply`: the job system's own date `posted` first, else the text's words, counted from
-    `counted_from`, `read_at` by default); then what follows a changed text (`_after`). `fill` is False for a posting's
-    own text put on the role (there is nothing to copy) and for a job system's answer (already on its posting, with its
-    raw copy). `reader` names where a text with no page came from: `code:text` for the app's own read, `browser:page`
-    for a capture."""
+                reader: str = "code:text", copy_of: str | None = None, holder: JobPosting | None = None) -> None:
+    """The only writer of a role's text: its date `read_at` and whose copy it is (`description_from`: `copy_of`, which
+    only the board's copy gives; every other text clears it, so the employer's text takes the label off the copy it
+    replaces), and the text itself, which is **the copy of a posting of the role when a posting holds it** and the
+    role's own `description` only when none does (docs/PRD.md 58). With `fill`, the text of each posting of the role
+    that holds none, only a listing's snippet (`_snippet_only`) or only a job board's page as the board's own
+    browser read it (`_board_copy`), is put on it with the raw row and the cleansed copy that hold it (`hold.hold`),
+    or, with a `page`, the page as it came is kept for every posting of the role. The posting that holds the text is
+    `holder` (a text already on its posting: a job system's answer, a posting's own text put on the role), else the
+    first posting that took it, when its current copy is whole (`holds_whole`): the role names it
+    (`text_posting_id`) and writes no description, so the text lives once. A role no posting can hold the text for
+    (the board's copy, a text with no posting that took it, a copy that is thin or partial) keeps it as its
+    description, as it always did. Then the posted day (`posted_dates.apply`: the job system's own date `posted`
+    first, else the text's words, counted from `counted_from`, `read_at` by default); then what follows a changed
+    text (`_after`). `fill` is False for a posting's own text put on the role (there is nothing to copy) and for a
+    job system's answer (already on its posting, with its raw copy). `reader` names where a text with no page came
+    from: `code:text` for the app's own read, `browser:page` for a capture."""
     rows = await role_postings.of_role(session, role)
-    role.description, role.description_at, role.description_from = text, read_at, copy_of
-    took = []
+    await role_postings.stash_copies(session, rows)
+    role.description_at, role.description_from = read_at, copy_of
+    role.text_posting_id = None  # named again below, when a posting holds the text now
+    took: list[JobPosting] = []
     if fill:
-        for posting in rows:
+        for posting in sorted(rows, key=lambda p: (p.first_seen, str(p.id))):
             if not _text(posting) or _snippet_only(posting) or await _board_copy(session, posting):
                 took.append(posting)
     for posting in rows if page is not None else took:
         put = hold.Put(text, read_at) if posting in took else None  # the others keep the text they have
-        if page is not None:  # the copy holds the role's text for a posting that did not take it, on purpose
-            await hold.hold(session, posting, hold.page(page, "code:page"), put=put,
-                            copy_text=hold.POSTING if put else text, now=read_at)
+        if page is not None:  # the page is kept beside the text the posting holds, each posting its own
+            await hold.hold(session, posting, hold.page(page, "code:page"), put=put, now=read_at)
         else:
             await hold.hold(session, posting, hold.plain(reader), put=put, now=read_at)
+    pointed = None
+    if copy_of is None:  # the board's copy is the role's own description, labelled
+        for posting in [holder] if holder is not None else took:
+            if await holds_whole(session, posting):
+                pointed = posting
+                break
+    if pointed is not None:
+        role.description, role.text_posting_id = None, pointed.id
+    else:
+        role.description = text
     posted_dates.apply(role, rows, text=text, system=posted, read_at=counted_from or read_at)
     await _after(session, role)
 
 
-async def let_go(session: AsyncSession, role: Opportunity, text: str) -> None:
-    """Let go of a text found not to be the role's posting (`analysis.send_back`): the role's description and its date,
-    and the text and date of each posting of the role that holds exactly that text (white space apart: the idiom of
-    `repairs.py`), so the role holds no text and its source is read again for one (`reader.to_read_at_source`, which a
-    posting still holding the page would hide the role from). A posting holding another text is left as it is: it may be
-    the posting's own, and `held` then gives it. The raw copies stay: they are what was read. Services flush."""
+async def let_go(session: AsyncSession, role: Opportunity, text: str, *, now: datetime | None = None) -> None:
+    """Let go of a text found not to be the role's posting (`analysis.send_back`): the role's description or the posting
+    it takes its text from, and its date, and the text of each posting of the role that holds exactly that text (white
+    space apart: the idiom of `repairs.py`): the posting's copy is let go (its pointer is cleared and `text_let_go_at`
+    says when), so the role holds no text and its source is read again for one (`reader.to_read_at_source`, which a
+    posting still holding the page would hide the role from). A let-go posting is not pointed at a copy again, by the
+    pointer's repair or a rebuild of its copies, until a raw row newer than that moment arrives
+    (`raw_copies._not_let_go`: a read of it lifts it, `hold.hold`). A posting holding another text is left as it is: it
+    may be the posting's own, and `held` then gives it. The raw copies stay: they are what was read. Services flush."""
     kept = (text or "").strip()
-    if (role.description or "").strip() == kept:
+    now = now or datetime.now(UTC)
+    if await own_text(session, role) == kept:  # its description, or the copy of the posting it takes its text from
         role.description, role.description_at, role.description_from = None, None, None
-    for posting in await role_postings.of_role(session, role):
-        if kept and _text(posting) == kept:
-            posting.text, posting.detail_at = None, None
+        role.text_posting_id = None
+    for posting, words in await role_postings.of_role_texts(session, role):
+        if kept and words == kept:
+            posting.detail_at = None
+            posting.current_cleansed_id = None
+            posting.text_let_go_at = now  # its copy is the text that was let go: the readers skip it
     await session.flush()
+
+
+async def follow_copy(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID], now: datetime) -> int:
+    """These roles name a posting for their text and its current copy changed in content (`raw_copies._point`): a role's
+    text follows its posting's copy (docs/PRD.md 58), so each is dated now and settled once, as a refreshed description
+    settled it (the date is what the watch rule reads, `_after` requeues the research a new text outdates and reads the
+    gate facts again). A role at or after Ready to Launch keeps its research and packet: it is not re-analysed for this
+    alone. Returns how many roles were settled. Services flush."""
+    ids = list(dict.fromkeys(role_ids))
+    if not ids:
+        return 0
+    roles = (await session.scalars(select(Opportunity).where(Opportunity.owner == owner, db.among(Opportunity.id, ids))
+                                   )).all()
+    done = 0
+    for role in roles:
+        if role.status not in stages.PRE_READY:
+            continue
+        role.description_at = now
+        await _after(session, role)
+        done += 1
+    return done
 
 
 async def _resource(session: AsyncSession, role: Opportunity, posting: JobPosting) -> bool:
@@ -300,7 +394,8 @@ async def _resource(session: AsyncSession, role: Opportunity, posting: JobPostin
     return True
 
 
-async def _adopt(session: AsyncSession, role: Opportunity, posting: JobPosting, now: datetime, *, fresh: bool) -> None:
+async def _adopt(session: AsyncSession, role: Opportunity, posting: JobPosting, words: str, now: datetime, *,
+                 fresh: bool) -> None:
     """Put the usable text of a posting of the role on the role: it is the posting's text word for word, from the job
     system, and it belongs on the role, which shows and keeps it after the posting comes down. `fresh`: a snippet it
     takes the place of is dated now, so research made from the snippet is out of date (`analysis.is_stale`) and `_keep`
@@ -310,8 +405,8 @@ async def _adopt(session: AsyncSession, role: Opportunity, posting: JobPosting, 
     if role.source_kind == SOURCE_KIND_BOARD_COPY and not await _resource(session, role, posting):
         return
     read_at = posting.detail_at or now
-    await _keep(session, role, whole.of_posting(posting), read_at=now if fresh else read_at, counted_from=read_at,
-                posted=posting.posted, fill=False)
+    await _keep(session, role, words, read_at=now if fresh else read_at, counted_from=read_at,
+                posted=posting.posted, fill=False, holder=posting)
 
 
 async def _capture(session: AsyncSession, role: Opportunity, word: Capture, now: datetime) -> str | None:
@@ -323,12 +418,11 @@ async def _capture(session: AsyncSession, role: Opportunity, word: Capture, now:
         return None
     if whole.refusal(kept, "the posting's text") is not None:
         return None
-    own = (role.description or "").strip()
+    own = await own_text(session, role)
     if own and not whole.thin(own) and not word.replaces and not is_board_copy(role):  # the board's copy gives way
         if word.page is not None:  # the page is kept beside the text the role already holds
             for posting in await role_postings.of_role(session, role):
-                # the copy holds the text the role already has, on purpose: the posting's own is left as it is
-                await hold.hold(session, posting, hold.page(word.page, "code:page"), copy_text=own, now=now)
+                await hold.hold(session, posting, hold.page(word.page, "code:page"), now=now)  # the text it has stays
         return HELD
     await _keep(session, role, kept, read_at=now, fill=True, page=word.page, reader="browser:page")
     return FETCHED
@@ -399,6 +493,8 @@ class _Plan:
 
     how: str
     posting: JobPosting | None = None
+    #: The text `posting` holds (`how` `whole` or `best`): what the role is given.
+    words: str = ""
     rows: list[JobPosting] = field(default_factory=list)
     source: str = ""
     readable: list[tuple[JobPosting, Employer | None]] = field(default_factory=list)
@@ -414,22 +510,23 @@ class _Plan:
 async def _plan(session: AsyncSession, role: Opportunity) -> _Plan:
     """The database part of a `Source` take, before any read, writing nothing."""
     await _loaded(session, role)
-    rows = await role_postings.of_role(session, role)
-    own = (role.description or "").strip()
+    pairs = await role_postings.of_role_texts(session, role)
+    rows = [p for p, _ in pairs]
+    own = await own_text(session, role)
     copy = is_board_copy(role)
-    longer = _fullest(rows) if own and (whole.thin(own) or copy) else None
+    longer = _fullest(pairs) if own and (whole.thin(own) or copy) else None
     if longer is not None:  # a snippet kept before the posting was read whole, or the board's copy, gives way to the
-        return _Plan("whole", posting=longer)  # posting's text
-    if own and not copy and not (whole.thin(own) and any(_text(p) == own for p in rows)):
+        return _Plan("whole", posting=longer[0], words=longer[1])  # posting's text
+    if own and not copy and not (whole.thin(own) and any(words == own for _, words in pairs)):
         return _Plan("held")  # a snippet a posting's list gave, copied onto the role, is no text (below): the source
         # is read
     source = (role.source_url or "").strip()
     if role.sourced_at is None or not source or role.source_kind in ("board", SOURCE_KIND_BOARD_COPY):
         return _Plan("none")  # only a source's own text is a description: a role that is not Sourced has none to fetch,
         # and a board's own posting is given whole by `sourced.accept_source`, never fetched
-    best = _fullest([p for p in rows if _source_of(p, source)])  # the source's own text, as its job system gave it
+    best = _fullest([(p, t) for p, t in pairs if _source_of(p, source)])  # the source's own text, as its system gave it
     if best is not None:
-        return _Plan("best", posting=best)
+        return _Plan("best", posting=best[0], words=best[1])
     # A link on a job system whose reader reads one posting by its address is read by that reader first (`links`), and
     # as the page it is when the reader gives no text: politely, its embedded job posting first (a refusal is a stop). A
     # system that draws its postings in a browser is never read as a page: the page
@@ -445,7 +542,7 @@ async def _plan(session: AsyncSession, role: Opportunity) -> _Plan:
     return _Plan("read", rows=list(rows), source=source, readable=readable, links=links, page=page)
 
 
-async def holds_without_read(session: AsyncSession, role: Opportunity) -> bool:
+async def holds_without_read(session: AsyncSession, role: Opportunity, hosts: frozenset[str] | None = None) -> bool:
     """Whether a `Source` take of the role gives it a text with no read: it holds one, a snippet it holds gives way to a
     posting's whole text, or a posting at its source holds the source's own (`_plan`: `held`, `whole`, `best`), or it
     holds the board's copy, which `take` says `HELD` for when the employer's text cannot be had. The one question the
@@ -465,7 +562,7 @@ async def holds_without_read(session: AsyncSession, role: Opportunity) -> bool:
     if plan.how == "none" and role.sourced_at is None:
         from app.jobsearch.postings import sourced  # sourced reads this module; imported here, never at the top
 
-        source = await sourced.predicted_source(session, role, {})
+        source = await sourced.predicted_source(session, role, {}, hosts)
         if source is not None:
             plan = await _plan_as_sourced(session, role, source)
     return plan.how in ("held", "whole", "best")
@@ -474,15 +571,17 @@ async def holds_without_read(session: AsyncSession, role: Opportunity) -> bool:
 async def _plan_as_sourced(session: AsyncSession, role: Opportunity, source: str) -> _Plan:
     """`_plan` for a role as it will be once `source` is kept as its employer source (`sourced._keep_source`, which the
     step before the read does), with nothing changed: the role is put back as it was."""
-    was = (role.source_url, role.source_kind, role.sourced_at, role.description, role.description_at)
+    was = (role.source_url, role.source_kind, role.sourced_at, role.description, role.description_at,
+           role.text_posting_id)
     with session.no_autoflush:
         try:
             if role.source_url and role.source_url != source:
-                role.description, role.description_at = None, None
+                role.description, role.description_at, role.text_posting_id = None, None, None
             role.source_url, role.source_kind, role.sourced_at = source, "employer", datetime.now(UTC)
             return await _plan(session, role)
         finally:
-            role.source_url, role.source_kind, role.sourced_at, role.description, role.description_at = was
+            (role.source_url, role.source_kind, role.sourced_at, role.description, role.description_at,
+             role.text_posting_id) = was
 
 
 async def _fetch(role: Opportunity, plan: _Plan) -> _Read:
@@ -544,7 +643,7 @@ async def _from_source(session: AsyncSession, role: Opportunity, now: datetime) 
     plan = await _plan(session, role)
     if plan.how in ("whole", "best") and plan.posting is not None:
         # A snippet gives way to a posting's whole text, or a posting of the source holds the source's own text.
-        await _adopt(session, role, plan.posting, now, fresh=plan.how == "whole")
+        await _adopt(session, role, plan.posting, plan.words, now, fresh=plan.how == "whole")
         return HELD
     if plan.how == "held":
         return HELD
@@ -557,12 +656,12 @@ async def _from_source(session: AsyncSession, role: Opportunity, now: datetime) 
     else:
         await db.release_if_free(session)  # what was done so far is saved; the source is read with none open
         found = await _fetch(role, plan)
-    gave = []  # the postings the system gave text for just now
+    gave: list[tuple[JobPosting, str]] = []  # the postings the system gave text for just now, with the text it gave
     facts = dict(found.facts)
     for posting, more in found.details:
         posting.detail_at = now
         if more is not None and await postings.keep_detail(session, posting, more, now):
-            gave.append(posting)
+            gave.append((posting, (more.get("text") or "").strip()))
         for key in postings.READ_FACTS:  # what its job system said of the way, place and date
             if more and more.get(key) and key not in facts:
                 facts[key] = more[key]
@@ -572,9 +671,10 @@ async def _from_source(session: AsyncSession, role: Opportunity, now: datetime) 
             posting.work_mode = posting.work_mode or facts.get("work_mode")
             posting.location = posting.location or facts.get("location")
     best = _fullest(gave)
-    text = _text(best) if best is not None else (found.text or "").strip()
+    text = best[1] if best is not None else (found.text or "").strip()
     if text and not whole.thin(text):  # a read that gave only a title and a place is no text, never a description
-        await _keep(session, role, text, read_at=now, posted=facts.get("posted"), fill=best is None)
+        await _keep(session, role, text, read_at=now, posted=facts.get("posted"), fill=best is None,
+                    holder=best[0] if best is not None else None)
         return FETCHED
     if found.gone and await quiet.end_gone(session, role, source, found.gone):
         return GONE
@@ -586,13 +686,13 @@ async def _from_postings(session: AsyncSession, role: Opportunity, now: datetime
     """The `FromPostings` take: a role with no usable description is given the fullest usable text a posting of its own
     holds. A snippet it holds gives way to it (dated now); none takes it as the posting was read."""
     await _loaded(session, role)
-    own = (role.description or "").strip()
+    own = await own_text(session, role)
     if own and not whole.thin(own) and not is_board_copy(role):
         return HELD
-    best = _fullest(await role_postings.of_role(session, role))
+    best = _fullest(await role_postings.of_role_texts(session, role))
     if best is None:
         return HELD if is_board_copy(role) else None  # the board's copy stays where no posting holds the employer's
-    await _adopt(session, role, best, now, fresh=bool(own))
+    await _adopt(session, role, best[0], best[1], now, fresh=bool(own))
     return HELD
 
 
@@ -605,7 +705,7 @@ async def _take_board_copy(session: AsyncSession, role: Opportunity, word: Board
     kept = (word.text or "").strip()
     if whole.refusal(kept, "the board's copy of the posting") is not None:
         return None
-    if not whole.thin(role.description):
+    if not whole.thin(await own_text(session, role)):
         return HELD
     await _keep(session, role, kept, read_at=now, counted_from=word.read_at, fill=False,
                 copy_of=DESCRIPTION_BOARD)
@@ -652,54 +752,221 @@ async def take(session: AsyncSession, role: Opportunity,
     return HELD if got is None and is_board_copy(role) else got
 
 
-# --- the bridges between the two stores (to go: the writer keeps both in step) ---------------------------------------
+# --- the one door for the text a role has (docs/PRD.md 58) --------------------------------------------------------
 
 
-#: How many roles one transaction of `take_whole` gives a text: each is a read of its postings, a write, a flush and a
-#: raw copy, so a hundred are about a quarter of a second. The shape's constant, not a setting; the tests patch it.
-WHOLE_BATCH = 100
+def has_text(role: Opportunity) -> bool:
+    """Whether the role has any text: its own description, or a posting whose current copy is its text. Loads no copy:
+    it trusts the module's invariant (above); `role_texts` is the reader that looks."""
+    return bool(role.description) or role.text_posting_id is not None
 
 
-async def take_whole(session: AsyncSession, owner: str, now: datetime | None = None) -> list[uuid.UUID]:
-    """Give every role, at any stage, whose description is only a snippet (`thin`: a listing's few words kept before
-    the posting was read) the whole text a posting of its own now holds (`_fullest`), and enter that text as the
-    posting's newest cleansed copy (`raw_copies.keep_whole_text`). A role made from a listing's snippet kept
-    it as its description after its posting was read whole, and every reader of the role took the snippet for the
-    posting's text. Its text is dated now, so research made from the snippet is out of date (`analysis.is_stale`); it is
-    not queued again here (the `requeue` action's scope `stale` does that). Returns the roles given text.
+async def role_texts(session: AsyncSession, roles: Iterable[Opportunity]) -> dict[uuid.UUID, str | None]:
+    """The text each of these roles has, by role id: its own description when it has one, else the text of the current
+    copy of the posting it names, else None. A batch (one statement, the ids bound a few at a time) that reads and
+    writes nothing, so it is for a reader (`db.ReadSession`): it takes no writer turn. A pointer to a posting or a
+    copy that is gone, or to another owner's posting, is None."""
+    roles = list(roles)
+    pointed = {role.text_posting_id for role in roles if not role.description and role.text_posting_id is not None}
+    held: dict[tuple[str, uuid.UUID], str] = {}
+    if pointed:
+        rows = await session.execute(
+            select(JobPosting.owner, JobPosting.id, CleansedPosting.text_clean)
+            .join(CleansedPosting, CleansedPosting.id == JobPosting.current_cleansed_id)
+            .where(db.among(JobPosting.id, pointed), CleansedPosting.owner == JobPosting.owner))
+        held = {(owner, posting_id): words for owner, posting_id, words in rows}
+    found: dict[uuid.UUID, str | None] = {}
+    for role in roles:
+        if role.description:
+            found[role.id] = role.description
+        else:
+            words = held.get((role.owner, role.text_posting_id)) if role.text_posting_id is not None else None
+            found[role.id] = words or None
+    return found
 
-    The roles that wait are found apart from the writer's turn (`off_turn.reading`: the scan of every role's
-    description held the file's one turn for a long while a turn, though nearly
-    every turn finds none), and written `WHOLE_BATCH` to a transaction, each batch read again with the same conditions
-    in the transaction that writes it, so a role that changed meanwhile is left as it is."""
+
+#: The attribute a role carries the text `stash_texts` gave it in.
+_STASH = "_door_text"
+
+
+async def stash_texts(session: AsyncSession, roles: Iterable[Opportunity]) -> None:
+    """Put the text each role has (`role_texts`) on the role, for a reader that works on the roles without a session
+    (Go's check of a posting against the page: `go_checks.compared`) and asks `stashed_text`. One batch, reads only."""
+    roles = list(roles)
+    for role_id, words in (await role_texts(session, roles)).items():
+        setattr(next(r for r in roles if r.id == role_id), _STASH, words or "")
+
+
+def is_stashed(role: Opportunity) -> bool:
+    """Whether `stash_texts` gave the role its text, or the role holds a description (`stashed_text` answers itself)."""
+    return getattr(role, _STASH, None) is not None or bool(role.description)
+
+
+def stashed_text(role: Opportunity | None) -> str:
+    """The text the role has, stripped, from what `stash_texts` put on it, else from its own description: for a reader
+    that has no session in hand. A role never stashed answers from its description, so it never depends on a stash for
+    the roles that hold one."""
+    if role is None:
+        return ""
+    stashed = getattr(role, _STASH, None)
+    return (stashed if stashed is not None else (role.description or "")).strip()
+
+
+def role_has_text_sql() -> ColumnElement[bool]:
+    """`has_text` in SQL, over `Opportunity`: a description that is not empty, else a posting that is named and has a
+    current copy with text (it joins the copy, so a pointer to nothing is no text)."""
+    return or_(func.coalesce(func.octet_length(Opportunity.description), 0) > 0,
+               cleansed.has_text_sql(Opportunity.text_posting_id, Opportunity.owner))
+
+
+def role_holds_posting_text_sql() -> ColumnElement[bool]:
+    """Whether the app holds the text of the role's own posting (SQL, over `Opportunity`), as `held` says it does: a
+    description or a named posting's copy that is a whole text (not thin), or a posting of the role whose current copy
+    is whole and is the posting's own words: read from a source's own system (`ats.from_source`: a job system the app
+    knows or the employer's own site) or backed by a read of the posting's page or answer (a `detail` row) or a text
+    kept as it was (`legacy`), and no read has said the text could not be had. A listing row's blurb, a search
+    result's snippet and a title are never it: a posting the scout, a tracker or a board's listing reported has only
+    `item` rows, and a role's own description is only ever a source's whole text. The one test of "has a score and a
+    place in First Impression" (the owner, 2026-11-30, docs/PRD.md 24.24)."""
+    from app.jobsearch.research.line import NO_TEXT  # research reads this module; imported here, never at the top
+    sources = [*ats.SYSTEMS, ats.OWN_SITE]
+    own = and_(role_has_text_sql(), not_(role_thin_sql()))
+    read = exists().where(RawPosting.owner == JobPosting.owner, RawPosting.source_id == JobPosting.employer_id,
+                          RawPosting.ext_id == JobPosting.ext_id,
+                          RawPosting.kind.in_((raw_copies.DETAIL, raw_copies.LEGACY)))
+    posted = exists().where(JobPosting.opportunity_id == Opportunity.id, JobPosting.owner == Opportunity.owner,
+                            cleansed.whole_sql(JobPosting.id, JobPosting.owner),
+                            or_(JobPosting.ats.in_(sources), read))
+    return and_(or_(own, posted), or_(Opportunity.analysis_state.is_(None), Opportunity.analysis_state != NO_TEXT))
+
+
+def posting_has_text_sql() -> ColumnElement[bool]:
+    """Whether a posting holds any text (SQL, over `JobPosting`): its current copy has some."""
+    return cleansed.has_text_sql(JobPosting.id, JobPosting.owner)
+
+
+def role_thin_sql() -> ColumnElement[bool]:
+    """Whether the role's text is thin (under `cleansed.MIN_TEXT` characters, none at all counted): the description when
+    it has one, else the named posting's current copy (`cleansed.thin_sql`)."""
+    return case((func.coalesce(func.octet_length(Opportunity.description), 0) > 0,
+                 whole.thin_sql(Opportunity.description)),
+                else_=cleansed.thin_sql(Opportunity.text_posting_id, Opportunity.owner))
+
+
+# --- the guards that keep a role's text when a posting goes (docs/PRD.md 58) -----------------------------------------
+
+
+async def _held_text(session: AsyncSession, posting: JobPosting) -> str:
+    """The text the posting holds that a role naming it can be given: its current copy's, and when that is empty (or
+    gone) the longest text of any copy at the posting's address. Reads only."""
+    if await _let_go_holds(session, posting):
+        return ""  # the text that was let go is not given to a role again
+    current = await cleansed.text_of(session, posting.owner, posting)
+    if current:
+        return current
+    at_address = (await session.scalars(
+        select(CleansedPosting.text_clean).join(RawPosting, RawPosting.id == CleansedPosting.raw_id)
+        .where(RawPosting.owner == posting.owner, RawPosting.source_id == posting.employer_id,
+               RawPosting.ext_id == posting.ext_id))).all()
+    return max((*at_address, ""), key=len)
+
+
+async def _let_go_holds(session: AsyncSession, posting: JobPosting) -> bool:
+    """Whether the posting's text was let go (`let_go`) and no raw row newer than that moment has come to it: its copies
+    are the text that was said not to be the posting's, and no reader, repair or sweep gives them to a role."""
+    if posting.text_let_go_at is None:
+        return False
+    return not await session.scalar(select(exists().where(
+        RawPosting.owner == posting.owner, RawPosting.source_id == posting.employer_id,
+        RawPosting.ext_id == posting.ext_id, RawPosting.fetched_at > posting.text_let_go_at)))
+
+
+def _give(role: Opportunity, words: str, posting: JobPosting, now: datetime) -> None:
+    """The role holds `words` as its own description and names no posting for its text."""
+    role.description = words
+    role.description_at = role.description_at or posting.detail_at or now
+    role.text_posting_id = None
+
+
+async def delete_posting(session: AsyncSession, posting: JobPosting, *, twin: JobPosting | None = None,
+                         now: datetime | None = None) -> int:
+    """Delete a posting: the only way one is deleted (a test fails on any other). Each role that names it for its text
+    (`Opportunity.text_posting_id`) is handed that text first: to `twin` (the posting it was folded into, an employer
+    merge) when the twin's current copy is whole now, else the text the posting holds is written into the role's
+    description, so a role never loses its text to the delete and no pointer is left to a posting that is gone. A role
+    with a description of its own just drops the pointer. A role whose text cannot be had (nothing at all is held) is
+    logged. Services flush; the caller commits. Returns how many roles were handed over."""
     now = now or datetime.now(UTC)
-    size = func.length(func.trim(func.coalesce(Opportunity.description, "")))
-    wanted = (Opportunity.owner == owner, size > 0, size < cleansed.MIN_TEXT,
-              select(JobPosting.id).where(
-                  JobPosting.owner == owner, JobPosting.opportunity_id == Opportunity.id,
-                  func.length(func.coalesce(JobPosting.text, "")) >= cleansed.MIN_TEXT).exists())
-    async with off_turn.reading(session) as reader:
-        waiting = list((await reader.scalars(select(Opportunity.id).where(*wanted).order_by(Opportunity.id))).all())
-    given = []
-    for at in range(0, len(waiting), WHOLE_BATCH):
-        # By key, the database saying whether each still waits (the conditions in the select list: beside `id IN (...)`
-        # in the where SQLite chooses a walk of the roles over one by key).
-        found = (await session.execute(
-            select(Opportunity, and_(*wanted).label("waits")).where(Opportunity.id.in_(waiting[at:at + WHOLE_BATCH]))
-            .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
-        taken = []
-        for role in (role for role, waits in found if waits):
-            rows = await role_postings.of_role(session, role)
-            best = _fullest(rows)
-            if best is None:
-                continue
-            role.description, role.description_at = _text(best), now
-            posted_dates.apply(role, rows, text=_text(best), system=best.posted, read_at=best.detail_at or now)
-            taken.append(role.id)
-        if taken:
-            await session.flush()
-            await raw_copies.keep_whole_text(session, owner, taken, now)
-            given += taken
-        if at + WHOLE_BATCH < len(waiting):
-            await db.release_if_free(session)
-    return given
+    roles = (await session.scalars(select(Opportunity).where(
+        Opportunity.owner == posting.owner, Opportunity.text_posting_id == posting.id)
+        .execution_options(populate_existing=True))).all()
+    twin_whole = bool(twin is not None and await session.scalar(select(cleansed.whole_sql(twin.id, twin.owner))))
+    for role in roles:
+        if role.description:
+            role.text_posting_id = None
+        elif twin is not None and twin_whole:
+            role.text_posting_id = twin.id
+        elif words := await _held_text(session, posting):
+            _give(role, words, posting, now)
+        else:
+            log.warning("a role's text was lost with posting %s: nothing is held for role %s", posting.id, role.id)
+            role.text_posting_id = None
+    await session.delete(posting)
+    return len(roles)
+
+
+def broken_pointers_where() -> list[ColumnElement[bool]]:
+    """What a role whose text pointer is broken satisfies: it names a posting, holds no description of its own, and
+    that posting has no current copy that is whole (none, one that is gone, one that is thin, empty or partial)."""
+    return [Opportunity.text_posting_id.is_not(None), func.coalesce(func.octet_length(Opportunity.description), 0) == 0,
+            ~cleansed.whole_sql(Opportunity.text_posting_id, Opportunity.owner)]
+
+
+async def broken_pointers(session: AsyncSession, owner: str, limit: int | None = None) -> list[uuid.UUID]:
+    """The ids of the owner's roles whose text pointer is broken (`broken_pointers_where`). Reads only, so it is for a
+    reader (`db.ReadSession`) and takes no turn."""
+    query = select(Opportunity.id).where(Opportunity.owner == owner, *broken_pointers_where()).order_by(Opportunity.id)
+    return list((await session.scalars(query.limit(limit) if limit else query)).all())
+
+
+@dataclass
+class Healed:
+    """What `heal_pointers` did: the roles whose posting was pointed at its newest whole copy again, the roles given
+    their held text as a description, the roles whose text could not be had at all, and the roles whose posting's text
+    was let go (they have none, and nothing gives it back: `let_go`)."""
+
+    repointed: int = 0
+    written: int = 0
+    lost: list[uuid.UUID] = field(default_factory=list)
+    let_go: int = 0
+
+
+async def heal_pointers(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID],
+                        now: datetime | None = None) -> Healed:
+    """Heal these roles' broken text pointers (`broken_pointers`) as the invariant says: the posting is pointed at its
+    newest whole copy again when it has one (`raw_copies.repoint`), else the text the posting holds, while it can still
+    be had, is written into the role's description and the pointer dropped. A role whose posting and copies are all
+    gone is returned in `lost` and logged: nothing is written for it. Services flush; the caller commits."""
+    now = now or datetime.now(UTC)
+    done = Healed()
+    roles = (await session.scalars(select(Opportunity).where(
+        Opportunity.owner == owner, Opportunity.id.in_(list(role_ids)), *broken_pointers_where())
+        .execution_options(populate_existing=True))).all()
+    postings = {p.id: p for p in (await session.scalars(select(JobPosting).where(
+        JobPosting.owner == owner, JobPosting.id.in_([r.text_posting_id for r in roles])))).all()}
+    if postings:
+        await raw_copies.repoint(session, owner, only=list(postings))
+    for role in roles:
+        posting = postings.get(role.text_posting_id) if role.text_posting_id else None
+        if posting is not None and await _let_go_holds(session, posting):
+            role.text_posting_id = None  # its text was let go: the role has none, and nothing gives it back
+            done.let_go += 1
+        elif posting is not None and await session.scalar(select(cleansed.whole_sql(posting.id, owner))):
+            done.repointed += 1
+        elif posting is not None and (words := await _held_text(session, posting)):
+            _give(role, words, posting, now)
+            done.written += 1
+        else:
+            log.warning("role %s names a text that cannot be had any more (posting %s)", role.id, role.text_posting_id)
+            done.lost.append(role.id)
+    return done

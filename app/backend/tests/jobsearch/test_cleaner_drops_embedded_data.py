@@ -155,11 +155,13 @@ async def test_a_role_whose_posting_holds_a_big_embedded_image_is_queued_for_ran
                            created_at=NIGHT, found=NIGHT.date())
         session.add(role)
         await session.flush()
-        session.add(JobPosting(owner=OWNER, employer_id=role.id, ats=EXAMPLE_SYSTEM, ext_id="pictured",
-                               company="Globex", title=role.title, location="Remote", text=text, first_seen=NIGHT,
-                               last_seen=NIGHT, links=[], opportunity_id=role.id))
+        posting = JobPosting(owner=OWNER, employer_id=role.id, ats=EXAMPLE_SYSTEM, ext_id="pictured",
+                             company="Globex", title=role.title, location="Remote", first_seen=NIGHT,
+                             last_seen=NIGHT, links=[], opportunity_id=role.id)
+        session.add(posting)
         await session.flush()
-        await raw_copies.keep_legacy(session, OWNER)
+        await raw_copies.keep_text(session, posting, text)
+        role.text_posting_id = posting.id  # the role's text is that posting's copy: only a role with text is ranked
         await session.commit()
     async with db.session_factory()() as session:
         assert await rank.queue(session, OWNER) == {"version": 1, "roles": 1, "jobs": 1}

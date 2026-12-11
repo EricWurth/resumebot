@@ -271,6 +271,21 @@ async def settle(session: AsyncSession, owner: str) -> RoleTagJob | None:
     return None
 
 
+async def owed(session: AsyncSession, owner: str) -> bool:
+    """Whether `settle` would write: close the open job that has no role left to hand out, or start one by itself for
+    the live roles Haiku has not answered. `settle`'s own questions, asked and not acted on (a read)."""
+    if await open_job(session, owner) is not None:
+        return not await to_tag(session, owner, limit=1)
+    if await roster.open_run(session, owner) is not None:
+        return False
+    profile = await profile_store.current(session, owner)
+    if not any(r.says_something() for r in profile.criteria.target_roles):
+        return False
+    last = await session.scalar(select(RoleTagJob).where(RoleTagJob.owner == owner, RoleTagJob.status == DONE)
+                                .order_by(RoleTagJob.started_at.desc()).limit(1))
+    return bool(await untagged(session, owner, role_match.LIVE, limit=1, leave=_at_limit(handed(last))))
+
+
 async def trend(session: AsyncSession, owner: str, role_id: str, days: int = 30, now: datetime | None = None) -> dict:
     """How many roles got past the gates for a target role on each of the last `days` days (docs/PRD.md 30.5, 31.8), in
     the owner's days (their time zone says where one ends), oldest first, today last. A role counts on the day it was

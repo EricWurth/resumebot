@@ -16,6 +16,7 @@
     python -m app.jobsearch.cli recleanse
     python -m app.jobsearch.cli heal-embedded-copies
     python -m app.jobsearch.cli heal-counted-places
+    python -m app.jobsearch.cli clear-old-copies
     python -m app.jobsearch.cli tag-live-roles
     python -m app.jobsearch.cli relearn-site example
     python -m app.jobsearch.cli relearn-browser-sites
@@ -51,8 +52,9 @@ unchecked. It makes no employer and researches nothing. Loading a file of the sa
 of the app's employers, and of those that wait for the scout, the list names, and saves nothing. The file is the
 owner's and is never copied; the output is counts only.
 
-`read-board-text` reads the whole description of a board's posting from its own page in the app's Chrome, one page
-every 30 seconds on the app's one clock for that board's host (shared with the browser's queue), and keeps it as a job
+`read-board-text` reads the whole description of a board's posting from its own page in the board's own browser, one
+page every 30 seconds on the app's one clock for that board's host (shared with the browser's queue), and keeps it as a
+job
 board's copy (the board reader's capture module, docs/PRD.md 48.14): for the roles named with `--role`, else the `--n`
 most recent roles that already hold the employer's own text. It starts only with the owner's robots-exempt read
 setting on and only when the app's record does not say the board's host is stopped or resting; it ends at a check or a
@@ -112,6 +114,15 @@ async def _import_tracker(args) -> int:
     return 0
 
 
+async def _refuse_what_a_save_refuses(session, parts: dict) -> None:
+    """Refuse every part as the page's own save refuses it (a line only a reader could judge, a new negative weight:
+    `profile_store.refuse_what_a_save_refuses`), before any part is saved, so a file the page would refuse saves none of
+    its parts. Raises `ProfileError`."""
+    for kind, data in parts.items():
+        if isinstance(data, dict):  # anything else is refused by the save's own check, in its own words
+            await profile_store.refuse_what_a_save_refuses(session, settings.owner, kind, data)
+
+
 async def _load_profile(args) -> int:
     text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
     try:
@@ -126,6 +137,7 @@ async def _load_profile(args) -> int:
     await db.init_schema()
     async with db.session_factory()() as session:
         try:
+            await _refuse_what_a_save_refuses(session, parts)
             saved = await profile_store.save_parts(session, settings.owner, parts, by=args.by, why=args.why)
         except profile_store.ProfileError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -156,6 +168,7 @@ async def _import_workspace(args) -> int:
     await db.init_schema()
     async with db.session_factory()() as session:
         try:
+            await _refuse_what_a_save_refuses(session, docs)
             saved = {kind: await profile_store.save(session, settings.owner, kind, data, by=args.by, why=args.why)
                      for kind, data in docs.items()}
         except profile_store.ProfileError as exc:
@@ -227,6 +240,52 @@ async def _heal_counted_places(args) -> int:
     return 0
 
 
+async def _clear_old_copies(args) -> int:
+    """Clear the old stored copies the hour tick has not reached yet (housekeeping.clear_old_copies), pass after pass
+    until one clears nothing: each pass is capped and each batch is one short transaction that looks at its rows
+    again, so it can be stopped and run again, and a second run clears none. Counts only."""
+    from app.jobsearch.work import housekeeping
+
+    rows = copies = 0
+    while True:
+        cleared = await housekeeping.clear_old_copies(datetime.now(UTC))
+        if cleared == (0, 0):
+            break
+        rows, copies = rows + cleared[0], copies + cleared[1]
+    print(f"{rows} raw rows and {copies} cleansed copies of postings cleared")
+    return 0
+
+
+async def _clear_old_bodies(args) -> int:
+    """Clear the old page bodies and repeated text the engine's background pass has not reached yet
+    (housekeeping.clear_old_bodies), in the same batches. The caller has made the update's backup. Safe to stop and run
+    again; counts only."""
+    from app.jobsearch.work import housekeeping
+
+    cleared = await housekeeping.clear_old_bodies() or (0, 0)
+    print(f"{cleared[0]} page bodies emptied and {cleared[1]} repeated texts moved")
+    return 0
+
+
+async def _compact_database(args) -> int:
+    """The owner's one-time compaction (VACUUM) after the clear has finished: run with the engine, the page and the
+    runners stopped (old_bodies.compact says what it needs and refuses otherwise)."""
+    from pathlib import Path
+
+    from app.jobsearch.work import old_bodies
+
+    url = db.engine().url
+    if url.get_backend_name() != "sqlite" or not url.database:
+        print("the database is not a SQLite file: nothing to compact")
+        return 2
+    try:
+        print(old_bodies.compact(Path(url.database)))
+    except RuntimeError as refusal:
+        print(f"not compacted: {refusal}")
+        return 2
+    return 0
+
+
 async def _tag_live_roles(args) -> int:
     """Give the live roles that have no answer the free title match, once (role_match.code_pass): no model, no job
     opened (the app's minute tick opens the Haiku job after the start). Run it with the app stopped; a second run
@@ -293,7 +352,8 @@ async def _import_employer_list(args) -> int:
 
 
 async def _read_board_text(args) -> int:
-    """Read the whole description of a board's postings from their own pages in the app's Chrome and keep each as a job
+    """Read the whole description of a board's postings from their own pages in the board's own browser and keep each
+    as a job
     board's copy (capture.run). With `--role` the roles named, else the `--n` most recent roles that already hold the
     employer's own text, and every role that needs the board's copy because its employer's text is out of reach
     (the board reader's copy module: it is given the copy when its page is read). A role's own link on that board
@@ -332,7 +392,7 @@ async def _read_board_text(args) -> int:
           f"{kept[capture.STORED]} kept as the posting's text, {kept[capture.RAW_ONLY]} kept in the raw copy only, "
           f"{kept[capture.GONE]} gone, {kept[capture.NO_TEXT]} with no whole text"
           + (f"; {result.copies} roles given the board's copy as their text" if result.copies else ""))
-    signed_out = "a page asked for a sign-in: the app's Chrome is not signed in to the board"
+    signed_out = "a page asked for a sign-in: the board's own browser is not signed in to the board"
     why = result.stopped or result.unreachable or (signed_out if result.signed_out else "")
     if why:
         print(f"ended early: {why}", file=sys.stderr)
@@ -379,10 +439,10 @@ async def _save_packet_files(args) -> int:
     save_failed_files). A dry run only counts them."""
     from app.jobsearch.writing import packet_files, packets
 
-    if not packet_files.enabled():
-        print("no packet folder set")
-        return 0
     async with db.session_factory()() as session:
+        if not await packet_files.enabled(session, settings.owner):
+            print("no packet folder set")
+            return 0
         tried, again = await packets.save_failed_files(session, settings.owner, dry_run=args.dry_run)
     print(f"would save {tried} packets" if args.dry_run else f"saved {tried} packets ({again} failed again)")
     return 0
@@ -486,8 +546,8 @@ def main(argv: list[str] | None = None) -> int:
                                                          "starts at the posting's title and keeps its header lines")
     rh.add_argument("--dry-run", action="store_true", help="read the pages, count what would happen, change nothing")
     rt = sub.add_parser("read-board-text", help="read a board's postings' whole descriptions from their own pages in "
-                                                 "the app's Chrome, one page every 30 seconds on the app's clock for "
-                                                 "that board, and keep them")
+                                                 "the board's own browser, one page every 30 "
+                                                 "seconds on the app's clock for that board, and keep them")
     rt.add_argument("--role", action="append", default=[], help="a role's id (repeat for more); else the most recent "
                                                                 "roles that hold the employer's own text")
     rt.add_argument("--n", type=int, default=30, help="how many roles when none is named (default 30)")
@@ -511,6 +571,12 @@ def main(argv: list[str] | None = None) -> int:
                                                 "embedded data (run with the app stopped)")
     sub.add_parser("heal-counted-places", help="make again, once, the current copies that state only a count of "
                                                "places while the raw rows name the towns (run with the app stopped)")
+    sub.add_parser("clear-old-copies", help="clear the stored copies of postings that a newer copy replaced, pass "
+                                            "after pass until none is left (safe to stop and run again)")
+    sub.add_parser("clear-old-bodies", help="clear the old stored page bodies and repeated text now, in batches "
+                                            "(safe to stop and run again; the engine does it by itself)")
+    sub.add_parser("compact-database", help="the owner's one-time VACUUM after the clear (run with the app "
+                                            "stopped; other installs are never compacted)")
     sub.add_parser("tag-live-roles", help="give the live roles that have no answer the free title match to a target "
                                           "role, once (no model; run with the app stopped)")
     rl = sub.add_parser("relearn-site", help="put a site read in your browser back in the learn queue")
@@ -522,7 +588,10 @@ def main(argv: list[str] | None = None) -> int:
            "import-tracker": _import_tracker, "load-profile": _load_profile,
            "import-workspace": _import_workspace, "structure-postings": _structure_postings,
            "recleanse": _recleanse, "heal-embedded-copies": _heal_embedded_copies,
-           "heal-counted-places": _heal_counted_places, "tag-live-roles": _tag_live_roles,
+           "heal-counted-places": _heal_counted_places, "clear-old-copies": _clear_old_copies,
+           "clear-old-bodies": _clear_old_bodies,
+           "compact-database": _compact_database,
+           "tag-live-roles": _tag_live_roles,
            "fill-work-modes": _fill_work_modes,
            "backfill-posted-dates": _backfill_posted_dates, "import-employer-list": _import_employer_list,
            "reextract-posting-header": _reextract_posting_header,

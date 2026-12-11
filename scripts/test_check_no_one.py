@@ -126,9 +126,9 @@ class PrivateTerms(unittest.TestCase):
         self.assertEqual(found("app/x.py", "a nick in the road", terms), [])
         self.assertEqual(len(found("app/x.py", "floor 99,000.", terms)), 1)
 
-    def test_the_plugin_extension_and_tooling_folders_are_not_searched(self):
+    def test_the_plugin_and_tooling_folders_are_not_searched(self):
         terms = self.terms(TERM)
-        for path in ("plugins/resumebot/a.md", "resumebot-browser-plugin/a.js", ".claude/a.md"):
+        for path in ("plugins/resumebot/a.md", ".claude/a.md"):
             self.assertEqual(found(path, TERM, terms), [])
 
     def test_the_census_places_file_is_not_searched_for_terms(self):
@@ -189,7 +189,7 @@ class SiteNameRule(unittest.TestCase):
     def test_the_allowed_places_may_name_a_site(self):
         text = "Example Board and Other Board"
         for path in (g.TERMS_PATH, g.RESTRICTED_DIR + "code/read.py", g.RESTRICTED_DIR + "tests/test_exampleboard.py",
-                     "plugins/resumebot/skills/a.md", "resumebot-browser-plugin/a.js"):
+                     "plugins/resumebot/skills/a.md"):
             self.assertEqual(lines_of(path, text)[0], [], path)
         self.assertFalse(g.path_hit(g.RESTRICTED_DIR + "code/exampleboard.py", NAMES))
 

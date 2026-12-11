@@ -22,6 +22,7 @@ here (`check_employer_link`) before it is stored.
 Services flush; the route, tool or process action commits.
 """
 
+import html
 import json
 import re
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ from app.jobsearch import as_read, ats, off_turn, stages
 from app.jobsearch.address import is_board_link, is_single_posting, posting_page
 from app.jobsearch.employers import core as employers
 from app.jobsearch.employers import resolve
+from app.jobsearch.fetch import polite
 from app.jobsearch.models import Employer, JobPosting, Opportunity
 from app.sites import avoid
 from app.sites.models import SEARCH, Site
@@ -111,13 +113,16 @@ def _words(text: str) -> list[str]:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
 
 
-@lru_cache(maxsize=8192)
+#: Holds every distinct title of the data in both forms (about 181k titles x strict and loose; measured 133 MB at this
+#: size on the live shape of the data): the browser queue's plan folds all of them, and 8,192 entries thrashed (the body
+#: ran 192,704 times for one plan).
+@lru_cache(maxsize=262_144)
 def title_tokens(title: str | None, loose: bool = False) -> tuple[str, ...]:
     """A title as words folded for comparing: lowercase, punctuation gone, abbreviations in full, a roman numeral level
     as a number, "of", "the", "and" dropped. `loose` also drops a tag that only says where the job is (a bracket or a
     ` - Remote` after the title) and a closing "Full-time"; the strict form keeps every word of it, so a bracket that
     names a kind of job ("Contract") is never folded away."""
-    text = (title or "").lower().replace("&", " and ").replace("–", " - ").replace("—", " - ")
+    text = html.unescape(title or "").lower().replace("&", " and ").replace("–", " - ").replace("—", " - ")
     if loose:
         text = _BRACKETED.sub(lambda m: "" if set(_words(m[1])) <= _PLACE_WORDS else f" {m[1]} ", text)
         head, *tags = _TAG_SPLIT.split(text)
@@ -217,16 +222,6 @@ def pick(title: str | None, location: str | None, work_mode: str | None,
     if agreeing and len({p.url or p.apply_url for p in agreeing}) == 1:
         return CONFIDENT, agreeing[0]
     return UNSURE, None
-
-
-async def own_listings(session: AsyncSession, owner: str, employer: Employer,
-                       hosts: frozenset[str] | set[str] = frozenset()) -> list[JobPosting]:
-    """The employer's open listings the app already holds from its own job system or its own site (never a job site's
-    listing of it), each with a link that is not a job board's."""
-    rows = (await session.scalars(select(JobPosting).where(
-        JobPosting.owner == owner, JobPosting.employer_id == employer.id, JobPosting.is_open,
-        JobPosting.ats.not_in(NOT_THE_EMPLOYERS)))).all()
-    return [p for p in rows if (p.url or p.apply_url) and not is_board_link(p.url or p.apply_url, hosts)]
 
 
 def adopt(role: Opportunity, link: str, hosts: frozenset[str] | set[str] = frozenset()) -> bool:
@@ -373,7 +368,7 @@ async def follow_roles(session: AsyncSession, owner: str, hosts: frozenset[str] 
 
 async def _own_listings_of(session: AsyncSession, owner: str, employer_ids: list,
                            hosts: frozenset[str] | set[str]) -> dict:
-    """`own_listings` for each of these employers (by id): the open listings from their own job system or site, each
+    """For each of these employers (by id), the open listings from their own job system or site, each
     with a link that is not a job board's, as rows of the columns the matcher reads (`pick`), in a few statements."""
     out: dict = {employer_id: [] for employer_id in employer_ids}
     for at in range(0, len(employer_ids), as_read.STATEMENT_ROWS):
@@ -389,17 +384,11 @@ async def _own_listings_of(session: AsyncSession, owner: str, employer_ids: list
 
 # --- what the analyst reports ----------------------------------------------------------------------------------
 
-#: Second-level labels under a country's domain: `example.co.uk` is held by whoever holds `example`.
-_SECOND_LEVEL = frozenset({"co", "com", "org", "net", "gov", "edu", "ac"})
-
-
 def _base_domain(host: str) -> str:
     """The part of a host an owner of a domain holds: `careers.example.test` and `www.example.test` are `example.test`,
-    and `jobs.example.co.uk` is `example.co.uk`."""
-    labels = host.split(".")
-    if len(labels) >= 3 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
-        return ".".join(labels[-3:])
-    return ".".join(labels[-2:])
+    and `jobs.example.co.uk` is `example.co.uk`. One list of second-level labels for pace, lease and stops
+    (`polite.platform_of`)."""
+    return polite.platform_of(host)
 
 
 def base_domain(host: str) -> str:

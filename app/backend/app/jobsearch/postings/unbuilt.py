@@ -37,6 +37,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 
 from app.jobsearch import ats, stages
 from app.jobsearch.models import JobPosting, Opportunity, posting_still_sought
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.postings import whole
 
 #: The stages whose roles are built out: the owner applied, or is in talks.
@@ -55,8 +56,8 @@ def holds_text() -> ColumnElement[bool]:
     import or a job board gave, and a posting read in the owner's browser that was never opened are no text."""
     from_source = [*ats.SYSTEMS, ats.OWN_SITE]
     posting = exists().where(JobPosting.opportunity_id == Opportunity.id, JobPosting.ats.in_(from_source),
-                             not_(whole.thin_sql(JobPosting.text)))
-    return or_(not_(whole.thin_sql(Opportunity.description)), posting)
+                             not_(whole.posting_thin_sql()))
+    return or_(not_(posting_text.role_thin_sql()), posting)
 
 
 def unbuilt() -> ColumnElement[bool]:

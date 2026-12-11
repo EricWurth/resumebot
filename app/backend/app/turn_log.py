@@ -1,12 +1,11 @@
 """The turn-wait log: how long each writer waited for the file's one turn, to measure the write-wait target (p99 under
-250 ms). Off unless `RESUMEBOT_TURN_LOG=1`; then each turn that ends appends one line to
+250 ms). Runs only in debug mode (`JOBSEARCH_DEBUG`, `settings.debug`); then each turn that ends appends one line to
 `<data folder>/logs/turn-waits-<UTC date>.log`: `<UTC time> wait=<s> hold=<s>`, with `busy` in place of the hold
 when the turn was refused, and ` at=<module:function:line>` (the code that took the turn) when it waited or held
 over 1 s. A failing write is dropped. `python -m app.turn_log <file>...` summarises logs."""
 
 import datetime
 import math
-import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -14,7 +13,6 @@ from pathlib import Path
 from app import db
 from app.settings import data_dir
 
-VARIABLE = "RESUMEBOT_TURN_LOG"
 #: A turn that waited or held longer than this (seconds) also names the place that took it: ` at=module:function:line`.
 SLOW = 1.0
 
@@ -54,7 +52,9 @@ def install(folder: Path, clock: Callable[[], datetime.datetime] | None = None) 
 
 
 def install_from_environment() -> None:
-    if os.environ.get(VARIABLE, "").strip() != "1":
+    from app import settings as app_settings
+
+    if not app_settings.settings.debug:  # a debug-mode tool: one line per write turn (the owner, 2026-12-04)
         return
     folder = data_dir()
     if folder is not None:

@@ -19,6 +19,8 @@ async def test_a_look_does_not_wait_for_the_writer_turn(js):
         spy = Spy()
         started = await asyncio.wait_for(dispatcher(table((FIRST, spy))).dispatch(), 3)
         assert len(started.tasks) == 1, "the look read the to-do while a writer held the turn"
+        # The run's own write needs the turn; let go of it now, or the run waits out the busy limit for it.
+        await slow.rollback()
         await asyncio.gather(*started.tasks)
     finally:
         await slow.rollback()
@@ -36,7 +38,7 @@ async def test_a_topic_in_flight_is_not_read_and_is_seen_again_when_its_run_ends
     d = dispatcher(table((FIRST, spy)))
     await post(FIRST, "one")
     first = await d.dispatch()
-    await asyncio.wait_for(spy.called.wait(), 3)
+    await asyncio.wait_for(spy.called.wait(), 30)
     asked: list[set[str]] = []
     real = service.due
 

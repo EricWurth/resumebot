@@ -122,11 +122,18 @@ export function pruneResume<T extends Resume>(r: T): T {
   const text = (l: { text: string }) => l.text;
   return {
     ...r,
+    summary_variants: settle(r.summary_variants.filter((l) => filled(l.text)), text),
     achievements: settle(r.achievements.filter((l) => filled(l.text)), text),
     competencies: settle(r.competencies.filter((c) => filled(c.area) || c.items.length > 0), (c) => c.area),
     roles: settle(
       r.roles
-        .filter((x) => filled(x.title, x.employer))
+        .filter(
+          (x) =>
+            filled(x.title, x.employer, x.location, x.start, x.end, x.intro, x.descriptor, x.note) ||
+            x.tools.some((t) => filled(t)) ||
+            x.bullets.some((b) => filled(b.text)) ||
+            x.evidence.some((e) => filled(e.title, e.text)),
+        )
         .map((x) => ({
           ...x,
           tools: x.tools.filter((t) => filled(t)),
@@ -254,8 +261,15 @@ export type LetterSectionDef = SectionDef<LetterSectionKey>;
 export const GLOBAL_PART: PartDef = {
   id: "global",
   title: "Global",
-  hint: "Applies to the whole resume: length, margins, fonts, file type, section order and dates. One to two pages, one common font at 10 to 12 points, one date format throughout, and a Word file or PDF unless the posting asks for another.",
-  keys: ["resume_global", "page_margin_inches", "role_rules"],
+  hint: "Applies to the whole resume: length, file type and dates. Margins, fonts and the order of sections are set on Document Creation Rules. One to two pages, one common font at 10 to 12 points, one date format throughout, and a Word file or PDF unless the posting asks for another.",
+  keys: ["resume_global", "role_rules"],
+};
+/** Resume Rules: how long a line of the resume may be, in words. Numbers that were once fixed in code. */
+export const LINE_LENGTHS_PART: PartDef = {
+  id: "lengths",
+  title: "Line lengths and pages",
+  hint: "How many words a line of the resume may have, and how many pages it may run. The writers are told these numbers, and every line and every packet is held to them.",
+  keys: ["line_lengths", "limits"],
 };
 export const RESUME_SECTIONS: ResumeSectionDef[] = [
   {
@@ -313,7 +327,7 @@ export const RESUME_SECTIONS: ResumeSectionDef[] = [
     keys: ["resume_education"],
   },
 ];
-export const RESUME_RULE_PARTS: PartDef[] = [GLOBAL_PART, ...RESUME_SECTIONS];
+export const RESUME_RULE_PARTS: PartDef[] = [GLOBAL_PART, LINE_LENGTHS_PART, ...RESUME_SECTIONS];
 
 /** Cover Letter Rules: the rules for the whole letter (Global), then one part for each part of the letter in the order it
  * reads. The `hint` of each is its fixed note: product text, the same for every owner. */
@@ -322,6 +336,13 @@ export const LETTER_GLOBAL_PART: PartDef = {
   title: "Global",
   hint: "Applies to the whole letter: length, tone, when a letter is written at all, and file type. One page, in your own voice, and a Word file or PDF unless the posting asks for another.",
   keys: ["letter_global", "letter_role_rules"],
+};
+/** Cover Letter Rules: the shape of a letter and of the story blocks it is made from. Numbers that were once fixed in code. */
+export const LETTER_SHAPE_PART: PartDef = {
+  id: "shape",
+  title: "Letter shape",
+  hint: "How long a story block is, how many blocks a letter holds, how long the letter runs, how often it may open with \"I\", and how many rows of Core Competencies the resume has. The writers are told these numbers.",
+  keys: ["letter_shape", "limits"],
 };
 export const LETTER_SECTIONS: LetterSectionDef[] = [
   {
@@ -379,7 +400,7 @@ export const LETTER_SECTIONS: LetterSectionDef[] = [
     keys: ["letter_signoff"],
   },
 ];
-export const LETTER_RULE_PARTS: PartDef[] = [LETTER_GLOBAL_PART, ...LETTER_SECTIONS];
+export const LETTER_RULE_PARTS: PartDef[] = [LETTER_GLOBAL_PART, LETTER_SHAPE_PART, ...LETTER_SECTIONS];
 
 /** A document whose rules come by section: Resume Rules and Cover Letter Rules are one page built from one of these. The
  * words are fixed product text, the same for every owner. */
@@ -465,17 +486,31 @@ export const RULE_DOCS: Record<"resume" | "letter", RuleDoc> = {
       title: "The cover letter as built",
       hint: "The parts in the order they read, and how many rules each has.",
       whole: "Whole letter",
-      margin: (n) => `Page margins: ${inchesText(n)}, set under Global on Resume Rules.`,
+      margin: (n) => `Page margins: ${inchesText(n)}, set on Document Creation Rules.`,
     },
     roleHint: "Apply only to a letter written for that target role, in addition to the rules above. Target roles are set in Search Settings.",
     goneNote: "This target role is no longer in Search Settings. Its rules are kept here, and go to no letter. Remove them if you no longer need them.",
     sideLabel: "The cover letter as built",
   },
 };
+/** Document Creation Rules: how the built resume looks (font, sizes, spacing, the order and names of its sections) and the page margin of the Word resume and letter. */
+export const LOOK_PART: PartDef = {
+  id: "look",
+  title: "How the resume looks",
+  hint: "The font, sizes and spacing of the built resume, the order and names of its sections, and the page margin. Each starts at the look the app has always built.",
+  keys: ["look", "page_margin_inches"],
+};
+/** Document Creation Rules: where a finished packet is saved and what its files are called. */
+export const FILES_PART: PartDef = {
+  id: "files",
+  title: "Where packets are saved",
+  hint: "The folder each finished packet's resume and letter are saved to, what the files and the role's folder are called, and the formats. Leave the folder empty to save nothing.",
+  keys: ["files"],
+};
 export const QA_PART: PartDef = {
   id: "qa",
   title: "Settings for QA of documentation",
-  keys: ["review_steps", "drift_patterns", "review_flags", "banned", "humanizing", "style_off", "credentials", "legacy_patterns"],
+  keys: ["review_steps", "drift_patterns", "review_flags", "banned", "humanizing", "style_off", "style_words", "built_in_off", "credentials", "legacy_patterns"],
 };
 /** The writing rules are shown on three pages, each editing and saving only its own sections of the
  * one writing document: Resume Rules and Cover Letter Rules (the whole document, each of its sections and each target role),
@@ -483,7 +518,7 @@ export const QA_PART: PartDef = {
 export const WRITING_PAGE_PARTS: Record<WritingPage, PartDef[]> = {
   "resume-rules": RESUME_RULE_PARTS,
   "letter-rules": LETTER_RULE_PARTS,
-  "document-rules": [VOICE_PART, ATS_PART, INTERVIEW_PART, QA_PART],
+  "document-rules": [VOICE_PART, ATS_PART, INTERVIEW_PART, QA_PART, LOOK_PART, FILES_PART],
 };
 
 /** The line under "Settings for QA of documentation": these steer the writer, not the owner's voice. */
@@ -492,12 +527,14 @@ export const QA_LINE = "These steer the writer and its reviewers when they draft
 export const BANNED_LINE =
   "Words and phrases that must never appear in anything written in your name. Case does not matter, and plurals and endings like -ed and -ing are caught too.";
 /** The line under "Checked automatically": the checks the app runs on every draft. */
-export const CHECKED_LINE = "The app checks every draft for these, for everyone. They are not yours to edit.";
+export const CHECKED_LINE = "The app checks every draft for these. They start on. Switch one off and the packet check stops looking for it.";
 /** The line under "To review": older entries written as patterns. */
 export const REVIEW_LINE =
   "These were written as patterns before Never write became plain words. Every one is still checked exactly as before. Each stays here, still checked, until you remove it.";
 /** The line under "Style rules": the rules that ship with the app, each one the owner may switch off. */
-export const STYLE_LINE = "These start on. Switch one off and the packet check stops looking for it.";
+export const STYLE_LINE = "These start on. Switch one off and the packet check stops looking for it. A rule that is a list of phrases reads the words you keep under it.";
+/** The line under a style rule's words. */
+export const STYLE_WORDS_LINE = "The phrases this rule looks for, separated by semicolons. Case does not matter, and plurals and endings like -ed and -ing are caught too. Empty, and the rule finds nothing.";
 /** The line under "Certifications and licences": the owner's own names, beside the ones the app knows. */
 export const CREDENTIALS_LINE =
   "The app already knows common ones. Add the ones your field uses. A packet that names one your master doesn't hold is refused.";

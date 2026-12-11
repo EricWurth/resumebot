@@ -1,37 +1,31 @@
-// Hard pass (the screens rebuild spec, screen 3): what a posting must not be. The scope (every role, or one target
-// role) is the list head's control; the list holds the parts of a posting, each with its On switch, and under each its
-// rules, every one with how many roles and postings it stopped (a rule that stops nothing is a rule to question). The pane
-// edits the open rule, saving as it goes: work location, lowest pay (with how the ask is worked out, open), the employers
-// on the hard pass list, and each sentence or employer rule. Everything comes from the search store.
+// Hard pass (docs/PRD.md 30.4, the owner, 2026-11-17/18): one checklist of rows. A role is stopped when it fails any row that
+// is ticked, and that row is its reason. The scope (every role, or one target role) is the list head's control; each row is
+// one sentence with its tick, how many it stopped and Edit (Remove is in the opened row's pane, the owner, 2026-11-18), and Add a gate opens a menu of the kinds of gate. A tick
+// toggles in place; the pane edits the open row, saving as it goes (one change, one save), and a new row is a form whose
+// Save is enabled only when it is complete. Everything comes from the search store.
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import type { Employer } from "../../api/types/employers";
-import type { CompMethod, Gate, GateSet, PayAgainst, Profile, RoleGates, SectionId } from "../../api/types/profile";
-import { newId } from "../../lib/ids";
+import type { CompMethod, Gate, GateSet, Profile, RoleGates } from "../../api/types/profile";
 import { routeFor, serializeRoute } from "../../lib/route";
 import { useSearch, useSearchStore } from "../../state/searchStore";
-import { ListHead, Pane, PaneHead, Row, Sheet, Switch } from "../focus/parts";
+import { ListHead, Menu, Pane, PaneHead, Row, Sheet, Switch } from "../focus/parts";
 import AskMethod from "../profile/AskMethod";
 import { problemsOf } from "../profile/askMethodNumbers";
+import { Tick } from "../profile/EditParts";
 import { GateLine } from "../profile/GateLine";
-import { compOf, gatesOf, linesIn, scopeView, tidyGates, withScope } from "../profile/gateScopes";
-import { gateSection, inPageOrder, locationSays, SECTIONS } from "../profile/profileSpec";
-import { ALL_TAB, roleLabel, rolesFor } from "../profile/scope";
+import { compOf, gatesOf, scopeView, tidyGates, withScope } from "../profile/gateScopes";
+import { ticked } from "../profile/gateTicks";
+import { ALL_TAB, roleLabel } from "../profile/scope";
 import { WAYS, WayRow } from "../profile/WayRow";
 import { Draft, HistorySheet, SaveHead, ScopeControl } from "./common";
-import { claimed } from "./dials";
-import DialRows from "./DialRows";
+import { dialGate } from "./dials";
+import { DialValue, NewRowForm, ShareFields, TermsFields, type NewRow } from "./HardRowForms";
 import { LIMIT_WARNING } from "./limitWarning";
+import { AGAINST, addKinds, hardRows, limitSentence, stageName, shareSentence, type AddKind, type HardRow } from "./rows";
+import { AssumedWayField, CurrencyField, PostingGoneSwitch } from "./HardSettings";
+import SearchFrom from "./SearchFrom";
 import type { PartProps } from "./SearchScreen";
-
-const AGAINST: [PayAgainst, string][] = [
-  ["minimum", "the posted minimum"],
-  ["maximum", "the posted maximum"],
-  ["ask", "the estimated ask"],
-];
-
-/** The id a stop keeps for a structured line: All's own, or a role's with the role after a colon. */
-const lineId = (line: "location" | "compensation", scope: string) => (scope === ALL_TAB ? line : `${line}:${scope}`);
 
 const stoppedWords = (n: number | undefined) => (n ? `Stopped ${n.toLocaleString()}` : "Stopped none");
 
@@ -40,9 +34,7 @@ export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
   const profile = useSearch((s) => s.profile) as Profile;
   const stopped = useSearch((s) => s.stopped);
   const [scope, setScope] = useState(ALL_TAB);
-  // A rule just added: it is not saved until it says something.
-  const [pending, setPending] = useState<Gate | null>(null);
-  // The warning before the limit of two open applications is turned off.
+  // The warning before the limit on open applications is turned off.
   const [warning, setWarning] = useState(false);
 
   const roles = (profile.criteria?.target_roles ?? []).map((r) => ({ id: r.id, name: r.name ?? "" }));
@@ -50,141 +42,147 @@ export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
   const tab = roleIds.has(scope) ? scope : ALL_TAB;
   const gates = gatesOf(profile);
   const view = scopeView(gates, tab);
+  const rows = hardRows(profile, gates, tab, roleIds);
   const save = (next: GateSet, typed: string | null = null) => store.edit("gates", tidyGates(next, roleIds), typed);
   const setOwn = (patch: Partial<RoleGates>) => save(withScope(gates, tab, patch));
-  const sectionOn = (id: SectionId) => !view.sections_off.includes(id);
-  const setSection = (id: SectionId, on: boolean) => {
-    const rest = view.sections_off.filter((x) => x !== id);
-    void setOwn({ sections_off: inPageOrder(on ? rest : [...rest, id]) });
+  const saveGate = (next: Gate, typed: string | null = null) => save({ ...gates, other: gates.other.map((x) => (x.id === next.id ? next : x)) }, typed);
+
+  const openKey = open ?? (narrow ? null : (rows[0]?.key ?? null));
+  const adding = openKey?.startsWith("new:") ? (openKey.slice(4) as AddKind) : null;
+  const row = rows.find((r) => r.key === openKey);
+  const gate = row?.gate;
+
+  const tickRow = (r: HardRow, on: boolean) => {
+    if (r.kind === "place") void setOwn({ location: { ...view.location, on } });
+    else if (r.kind === "pay") void setOwn({ compensation: { ...view.compensation, on } });
+    else if (r.kind === "employers") void save({ ...gates, employers_on: on });
+    else if (r.kind === "limit") {
+      if (on) {
+        setWarning(false);
+        void save({ ...gates, employer_limit: true });
+      } else {
+        onOpen("limit");
+        setWarning(true);
+      }
+    } else if (r.gate) void saveGate({ ...r.gate, on });
   };
 
-  const add = (section: SectionId) => {
-    const id = newId({ name: "employer fact" }, gates.other);
-    const blank: Gate = { id, kind: "employer_fact", section, text: "", fact: "ownership", op: "!=", value: "", roles: rolesFor(tab) };
-    setPending(blank);
-    onOpen(`new:${id}`);
+  const removeRow = (r: HardRow) => {
+    if (r.kind === "place") {
+      const off = (w: { on: boolean; locations: string[] }) => ({ ...w, on: false });
+      void setOwn({ location: { ...view.location, remote: off(view.location.remote), hybrid: off(view.location.hybrid), in_person: off(view.location.in_person) } });
+    } else if (r.kind === "pay") void setOwn({ compensation: { ...view.compensation, amount: null } });
+    else if (r.gate) void save({ ...gates, other: gates.other.filter((x) => x.id !== r.gate?.id) });
+    if (openKey === r.key) onOpen(null);
   };
 
-  const locSays = scopeView(gates, tab).location;
-  const anyWay = locSays.remote.on || locSays.hybrid.on || locSays.in_person.on;
-  const payAmount = view.compensation.amount;
-  const firstKey = "location";
-  const openKey = open ?? (narrow ? null : firstKey);
-  const gate = openKey?.startsWith("gate:") ? gates.other.find((g) => g.id === openKey.slice(5)) : undefined;
-  const fresh = openKey?.startsWith("new:") && pending && openKey === `new:${pending.id}` ? pending : null;
-
-  const says = (g: Gate) => (g.kind === "rule" ? g.text : (profile.says.gates.other[g.id] ?? g.text)) || "A new rule";
-  // The lines a dial row shows are not shown again in the list (all of them are on the All tab).
-  const dialIds = tab === ALL_TAB ? claimed(profile) : new Set<string>();
-  const rowsFor = (section: SectionId) => {
-    const rows = [];
-    if (section === "company" && tab === ALL_TAB) {
-      rows.push(
-        <Row
-          key="employers"
-          title="Employers on your hard pass list"
-          meta={<span>{stoppedWords(stopped.employer)}</span>}
-          lead={<Stopped n={stopped.employer} />}
-          current={openKey === "employers"}
-          onOpen={() => onOpen("employers")}
-        />,
-        <Row
-          key="limit"
-          title="At most two open applications at one employer"
-          meta={<span>{gates.employer_limit ? "On" : "Off"}</span>}
-          current={openKey === "limit"}
-          onOpen={() => onOpen("limit")}
-        />,
-      );
+  const addRow = (made: NewRow) => {
+    if (made.kind === "place") {
+      void setOwn({ location: made.location });
+      onOpen("place");
+    } else if (made.kind === "pay") {
+      void setOwn({ compensation: made.compensation });
+      onOpen("pay");
+    } else {
+      void save({ ...gates, other: [...gates.other, made.gate] }, made.gate.text || null);
+      onOpen(`gate:${made.gate.id}`);
     }
-    if (section === "posting") {
-      rows.push(
-        <Row
-          key="location"
-          title={anyWay ? locationSays(locSays) : tab === ALL_TAB ? "Work location: not checked" : "Work location: as for every role"}
-          meta={<span>{stoppedWords(stopped[lineId("location", tab)])}</span>}
-          lead={<Stopped n={stopped[lineId("location", tab)]} />}
-          current={openKey === "location"}
-          onOpen={() => onOpen("location")}
-        />,
-      );
-    }
-    if (section === "compensation") {
-      rows.push(
-        <Row
-          key="pay"
-          title={payAmount ? `Pay at least ${payAmount.toLocaleString()} a year` : tab === ALL_TAB ? "Lowest pay: not set" : "Lowest pay: as for every role"}
-          meta={<span>{stoppedWords(stopped[lineId("compensation", tab)])}</span>}
-          lead={<Stopped n={stopped[lineId("compensation", tab)]} />}
-          current={openKey === "pay"}
-          onOpen={() => onOpen("pay")}
-        />,
-      );
-    }
-    for (const g of linesIn(gates, tab, roleIds, section).filter((x) => !dialIds.has(x.id))) {
-      rows.push(
-        <Row
-          key={g.id}
-          title={says(g)}
-          meta={<span>{stoppedWords(stopped[g.id])}</span>}
-          lead={<Stopped n={stopped[g.id]} />}
-          current={openKey === `gate:${g.id}`}
-          onOpen={() => onOpen(`gate:${g.id}`)}
-        />,
-      );
-    }
-    if (pending && gateSection(pending) === section && (pending.roles ?? []).join() === rolesFor(tab).join()) {
-      rows.push(<Row key={pending.id} title="A new rule" meta={<span>Not saved until it says something</span>} current={openKey === `new:${pending.id}`} onOpen={() => onOpen(`new:${pending.id}`)} />);
-    }
-    return rows;
   };
 
-  const paneLabel = gate ? says(gate) : fresh ? "A new rule" : openKey === "location" ? "Work location" : openKey === "pay" ? "Lowest pay" : openKey === "employers" ? "Employers" : openKey === "limit" ? "Open applications" : "Hard pass";
+  const paneLabel = adding
+    ? "Add a gate"
+    : row
+      ? row.kind === "place"
+        ? "Work location"
+        : row.kind === "pay"
+          ? "Lowest pay"
+          : row.kind === "employers"
+            ? "Employers you pass"
+            : row.kind === "limit"
+              ? "Open applications"
+              : row.sentence
+      : openKey === "place"
+        ? "Work location"
+        : openKey === "pay"
+          ? "Lowest pay"
+          : "Hard pass";
 
   return (
     <>
       <section className="fi-list" aria-label="Hard pass">
-        <ListHead title="Hard pass">{roles.length > 0 && <ScopeControl roles={roles} scope={tab} onScope={setScope} />}</ListHead>
+        <ListHead
+          title="Hard pass"
+          action={
+            <Menu
+              label="Add a gate"
+              heading="What kind of gate?"
+              items={addKinds(view)}
+              onPick={(key) => onOpen(`new:${key}`)}
+            />
+          }
+        >
+          {roles.length > 0 && <ScopeControl roles={roles} scope={tab} onScope={setScope} />}
+          <p className="fi-ss-quiet">
+            A role is stopped when it fails any row that is ticked. The count on a row is the roles and the postings it stopped, each once,
+            that are open now.
+          </p>
+        </ListHead>
+        {rows.length === 0 && <p className="fi-pane-note">Add your first row.</p>}
         <ul className="fi-rows">
-          {SECTIONS.map(([id, name]) => {
-            const on = sectionOn(id);
-            return (
-              <li key={id} className={`fi-ss-section${on ? "" : " is-off"}`}>
-                <div className="fi-ss-group">
-                  <span>{name}</span>
-                  <Switch checked={on} label={`${name} on`} onChange={(next) => setSection(id, next)} />
-                </div>
-                <ul className="fi-ss-sub">
-                  {rowsFor(id)}
-                  {id === "company" && (
-                    <li className="fi-ss-add">
-                      <button type="button" className="fi-link" onClick={() => add(id)}>
-                        Add a rule about the employer
+            {rows.map((r, i) => (
+              <Fragment key={r.key}>
+                {(i === 0 || rows[i - 1].stage !== r.stage) && (
+                  <li className="fi-ss-group">
+                    <span role="heading" aria-level={3}>
+                      {stageName(r.stage)}
+                    </span>
+                  </li>
+                )}
+                <Row
+                  title={r.sentence}
+                  meta={<span>{r.stopId ? stoppedWords(stopped[r.stopId]) : r.on ? "Ticked" : "Not ticked"}</span>}
+                  lead={r.stopId ? <Stopped n={stopped[r.stopId]} /> : undefined}
+                  current={openKey === r.key}
+                  onOpen={() => onOpen(r.key)}
+                  end={
+                    <>
+                      <Tick label={`On: ${r.sentence}`} checked={r.on} onChange={(on) => tickRow(r, on)} text="" />
+                      <button type="button" className="fi-link" aria-label={`Edit ${r.sentence}`} onClick={() => onOpen(r.key)}>
+                        Edit
                       </button>
-                    </li>
-                  )}
-                </ul>
-              </li>
-            );
-          })}
-          {tab === ALL_TAB && (
-            <li className="fi-ss-section">
-              <div className="fi-ss-group">
-                <span>Measured dials</span>
-              </div>
-              <DialRows part="hard_pass" />
+                    </>
+                  }
+                />
+              </Fragment>
+            ))}
+            {tab === ALL_TAB && <PostingGoneSwitch gates={gates} save={save} />}
+            <li className="fi-ss-foot">
+              <HistorySheet part="gates" />
             </li>
-          )}
-        </ul>
+          </ul>
       </section>
       {(!narrow || open) && (
         <Pane openKey={`${tab}-${openKey ?? "none"}`} label={paneLabel} backLabel="Hard pass" onBack={() => onOpen(null)}>
           <PaneHead
             title={paneLabel}
-            meta={[tab === ALL_TAB ? "Every role" : roleLabel(roles.find((r) => r.id === tab)?.name), gate || openKey === "location" || openKey === "pay" ? stoppedWords(stopped[gate ? gate.id : lineId(openKey === "pay" ? "compensation" : "location", tab)]) : null]}
-            aside={<SaveHead parts={["gates", "settings"]} />}
+            meta={[tab === ALL_TAB ? "Every role" : roleLabel(roles.find((r) => r.id === tab)?.name), row?.stopId ? stoppedWords(stopped[row.stopId]) : null]}
+            aside={
+              <>
+                {!adding && row?.removable && (
+                  <button type="button" className="fi-link is-danger" aria-label={`Remove ${row.sentence}`} onClick={() => removeRow(row)}>
+                    Remove
+                  </button>
+                )}
+                <SaveHead parts={["gates", "settings"]} />
+              </>
+            }
           />
-          {openKey === "location" && (
+          {adding && (
+            <Sheet>
+              <NewRowForm kind={adding} tab={tab} gates={gates} roleIds={roleIds} view={view} onSave={addRow} onCancel={() => onOpen(null)} />
+            </Sheet>
+          )}
+          {!adding && (openKey === "place" || row?.kind === "place") && (
             <Sheet>
               <Draft value={view.location} onSave={(location) => void setOwn({ location })}>
                 {(loc, change) => (
@@ -195,9 +193,11 @@ export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
                   </div>
                 )}
               </Draft>
+              {tab === ALL_TAB && <AssumedWayField gates={gates} save={save} />}
+              {tab === ALL_TAB && <SearchFrom settings={profile.settings} save={(change) => void store.edit("settings", { ...profile.settings, ...change })} />}
             </Sheet>
           )}
-          {openKey === "pay" && (
+          {!adding && (openKey === "pay" || row?.kind === "pay") && (
             <>
               <Sheet>
                 <Draft value={view.compensation} onSave={(compensation) => void setOwn({ compensation })}>
@@ -216,7 +216,7 @@ export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
                       </div>
                       <div className="fi-field">
                         <label htmlFor="fi-ss-against">Compared with</label>
-                        <select id="fi-ss-against" className="fi-input" value={pay.against} onChange={(e) => change({ ...pay, against: e.target.value as PayAgainst })}>
+                        <select id="fi-ss-against" className="fi-input" value={pay.against} onChange={(e) => change({ ...pay, against: e.target.value as typeof pay.against })}>
                           {AGAINST.map(([v, l]) => (
                             <option key={v} value={v}>
                               {l}
@@ -227,6 +227,7 @@ export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
                     </div>
                   )}
                 </Draft>
+                {tab === ALL_TAB && <CurrencyField gates={gates} save={save} />}
               </Sheet>
               {tab === ALL_TAB && (
                 <Sheet title="How the ask is worked out">
@@ -237,18 +238,37 @@ export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
               )}
             </>
           )}
-          {openKey === "employers" && <GatedEmployers />}
-          {openKey === "limit" && (
+          {!adding && row?.kind === "employers" && <GatedEmployers />}
+          {!adding && row?.kind === "limit" && (
             <Sheet>
               <div className="fi-ss-fields">
                 <p className="fi-ss-quiet">
-                  When an employer has two open applications (Applied or Active Discussion), every other role there is held back, in Gated out with the reason. When an application ends, the held roles come back into the list.
+                  When an employer has that many open applications (Applied or Active Discussion), every other role there is held back, in Gated out with the reason. When an application ends, the held roles come back into the list.
                 </p>
                 <div className="fi-ss-group">
-                  <span>Work at most two open applications at one employer.</span>
+                  <Draft value={gates.employer_limit_count} onSave={(n) => void save({ ...gates, employer_limit_count: n })}>
+                    {(count, change) => (
+                      <span>
+                        Work at most{" "}
+                        <input
+                          className="fi-input"
+                          type="number"
+                          min={1}
+                          step={1}
+                          aria-label="Open applications allowed at one employer"
+                          value={count}
+                          onChange={(e) => {
+                            const n = Number(e.target.value);
+                            if (e.target.value !== "" && Number.isInteger(n) && n >= 1) change(n);
+                          }}
+                        />{" "}
+                        open applications at one employer.
+                      </span>
+                    )}
+                  </Draft>
                   <Switch
                     checked={gates.employer_limit}
-                    label="At most two open applications at one employer"
+                    label={limitSentence(gates.employer_limit_count)}
                     onChange={(next) => {
                       if (next) {
                         setWarning(false);
@@ -288,67 +308,67 @@ export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
               </div>
             </Sheet>
           )}
-          {gate && (
+          {!adding && gate && row?.dial && (
             <Sheet>
-              <Draft value={gate} onSave={(next) => void save({ ...gates, other: gates.other.map((x) => (x.id === gate.id ? next : x)) }, next.text || null)}>
-                {(g, change) => (
-                  <ul className="fi-ss-gate">
-                    <GateLine
-                      gate={g}
-                      says={profile.says.gates.other[g.id] ?? ""}
-                      focus={false}
-                      onChange={change}
-                      onRemove={() => {
-                        void save({ ...gates, other: gates.other.filter((x) => x.id !== gate.id) });
-                        onOpen(null);
-                      }}
-                    />
-                  </ul>
-                )}
-              </Draft>
-            </Sheet>
-          )}
-          {fresh && (
-            <Sheet>
-              <Draft
-                value={fresh}
-                onSave={(next) => {
-                  const said = next.kind === "rule" ? next.text.trim() : String(next.value ?? "").trim();
-                  if (!said) {
-                    setPending(next);
-                    return;
-                  }
-                  setPending(null);
-                  void save({ ...gates, other: [...gates.other, next] }, next.text || null);
-                  onOpen(`gate:${next.id}`);
+              <DialValue
+                dial={row.dial}
+                value={row.dial.kind === "number" ? Number(gate.value) : String(gate.value ?? "")}
+                except={gate.except_words ?? ""}
+                onChange={(value, except) => {
+                  if (!row.dial || !(row.dial.kind === "flag" || (row.dial.kind === "number" ? value !== "" && Number.isFinite(Number(value)) && Number(value) >= 0 : String(value).trim() !== ""))) return;
+                  void saveGate({ ...dialGate(row.dial, value, except, gate.roles ?? [], gate.id, ticked(gate)), section: gate.section });
                 }}
-              >
+              />
+            </Sheet>
+          )}
+          {!adding && gate && row?.kind === "terms" && (
+            <Sheet>
+              <TermsFields
+                part={gate.part ?? "description"}
+                terms={gate.terms ?? []}
+                claudeCheck={!!gate.claude_check}
+                always={!!gate.fact}
+                onChange={(c) => {
+                  const next = { ...gate, ...c };
+                  // A terms gate sits in the part it searches, so its section follows its part.
+                  void saveGate({ ...next, section: next.part ?? "description" }, null);
+                }}
+              />
+            </Sheet>
+          )}
+          {!adding && gate && row?.kind === "share" && (
+            <Sheet>
+              <ShareFields
+                from={gate.from_classes ?? ""}
+                share={gate.share ?? ""}
+                onChange={(from, share) => {
+                  if (!from || share === "" || share < 1 || share > 100) return;
+                  // Its sentence follows the two boxes only while it is the one the page built from them; the owner's words stay.
+                  const text = gate.text === shareSentence(gate) ? shareSentence({ from_classes: from, share }) : gate.text;
+                  void saveGate({ ...gate, from_classes: from, share, text });
+                }}
+              />
+            </Sheet>
+          )}
+          {!adding && gate && !row?.dial && row?.kind !== "share" && row?.kind !== "terms" && (
+            <Sheet>
+              <Draft value={gate} onSave={(next) => void saveGate(next, next.text || null)}>
                 {(g, change) => (
                   <ul className="fi-ss-gate">
-                    <GateLine
-                      gate={g}
-                      says=""
-                      focus
-                      onChange={change}
-                      onRemove={() => {
-                        setPending(null);
-                        onOpen(null);
-                      }}
-                    />
+                    <GateLine gate={g} says={profile.says.gates.other[g.id] ?? ""} focus={false} onChange={change} />
                   </ul>
                 )}
               </Draft>
             </Sheet>
           )}
-          {!gate && !fresh && !["location", "pay", "employers", "limit"].includes(openKey ?? "") && <p className="fi-pane-note">Pick a rule to see it here.</p>}
-          {(gate || fresh || openKey === "location" || openKey === "pay") && <HistorySheet part="gates" />}
+          {!adding && !row && !["place", "pay"].includes(openKey ?? "") && <p className="fi-pane-note">Pick a row to see it here.</p>}
         </Pane>
       )}
     </>
   );
 }
 
-/** How many a rule stopped, at the row's start: faint at none. */
+/** How many a row stopped, at the row's start: faint at none. */
 function Stopped({ n }: { n: number | undefined }) {
   return (
     <span className={`fi-fit${n ? "" : " is-none"}`} aria-hidden="true">
@@ -373,6 +393,11 @@ function GatedEmployers() {
     };
   }, [store]);
   return (
+    <>
+    <p className="fi-ss-quiet">
+      The list is set on the Employers page, from each employer&rsquo;s own page.{" "}
+      <a href={serializeRoute(routeFor("employers", { employerId: null }))}>Open Employers</a>
+    </p>
     <Sheet title="On the list" count={list?.length}>
       {failed ? (
         <p className="fi-alert">Couldn&rsquo;t load the employers.</p>
@@ -395,5 +420,6 @@ function GatedEmployers() {
         </ul>
       )}
     </Sheet>
+    </>
   );
 }

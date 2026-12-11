@@ -25,6 +25,7 @@ from sqlalchemy import and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import DomainError
+from app.harness import instructions as instruction_render
 from app.inbox import service as inbox
 from app.jobsearch import process
 from app.jobsearch.gaps import coach as gap_coach
@@ -137,8 +138,10 @@ async def _pair(session: AsyncSession, prep: InterviewPrep) -> tuple[Interview, 
 
 async def _context(session: AsyncSession, prep: InterviewPrep, interview: Interview) -> coach_checks.Context:
     docs = await profile_store.owner_documents(session, prep.owner)
+    settings = (await profile_store.current(session, prep.owner)).settings
     return coach_checks.Context.make(
-        resume=docs.resume, writing=docs.writing, stories=await _stories(session, prep.owner),
+        budget=coach_checks.budget_of(settings), resume=docs.resume, writing=docs.writing,
+        stories=await _stories(session, prep.owner),
         people=list(interview.people or []), round_kind=interview.round_kind, today=owner_today(),
         has_interview_rules=bool(docs.writing.interview_rules))
 
@@ -316,18 +319,22 @@ async def _task(session: AsyncSession, owner: str, prep: InterviewPrep, mode: st
     employer = await session.get(Employer, role.employer_id) if role.employer_id else None
     docs = await profile_store.owner_documents(session, owner)
     files = WRITE_FILES if mode == "write" else REVIEW_FILES
+    cfg = (await profile_store.current(session, owner)).settings
+    numbers: dict[str, object] = {**coach_checks.opener_numbers(cfg), **coach_checks.budget_numbers(cfg)}
     text = (await posting_text.held(session, role)).text
     reply: dict[str, Any] = {
         "ok": True, "id": str(prep.id), "mode": mode, "version": prep.version,
         "interview": _interview_part(interview),
         "role": {"id": str(role.id), "company": role.company, "title": role.title, "location": role.location,
                  "has_posting_text": bool(text.strip())},
-        "employer": _employer_facts(employer), "rules": _rules(docs), "budget": coach_checks.BUDGET,
+        "employer": _employer_facts(employer), "rules": _rules(docs), "budget": coach_checks.budget_of(cfg),
         "has_interview_rules": bool(docs.writing.interview_rules),
         "how": HOW_WRITE if mode == "write" else HOW_REVIEW,
         "read_next": ["posting", "resume", "earlier"] if mode == "write" else ["posting", "resume"],
-        "instructions": await instruction_files.read(session, owner, "instructions", files[0]),
-        "response_template": await instruction_files.read(session, owner, "templates", files[1]),
+        "instructions": instruction_render.render(
+            await instruction_files.read(session, owner, "instructions", files[0]), numbers),
+        "response_template": instruction_render.render(
+            await instruction_files.read(session, owner, "templates", files[1]), numbers),
     }
     if mode == "write":
         reply["expectation"] = _expectation(role)
@@ -520,7 +527,8 @@ async def _file(session: AsyncSession, prep: InterviewPrep) -> None:
 
 async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None = None,
                        since: datetime | None = None) -> int:
-    """Close what no session finished: a write a session took and `stuck_minutes` have passed since fails; a read the
+    """Close what no session finished: a write a session took and the owner's `silent_run_minutes` have passed since
+    fails; a read the
     same way is filed without its red-team read (and says so); a prep nobody took in a day fails; a prep whose
     interview's time passed lapses. Returns how many."""
     moment = now or utc_now()
@@ -543,9 +551,9 @@ async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None =
         prep.review = {"summary": "The red-team read didn't run.", "findings": []}
         await process.engine().complete(session, prep.instance_id, process.REVIEW_STEP, {"submitted": False})
 
-    closed += await stuck.settle_stuck(session, now=moment, since=since, what="interview prep", find=writing,
+    closed += await stuck.settle_stuck(session, owner, now=moment, since=since, what="interview prep", find=writing,
                                        close=give_up)
-    closed += await stuck.settle_stuck(session, now=moment, since=since, what="interview red-team read",
+    closed += await stuck.settle_stuck(session, owner, now=moment, since=since, what="interview red-team read",
                                        find=reading, close=file_without)
     for prep in (await session.scalars(select(InterviewPrep).where(
             InterviewPrep.owner == owner, InterviewPrep.state == PrepState.WAITING,

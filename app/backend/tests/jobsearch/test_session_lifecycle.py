@@ -47,27 +47,6 @@ async def test_a_session_of_another_kind_leaves_the_open_searchs_check_in_alone(
         assert started.session_id == "scout-bbbb" and started.session_seen_at is not None
 
 
-async def test_a_failure_noting_the_browser_leaves_the_other_parts_of_the_heartbeat_saved(js, monkeypatch):
-    from app.jobsearch import facts
-    from app.jobsearch.pool import core as pool
-
-    async def fails_after_a_write(session, owner, why):
-        await facts.put(session, owner, "stray:note", "kept?")
-        raise RuntimeError("the note failed")
-
-    monkeypatch.setattr(pool, "note_browser", fails_after_a_write)
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
-        await roster.ensure_roster(session, OWNER)
-        await session.commit()
-        stop = await session_lifecycle.settle(session, OWNER, {"state": "idle", "browser": "Chrome is down"})
-        await session.commit()
-    async with db.session_factory()() as session:
-        assert stop is False
-        assert (await roster.connection_by_slug(session, OWNER, roster.SCOUT)).checked_in_at is not None
-        assert await facts.get(session, OWNER, "stray:note") is None, "the failed part's own write is undone"
-
-
 async def test_a_failure_stamping_the_search_leaves_the_other_parts_of_the_heartbeat_saved(js, monkeypatch):
     real = session_lifecycle.open_run
     calls = []

@@ -179,4 +179,4 @@ async def test_an_analysis_never_sent_fails_in_the_sweep_and_the_mission_reports
         entry = await session.get(missions.MissionRun, entry.id)
         await missions.refresh(session, entry)
         assert entry.outcome == "done"
-        assert entry.summary == "Researched: 1 Ready to Launch, 1 failed. Stopped: target met."
+        assert entry.summary == "Researched: 1 Ready to Launch, 1 failed. No challenger was held. Stopped: target met."

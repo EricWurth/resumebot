@@ -34,6 +34,7 @@ READ_KINDS = ("request", "html", "embedded", "list_page", "page")
 
 _KEY = re.compile(r"^[a-z0-9][a-z0-9_]*$")
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
+_CLOCK = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 
 
 class Mail(BaseModel):
@@ -67,49 +68,68 @@ class Flags(BaseModel):
     customer_host: bool = False
     own_parts: tuple[str, ...] | None = None
     why_not: str | None = None
-    probe_names: bool | None = None
     posting_only: bool = False
+    #: A posting of this system is read from its public feed first and its page is opened only when the feed fails (a
+    #: page that cannot be loaded through the tunnel must not hold the role). Runbook data, never a user's setting.
+    feed_then_page: bool = False
 
 
 class Probe(BaseModel):
-    """Guessing a board by an employer's name. `proves_board`: an answer for the name proves the board exists (False
-    where the system answers for an account that holds no posting).
-
-    The data form of the guess (`feed_read.probe`): `url` (with `{slug}`) is asked, and the answer must be a JSON
-    object; with `present`, the dotted path in it must hold a list with something in it (the board has postings);
-    `name`, the dotted path of the employer's name when the feed gives one."""
+    """What the runbook says of the system's accounts. `proves_board`: an account for a name proves the board exists
+    (False where the system answers for an account that holds no posting)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     proves_board: bool = True
-    url: str | None = None
-    present: str | None = None
-    name: str | None = None
-
-    @model_validator(mode="after")
-    def _data(self) -> "Probe":
-        if self.url is None:
-            if self.present is not None or self.name is not None:
-                raise ValueError("present and name go with the probe's url")
-            return self
-        if not self.url.startswith("https://") or "{slug}" not in self.url:
-            raise ValueError("a probe's url is an https address that holds {slug}")
-        if self.url.replace("{slug}", "").count("{") or self.url.replace("{slug}", "").count("}"):
-            raise ValueError("a probe's url holds {slug} and no other place")
-        for what, path in (("present", self.present), ("name", self.name)):
-            if path is not None:
-                feed_schema.path_ok(path, f"probe.{what}")
-        return self
 
 
 class Robots(BaseModel):
-    """Read though robots.txt asks automated readers not to, for one host and the one path under it (restricted folder
-    only; `loader.py` and the one door `Fetcher.read_exempt` hold the guards)."""
+    """Read though robots.txt asks automated readers not to, for one host and the paths under it: `path_prefix`, and
+    `more_prefixes` for each further public path the reader is let read (restricted folder only; `loader.py` and the
+    one door `Fetcher.read_exempt` hold the guards). A path under none of them is held to robots.txt as any other."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     host: str
     path_prefix: str = Field(min_length=1)
+    more_prefixes: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _prefixes_are_paths(self) -> "Robots":
+        for prefix in (self.path_prefix, *self.more_prefixes):
+            if not prefix.startswith("/") or prefix == "/":
+                raise ValueError("a robots path prefix starts with / and is longer than /")
+        return self
+
+
+#: The least a runbook's own natural pace may be: a gap between pages, a break, a pause between scroll steps (seconds).
+NATURAL_MIN_GAP, NATURAL_MIN_BREAK, NATURAL_MIN_DWELL_PAUSE = 20.0, 60.0, 1.0
+
+
+class NaturalPace(BaseModel):
+    """A runbook's own natural pace (`fetch/natural.Profile`): each field is a [low, high] pair drawn uniformly."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", populate_by_name=True)
+
+    gap: tuple[float, float]
+    break_every: tuple[int, int]
+    break_: tuple[float, float] = Field(alias="break")
+    dwell_steps: tuple[int, int]
+    dwell_pause: tuple[float, float]
+
+    @model_validator(mode="after")
+    def _ranges(self) -> "NaturalPace":
+        for name in ("gap", "break_every", "break_", "dwell_steps", "dwell_pause"):
+            low, high = getattr(self, name)
+            if low > high:
+                raise ValueError(f"natural.{name.rstrip('_')}: the low end is above the high end")
+        if self.break_every[0] < 1 or self.dwell_steps[0] < 1:
+            raise ValueError("natural: break_every and dwell_steps are one or more")
+        for name, least in (("gap", NATURAL_MIN_GAP), ("break_", NATURAL_MIN_BREAK),
+                            ("dwell_pause", NATURAL_MIN_DWELL_PAUSE)):
+            if getattr(self, name)[0] < least:
+                raise ValueError(f"natural.{name.rstrip('_')}: the low end is at least {least:g} seconds")
+        return self
 
 
 class Runbook(BaseModel):
@@ -129,6 +149,11 @@ class Runbook(BaseModel):
     order: int | None = Field(None, ge=0)
     #: Many companies' pages sit on this host: a website there does not show whose it is.
     shared_host: bool = False
+    #: Many employers' boards sit on this site's hosts, and a refusal is counted, paused and stopped for the one board
+    #: that was refused, never for the host (`fetch/host_stops.py`, `scope_key`): `board` names the board by the
+    #: runbook's own `address.board` rules, `first_path_segment` by the first part of the address's path (a system whose
+    #: addresses carry no board rule). Absent: the host is the one employer's, and the stop is the host's.
+    stop_scope: Literal["board", "first_path_segment"] | None = None
     #: A new install starts with this job system switched off, and does not list it while it is.
     starts_off: bool = False
     mail: Mail = Mail()
@@ -139,13 +164,25 @@ class Runbook(BaseModel):
     read: dict[str, Any] | None = None
     #: Seconds between two requests to the site's hosts; absent: the generic pace (never for a runbook with `robots`).
     pace_seconds: float | None = Field(None, gt=0)
+    #: A brisker natural pace for this site's pages in the page browser (`fetch/natural.py`); absent: the default one.
+    #: The runbook's `pace_seconds` and a site's own slower ask are still never undercut.
+    natural: NaturalPace | None = None
+    #: Job systems only: the system's feed is a published public job-board API, so its group's wait between requests
+    #: may be the shorter one (`fetch/groups.py`); absent: the feed is the site's own back end and the slower
+    #: one stands.
+    public_api: bool = False
     slow_statuses: tuple[int, ...] | None = None
-    #: What a refusal at the site means: it stops the site for good, or until the owner's next off hours.
+    #: What a refusal at the site means: it stops the site for good, or for a day (24 hours, then the next ticked hour
+    #: of the grid; the value's name is data and stays).
     stop: Literal["for_good", "until_next_off_hours"] = "for_good"
     flags: Flags = Flags()
     probe: Probe | None = None
     #: A board whose roles must be followed to the employer's own site; its copy stands in until then.
     follow_to_employer: bool = False
+    #: The times of day (the owner's zone, "HH:MM") the board's search is read, and its page reads taken until its
+    #: queue is empty: the app starts a read of the board's search alone at each one the Read mission's own start does
+    #: not already cover (docs/PRD.md path 48.14). Absent: the board is read only in the night's read.
+    read_times: tuple[str, ...] = ()
     #: The app's own code reads this site's postings (not a recipe, not the browser): the pace is held for it by name.
     code_reads_postings: bool = False
     # --- the restricted folder only -----------------------------------------------------------------------------
@@ -179,6 +216,16 @@ class Runbook(BaseModel):
         for host in value:
             if not _HOST.match(host) or "." not in host:
                 raise ValueError(f"a read host must be a lower-case dotted host with no scheme or path, not {host!r}")
+        return value
+
+    @field_validator("read_times")
+    @classmethod
+    def _read_times(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for at in value:
+            if not _CLOCK.fullmatch(at):
+                raise ValueError(f"a read time is a time of day like 13:00, not {at!r}")
+        if len(set(value)) != len(value):
+            raise ValueError("a read time is named once")
         return value
 
     @field_validator("reader")

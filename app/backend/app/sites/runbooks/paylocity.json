@@ -7,6 +7,7 @@
     "paylocity.com"
   ],
   "order": 11,
+  "stop_scope": "board",
   "mail": {
     "kind": "system",
     "senders": [

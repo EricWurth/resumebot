@@ -3,13 +3,14 @@
 A job system that lets a reader ask for less than its whole board is asked for the owner's places and ways of working
 (Hard pass's work location) and, between full reads, for what is new. The code gates stay the safety net and still
 judge everything a board returns, so the question is put a little wider than the gates: a place the gates cannot rule
-out is asked for. And a board that was asked for less cannot say a posting it left out has gone, so a filtered read
-closes only the postings it could have returned (`Asked.can_close`).
+out is asked for. A board that was asked for less cannot say a posting it left out is no longer listed, so a filtered
+read is compared only with the postings it could have returned (`Asked.covers`).
 
 - `Wanted` is the owner's work location gate (the All tab's) as a filter reads it: whether the gates keep a posting that
   names a place, which ways of working they accept, and a fingerprint that changes when the owner's places do.
-- `Ask` is what `postings.refresh` hands an adapter that has filters (`Adapter.read_asked`): the places, and how many
-  days back to look when only what is new is wanted.
+- `Ask` is what `postings.refresh` hands an adapter that has filters (`Adapter.read_asked`): the places, how many
+  days back to look when only what is new is wanted, and the owner's search words (`words`: his target role titles)
+  for a job system whose search is a smaller read than its whole board.
 - `Asked` is what the adapter hands back in `Listing.asked`: what it really asked for (it asks for nothing it cannot
   ask for, and a board it cannot filter is read whole), which stored postings that question covers, and whether it
   asked only for what is new.
@@ -88,10 +89,12 @@ class Wanted:
 class Ask:
     """What tonight's read asks one board for. `wanted`: the owner's places and ways of working (None: the whole board's
     places). `new_days`: ask only for postings listed in the last this-many days (None: all of them); the days start
-    from the board's last full read, with a little to spare."""
+    from the board's last full read, with a little to spare. `words`: the owner's search words, one search each; a job
+    system that can be searched reads those searches and not its whole board (none: the whole board)."""
 
     wanted: Wanted | None = None
     new_days: int | None = None
+    words: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -100,17 +103,22 @@ class Asked:
 
     `within` says whether a stored posting is one the read's place or way-of-working filter would have returned had the
     board still held it (None: the filter left nothing out). `new_only`: the read asked only for what is new. A posting
-    that is not in the read is closed only by a read that could have returned it (docs/PRD.md 39.5)."""
+    the read could have returned is the baseline it is compared with (docs/PRD.md 39.5)."""
 
     within: Callable[[Any], bool] | None = None
     new_only: bool = False
+    #: The read asked for the owner's search words, not for the whole board: it never speaks for a board it did not list
+    #: (a posting that no search returns is not a posting gone), nor does an empty answer say the board is empty.
+    searched: bool = False
 
     def covers(self, posting: Any) -> bool:
         """Whether the read's filter would have returned this stored posting, if the board still had it."""
         return self.within is None or self.within(posting)
 
-    def can_close(self, posting: Any) -> bool:
-        """Whether the read not returning this stored posting says the board took it down: never for a read of only what
-        is new, which does not return an old posting, and for a read filtered by place only for a posting in those
-        places."""
-        return not self.new_only and self.covers(posting)
+
+def says(title: str | None, words: tuple[str, ...]) -> bool:
+    """Whether a posting's title holds every word of one of the searches (case ignored): the stored postings a search
+    for `words` would have returned for certain. A board's search also reads a posting's text, so a posting that is
+    returned for another reason is never counted here, and one it does not return is left open, never closed."""
+    text = (title or "").casefold()
+    return any(all(t in text for t in word.casefold().split()) for word in words if word.split())

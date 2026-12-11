@@ -13,11 +13,11 @@ from app import db
 from app.agents import roster
 from app.jobsearch.jobs import parse as role_parse
 from app.jobsearch.main import app
-from app.jobsearch.models import HandOut
-from app.jobsearch.work import dispatcher, hand_outs, housekeeping, session_kinds, wake
+from app.jobsearch.models import HandOut, Todo
+from app.jobsearch.work import dispatcher, hand_outs, housekeeping, queue, session_kinds, wake
 from app.settings import settings
 from tests.builders import parse_job
-from tests.support import OWNER, load_profile
+from tests.support import OWNER, hand_out_count, load_profile
 
 NOW = datetime.now(UTC)
 
@@ -37,6 +37,7 @@ class Sent(list):
     def __init__(self) -> None:
         super().__init__()
         self.refuse: set[str] = set()
+        self.unknown: set[str] = set()  # the answer was lost or late: nobody knows whether the runner took it
 
 
 @pytest.fixture
@@ -45,6 +46,8 @@ def sent(monkeypatch):
 
     async def command(runner, kind, claim, item, model=None):
         commands.append({"runner": runner, "kind": kind, "claim": claim, "item": item, "model": model})
+        if runner in commands.unknown:
+            return None
         return runner not in commands.refuse
 
     monkeypatch.setattr(wake, "command", command)
@@ -69,7 +72,7 @@ async def test_a_pass_commands_each_idle_lane_with_an_item_of_its_own_and_leaves
     assert [(c["runner"], c["kind"], c["item"]["id"]) for c in sent] == [
         ("session-1", "parser", first), ("session-2", "parser", second)], "an item each, the oldest first"
     async with db.session_factory()() as session:
-        assert await hand_outs.count(session, OWNER, session_kinds.PARSER) == 2
+        assert await hand_out_count(session, OWNER, session_kinds.PARSER) == 2
 
 
 async def test_a_pass_does_nothing_without_an_idle_lane_and_a_lane_with_a_claim_waiting_is_not_commanded_again(
@@ -88,9 +91,22 @@ async def test_a_command_the_lane_refuses_gives_its_claim_back_at_once(world, se
     sent.refuse.add("session-1")  # busy, or held at Claude's usage limit
     assert await dispatcher.dispatch_pass(OWNER) == 0 and len(sent) == 1
     async with db.session_factory()() as session:
-        assert await hand_outs.count(session, OWNER) == 0, "the claim went back, not held for its lease"
+        assert await hand_out_count(session, OWNER) == 0, "the claim went back, not held for its lease"
         reply = await session_kinds.hand_out(session, OWNER, "session-2")
     assert reply["item"]["id"] == job, "the next ask is handed the item"
+
+
+async def test_a_command_whose_answer_was_lost_leaves_its_claim_to_lapse_with_its_lease(world, sent):
+    """A timeout or read error is not a refusal: the runner may already be starting its session with the claim, and
+    giving the claim back would hand the same item to a second session (2026-12-01 review, pool-spend-07)."""
+    job = await parse_job()
+    await _idle("session-1")
+    sent.unknown.add("session-1")
+    await dispatcher.dispatch_pass(OWNER)
+    async with db.session_factory()() as session:
+        assert await hand_out_count(session, OWNER) == 1, "the claim is kept until its lease lapses"
+        again = await session_kinds.hand_out(session, OWNER, "session-1")
+    assert again["claim"] == sent[0]["claim"] and again["item"]["id"] == job, "the runner's own check-in is answered"
 
 
 async def test_the_claims_of_a_pass_are_one_transaction_so_a_pass_that_fails_midway_keeps_none_of_them(
@@ -118,7 +134,7 @@ async def test_the_claims_of_a_pass_are_one_transaction_so_a_pass_that_fails_mid
         await session.rollback()
     assert len(asked) == 2, "the first lane was claimed for, and the second lane's ask is the one that failed"
     async with db.session_factory()() as session:
-        assert await hand_outs.count(session, OWNER) == 0, "the first lane's claim was never committed"
+        assert await hand_out_count(session, OWNER) == 0, "the first lane's claim was never committed"
     assert sent == []
 
 
@@ -130,13 +146,49 @@ async def test_a_pass_that_found_nothing_waits_a_minute_before_it_looks_again(wo
     assert await dispatcher.dispatch_pass(OWNER, NOW + dispatcher.QUIET) == 1, "a minute on, it looks and finds it"
 
 
+async def _pool_owed_todos() -> int:
+    async with db.session_factory()() as session:
+        rows = await session.scalars(select(Todo).where(Todo.owner == OWNER, Todo.topic == queue.POOL_OWED,
+                                                      Todo.cause == "ask"))
+        return len(rows.all())
+
+
+async def test_the_first_empty_pass_of_a_standing_ask_posts_the_pools_ask_once(world, sent):
+    """With no work waiting, only the ask that began a standing ask makes the pass take the writer's turn, so that
+    `hand_out` posts `pool.owed` (the pull's wake); the next empty pass of the same ask posts nothing."""
+    await _idle("session-1")
+    assert await _pool_owed_todos() == 0
+    assert await dispatcher.dispatch_pass(OWNER, NOW) == 0
+    assert await _pool_owed_todos() == 1, "the pass that began the ask posts the pull's wake"
+    assert await dispatcher.dispatch_pass(OWNER, NOW + dispatcher.QUIET) == 0
+    assert await _pool_owed_todos() == 1, "the second empty pass posts none"
+
+
+async def test_a_pass_that_finds_no_work_for_an_idle_lane_takes_no_writers_turn(world, sent):
+    """The look (the idle lanes, one peek of the walk) is a reader's: a pass that hands out nothing never holds the
+    writer's turn, which under load costs seconds per statement (measured 2026-12-10: p50 21.8 s, max 109 s). The one
+    pass that begins a standing ask of a free session posts the pull's wake, so it takes the turn, as `hand_out` did."""
+    await _idle("session-1")
+    assert await dispatcher.dispatch_pass(OWNER, NOW) == 0
+    assert session_kinds.pool_asked(OWNER, NOW), "the idle lane's ask is noted, so `pull` may start work for it"
+    turns: list[float] = []
+    db.turn_watchers.append(turns.append)
+    try:
+        assert await dispatcher.dispatch_pass(OWNER, NOW + dispatcher.QUIET) == 0
+    finally:
+        db.turn_watchers.remove(turns.append)
+    assert turns == [] and sent == []
+    await parse_job()
+    assert await dispatcher.dispatch_pass(OWNER, NOW + dispatcher.QUIET * 2) == 1, "work found: a pass under a turn"
+
+
 async def test_a_pass_with_no_wake_address_commands_no_one(world, sent, monkeypatch):
     monkeypatch.setattr(settings, "wake_url", "")
     await parse_job()
     await _idle("session-1")
     assert await dispatcher.dispatch_pass(OWNER) == 0 and sent == []
     async with db.session_factory()() as session:
-        assert await hand_outs.count(session, OWNER) == 0, "nothing was claimed for a command that cannot go"
+        assert await hand_out_count(session, OWNER) == 0, "nothing was claimed for a command that cannot go"
 
 
 def test_a_pool_lane_is_commanded_on_its_own_port_beside_the_first(monkeypatch):

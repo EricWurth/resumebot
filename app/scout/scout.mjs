@@ -54,13 +54,11 @@
 // as ever. The name is SCOUT_RUNNER, else "any"; two runners need a SCOUT_RUNNER each, or the app takes them for one.
 // The app, not the runner, keeps two runners off the same role.
 //
-// Settings (env): SCOUT_MODEL (claude-sonnet-5-5; every kind
-// of session but the title pass's and the parser's), SCOUT_TITLES_MODEL (claude-haiku-5-5) and
-// SCOUT_TITLES_EFFORT (low),
-// SCOUT_PARSER_MODEL (claude-haiku-5-5) and SCOUT_PARSER_EFFORT (low), SCOUT_CHECKER_MODEL (claude-haiku-5-5)
-// and SCOUT_CHECKER_EFFORT (low), SCOUT_RESEARCHER_MODEL (claude-haiku-5-5) and SCOUT_RESEARCHER_EFFORT (low),
-// SCOUT_EFFORT (medium; low|medium|high|xhigh|max, or "none" to leave it to the CLI's own default),
-// SCOUT_MAX_TURNS (80), SCOUT_RUN_TIMEOUT_MIN (45), SCOUT_HEARTBEAT_SEC (60), SCOUT_CHECK_IN_MIN (2),
+// What a session runs on and how long it may run is the owner's, set on Agent Settings and asked of the app at the start of
+// each session (`GET /agent/session-settings`, `sessionSettings`): the model and effort of each kind of session, the longest
+// a session may run, the most steps of one that does not use the browser, the browser session's own time limit. A writing seat's model
+// and effort come with the seat. None of them is read from the environment.
+// Settings (env): SCOUT_HEARTBEAT_SEC (60), SCOUT_CHECK_IN_MIN (2),
 // SCOUT_RUNNER (none: "any"; else a name for this runner,
 // `session-1`, which its heartbeats call it and every session's calls say whose they are, and the runner reports its
 // start, so a role a killed session was researching is freed at once, see `RUNNER` below),
@@ -101,7 +99,7 @@
 // runner is ended outright. Elsewhere each session is detached, the leader of a process group of its own, so a stop signals
 // the session and what it started at once (`killChild`); the runner stops its session on SIGHUP too (a closed Terminal).
 
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -125,81 +123,30 @@ const POOL = "any";
 // a command that was lost, and its answer is the claim already made for the session (the owner, 2026-10-16: 20 polls a
 // minute kept the computer busy all day for nothing).
 const CHECK_IN_MIN = 2;
-const RUN_TIMEOUT_MS = num("SCOUT_RUN_TIMEOUT_MIN", 45) * 60_000;
 // How long a session that was told to stop (the run timeout, the peak-hours blackout) has to end before it is killed.
 const KILL_GRACE_MS = 10_000;
 // The most a wake's body may hold (it carries an id and a reason), and the most the folded follow-up's reason may grow to.
 const WAKE_BODY_MAX = 64 * 1024;
 const PENDING_MAX = 1000;
-// The main model, named by its id like the small ones below. The alias "sonnet" is whatever the Claude Code in use maps
-// it to: 2.1.197 maps it to Sonnet 5, a step behind the latest. Move to the next Sonnet here, on purpose, once it is out
-// and the Claude Code in use accepts its id.
-const DEFAULT_MODEL = "claude-sonnet-5-5";
-const MODEL = process.env.SCOUT_MODEL || DEFAULT_MODEL;
-// `claude --effort <level>` (low, medium, high, xhigh, max). Set explicitly so a change of the CLI's own default never
-// changes how hard the scout thinks.
-const EFFORT = process.env.SCOUT_EFFORT || "medium";
-// The title sessions (the one-off tagging of roles, the header-line reads of gate facts) are small and many: Haiku, at low
-// effort (Haiku 5.5 takes an effort; "none" leaves it to the CLI's own default). Everything else runs on MODEL.
-const TITLES_MODEL = process.env.SCOUT_TITLES_MODEL || "claude-haiku-5-5";
-const TITLES_EFFORT = process.env.SCOUT_TITLES_EFFORT || "low";
-// The parser (Fill from a posting on What to look for; Import your resume on Me): one small Haiku session per pasted
-// posting or imported resume.
-const PARSER_MODEL = process.env.SCOUT_PARSER_MODEL || "claude-haiku-5-5";
-const PARSER_EFFORT = process.env.SCOUT_PARSER_EFFORT || "low";
-// The role check (Check my roles on What to look for, docs/PRD.md 31.2): a dry run of the title check, a small Haiku
-// session per check.
-const CHECKER_MODEL = process.env.SCOUT_CHECKER_MODEL || "claude-haiku-5-5";
-const CHECKER_EFFORT = process.env.SCOUT_CHECKER_EFFORT || "low";
-// The employer researcher (docs/PRD.md path 36): one small Haiku session reads public pages for an employer at a time.
-const RESEARCHER_MODEL = process.env.SCOUT_RESEARCHER_MODEL || "claude-haiku-5-5";
-const RESEARCHER_EFFORT = process.env.SCOUT_RESEARCHER_EFFORT || "low";
-// The mail reader (docs/PRD.md path 14): a small Haiku session that classes the job mail the rules could not settle. It sees
-// only the start of each message's text, never the mailbox login, and has no web tools.
-const MAIL_MODEL = process.env.SCOUT_MAIL_MODEL || "claude-haiku-5-5";
-const MAIL_EFFORT = process.env.SCOUT_MAIL_EFFORT || "low";
+// What the app says a session runs on (Agent Settings), asked for at the start of each session (`sessionSettings`): for each
+// kind of session its model and effort (`kinds`: main, titles, parser, checker, researcher, mail, browser_reader,
+// pathfinder), the longest a session may run, the most steps of a session that does not use the browser and, for one that
+// does, its own time limit (null: none). The last answer is kept, so a session starts when the app is only briefly out of
+// reach; a runner that has never had an answer starts no session.
+let SETTINGS = null;
+
 // The browser's two kinds (the owner, 2026-10-15: nothing is scheduled in the Claude desktop app; the browser runs in
 // the pool). Both work the app's queue of small items one at a time: the browser worker takes
-// `source`, `read` and `scan` items, the Pathfinder `map` items. Both run on MODEL (the owner, 2026-10-16: the browser
+// `source`, `read` and `scan` items, the Pathfinder `map` items. Both run on a model of Agent Settings (the owner, 2026-10-16: the browser
 // workers make judgement calls on unfamiliar pages, so Sonnet, not Haiku; every item is small, so the context never
 // fills). A session works items until the app has none it can take now, then ends: no run timeout unless
-// SCOUT_BROWSER_TIMEOUT_MIN sets one, no turn cap (the owner, 2026-10-16: a time box per item, kept by the app, never a
-// cap per session), and the app's lease (10 minutes, renewed by every call) in place of a wall clock. Which browser is SCOUT_BROWSER's. `profile` (the default, the owner 2026-10-16): one visible
-// Chrome on the app's own profile (`node lanes-local.mjs open-browser-profile` opens it), started by the launcher's
-// bridge (own-chrome.mjs) when a session needs it. `own` (a setting): the owner's own everyday Chrome, reached through
-// the same bridge. The runner starts no Chrome either way, and a session does not start when the bridge is not running or
-// cannot attach its Chrome (`ensureBrowser` says why, and the app is told: Wake up and Run say it). Each session's DevTools
-// MCP server attaches to the bridge on SCOUT_BROWSER_PORT and works in tabs of its own, all in one window, so several
-// sessions read at once. Where Chrome is, when it is not in its usual place, is the launcher's setting (SCOUT_CHROME_BIN,
-// lanes-local.mjs).
-// SCOUT_BROWSER_MCP is the server's npm package with its version (`chrome-devtools-mcp@<version>`; the pinned one below
-// when unset): the install's setting (lanes-local.mjs passes it from the data folder's .env), and the .env's value wins.
-const BROWSER_READER_MODEL = process.env.SCOUT_BROWSER_READER_MODEL || MODEL;
-const BROWSER_READER_EFFORT = process.env.SCOUT_BROWSER_READER_EFFORT || EFFORT;
-const PATHFINDER_MODEL = process.env.SCOUT_PATHFINDER_MODEL || MODEL;
-const PATHFINDER_EFFORT = process.env.SCOUT_PATHFINDER_EFFORT || EFFORT;
-const BROWSER_TIMEOUT_MS = num("SCOUT_BROWSER_TIMEOUT_MIN", 0) * 60_000; // 0: none
-const DEFAULT_BROWSER_MCP = "chrome-devtools-mcp@1.10.1";
-const BROWSER_MCP = (process.env.SCOUT_BROWSER_MCP || "").trim() || DEFAULT_BROWSER_MCP;
-const BROWSER_MODE = (process.env.SCOUT_BROWSER || "").trim().toLowerCase() === "own" ? "own" : "profile";
-// Set by the local launcher: the sessions attach to its bridge (own-chrome.mjs: one window, each session in tabs of its own,
-// closed when it ends), which starts the profile's Chrome itself; this runner starts none.
-const BROWSER_BRIDGE = (process.env.SCOUT_BROWSER_BRIDGE || "").trim() === "1";
-const BROWSER_PORT = num("SCOUT_BROWSER_PORT", 9333);
-const BROWSER_URL = `http://127.0.0.1:${BROWSER_PORT}`;
-// What a browser session is told about the browser it is in, in its prompt (the instructions say the same).
-const BROWSER_WORDS = BROWSER_MODE === "own"
-  ? "You are in the owner's own Chrome: open your own tab (new_page) and touch nothing else. Never apply, fill in a form other than a site's own job search box (a cookie notice is declined with its Reject or Decline option, never a block), solve a CAPTCHA, message, connect or post. Other sessions work in the same Chrome: work only in the pages you opened and close only them."
-  : "Never apply, fill in a form other than a site's own job search box (a cookie notice is declined with its Reject or Decline option, never a block), solve a CAPTCHA, message, connect or post. Other sessions share the browser: open your own pages, work only in them and close only them.";
-// One window for all the browser jobs, each session in tabs (the owner, 2026-10-16); the bridge opens every page as a tab of that window and closes a session's tabs when
-// it ends.
-const BROWSER_TABS = "Work in your one tab: navigate your one page; never open a new page per posting; close any extra tab as soon as you're done with it. Never use isolatedContext.";
-// How long a browser session waits for the owner's Chrome to be attached (`own`): the bridge waits up to a minute for
-// the owner's Allow in Chrome's prompt.
-const OWN_CHROME_WAIT_MS = num("SCOUT_OWN_CHROME_WAIT_SEC", 90) * 1000;
+// Agent Settings sets one, no turn cap (the owner, 2026-10-16: a time box per item, kept by the app, never a
+// cap per session), and the app's lease (10 minutes, renewed by every call) in place of a wall clock. A browser session works only through the door's page tools, in tabs of its own in the app's page browser (Camoufox: browser.page_open and the
+// rest), so it starts no browser of its own and attaches to none.
+// What a browser session is told: its own tab is the door's.
+const PAGE_WORDS = "Use only the resumebot-browser tools: load and read pages with its browser.page_* tools (page_open, page_snapshot, page_click, page_type, page_pick, page_select, page_scroll, page_text, page_close), your one tab, as its instructions say. Never apply, fill in a form other than a site's own job search box (a cookie notice is accepted once with its accept option, or closed or read past when it has none, never a block), solve a CAPTCHA, message, connect or post.";
 // How often the runner says it is up while it is between sessions.
 const PRESENCE_MS = num("SCOUT_PRESENCE_SEC", 120) * 1000;
-const MAX_TURNS = process.env.SCOUT_MAX_TURNS || "80";
 // The app's REST door for the session heartbeat; by default the MCP address's own host.
 const APP_API = (process.env.RESUMEBOT_API_URL || APP_MCP.replace(/\/mcp\/?$/, "")).replace(/\/$/, "");
 const HEARTBEAT_MS = num("SCOUT_HEARTBEAT_SEC", 60) * 1000;
@@ -215,6 +162,11 @@ const SYSTEM_FILE = MCP_CONFIG.replace(/(\.json)?$/, ".system.md");
 // END_MARK, which tells `run` that the stop was a finish.
 const END_HOOK = join(dirname(fileURLToPath(import.meta.url)), "end-session.mjs");
 const END_MARK = MCP_CONFIG.replace(/(\.json)?$/, ".ended");
+// What a session leaves for the next start of this runner when the runner dies with it (a restart kills every session at
+// once, and nothing of the runner runs after): LIVE_FILE says which session was running, and UNSENT_FILE holds the `ended`
+// words the app has not yet taken (a refused or timed-out word is sent again, `reportEnded`).
+const LIVE_FILE = MCP_CONFIG.replace(/(\.json)?$/, ".live.json");
+const UNSENT_FILE = MCP_CONFIG.replace(/(\.json)?$/, ".unsent.json");
 const CLAUDE_BIN = process.env.SCOUT_CLAUDE_BIN || "claude";
 const WORKDIR = process.env.SCOUT_WORKDIR || "/home/node";
 const LOG = process.env.SCOUT_LOG || "/data/runs.log";
@@ -227,22 +179,15 @@ const CLAUDE_CONFIG_DIR = process.env.SCOUT_CLAUDE_CONFIG_DIR || "";
 // Claude Code names them `mcp__jobsearch__jobs_profile` and so on: every character outside letters, digits, `_` and
 // `-` becomes `_`).
 const tools = (...names) => names.map((t) => `mcp__jobsearch__${t.replace(/[^A-Za-z0-9_-]/g, "_")}`);
-// The browser door's tools (`/mcp-browser/`, the server `resumebot-browser` in a browser session's config) and every tool
-// of the DevTools server (`chrome-devtools`).
-const browserTools = (...names) => [
-  ...names.map((t) => `mcp__resumebot-browser__${t.replace(/[^A-Za-z0-9_-]/g, "_")}`), "mcp__chrome-devtools__*",
-];
+// The browser door's tools (`/mcp-browser/`, the server `resumebot-browser` in a browser session's config): its page tools, which
+// are how a browser session loads and reads a page.
+const PAGE_TOOL_NAMES = ["browser.page_open", "browser.page_snapshot", "browser.page_click", "browser.page_type", "browser.page_pick",
+  "browser.page_select", "browser.page_scroll", "browser.page_text", "browser.page_network", "browser.page_close"];
+const pageBrowserTools = (...names) => [...names, ...PAGE_TOOL_NAMES].map((t) => `mcp__resumebot-browser__${t.replace(/[^A-Za-z0-9_-]/g, "_")}`);
 
 function secret(name) {
   return readFileSync(`${SECRETS_DIR}/${name}`, "utf8").trim();
 }
-
-// The key the browser bridge asks of every request (docs/PRD.md path 52; made by lanes-local.mjs): "" when there is none, and
-// the bridge then refuses, which `ensureBrowser` says.
-function bridgeKey() {
-  try { return secret("bridge-key"); } catch { return ""; }
-}
-const bridgeHeaders = () => ({ "X-Bridge-Key": bridgeKey() });
 
 // The Claude token a session signs in with, from `claude setup-token`, or null when there is no such file or it is empty.
 // The token from `claude setup-token`, stored by `resumebot signin`, is how every install signs its lanes in; without the file
@@ -269,9 +214,19 @@ function crashWords(e) {
   return `${name}${code}`;
 }
 
+// The runs log is kept to LOG_MAX_BYTES: past that it is moved to `<log>.1` (the one older copy), so a runner that lives for
+// weeks never fills the disk.
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+function rotateLog() {
+  try {
+    if (statSync(LOG).size > LOG_MAX_BYTES) renameSync(LOG, `${LOG}.1`);
+  } catch {}
+}
+
 function log(line) {
   const entry = `${new Date().toISOString()} ${line}`;
   console.log(entry);
+  rotateLog();
   try { appendFileSync(LOG, entry + "\n"); } catch {}
 }
 
@@ -319,6 +274,135 @@ async function report(sessionId, state, extra = {}) {
   }
 }
 
+// The `ended` word is the one the app cannot do without: it carries what the session cost, the usage limit it met, and
+// lets go of the roles and browser items it held. So it is not best effort like the rest: it is written down first, sent
+// again with a growing wait (ENDED_REPORT_TRIES times, about five minutes in all with the defaults) while the lane is held
+// idle, and, when the app still does not take it (or the runner is stopped), kept in UNSENT_FILE for the next start to send
+// (found in the 2026-12-01 code review, pool-spend-02). The app counts a session's cost once by its id, so a word sent
+// twice costs nothing twice.
+const ENDED_TRIES = num("SCOUT_ENDED_REPORT_TRIES", 5);
+const ENDED_WAIT_MS = num("SCOUT_ENDED_REPORT_WAIT_SEC", 20) * 1000;
+const UNSENT_KEEP = 50;
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+function unsent() {
+  const words = readJson(UNSENT_FILE, []);
+  return Array.isArray(words) ? words.filter((w) => w && typeof w.sessionId === "string") : [];
+}
+function saveUnsent(words) {
+  try {
+    if (!words.length) rmSync(UNSENT_FILE, { force: true });
+    else writeFileSync(UNSENT_FILE, JSON.stringify(words.slice(-UNSENT_KEEP)));
+  } catch (e) {
+    log(`couldn't keep the unsent ended words: ${e.message}`);
+  }
+}
+function keepUnsent(word) {
+  saveUnsent([...unsent().filter((w) => w.sessionId !== word.sessionId), word]);
+}
+function dropUnsent(sessionId) {
+  saveUnsent(unsent().filter((w) => w.sessionId !== sessionId));
+}
+// One attempt: true when the app took the word.
+async function sendEnded(word) {
+  try {
+    const res = await fetch(`${APP_API}/api/v1/agent/heartbeat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentToken()}` },
+      body: JSON.stringify({ session_id: word.sessionId, state: "ended", ...WHO, ...word.extra }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) log(`heartbeat ended refused: ${res.status}`);
+    return res.ok;
+  } catch (e) {
+    log(`heartbeat ended failed: ${e.message}`);
+    return false;
+  }
+}
+async function sendEndedWithRetries(word) {
+  for (let attempt = 1; attempt <= ENDED_TRIES; attempt++) {
+    if (await sendEnded(word)) {
+      dropUnsent(word.sessionId);
+      return true;
+    }
+    if (stopping || attempt === ENDED_TRIES) break;
+    await new Promise((resolve) => setTimeout(resolve, ENDED_WAIT_MS * 2 ** (attempt - 1)));
+  }
+  log(`the app did not take the ended word of ${word.sessionId}; it is kept for the next start`);
+  return false;
+}
+async function reportEnded(sessionId, extra = {}) {
+  const word = { sessionId, extra };
+  keepUnsent(word);
+  rmSync(LIVE_FILE, { force: true }); // its end is now in UNSENT_FILE
+  return await sendEndedWithRetries(word);
+}
+
+// The folder Claude Code keeps a session's transcript under (`projects/<folder>/<session>.jsonl`): the session's own
+// Claude folder, else the one it inherited, else the user's.
+function claudeFolder() {
+  return CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+}
+
+// What a session had used when it did not print its result (it was killed at the run limit, by a stop or by a restart, so
+// `spendOf` has nothing): the token counts of its own transcript, which Claude Code writes as it goes. A message the
+// transcript holds more than once (it is written as it streams) counts once, at its last and largest. No cost is
+// stated: the app prices the tokens at the owner's fallback prices (`budget.cost_of`). Null when there is no transcript
+// or it holds no tokens.
+function transcriptSpend(claudeId, folder = claudeFolder()) {
+  if (!claudeId) return null;
+  try {
+    const root = join(folder, "projects");
+    for (const name of readdirSync(root)) {
+      const file = join(root, name, `${claudeId}.jsonl`);
+      if (!existsSync(file)) continue;
+      const messages = new Map();
+      readFileSync(file, "utf8").split("\n").forEach((line, i) => {
+        let entry;
+        try { entry = JSON.parse(line); } catch { return; }
+        const message = entry && entry.type === "assistant" ? entry.message : null;
+        const u = message && typeof message.usage === "object" ? message.usage : null;
+        if (!u) return;
+        const input = Number(u.input_tokens || 0) + Number(u.cache_creation_input_tokens || 0) + Number(u.cache_read_input_tokens || 0);
+        const output = Number(u.output_tokens || 0);
+        const key = message.id || `line-${i}`;
+        const had = messages.get(key);
+        if (!had || output >= had.output) messages.set(key, { input, output });
+      });
+      let input = 0;
+      let output = 0;
+      for (const m of messages.values()) { input += m.input; output += m.output; }
+      return input || output ? { cost_usd: null, input_tokens: input, output_tokens: output, partial: true } : null;
+    }
+  } catch {
+    // no folder, no transcript
+  }
+  return null;
+}
+
+// A start of this runner after one that died with its session running: the session's end is told now, from its own
+// transcript, as killed (the next start's `boot` word frees the roles; this word counts what it cost). Called once, before
+// any session of this start can write LIVE_FILE.
+function endLeftBehind() {
+  const left = readJson(LIVE_FILE, null);
+  if (!left || typeof left.sessionId !== "string") return;
+  rmSync(LIVE_FILE, { force: true });
+  const spend = transcriptSpend(left.claudeId, left.folder || claudeFolder());
+  log(`the session ${left.sessionId} was killed with the previous start; its end is told now`);
+  keepUnsent({ sessionId: left.sessionId, extra: spend ? { spend: { ...spend, killed: true } } : {} });
+}
+async function resendUnsent() {
+  for (const word of unsent()) {
+    if (stopping) return;
+    await sendEndedWithRetries(word);
+  }
+}
+
 // Between sessions the runner says it is up ("idle"), so the app can tell the owner an agent is there to take a posting
 // to split right now, and which runners are up (the Agents page). A session says it itself (its heartbeat), so no ping
 // goes out while one runs. A check-in that is only asking the app for work is not a session: the pool's check-in and its
@@ -329,12 +413,11 @@ async function report(sessionId, state, extra = {}) {
 let presenceDown = false;
 async function presence(fromCheckIn = false) {
   if (running && !fromCheckIn) return;
-  const browser = await ownBrowserStatus();
   try {
     const res = await fetch(`${APP_API}/api/v1/agent/heartbeat`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentToken()}` },
-      body: JSON.stringify({ session_id: "runner-idle", state: "idle", ...WHO, ...(browser === null ? {} : { browser }) }),
+      body: JSON.stringify({ session_id: "runner-idle", state: "idle", ...WHO }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw new Error(`refused: ${res.status}`);
@@ -359,7 +442,7 @@ async function announceStart() {
       const res = await fetch(`${APP_API}/api/v1/agent/heartbeat`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentToken()}` },
-        body: JSON.stringify({ session_id: "runner-start", state: "boot", runner: NAMED, boot: RUNNER_START, browser_mode: BROWSER_MODE }),
+        body: JSON.stringify({ session_id: "runner-start", state: "boot", runner: NAMED, boot: RUNNER_START }),
         signal: AbortSignal.timeout(10_000),
       });
       if (res.ok) return;
@@ -373,9 +456,9 @@ async function announceStart() {
 
 // What is behind this connection, stated once on start. All plain facts, none a secret. Sessions never overlap, so it
 // takes one task at a time; it runs Claude Code headless on a Claude subscription, hosted.
-function declaration(env = process.env) {
+function declaration(settings, env = process.env) {
   const facts = {
-    model_name: env.SCOUT_MODEL || DEFAULT_MODEL,
+    model_name: settings.kinds.main.model,
     hosting: "hosted",
     runtime: "Claude Code",
     engine: env.SCOUT_ENGINE || "Claude subscription",
@@ -391,10 +474,12 @@ async function declare(delaysSec = [0, 5, 15, 30, 60, 120, 300, 600]) {
   for (const delay of delaysSec) {
     if (delay) await new Promise((r) => setTimeout(r, delay * 1000));
     try {
+      const settings = await sessionSettings();
+      if (!settings) throw new Error("the app can't be asked what the sessions run on");
       const res = await fetch(`${APP_API}/api/v1/agent/capabilities`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentToken()}` },
-        body: JSON.stringify(declaration()),
+        body: JSON.stringify(declaration(settings)),
         signal: AbortSignal.timeout(10_000),
       });
       const reply = await res.json().catch(() => ({}));
@@ -455,7 +540,7 @@ async function ownerContext(name) {
 
 // Each agent's session: its id prefix, instructions (its own alone), first prompt and tools. The task itself
 // comes from the app's tool, so the user prompt is only why this run started.
-// `model`, `effort` and `webTools` (the web tools) are per kind; a kind that names none runs on MODEL and EFFORT with the
+// `setting` names the kind's model and effort on Agent Settings (`sessionSettings`; none: the main agents') and `webTools` (the web tools) is per kind; a kind that names none has the
 // whole public web.
 // `also` are files shared by several kinds, appended to the system prompt after the kind's own: the one place the
 // scoring is explained is read by every agent that scores a posting.
@@ -481,7 +566,7 @@ const AGENTS = {
   parser: {
     mode: "parser", file: "jobsearch.parser.instructions.md", also: [PARSER_RESUME, PARSER_PROFILE, PARSER_STRUCTURE, PARSER_RANK, PARSER_RECIPE, PARSER_CLAIMS],
     tools: tools("jobs.parse_next", "jobs.parse_report"),
-    model: PARSER_MODEL, effort: PARSER_EFFORT, webTools: "",
+    setting: "parser", webTools: "",
     prompt: (why) => `This run was started by: ${why}. Call jobs.parse_next for the posting or resume the owner gave, split it into its fields and send them with jobs.parse_report, and go on until none is waiting. Then stop.`,
   },
   // A check of the owner's role tabs (Check my roles): a small model judges the owner's pursued roles, a sample of
@@ -489,7 +574,7 @@ const AGENTS = {
   // web tools, like the parser and the title pass.
   checker: {
     mode: "checker", file: "jobsearch.checker.instructions.md", tools: tools("jobs.match_next", "jobs.match_report"),
-    model: CHECKER_MODEL, effort: CHECKER_EFFORT, webTools: "",
+    setting: "checker", webTools: "",
     prompt: (why) => `This run was started by: ${why}. Call jobs.match_next for the check the owner asked for, judge each item and send your answers with jobs.match_report, and go on until none are left. Then stop.`,
   },
   // Find Gaps (path 38, on My Resume): the analyst's role in a session of its own, which reads the postings for one role (a
@@ -510,7 +595,7 @@ const AGENTS = {
   // the owner's target roles, one batch a session, and answers yes or no for each. It has no web tools: it never searches and never opens a link.
   titles: {
     mode: "titles", file: "jobsearch.titles.instructions.md", tools: tools("jobs.titles_next", "jobs.titles_report"),
-    model: TITLES_MODEL, effort: TITLES_EFFORT, webTools: "",
+    setting: "titles", webTools: "",
     prompt: (why) => `This run was started by: ${why}. Call jobs.titles_next once for your batch of titles and answer each with jobs.titles_report. Then stop: the next batch is for the next session.`,
   },
   analysis: {
@@ -523,7 +608,7 @@ const AGENTS = {
   // the pairs of records and the splits the app asks it about. Code checks and decides; the owner is asked of the rest.
   researcher: {
     mode: "researcher", file: "jobsearch.researcher.instructions.md", tools: tools("jobs.employer", "jobs.employer_report"),
-    model: RESEARCHER_MODEL, effort: RESEARCHER_EFFORT,
+    setting: "researcher",
     prompt: (why) => `This run was started by: ${why}. Call jobs.employer for the employer waiting for research, research it, and send what you found with jobs.employer_report. Then stop.`,
   },
   // The mail reader (path 14): the analyst's role in a small session that classes a batch of the owner's job mail, from the
@@ -531,7 +616,7 @@ const AGENTS = {
   // the roles; nothing moves on its word alone.
   mail: {
     mode: "mail", file: "jobsearch.mail.instructions.md", tools: tools("jobs.mail", "jobs.mail_report"), webTools: "",
-    model: MAIL_MODEL, effort: MAIL_EFFORT,
+    setting: "mail",
     prompt: (why) => `This run was started by: ${why}. Call jobs.mail for the messages waiting to be classed, answer each, and send the answers with jobs.mail_report. Call jobs.mail again until it says none are left. Then stop.`,
   },
   // The Coach (interview prep, docs/PRD.md 15.2): a session that takes the prep of an interview, researches the company and
@@ -551,23 +636,26 @@ const AGENTS = {
     mode: "writer", webTools: "", tools: [], seat: true,
     prompt: () => "",
   },
-  // The browser worker and the Pathfinder: the door's tools and the DevTools server's, and nothing else (no web tools, no
+  // The browser worker and the Pathfinder: the door's page tools, and nothing else (no web tools, no
   // shell, no files). They work the app's queue one item at a time: ask for the next item,
-  // do it, hand it back, ask again, until the app says to stop. Their instructions come with the first item, by kind, so
-  // the system prompt is the prompt's rules alone.
+  // do it, hand it back, ask again, until the app says to stop. Their instructions and response template are the system prompt
+  // (`context`: the app's owner-context text for the worker, read at the session's start, its digest named to the door in
+  // `X-Context`), a prefix every session of the worker shares and Claude's cache reads. The first message is the same for every
+  // session too: no reason, no claim (the claim is the door's `X-Claim` header), so it is cached as well (the owner, 2026-12-06).
+  // When the app can't give the text, the first `browser.next_item` sends it, as it always did.
   browser_reader: {
-    mode: "browser_reader", browser: true, webTools: "",
-    tools: browserTools("browser.next_item", "browser.hand_back", "browser.heartbeat", "browser.page_digest", "browser.postings"),
-    model: BROWSER_READER_MODEL, effort: BROWSER_READER_EFFORT, maxTurns: null, timeoutMs: BROWSER_TIMEOUT_MS,
+    mode: "browser_reader", browser: true, webTools: "", context: "browser_reader",
+    tools: pageBrowserTools("browser.next_item", "browser.hand_back", "browser.heartbeat", "browser.page_digest", "browser.postings"),
+    setting: "browser_reader", maxTurns: null,
     untimed: true,
-    prompt: (why) => `This run was started by: ${why}. Work the owner's browser items for resumebot, one at a time. Call browser.next_item on the resumebot-browser server and follow the instructions it returns exactly: do the one item, hand it back with browser.hand_back, and call browser.next_item again, until it says stop. Call browser.heartbeat before each page load and wait what it says. Read a page with browser.page_digest first, and take a full snapshot only when it lacks what you need. Use only the resumebot-browser tools and the chrome-devtools tools. ${BROWSER_WORDS} ${BROWSER_TABS} Hand in every posting you see; never judge whether a posting fits the search, the app does that. When it says stop, reply with one line: what you handed back.`,
+    prompt: () => `Work the owner's browser items for resumebot, one at a time. Call browser.next_item on the resumebot-browser server and follow your instructions exactly (they are in your system prompt; browser.next_item sends them only when it says they are not): do the one item, hand it back with browser.hand_back, and call browser.next_item again, until it says stop. Call browser.heartbeat before each page load and wait what it says. Read a page with browser.page_digest first, and take a full snapshot only when it lacks what you need. ${PAGE_WORDS} Hand in every posting you see; never judge whether a posting fits the search, the app does that. When it says stop, reply with one line: what you handed back.`,
   },
   pathfinder: {
-    mode: "pathfinder", browser: true, webTools: "",
-    tools: browserTools("browser.next_item", "browser.hand_back", "browser.heartbeat", "browser.page_digest", "browser.postings", "browser.skill"),
-    model: PATHFINDER_MODEL, effort: PATHFINDER_EFFORT, maxTurns: null, timeoutMs: BROWSER_TIMEOUT_MS,
+    mode: "pathfinder", browser: true, webTools: "", context: "pathfinder",
+    tools: pageBrowserTools("browser.next_item", "browser.hand_back", "browser.heartbeat", "browser.page_digest", "browser.postings", "browser.skill"),
+    setting: "pathfinder", maxTurns: null,
     untimed: true,
-    prompt: (why) => `This run was started by: ${why}. Map the owner's job sites in the browser for resumebot, one site at a time. Call browser.next_item on the resumebot-browser server and follow the instructions it returns exactly: map the item's site, hand in its runbook with browser.skill, hand the item back with browser.hand_back, and call browser.next_item again, until it says stop. Call browser.heartbeat before each page load and wait what it says. Read a page with browser.page_digest first, and take a full snapshot only when it lacks what you need. Use only the resumebot-browser tools and the chrome-devtools tools. ${BROWSER_WORDS} ${BROWSER_TABS} Hand in every posting you read; never judge whether a posting fits the search, the app does that. When it says stop, reply with one line: which sites you mapped and which you could not.`,
+    prompt: () => `Map the owner's job sites in the browser for resumebot, one site at a time. Call browser.next_item on the resumebot-browser server and follow your instructions exactly (they are in your system prompt; browser.next_item sends them only when it says they are not): map the item's site, hand in its runbook with browser.skill, hand the item back with browser.hand_back, and call browser.next_item again, until it says stop. Call browser.heartbeat before each page load and wait what it says. Read a page with browser.page_digest first, and take a full snapshot only when it lacks what you need. ${PAGE_WORDS} Hand in every posting you read; never judge whether a posting fits the search, the app does that. When it says stop, reply with one line: which sites you mapped and which you could not.`,
   },
   // A site project (path 29): the scout's role text is the system prompt, and each task comes with its own
   // instruction. The tools are the site tools but `project.create` (a session starts no project of its own); none
@@ -582,35 +670,82 @@ const AGENTS = {
   },
 };
 
+// Asks the app what the sessions run on and how long they may run (Agent Settings). Answers the last answer when the app
+// can't be asked now, and null when it never has.
+async function sessionSettings() {
+  try {
+    const res = await fetch(`${APP_API}/api/v1/agent/session-settings`, {
+      headers: { Authorization: `Bearer ${agentToken()}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const reply = await res.json().catch(() => ({}));
+    if (res.ok && reply.kinds && reply.kinds.main) SETTINGS = reply;
+    else log(`asking for the session settings refused: ${res.status}`);
+  } catch (e) {
+    log(`asking for the session settings failed: ${e.message}`);
+  }
+  return SETTINGS;
+}
+
 // The model the app named with the last answer about work ("haiku" for the analyst while the stage-one test on Haiku is
 // under way, otherwise nothing): that session runs on the small model, as a title session does.
 let workModel = null;
 
+// What the app may say a session runs on with its answer about work: "sonnet" (a parser recipe) or a model's id (`claude-`,
+// lowercase letters, digits and hyphens): the stronger agent's one review of a site project (docs/PRD.md 29, `oversight`).
+// Anything else is no model.
+const STRONGER_MODEL = /^claude-[a-z0-9-]+$/;
+function modelNamed(value) {
+  return value === "sonnet" || (typeof value === "string" && STRONGER_MODEL.test(value)) ? value : null;
+}
+
+// Set once a stronger model is refused for this account (the CLI says it is not there or not available): the reviews that
+// follow run on the main model at once, with no first attempt. A plan without the model gets the same review on its usual one.
+let noStronger = false;
+// The CLI's words for a model it will not use.
+const MODEL_REFUSED = /issue with the selected model|may not exist or you may not have access|model\b[^\n]*\b(?:not available|not found|not supported)/i;
+
+// The review of a site project (`oversight`): one session on the stronger model with the project's whole history. Its prompt
+// begins with the words the cost report names it by (`cost_report.kind_of`).
+const reviewPrompt = (why) => `Review one site project: this run was started by: ${why}. Call work.next for your project, then task.next with its project_id for its task. It is a review of everything the project has tried: follow its instruction, find why its rounds keep failing and fix it, and finish with act.complete. When act.complete says the session ends, stop.`;
+
 async function sessionKind(work, reason) {
   const agent = AGENTS[work];
+  const settings = await sessionSettings();
+  if (!settings) throw new Error("the app can't be asked what a session runs on (Agent Settings); none starts until it answers");
+  // A site session the app names a stronger model for is the review: the main model's settings (its effort), that model
+  // (or the main one itself where a stronger one was refused before: `noStronger`), and a prompt of its own.
+  const stronger = work === "site" && /^claude-/.test(workModel || "");
+  // A parser session the app says is for a recipe runs on the main model, as a main session does.
+  const chosen = settings.kinds[stronger || (work === "parser" && workModel === "sonnet") ? "main" : agent.setting || "main"];
   // The public web (the title pass: none at all), no shell, no files.
   const webTools = agent.webTools ?? "WebSearch,WebFetch";
   const held = agent.context ? await ownerContext(agent.context) : null;
+  const agentTools = agent.tools;
   return {
+    name: work, // the kind's name, which the session's telemetry carries (`otelEnv`)
     mode: agent.mode,
     prefix: agent.mode,
     isSeat: !!agent.seat,
     seat: null, // the seat the app hands out, put here by `run` (`takeSeat`) once the session has said it started
-    // A parser session the app says is for a recipe runs on the default model (Sonnet) at its default effort.
-    model: (work === "parser" && workModel === "sonnet" ? MODEL : agent.model) || MODEL,
-    effort: (work === "parser" && workModel === "sonnet" ? EFFORT : agent.effort) || EFFORT,
+    model: stronger && !noStronger ? workModel : chosen.model,
+    effort: chosen.effort,
+    stronger,
+    fallbackModel: chosen.model,
     server: "jobsearch",
     browser: !!agent.browser,
     // The browser's kinds have no turn cap (null): the app boxes each item's time instead.
-    maxTurns: agent.maxTurns === null ? null : agent.maxTurns || MAX_TURNS,
-    timeoutMs: agent.untimed ? agent.timeoutMs : agent.timeoutMs || RUN_TIMEOUT_MS,
+    maxTurns: agent.maxTurns === null ? null : String(settings.most_steps),
+    timeoutMs: (agent.untimed ? settings.browser_session_minutes || 0 : settings.longest_session_minutes) * 60_000,
     system: [agent.file ? (await instructionTexts([agent.file, ...(agent.also || [])])).join("\n\n") : "", held?.text]
       .filter(Boolean).join("\n\n"),
     contextDigest: held ? held.digest : null,
-    prompt: agent.prompt(reason),
+    prompt: stronger ? reviewPrompt(reason) : agent.prompt(reason),
     webTools,
-    allowed: [...agent.tools, ...webTools.split(",").filter(Boolean)],
-    doorTools: agent.tools.map((t) => t.replace(/^mcp__jobsearch__/, "")).join(","),
+    allowed: [...agentTools, ...webTools.split(",").filter(Boolean)],
+    // The tools the door lists this session: the allowed ones of its own server and no others.
+    doorTools: agentTools.filter((t) => t.startsWith(`mcp__${agent.browser ? "resumebot-browser" : "jobsearch"}__`))
+      .map((t) => t.replace(/^mcp__[^_]+__/, "")).join(","),
   };
 }
 
@@ -631,27 +766,28 @@ function poolWork(next) {
 // Undefined when the app can't be asked. The runner asks for the pool's work (`?only=any`).
 // The item the app claimed for this runner with its answer (`claim`, and the ids of `item`), or null: the session started
 // for it names the claim (`X-Claim`) and its first prompt names the item, so its own take-next call returns exactly that.
-let workClaim = null;
 // A command the app's dispatcher sent (docs/PRD.md 47.1, a signed wake with `claim`): the item is already claimed for this
 // runner, so the run it starts does not ask. Taken by the run that starts for it (`chooseWork`).
 let commanded = null;
 
+// Returns { work, claim }: the work (undefined when the app can't be asked) and the claim made with it, which belongs to the
+// caller alone (no shared state: a reply landing late must not change the claim of a run that has started meanwhile).
 async function askWork() {
-  workClaim = null;
+  let claim = null;
   try {
     const res = await fetch(`${APP_API}/api/v1/agent/work?only=${POOL}${/^session-\d+$/.test(RUNNER) ? `&runner=${RUNNER}` : ""}`, {
       headers: { Authorization: `Bearer ${agentToken()}` },
       signal: AbortSignal.timeout(10_000),
     });
     const reply = await res.json().catch(() => ({}));
-    workModel = res.ok && reply.model === "sonnet" ? reply.model : null;
-    workClaim = res.ok && reply.claim ? { id: String(reply.claim), ids: Array.isArray(reply.item?.ids) ? reply.item.ids.map(String) : [] } : null;
-    if (res.ok && "next" in reply) return poolWork(reply.next);
+    workModel = res.ok ? modelNamed(reply.model) : null;
+    claim = res.ok && reply.claim ? { id: String(reply.claim), ids: Array.isArray(reply.item?.ids) ? reply.item.ids.map(String) : [] } : null;
+    if (res.ok && "next" in reply) return { work: poolWork(reply.next), claim };
     log(`asking for work refused: ${res.status}`);
   } catch (e) {
     log(`asking for work failed: ${e.message}`);
   }
-  return undefined;
+  return { work: undefined, claim: null };
 }
 
 // The kind of work a wake's reason names, for when the app can't be asked. A wake that says a search started is a
@@ -674,36 +810,79 @@ function wakeWork(reason) {
 
 // The work for this run: the app's word, or, when it can't be asked, the wake's reason (`wakeWork`). With the app out of
 // reach, a reason that names no kind of work starts nothing.
+// Returns { work, claim }.
 async function chooseWork(reason) {
   if (commanded) {
     const told = commanded;
     commanded = null;
-    workModel = told.model === "sonnet" ? "sonnet" : null;
-    workClaim = { id: told.claim, ids: told.ids };
+    workModel = modelNamed(told.model);
     const named = poolWork(told.kind);
-    if (named) return named;
-    workClaim = null; // not a kind this runner has a session for: the claim lapses with its lease
-    return null;
+    // A kind this runner has no session for: the claim lapses with its lease.
+    return named ? { work: named, claim: { id: told.claim, ids: told.ids } } : { work: null, claim: null };
   }
   const asked = await askWork();
-  if (asked !== undefined) return asked;
+  if (asked.work !== undefined) return asked;
   const named = wakeWork(reason);
-  if (named) return named;
+  if (named) return { work: named, claim: null };
   log(`the app can't be reached; no session for: ${reason}`);
-  return null;
+  return { work: null, claim: null };
 }
 
-// The models a seat can name: the app says "opus" or "sonnet", the install says which Claude model each is.
-const SEAT_MODELS = { opus: process.env.SCOUT_OPUS_MODEL || "claude-opus-5-5", sonnet: MODEL };
+// The id Claude Code gives the session's transcript, chosen here so the runner can find the transcript after a kill
+// (`transcriptSpend`). Set by `run` for the one session at a time.
+let claudeSessionId = null;
+function sessionIdArgs() {
+  return claudeSessionId ? ["--session-id", claudeSessionId] : [];
+}
 
-// The claude command line for a seat: one turn, the app's own system text, no tools and no MCP door. Caching is off in the
-// environment (`run`): the turn is one call, so a cache write would only cost more.
+// The claude command line for a seat: one turn, the app's own system text, no tools and no MCP door. The prompt is not on it:
+// `runClaude` sends it on stdin (`-p` with no text reads it), because a role's prompt can pass the Windows command line's
+// cap near 32,000 characters. Prompt caching stays on: the system text's stable part is the same for every role of the
+// owner, so the packets after the first read it from the cache (2026-12-01).
 function seatArgs(seat) {
   return [
-    "-p", seat.prompt, "--model", SEAT_MODELS[seat.model] || MODEL, "--system-prompt-file", SYSTEM_FILE,
+    "-p", "--model", seat.model, "--system-prompt-file", SYSTEM_FILE,
     "--tools", "", "--strict-mcp-config", "--output-format", "json",
+    ...sessionIdArgs(),
     ...(seat.effort ? ["--effort", seat.effort] : []),
   ];
+}
+
+// The VPN rule (the owner, 2026-11-21: "everything related to job searches. all the time. to use the VPN"): when the launcher's
+// tunnel proxy is up (JOBSEARCH_EGRESS_PROXY), the session's own web fetches (WebFetch runs in the local claude process) leave through it.
+// The app's own doors on this PC and Claude's own hosts stay off the tunnel. Nothing is added when no tunnel runs.
+const NO_TUNNEL = "127.0.0.1,localhost,::1,.anthropic.com,anthropic.com,.claude.ai,claude.ai,.claude.com,claude.com,.statsig.com,.sentry.io";
+function tunnelEnv(env) {
+  const proxy = String(env.JOBSEARCH_EGRESS_PROXY || "").trim();
+  if (!proxy) return {};
+  return { HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, NO_PROXY: NO_TUNNEL, no_proxy: NO_TUNNEL };
+}
+
+// Claude Code's own telemetry (the owner, 2026-12-01, the bandwidth question: meter Claude's traffic per lane and kind): each
+// session sends its API-request log records, as OTLP/JSON, to the app's own door on this PC (`/otlp`, the engine's), tagged
+// with this runner's lane number and the session's kind. Never a content flag (OTEL_LOG_*), never headers, never the
+// DISABLE_* switches: the owner's own Claude telemetry stays on. Whatever OTEL_* the host environment carried is removed first.
+const otelValue = (v) => String(v ?? "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 40) || "unknown";
+function otelEnv(env, { lane, kind }) {
+  for (const name of Object.keys(env)) if (/^OTEL_/i.test(name)) delete env[name];
+  const listed = String(env.NO_PROXY || env.no_proxy || "").split(",").map((h) => h.trim()).filter(Boolean);
+  if (!listed.includes("127.0.0.1")) listed.push("127.0.0.1");
+  env.NO_PROXY = env.no_proxy = listed.join(",");
+  env.CLAUDE_CODE_ENABLE_TELEMETRY = "1";
+  env.OTEL_LOGS_EXPORTER = "otlp";
+  env.OTEL_METRICS_EXPORTER = "none";
+  env.OTEL_TRACES_EXPORTER = "none";
+  env.OTEL_EXPORTER_OTLP_PROTOCOL = "http/json";
+  env.OTEL_EXPORTER_OTLP_ENDPOINT = `${APP_API}/otlp`; // the HTTP exporter adds /v1/logs
+  env.OTEL_LOGS_EXPORT_INTERVAL = "1000";
+  env.OTEL_RESOURCE_ATTRIBUTES = `resumebot.lane=${otelValue(lane)},resumebot.kind=${otelValue(kind)}`;
+}
+
+// The built-in tools of a session. When a VPN is wanted (JOBSEARCH_EGRESS_WANTED=1) and no tunnel is up, WebFetch is left out: it would
+// read directly from this PC. (WebSearch runs on Anthropic's side, never from this PC.)
+function sessionTools(webTools, env) {
+  if (env.JOBSEARCH_EGRESS_WANTED !== "1" || String(env.JOBSEARCH_EGRESS_PROXY || "").trim()) return webTools;
+  return String(webTools).split(",").filter((t) => t.trim() !== "WebFetch").join(",");
 }
 
 // The claude command line for one session. The instructions are not on it: `run` writes them to SYSTEM_FILE first.
@@ -716,9 +895,10 @@ function claudeArgs(kind) {
     ...(kind.maxTurns ? ["--max-turns", kind.maxTurns] : []),
     ...(kind.effort && kind.effort !== "none" ? ["--effort", kind.effort] : []),
     "--mcp-config", MCP_CONFIG, "--strict-mcp-config",
-    "--tools", kind.webTools, "--allowedTools", ...kind.allowed,
+    "--tools", sessionTools(kind.webTools, process.env), "--allowedTools", ...kind.allowed,
     // Sessions are kept (under /home/node/.claude) so a run's reasoning can be traced.
     "--output-format", "json",
+    ...sessionIdArgs(),
   ];
 }
 
@@ -771,6 +951,7 @@ const PROMPT_CACHE_TTL = "5m";
 const END_HOOK_TOOLS = [
   "mcp__jobsearch__jobs_analysis_submit",
   "mcp__jobsearch__jobs_employer_report", "mcp__resumebot-browser__browser_next_item",
+  "mcp__jobsearch__act_complete", "mcp__jobsearch__jobs_coach_submit",
 ];
 
 // The settings a lane's Claude folder holds: the cache lifetime, and the hook that ends a session when its work is accepted
@@ -796,55 +977,15 @@ function claudeSettings(dir, { node = process.execPath, hook = END_HOOK } = {}) 
   return next;
 }
 
-// A browser session's two servers: the app's browser door, behind its own token, told which session calls (the app keeps
-// each session's run apart by it), and the DevTools MCP server, which attaches to the one shared Chrome (`ensureBrowser`)
-// and leaves it open when the session ends. On Windows npx is a .cmd file, which only cmd.exe runs.
-function browserServers({ apiUrl = APP_API, token = secret("browser-token"), pkg = BROWSER_MCP, browserUrl = BROWSER_URL, sessionId = "", claim = "", windows = WINDOWS } = {}) {
-  // Only the tools a reader uses: navigation, input and debugging (snapshot, evaluate_script). The performance, emulation,
-  // network and memory categories are about 15 tool definitions that no instruction names, sent on every turn.
-  // Through the launcher's bridge a session connects to an address that names it (docs/PRD.md 52.2): the bridge knows whose
-  // each tab is, and registers it with the app. Otherwise the DevTools port is named as it always was.
-  const target = BROWSER_BRIDGE && sessionId
-    ? ["--wsEndpoint", `ws://127.0.0.1:${BROWSER_PORT}/devtools/browser/${encodeURIComponent(sessionId)}?key=${encodeURIComponent(bridgeKey())}`]
-    : ["--browserUrl", browserUrl];
-  const args = ["-y", pkg, ...target, "--usageStatistics=false", "--performanceCrux=false",
-    "--no-category-performance", "--no-category-emulation", "--no-category-network", "--no-category-memory"];
+// A browser session's one server: the app's browser door, behind its own token, told which session calls (the app keeps
+// each session's run apart by it). Its page tools are the session's only browser.
+function browserServers({ apiUrl = APP_API, token = secret("browser-token"), sessionId = "", claim = "", doorTools = "", context = "" } = {}) {
   return {
     "resumebot-browser": {
       type: "http", url: `${apiUrl}/mcp-browser/`,
-      headers: { Authorization: `Bearer ${token}`, ...(sessionId ? { "X-Session-Id": sessionId } : {}), ...(claim ? { "X-Claim": claim } : {}), ...(NAMED ? { "X-Runner": `${NAMED}/${RUNNER_START}` } : {}) },
-    },
-    "chrome-devtools": {
-      type: "stdio", ...(windows ? { command: "cmd", args: ["/c", "npx", ...args] } : { command: "npx", args }),
-      env: { CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: "1" },
+      headers: { Authorization: `Bearer ${token}`, ...(sessionId ? { "X-Session-Id": sessionId } : {}), ...(claim ? { "X-Claim": claim } : {}), ...(context ? { "X-Context": context } : {}), ...(doorTools ? { "X-Tools": doorTools } : {}), ...(NAMED ? { "X-Runner": `${NAMED}/${RUNNER_START}` } : {}) },
     },
   };
-}
-
-// The shared browser, through the launcher's bridge (lanes-local.mjs runs it; it starts the profile's Chrome itself, or
-// attaches the owner's): "" when a browser session can attach, else the one line Wake up and Run say (the bridge is not
-// running, or open Chrome, switch remote debugging on, or Allow it).
-async function ensureBrowser() {
-  try {
-    const res = await fetch(`${BROWSER_URL}/json/version`, { headers: bridgeHeaders(), signal: AbortSignal.timeout(OWN_CHROME_WAIT_MS) });
-    if (res.ok) return "";
-    const said = await res.json().catch(() => ({}));
-    return String(said.why || `the browser bridge answered ${res.status}`);
-  } catch (e) {
-    return `the browser bridge is not running on ${BROWSER_URL} (lanes-local.mjs starts it): ${e.message}`;
-  }
-}
-
-// Why the owner's Chrome cannot take browser jobs now, from the bridge without connecting ("" when it can, or may), or
-// null when there is no answer (no bridge, or SCOUT_BROWSER=profile). Said to the app between sessions.
-async function ownBrowserStatus() {
-  if (BROWSER_MODE !== "own") return null;
-  try {
-    const res = await fetch(`${BROWSER_URL}/status`, { headers: bridgeHeaders(), signal: AbortSignal.timeout(2000) });
-    return res.ok ? String((await res.json()).why || "") : null;
-  } catch {
-    return null;
-  }
 }
 
 let running = false;
@@ -1014,7 +1155,14 @@ function spendOf(parsed) {
   const input = Number(u.input_tokens || 0) + Number(u.cache_creation_input_tokens || 0) + Number(u.cache_read_input_tokens || 0);
   const output = Number(u.output_tokens || 0);
   if (!(cost > 0) && !input && !output) return null;
-  return { cost_usd: cost > 0 ? cost : null, input_tokens: input, output_tokens: output };
+  // What of the input was cache, read and written (kept per seat: the saving of the cache is read from it). Said only
+  // when there was some.
+  const read = Number(u.cache_read_input_tokens || 0);
+  const written = Number(u.cache_creation_input_tokens || 0);
+  return {
+    cost_usd: cost > 0 ? cost : null, input_tokens: input, output_tokens: output,
+    ...(read > 0 ? { cache_read_tokens: read } : {}), ...(written > 0 ? { cache_write_tokens: written } : {}),
+  };
 }
 
 // What a session's "ended" heartbeat adds about its cost (`spendOf`): nothing when the result gave none.
@@ -1022,13 +1170,17 @@ function spendReport(spend) {
   return spend ? { spend } : {};
 }
 
-// How long the runner is held when the limit's words gave no time for it to lift.
-const LIMIT_HOLD_MS = 30 * 60_000;
+// How long the runner is held when the limit's words gave no time for it to lift: the owner's minutes
+// (`usage_limit_retry_minutes`, said with the session settings), half an hour when the app has not said.
+function limitHoldMs() {
+  const minutes = Number(SETTINGS?.usage_limit_retry_minutes);
+  return (minutes > 0 ? minutes : 30) * 60_000;
+}
 
-// A runner whose session ended at the usage limit asks the app for no work until the limit lifts, or for half an hour
-// when the words gave no time. A hold is said once, and only ever gets longer.
+// A runner whose session ended at the usage limit asks the app for no work until the limit lifts, or for the owner's
+// retry minutes when the words gave no time. A hold is said once, and only ever gets longer.
 function holdLane(limit) {
-  const until = limit.resets_at ? Date.parse(limit.resets_at) : Date.now() + LIMIT_HOLD_MS;
+  const until = limit.resets_at ? Date.parse(limit.resets_at) : Date.now() + limitHoldMs();
   if (!(until > holdUntil)) return;
   holdUntil = until;
   log(`usage limit: holding until ${new Date(until).toISOString()}`);
@@ -1188,6 +1340,19 @@ function endReason(result, parsed, limit, failed) {
   return "reason=claude-reported-error";
 }
 
+// Whether a session failed with no turn taken and for no reason of its own work: its words when it did, else null. Not a
+// usage limit, not a timeout; an unreadable result or one of at most one turn counts as no turn taken.
+function tookNoTurn(result) {
+  if (result.timedOut || result.own) return null;
+  let parsed = null;
+  try { parsed = JSON.parse(result.out); } catch { /* an unreadable result */ }
+  if (!(result.code !== 0 || (parsed && parsed.is_error))) return null;
+  const words = [parsed && parsed.result, ...(parsed && Array.isArray(parsed.errors) ? parsed.errors : []), result.err, parsed ? "" : result.out]
+    .filter(Boolean).join("\n");
+  if (usageLimit(words)) return null;
+  return !parsed || !(Number(parsed.num_turns) > 1) ? { words } : null;
+}
+
 function runClaude(kind, env) {
   return new Promise((resolve) => {
     const found = claudeCommand();
@@ -1205,9 +1370,14 @@ function runClaude(kind, env) {
       env, cwd: WORKDIR, windowsHide: true,
       // Windows: no input at all (see the header). Elsewhere the session has the pipe it always had, and is the leader of a
       // process group of its own, so that stopping it stops what it started too (`killChild`).
-      ...(WINDOWS ? { stdio: ["ignore", "pipe", "pipe"] } : { detached: true }),
+      // A seat's prompt goes in on stdin.
+      ...(WINDOWS ? { stdio: [kind.seat ? "pipe" : "ignore", "pipe", "pipe"] } : { detached: true }),
     });
     current = child;
+    if (kind.seat) {
+      child.stdin.on("error", () => {}); // a session that ended before it read its prompt says so in its own exit
+      child.stdin.end(String(kind.seat.prompt ?? ""));
+    }
     let out = "";
     let err = "";
     let timedOut = false;
@@ -1237,7 +1407,7 @@ async function finish(chainOn) {
       pending = null;
       requestRun(`follow-up: ${why}`);
     } else if (chainOn) {
-      const next = await askWork();
+      const { work: next } = await askWork(); // its claim lapses with its lease: the run it starts asks for its own
       if (next) requestRun(`more work: ${next}`);
     }
   } catch (e) {
@@ -1290,12 +1460,11 @@ async function run(reason) {
   let chainOn = false;
   // Set when the session ended at the subscription's usage limit (`usageLimit`): the app is told with the end.
   let limit = null;
+  let cleanEnd = false; // Claude printed its result and was not stopped
   let spend = null; // what the session cost at API prices, from Claude Code's own result (`spendReport`)
-  // A browser session: why its browser could not be had ("" when it was), told to the app with the end.
-  let browserSaid = null;
   let seat = null; // the seat this session took, when its work is a seat
   try {
-    const work = await chooseWork(reason);
+    const { work, claim } = await chooseWork(reason);
     if (!work) {
       // The runner looks often: it says there is nothing waiting the first time, not each time until there is work.
       if (!laneIdleSaid) log(`nothing waiting (${reason})`);
@@ -1306,12 +1475,17 @@ async function run(reason) {
     laneIdleSaid = false;
     const started = Date.now();
     const kind = await sessionKind(work, reason);
-    const claim = workClaim; // what the app claimed for this session with its answer (`askWork`)
-    workClaim = null;
-    if (claim) kind.prompt += ` The app has claimed this for you: ${claim.ids.join(", ")}. Your first call for work returns it.`;
+    // A browser session's first message is the same every time (cacheable): its claim is in the door's `X-Claim` header.
+    if (claim && !kind.browser) kind.prompt += ` The app has claimed this for you: ${claim.ids.join(", ")}. Your first call for work returns it.`;
     mode = kind.mode;
     sessionId = `${kind.prefix}-${randomBytes(6).toString("hex")}`;
-    log(`${kind.mode} run start (${reason}) session ${sessionId}`);
+    claudeSessionId = randomUUID();
+    try {
+      writeFileSync(LIVE_FILE, JSON.stringify({ sessionId, claudeId: claudeSessionId, folder: claudeFolder() }));
+    } catch (e) {
+      log(`couldn't note the live session: ${e.message}`);
+    }
+    log(`${kind.mode} run start (${reason}) session ${sessionId} model=${kind.model} effort=${kind.effort || "none"}${claim ? ` claim=${claim.id} items=${claim.ids.length}` : " claim=none"}`);
     // Before Claude calls jobs.profile, so the app knows this session is on the open search.
     // Pause everything is this `stop` in the app's reply to a heartbeat (it is the same word the peak-hours blackout
     // uses): no session starts, and the one running is ended (the beat below, which on Windows ends its whole process
@@ -1335,13 +1509,8 @@ async function run(reason) {
       }
       kind.seat = seat;
     }
-    if (kind.browser) {
-      const why = await ensureBrowser();
-      browserSaid = why;
-      if (why) throw new Error(why);
-    }
     // A seat has no MCP door, so no config for it.
-    if (!seat) writePrivate(MCP_CONFIG, JSON.stringify({ mcpServers: kind.browser ? browserServers({ sessionId, claim: claim?.id }) : {
+    if (!seat) writePrivate(MCP_CONFIG, JSON.stringify({ mcpServers: kind.browser ? browserServers({ sessionId, claim: claim?.id, doorTools: kind.doorTools, context: kind.contextDigest || "" }) : {
       [kind.server]: {
         type: "http", url: APP_MCP,
         headers: {
@@ -1391,6 +1560,8 @@ async function run(reason) {
       env.SCOUT_END_MARK = END_MARK;
       rmSync(END_MARK, { force: true });
     }
+    Object.assign(env, tunnelEnv(process.env));
+    otelEnv(env, { lane: (/(\d+)$/.exec(RUNNER) || [0, 0])[1], kind: kind.name });
     // Load the app's tools up front. Claude Code otherwise defers MCP tools behind its ToolSearch tool, which
     // `--tools` leaves out.
     env.ENABLE_TOOL_SEARCH = "false";
@@ -1398,15 +1569,31 @@ async function run(reason) {
     // over 200,000 characters (REPLY_CEILING_CHARS, planengine/budget.py): 50,000 tokens at four characters a token, up
     // to 100,000 at two (dense JSON). So a reply the app sends always arrives whole.
     env.MAX_MCP_OUTPUT_TOKENS = "100000";
-    // A seat is one call: a cache would only be written, never read.
-    if (seat) env.DISABLE_PROMPT_CACHING = "1";
-    const result = await runClaude(kind, env);
+    let result = await runClaude(kind, env);
+    // A review on the stronger model that was refused before it took a turn (the account has none of it, or the CLI would
+    // not start it): the same session once more on the main model, with the same claim and instruction. The refusal's own
+    // words, not any failure, make the model the account's no-go for the reviews after it (`noStronger`).
+    const refused = kind.stronger && kind.model !== kind.fallbackModel ? tookNoTurn(result) : null;
+    if (refused) {
+      if (MODEL_REFUSED.test(refused.words)) noStronger = true;
+      log(`${kind.mode} run: the stronger model ${kind.model} gave no turn; trying again on ${kind.fallbackModel}${noStronger ? " (and for the reviews after this)" : ""}`);
+      kind.model = kind.fallbackModel;
+      claudeSessionId = randomUUID(); // the first attempt's id may be in use
+      try {
+        writeFileSync(LIVE_FILE, JSON.stringify({ sessionId, claudeId: claudeSessionId, folder: claudeFolder() }));
+      } catch (e) {
+        log(`couldn't note the live session: ${e.message}`);
+      }
+      rmSync(END_MARK, { force: true });
+      result = await runClaude(kind, env);
+    }
     let summary = `exit=${result.code}${result.signal ? ` signal=${result.signal}` : ""}${result.timedOut ? " TIMED OUT" : ""}`;
     let failed = result.timedOut || result.code !== 0;
     let answer = null; // a seat's answer for the app, sent once the session's outcome is known
     try {
       const parsed = JSON.parse(result.out);
       if (parsed.is_error) failed = true;
+      cleanEnd = !result.timedOut && !result.signal;
       spend = spendOf(parsed);
       if (seat) {
         answer = { text: String(parsed.result ?? ""), spend };
@@ -1429,8 +1616,15 @@ async function run(reason) {
       summary += ` ended by the hook after ${endedBy}`;
     }
     rmSync(END_MARK, { force: true });
-    if (seat) await answerSeat(sessionId, seat, answer || { text: "", spend: null, error: "Claude gave no result" });
-    log(`${kind.mode} run end (${Math.round((Date.now() - started) / 1000)}s) ${summary}`);
+    // At the usage limit the try is not the writer's: the app counts nothing against the seat (`no_try`).
+    if (seat) {
+      const body = answer || { text: "", spend: null, error: "Claude gave no result" };
+      await answerSeat(sessionId, seat, limit ? { ...body, error: `usage limit: ${String(limit.words || body.error || "").slice(0, 300)}`, no_try: true } : body);
+    }
+    // The outcome, the cost, the tokens and Claude's own session id (to find the transcript); never the session's words.
+    const outcome = limit ? "limit" : result.timedOut ? "timed_out" : failed ? "failed" : "ok";
+    const spent = spend ? ` cost=${spend.cost_usd == null ? "none" : `$${spend.cost_usd.toFixed(4)}`} tokens_in=${spend.input_tokens} tokens_out=${spend.output_tokens}` : " cost=none";
+    log(`${kind.mode} run end (${Math.round((Date.now() - started) / 1000)}s) outcome=${outcome}${spent} claude=${claudeSessionId} ${summary}`);
     if (limit) {
       log(`${kind.mode} run stopped: Claude's usage limit (${limit.words}); the app is told`);
       log(`${kind.mode} run ended at Claude's usage limit; ${limit.resets_at ? `it lifts at ${limit.resets_at}` : "no time was given for it to lift"}`);
@@ -1446,7 +1640,13 @@ async function run(reason) {
     // The instructions go before the app hears that the session ended.
     dropSystemFile();
     // Always say it ended, however it ended (and, when it did, that it was Claude's usage limit that ended it).
-    if (sessionId) await report(sessionId, "ended", { ...limitReport(limit), ...spendReport(spend), ...(browserSaid === null ? {} : { browser: browserSaid }) });
+    // A session that printed no result (stopped at the run limit, by a stop or a restart) is counted from its transcript.
+    if (!spend && claudeSessionId) {
+      const partial = transcriptSpend(claudeSessionId);
+      if (partial) spend = { ...partial, killed: !cleanEnd };
+    }
+    if (sessionId) await reportEnded(sessionId, { ...limitReport(limit), ...spendReport(spend) });
+    claudeSessionId = null;
     await finish(chainOn);
   }
 }
@@ -1539,7 +1739,8 @@ const server = createServer((req, res) => {
   }
   // The runner states what is behind the connection.
   declare();
-  void announceStart();
+  endLeftBehind();
+  void announceStart().then(resendUnsent);
 });
 // Nothing to listen on (the port is taken, the address is not this machine's): say so and stop, with no stack trace.
 server.on("error", (e) => {
@@ -1564,6 +1765,11 @@ process.on("uncaughtException", (e) => {
 });
 // Stop the session running and go.
 let stopping = false;
+// Whatever way the runner exits (a crash, a server error), a session still going goes with it: off Windows it is in a group of
+// its own and would outlive the runner (`killChild` is synchronous). Windows' job object covers it there.
+process.on("exit", () => {
+  if (current) killChild(current, "SIGKILL");
+});
 function shutdown(why) {
   if (stopping) return;
   stopping = true;

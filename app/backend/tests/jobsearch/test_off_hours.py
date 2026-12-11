@@ -1,6 +1,6 @@
 """The owner's off hours: the pool starts work of its own only in the window (1 to 7 AM
 unless the owner chose another), what the owner starts runs at any time, a search round the pool starts follows the
-once-a-day rule for reads and titles as for the search, the shared Chrome's wake and the page's counts. Everything here
+once-a-day rule for reads and titles as for the search, the shared browser's wake and the page's counts. Everything here
 is made up."""
 
 from datetime import UTC, datetime, timedelta
@@ -14,7 +14,7 @@ from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import numbers as mission_numbers
 from app.jobsearch.models import Opportunity, Packet, SearchRun
 from app.jobsearch.pool import core as pool
-from app.jobsearch.profile.schema import Settings
+from app.jobsearch.profile.schema import NETWORK_MISSIONS, Settings, grid_of
 from app.jobsearch.research import analysis
 from app.jobsearch.work import hours as night
 from app.jobsearch.work import session_kinds
@@ -23,16 +23,10 @@ from app.settings import settings
 from app.sites.models import Site
 from tests.builders import analysis_setup, browser_world
 from tests.jobsearch.test_browser_work_pool import _role
-from tests.jobsearch.test_morning_tabs import (
-    _made,
-    _pass,
-    at,
-    went,  # noqa: F401 (a fixture)
-)
 from tests.jobsearch.test_pool_queue import KINDS, _asks, _count, _drafted
 from tests.support import DEFAULT_OWNER as OWNER
 from tests.support import OWNER as TESTER
-from tests.support import committed, forget_asks
+from tests.support import committed, forget_asks, save_settings, ticked_except
 
 
 def _at(hour: int, minute: int = 0) -> datetime:
@@ -40,55 +34,30 @@ def _at(hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 10, 16, hour, minute, tzinfo=UTC) + timedelta(hours=4)
 
 
+#: The missions of the grid that search (the schedule's reads of boards, the scout, the browser's queue, Follow up and
+#: the mail): the ones a "by day" test shuts, while the research of the finds and of employers stay ticked, as they
+#: are every hour by default (PRD 25.10).
+SEARCHING = ("read_boards", "scout_boards", "read_browser", "followup", "read_mail")
+
+
+def _hours(monkeypatch, inside: bool) -> None:
+    """The clock reads the owner's off hours (the window the browser's queue still keeps to) and a ticked hour of every
+    grid, or neither and a ticked hour of no searching grid (research stays open: its default grid ticks every hour)."""
+    ticked = (lambda s, mission, now=None: True) if inside else ticked_except(*SEARCHING)
+    monkeypatch.setattr(night, "in_ticked", ticked)
+
+
 def _by_day(monkeypatch) -> None:
     """The pool is outside the owner's off hours (the tests are in them unless they say so)."""
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    _hours(monkeypatch, False)
 
 
-def test_the_off_hours_are_one_to_seven_local_time_by_default_and_the_owner_can_change_them(monkeypatch):
-    monkeypatch.setattr(settings, "timezone", "America/New_York")
-    on = Settings()
-    assert (on.off_hours_start, on.off_hours_end) == ("01:00", "07:00")
-    assert not night.in_off_hours(on, _at(0, 59)) and night.in_off_hours(on, _at(1, 0))
-    assert night.in_off_hours(on, _at(6, 59)) and not night.in_off_hours(on, _at(7, 0))
-    assert not night.in_off_hours(on, _at(12, 0)) and not night.in_off_hours(on, _at(23, 0))
-    late = Settings(off_hours_start="22:00", off_hours_end="04:00")  # across midnight
-    assert night.in_off_hours(late, _at(23, 0)) and night.in_off_hours(late, _at(3, 59))
-    assert not night.in_off_hours(late, _at(4, 0)) and not night.in_off_hours(late, _at(12, 0))
-    assert night.in_off_hours(Settings(off_hours_start="00:00", off_hours_end="00:00"), _at(12, 0)), "no window: always"
-
-
-def test_the_off_hours_began_at_the_window_start_even_when_the_window_crosses_midnight(monkeypatch):
-    monkeypatch.setattr(settings, "timezone", "America/New_York")
-    on = Settings()
-    assert night.off_hours_began(on, _at(3, 0)) == _at(1, 0) == night.off_hours_began(on, _at(1, 0))
-    late = Settings(off_hours_start="22:00", off_hours_end="04:00")
-    assert night.off_hours_began(late, _at(23, 0)) == _at(22, 0)
-    assert night.off_hours_began(late, _at(2, 0)) == _at(22, 0) - timedelta(days=1)
-    assert night.off_hours_began(Settings(off_hours_start="00:00", off_hours_end="00:00"), _at(12, 0)) is None
-
-
-def test_the_next_off_hours_start_is_the_first_window_start_after_now_from_inside_the_window_too(monkeypatch):
-    """What a refusal at Boardone stops it until (docs/PRD.md 48.14 d): by day that is tonight's start, inside the
-    window it is the next night's (the night after), and at the very start it is the following one."""
-    monkeypatch.setattr(settings, "timezone", "America/New_York")
-    on, tomorrow = Settings(), timedelta(days=1)
-    assert night.next_off_hours_start(on, _at(12, 0)) == _at(1, 0) + tomorrow, "by day: the next 1 AM"
-    assert night.next_off_hours_start(on, _at(0, 59)) == _at(1, 0), "a minute before the window"
-    assert night.next_off_hours_start(on, _at(1, 0)) == _at(1, 0) + tomorrow, "at the start, the next is tomorrow's"
-    assert night.next_off_hours_start(on, _at(3, 0)) == _at(1, 0) + tomorrow, "inside the window: the night after"
-    late = Settings(off_hours_start="22:00", off_hours_end="04:00")  # across midnight
-    assert night.next_off_hours_start(late, _at(23, 0)) == _at(22, 0) + tomorrow
-    assert night.next_off_hours_start(late, _at(2, 0)) == _at(22, 0), "after midnight, still inside last night's window"
-    assert night.next_off_hours_start(late, _at(12, 0)) == _at(22, 0)
-    every_hour = Settings(off_hours_start="00:00", off_hours_end="00:00")
-    assert night.next_off_hours_start(every_hour, _at(12, 0)) == _at(12, 0) + tomorrow, "no window: a day later"
-
-
-def test_the_off_hours_are_a_setting_on_the_missions_screen_with_times_of_day():
-    names = [n.name for n in mission_numbers.NUMBERS[mission_numbers.PEAK]]
-    assert "off_hours_start" in names and "off_hours_end" in names
-    assert mission_numbers.BY_NAME["off_hours_start"].kind == "time"
+def _clock_is(monkeypatch, moment: datetime) -> None:
+    """The window and the grid are read at `moment` whenever a call gives no time."""
+    wrapped_ticked = night.in_ticked
+    # the grids a new install starts with (the made-up profile ticks every hour)
+    monkeypatch.setattr(
+        night, "in_ticked", lambda s, mission, now=None: wrapped_ticked(Settings(), mission, now or moment))
 
 
 async def test_outside_the_off_hours_the_pool_starts_only_the_decks_research_and_no_packet_or_search(js, monkeypatch):
@@ -162,50 +131,47 @@ async def test_at_seven_fifty_eight_a_roles_source_and_read_items_wait_for_the_n
     until 1-7am", PRD 52.9): the items that get a role its original posting and its text, which the 2026-10-22 rule let
     go at any hour, keep to the off hours too, with the scans. The owner's own items do not (below)."""
     monkeypatch.setattr(settings, "timezone", "America/New_York")
-    wrapped = night.in_off_hours
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: wrapped(s, now or _at(7, 58)))
+    _clock_is(monkeypatch, _at(7, 58))
     await browser_world(extra_sites=False)
     assert await _pool_asks() is None, "a site's scan is scheduled: nothing for it at 07:58"
     await _role(1)  # a board role's original posting to find (a source item)
     await _role(2, link="https://careers.northwind2.test/jobs/2")  # a posting to read
     await _queue_made()
     assert await _pool_asks() is None, "a role's items are the backlog: nothing for them at 07:58 either"
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: wrapped(s, now or _at(6, 58)))
+    _clock_is(monkeypatch, _at(6, 58))
     assert await _pool_asks() == session_kinds.BROWSER_READER, "inside the window the night drains them"
 
 
 async def test_at_seven_fifty_eight_a_starred_roles_source_item_is_handed_out(js, monkeypatch):
     """What the owner starred is theirs, not the backlog: sourcing it is handed out at any hour."""
     monkeypatch.setattr(settings, "timezone", "America/New_York")
-    wrapped = night.in_off_hours
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: wrapped(s, now or _at(7, 58)))
+    _clock_is(monkeypatch, _at(7, 58))
     await browser_world(extra_sites=False)
     await _role(1, favorited_at=datetime.now(UTC))
     await _queue_made()
     assert await _pool_asks() == session_kinds.BROWSER_READER
 
 
-async def test_at_half_past_six_the_morning_tabs_mission_runs_inside_the_window(js, went):  # noqa: F811
-    assert night.in_off_hours(Settings(), at(6, 30)), "06:30 is inside the owner's off hours"
-    await _made()
-    runs = await _pass(at(6, 30))
-    assert went["count"] == 1 and [r.outcome for r in runs] == ["done"], "Go opened the batch all the same"
-
-
-async def test_when_the_window_ends_the_health_line_says_what_was_left_and_why(js, monkeypatch):
+async def test_when_the_days_last_block_ends_the_health_line_says_what_was_left_and_why(js, monkeypatch):
+    """The window of 1 to 7 AM is now the ticked hours of the missions that read the network (a night is one calendar
+    day, the owner, 2026-11-28; PRD 25.10): the line is taken when the day's last block ends, not between two blocks."""
     monkeypatch.setattr(settings, "timezone", "America/New_York")
     await analysis_setup()
+    await save_settings(TESTER, run_hours={m: grid_of([*range(1, 7), *range(9, 11)]) for m in NETWORK_MISSIONS})
     async with db.session_factory()() as session:
         assert not await pool.note_window(session, TESTER, _at(6, 55))
-        assert await pool.note_window(session, TESTER, _at(7, 0)), "taken as the window ends"
-        assert not await pool.note_window(session, TESTER, _at(7, 5)), "once"
+        assert not await pool.note_window(session, TESTER, _at(7, 0)), "a later block (9 to 11) of the day is to come"
+        assert not await pool.note_window(session, TESTER, _at(9, 5))
+        assert not await pool.note_window(session, TESTER, _at(10, 55))
+        assert await pool.note_window(session, TESTER, _at(11, 0)), "taken as the day's last block ends"
         await session.commit()  # the lines are rows now: the schedule's loop commits them, and the page reads them
-    monkeypatch.setattr(pool, "owner_today", lambda now=None: _at(7, 0).astimezone(pool.owner_zone()).date())
+        assert not await pool.note_window(session, TESTER, _at(11, 5)), "once"
+    monkeypatch.setattr(pool, "owner_today", lambda now=None: _at(11, 0).astimezone(pool.owner_zone()).date())
     async with db.session_factory()() as session:
         lines = {k["kind"]: k["health"] for k in await pool.listing(session, TESTER)}
-    assert lines[pool.RESEARCHER].startswith("At 7:00 AM: 3 left"), lines[pool.RESEARCHER]
-    assert lines[pool.WRITER].startswith("At 7:00 AM: none left"), "the pool queues no packet, so none is left"
-    assert lines[pool.SEARCH].startswith("At 7:00 AM: ")
+    assert lines[pool.RESEARCHER].startswith("At 11:00 AM: 3 left"), lines[pool.RESEARCHER]
+    assert lines[pool.WRITER].startswith("At 11:00 AM: none left"), "the pool queues no packet, so none is left"
+    assert lines[pool.SEARCH].startswith("At 11:00 AM: ")
 
 
 async def test_the_owners_run_now_works_at_any_hour(js, client, monkeypatch, knocks):
@@ -252,18 +218,53 @@ async def test_by_day_the_pool_hands_out_a_scan_or_a_roles_backlog_item_only_whe
         assert await session_kinds.next_kind(session, OWNER) == session_kinds.BROWSER_READER, "a star needs no ask"
 
 
-async def test_by_day_the_pool_hands_out_the_mapping_of_a_new_site_unasked(js, monkeypatch):
-    """Training new sites can happen anytime (the owner, 2026-11-04). A map was a scheduled item, handed out only in
-    the off hours; it is the owner's now (`owners_item`)."""
+async def test_by_day_the_pool_hands_out_the_mapping_of_a_site_the_owner_added_only_in_the_off_hours(js, monkeypatch):
+    """Training a site the owner added went at any hour (the owner, 2026-11-04; narrowed 2026-11-22 to a site they
+    added); since 2026-11-23 it waits like every map ("if i add a site, or ask you to add it, it waits until midnight.
+    Thats the point of the timebox"; PRD 52.9), and since 2026-11-24 for the off hours: the map window is gone. A map
+    of such a site is queued at priority 0."""
+    await browser_world(extra_sites=False)
+    async with db.session_factory()() as session:
+        session.add(Site(owner=OWNER, url="https://jobs.otherboard.test/", kind="job_board", read_by="browser",
+                         created_at=datetime.now(UTC), added_by="owner"))
+        await session.commit()
+    _by_day(monkeypatch)
+    await _queue_made()
+    _hours(monkeypatch, False)
+    async with db.session_factory()() as session:
+        assert await session_kinds.next_kind(session, OWNER) is None, "outside the off hours it waits"
+    _hours(monkeypatch, True)
+    async with db.session_factory()() as session:
+        assert await session_kinds.next_kind(session, OWNER) == session_kinds.PATHFINDER
+
+
+async def test_a_map_the_app_queued_itself_goes_in_the_off_hours_or_when_the_owner_runs_it(js, monkeypatch):
+    """The owner, 2026-11-24: the map window is gone, a map step runs at any off hour. By day the maps the app queues
+    itself wait, no try used; Run now on the pathfinder takes them at any hour."""
+    monkeypatch.setattr(settings, "timezone", "America/New_York")
+
+    def clock_is(hour: int, minute: int = 0) -> None:
+        _clock_is(monkeypatch, _at(hour, minute))
+
     await browser_world(extra_sites=False)
     async with db.session_factory()() as session:
         session.add(Site(owner=OWNER, url="https://jobs.otherboard.test/", kind="job_board", read_by="browser",
                          created_at=datetime.now(UTC)))
         await session.commit()
-    _by_day(monkeypatch)
     await _queue_made()
-    async with db.session_factory()() as session:
-        assert await session_kinds.next_kind(session, OWNER) == session_kinds.PATHFINDER
+    clock_is(12)
+    assert await _pool_asks() is None, "by day: the map waits"
+    clock_is(3)
+    assert await _pool_asks() == session_kinds.PATHFINDER, "at any off hour (here 3 AM): handed out"
+    clock_is(12)
+    await committed(pool.run_kind, OWNER, pool.PATHFINDER)
+    assert await _pool_asks() == session_kinds.PATHFINDER, "the owner's Run now takes it at any hour"
+
+
+def test_the_off_hours_are_not_a_number_on_the_missions_screen_and_the_map_window_is_not():
+    names = [n.name for n in mission_numbers.NUMBERS[mission_numbers.PEAK]]
+    assert "off_hours_start" not in names and "off_hours_end" not in names, "the grid replaced them (PRD 25.10)"
+    assert "map_window_start" not in names and "map_window_hours" not in names
 
 
 async def test_the_pool_queues_nothing_for_the_title_checker_since_the_title_pass_is_retired(js):
@@ -271,10 +272,11 @@ async def test_the_pool_queues_nothing_for_the_title_checker_since_the_title_pas
         assert await pool.queue_kind(session, OWNER, pool.TITLE_CHECKER, manual=True) == 0, "the title pass is retired"
 
 
-async def test_the_nights_limits_and_schedules_start_as_the_audit_set_them(js):
+def test_the_nights_limits_and_schedules_start_as_the_audit_set_them():
     assert missions.kind_of(missions.ANALYSE).defaults["target"] == -1
-    for key in (missions.SCOUT, missions.ANALYSE, missions.RESEARCH):
-        assert missions.check_settings(key, {})["finish_by"] == "06:45"
+    assert missions.check_settings(missions.SCOUT, {})["finish_by"] == "06:45"
+    for key in (missions.ANALYSE, missions.RESEARCH):  # no finish time: the block's end stops them (PRD 25.10)
+        assert missions.check_settings(key, {})["finish_by"] is None
     assert missions.kind_of(missions.READ).first(None).schedule == {"kind": "daily", "at": "01:00"}
     assert missions.check_settings(missions.ANALYSE, {"target": 150})["target"] == 150, "150 is within the bounds"
 

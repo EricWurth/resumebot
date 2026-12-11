@@ -11,7 +11,6 @@ from sqlalchemy import select
 
 from app import db
 from app.jobsearch.browser import go_checks
-from app.jobsearch.browser.code import BrowserUnavailable, Page
 from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.mail import login as mail_login
@@ -20,11 +19,10 @@ from app.jobsearch.mail import sync as mail_sync
 from app.jobsearch.models import Opportunity, Packet
 from app.jobsearch.pipeline import board
 from app.models.work import TrailEvent
-from app.timeutil import owner_zone
 from tests.builders import counted, rank_roles
 from tests.employer_builders import make_employer
 from tests.jobsearch.example_world import example_world  # noqa: F401  (the fixture)
-from tests.support import OWNER, fake_go_window, pin_clock
+from tests.support import CHECK_PAGE, OWNER, fake_open_links, pin_clock, save_settings
 
 pytestmark = pytest.mark.usefixtures("example_world")
 
@@ -41,7 +39,7 @@ LIVE_LD_PAGE = ('<html><head><script type="application/ld+json">{"@type": "JobPo
                 "<body><p>Product Lead</p></body></html>")
 PAGES = {"/open": (200, OPEN_PAGE), "/gone": (404, "Not found"), "/removed": (410, "Gone"),
          "/closed-text": (200, GONE_TEXT_PAGE), "/expired": (200, EXPIRED_LD_PAGE), "/live": (200, LIVE_LD_PAGE),
-         "/blocked": (403, "Forbidden")}
+         "/blocked": (403, CHECK_PAGE), "/forbidden": (403, "Forbidden")}
 
 
 def fixture_internet(asked: list[str] | None = None):
@@ -142,7 +140,7 @@ class FakeInbox:
     def __exit__(self, *exc):
         return None
 
-    def read_headers(self, since, on_message, on_progress=None, *, flavour=None, stems=(), words=()):
+    def read_headers(self, since, on_message, on_progress=None, *, flavour=None, stems=(), words=(), leave_out=()):
         for uid, raw in enumerate(self.messages, start=1):
             on_message(raw, ("INBOX", uid))
         return len(self.messages)
@@ -176,7 +174,7 @@ def test_a_confirmation_counts_by_the_owners_day_not_the_day_on_the_senders_cloc
         b"Date: Thu, 05 Nov 2026 23:00:00 -0800\r\nMessage-ID: <m1@mail.example.test>\r\n"
         b"Content-Type: text/plain; charset=utf-8\r\n\r\nWe received your application.\r\n"]
     login = go_mail.Login("imap.example.test", 993, "me", "secret")
-    found = go_mail.read_confirmations(login, date(2026, 11, 6) + timedelta(days=go_mail.DAYS))
+    found = go_mail.read_confirmations(login, date(2026, 11, 6) + timedelta(days=60), 60)
     assert [seen.day for seen in found] == [date(2026, 11, 6)]
 
 
@@ -190,7 +188,7 @@ def test_mail_before_the_window_does_not_use_up_the_messages_the_window_may_read
         _mail(1, "Thank you for applying", sender, "We received your application.", date(2026, 11, 5)),
         _mail(2, "Thank you for applying", sender, "We received your application.", date(2026, 11, 7))]
     login = go_mail.Login("imap.example.test", 993, "me", "secret")
-    found = go_mail.read_confirmations(login, date(2026, 11, 6) + timedelta(days=go_mail.DAYS))
+    found = go_mail.read_confirmations(login, date(2026, 11, 6) + timedelta(days=60), 60)
     assert [seen.day for seen in found] == [date(2026, 11, 7)]
 
 
@@ -198,13 +196,7 @@ def test_mail_before_the_window_does_not_use_up_the_messages_the_window_may_read
 def pages(monkeypatch):
     asked: list[str] = []
     monkeypatch.setattr(polite, "make", fixture_internet(asked))
-    monkeypatch.setattr(go_checks, "start_browser", _chrome_up)
-    monkeypatch.setattr(go_checks, "browser_page", _no_browser)
     return asked
-
-
-async def _no_browser(link):
-    raise BrowserUnavailable("no browser in this test")
 
 
 # --- the mail ---------------------------------------------------------------------------------------------------------
@@ -314,7 +306,7 @@ async def test_mail_not_set_up_is_said_in_one_line_and_go_still_opens(js, monkey
     from app.jobsearch.browser import go as apply_go
 
     opened: list[str] = []
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window(opened))
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links(opened))
     monkeypatch.setattr(apply_go, "PAUSE", 0)
     await _add(role("a"))
     await _packet("a")
@@ -346,7 +338,7 @@ async def test_a_mailbox_that_cannot_be_read_is_said_and_go_goes_on(js, monkeypa
 @pytest.mark.parametrize(("path", "state"), [
     ("/open", go_checks.UNKNOWN), ("/live", go_checks.OPEN), ("/gone", go_checks.CLOSED),
     ("/removed", go_checks.CLOSED), ("/closed-text", go_checks.CLOSED), ("/expired", go_checks.CLOSED),
-    ("/blocked", go_checks.UNREADABLE),
+    ("/blocked", go_checks.UNREADABLE), ("/forbidden", go_checks.CLOSED),
 ])
 async def test_the_posting_check_reads_the_page_in_code(path, state):
     fetch = fixture_internet()()
@@ -356,6 +348,19 @@ async def test_the_posting_check_reads_the_page_in_code(path, state):
         await fetch.close()
     assert found == state
     assert bool(said) == (state in (go_checks.CLOSED, go_checks.UNREADABLE))
+
+
+@pytest.mark.parametrize("trouble", [polite.Stopped("a host is stopped"), polite.OwnConnectionDown("line down"),
+                                     polite.Rested("resting"), polite.EarlierRefusal("refused earlier")])
+async def test_the_apps_own_trouble_is_no_answer_of_the_posting_page_and_checks_unknown(trouble):
+    """Found in the 2026-12-01 review (fetch-pacing-10): a stopped host or a down line fell to the refusal branch and
+    marked the posting unreadable, "the site does not let the app read it". It says nothing of the posting."""
+    class Failing:
+        async def get(self, *args, **kwargs):
+            raise trouble
+
+    assert await go_checks.open_state(Failing(), "https://careers.example.test/open", TODAY) == (
+        go_checks.UNKNOWN, "")
 
 
 async def test_a_job_boards_page_is_never_fetched_it_goes_to_the_browser():
@@ -405,7 +410,7 @@ async def test_a_closed_posting_ends_the_role_and_a_page_code_cannot_read_become
 
 async def test_go_walks_ready_to_launch_until_the_batch_holds_its_number(js, mailbox, pages, monkeypatch,
                                                                               job_system):
-    monkeypatch.setattr(board, "APPLY_BATCH_DEFAULT", 2)
+    await save_settings(OWNER, ready_to_launch_size=2)
     mailbox.messages = [_mail(1, "Your application was sent to Firm b", f"Job Board <jobs-noreply@{JOB_SYSTEM}>",
                               "Your application was sent to Firm b. Product Lead b, Firm b.")]
     await _add(role("a", fit=9, apply_url="https://careers.example.test/expired"), role("b", fit=8),
@@ -417,24 +422,13 @@ async def test_go_walks_ready_to_launch_until_the_batch_holds_its_number(js, mai
 
 
 async def test_the_line_running_out_opens_what_passed(js, pages, monkeypatch):
-    monkeypatch.setattr(board, "APPLY_BATCH_DEFAULT", 3)
+    await save_settings(OWNER, ready_to_launch_size=3)
     await _add(role("a", fit=6, apply_url="https://careers.example.test/removed"), role("b", fit=5))
     out = await _prepare()
     assert [r.slug for r in out.ready] == ["b"] and len(out.skipped) == 1
 
 
 # --- the night's pre-check --------------------------------------------------------------------------------------------
-
-
-def test_the_pre_check_is_due_once_a_day_at_the_end_of_the_off_hours_window():
-    zone = owner_zone()
-    early = datetime.combine(TODAY, time(6, 0), zone)
-    on_time = datetime.combine(TODAY, time(6, 50), zone)
-    assert not go_checks.precheck_due(OWNER, early)
-    assert go_checks.precheck_due(OWNER, on_time)
-    go_checks._prechecked[OWNER] = TODAY
-    assert not go_checks.precheck_due(OWNER, on_time), "once a day"
-    assert go_checks.precheck_due(OWNER, on_time + timedelta(days=1))
 
 
 async def test_the_pre_check_checks_again_and_go_then_skips_what_it_checked(js, pages):
@@ -449,8 +443,15 @@ async def test_the_pre_check_checks_again_and_go_then_skips_what_it_checked(js, 
     assert [r.slug for r in out.ready] == ["b"] and pages == [], "Go re-checks only roles not checked in 12 hours"
 
 
-async def _chrome_up():
-    return ""
+async def test_a_check_stays_good_for_the_owners_hours_and_a_changed_number_is_the_next_read(js, pages):
+    checked = datetime.now(UTC) - timedelta(hours=3)
+    await _add(role("a", fit=6, apply_url="https://careers.example.test/gone", go_check="open", go_checked_at=checked),
+               role("b", fit=5, apply_url="https://careers.example.test/open"))
+    out = await _prepare()
+    assert [r.slug for r in out.ready] == ["a", "b"], "inside the default twelve hours: a stands"
+    await save_settings(OWNER, posting_check_fresh_hours=2)
+    out = await _prepare()
+    assert [r.slug for r in out.ready] == ["b"] and (await _roles())["a"].status == "gone_quiet", "a is checked again"
 
 
 async def test_an_opened_role_becomes_applied_when_the_mail_confirms_it_and_stays_when_it_does_not(js, mailbox, pages):
@@ -471,6 +472,42 @@ async def test_an_opened_role_becomes_applied_when_the_mail_confirms_it_and_stay
     assert roles["b"].status == "ready_to_launch" and roles["c"].status == "ready_to_launch"
     [line] = await _trail(go_checks.APPLIED_EVENT)
     assert line.link_id == roles["a"].id
+
+
+async def test_launchs_applied_write_is_tried_again_when_the_database_is_busy_and_is_never_dropped(
+        js, mailbox, pages, monkeypatch):
+    """Applied feeds the employer gap rule (docs/PRD.md 14, 2.54.2): a busy database is waited out with
+    `busy.retrying`, and the move is made once it clears."""
+    from app.errors import Busy
+    from app.jobsearch.missions import busy
+
+    mailbox.messages = [
+        _mail(1, "Thank you for applying to Product Lead a", "Firm a Careers <no-reply@firma.example.test>",
+              "We received your application for Product Lead a at Firm a."),
+    ]
+    await _add(role("a", fit=6))
+    async with db.session_factory()() as session:
+        for row in (await session.scalars(select(Opportunity))).all():
+            row.go_opened_at = datetime.now(UTC)
+        await session.commit()
+    real = go_checks._applied  # pyright: ignore[reportPrivateUsage]
+    tries: list[int] = []
+
+    async def flaky(session, owner, found, seen):
+        tries.append(1)
+        if len(tries) == 1:
+            raise Busy("the turn did not come")
+        await real(session, owner, found, seen)
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(go_checks, "_applied", flaky)
+    monkeypatch.setattr(busy, "sleep", no_wait)
+    async with db.session_factory()() as session:
+        assert await go_checks.applied_by_mail(session, OWNER) == 1
+        await session.commit()
+    assert len(tries) == 2 and (await _roles())["a"].status == "applied"
 
 
 async def test_an_opened_role_that_left_ready_to_launch_unread_still_becomes_applied_when_the_mail_confirms_it(
@@ -530,27 +567,8 @@ async def test_a_posting_on_a_job_system_whose_pages_are_not_a_shell_is_judged_f
 # --- a page too short to judge (the owner, 2026-11-13; PRD 24.16) -------------------------------------------------
 
 
-def test_a_short_page_with_no_posting_data_is_unknown_not_open():
-    link = "https://careers.example.test/jobs/1"
-    held = Opportunity(owner=OWNER, slug="held", company="Firm", title="Product Lead", source_url=link,
-                       description="Lead the product team. " * 30)
-    short = Page(url=link, status=200, html="<html><body><p>" + "word " * 12 + "</p></body></html>")
-    assert go_checks.page_verdict(short, link, TODAY, held)[0] == go_checks.UNKNOWN
-    assert go_checks.page_verdict(short, link, TODAY)[0] == go_checks.UNKNOWN
-    long = Page(url=link, status=200, html="<html><body><p>" + "word " * 60 + "</p></body></html>")
-    assert go_checks.page_verdict(long, link, TODAY)[0] == go_checks.OPEN, "a page with something on it stays open"
-    data = ('<html><head><script type="application/ld+json">{"@type": "JobPosting", "title": "Product Lead"}'
-            "</script></head><body><p>Product Lead</p></body></html>")
-    assert go_checks.page_verdict(Page(url=link, status=200, html=data), link, TODAY)[0] == go_checks.OPEN
-
-
-async def test_a_short_browser_page_keeps_a_page_code_could_not_read_a_browser_check(js, pages, monkeypatch):
+async def test_a_page_code_could_not_read_stays_one_browser_check_for_the_role(js, pages):
     link = "https://www.board.test/jobs/view/42"
-
-    async def short_page(url):
-        return Page(url=url, status=200, html="<html><body><p>Product Lead</p></body></html>")
-
-    monkeypatch.setattr(go_checks, "browser_page", short_page)
     await _add(role("a", fit=6, apply_url=link))
     out = await _prepare()
     assert [r.slug for r in out.ready] == ["a"], "unknown still opens, as it did"
@@ -569,3 +587,132 @@ async def test_a_role_whose_entry_check_ends_unknown_is_marked_unclear(js, pages
         assert await go_checks.check_entered(session, OWNER) == 1
         await session.commit()
     assert (await _roles())["a"].go_check == go_checks.UNCLEAR
+
+
+def test_the_days_the_owner_chose_set_how_far_back_the_confirmations_are_read(mailbox, monkeypatch):
+    pin_clock(monkeypatch, datetime(2026, 11, 7, 12, 0, tzinfo=UTC), "Pacific/Auckland")
+    sender = "Firm <no-reply@firma.example.test>"
+    mailbox.messages = [
+        _mail(1, "Thank you for applying", sender, "We received your application.", date(2026, 11, 1)),
+        _mail(2, "Thank you for applying", sender, "We received your application.", date(2026, 11, 6))]
+    login = go_mail.Login("imap.example.test", 993, "me", "secret")
+    today = date(2026, 11, 7)
+    assert [s.day for s in go_mail.read_confirmations(login, today, 60)] == [date(2026, 11, 1), date(2026, 11, 6)]
+    assert [s.day for s in go_mail.read_confirmations(login, today, 3)] == [date(2026, 11, 6)]
+
+
+async def test_go_checks_still_read_when_the_vpn_is_wanted_and_down(js, monkeypatch):
+    from app import egress
+
+    monkeypatch.setattr(egress.settings, "egress_wanted", True)
+    monkeypatch.setattr(egress.settings, "egress_proxy", "")
+    made = []
+    real = polite.make
+
+    def make():
+        made.append(polite.default_transport())  # raises when this is a job search's fetcher
+        return real()
+
+    monkeypatch.setattr(polite, "make", make)
+    await _add(role("a"))
+    await _packet("a")
+    await _prepare()
+    assert made, "Go's check made its fetcher"
+    with pytest.raises(egress.EgressDown):
+        polite.default_transport()  # the same state, outside Go: refused
+
+
+async def _open_examiner(session, roles):
+    examiner = go_checks.Examiner(OWNER)
+    await examiner.open(session)
+    await examiner.close()
+
+
+async def _remake_examiner(session, roles):
+    examiner = go_checks.Examiner(OWNER)
+    await examiner.open(session)
+    await examiner.idle()
+    examiner._make_fetch()  # what a role's turn does after the lap's idle closed the fetcher
+    await examiner.close()
+
+
+async def _recheck(session, roles):
+    await go_checks.recheck(session, OWNER, roles)
+
+
+async def _check_entered(session, roles):
+    await go_checks.check_entered(session, OWNER)
+
+
+@pytest.mark.parametrize("door", [_open_examiner, _remake_examiner, _recheck, _check_entered],
+                         ids=["Examiner.open", "Examiner re-make", "recheck", "check_entered"])
+async def test_every_launch_check_makes_its_fetcher_direct_ok_when_the_vpn_is_wanted_and_down(js, monkeypatch, pages,
+                                                                                              door):
+    """R-NET-03: Launch applies, it does not search, so each door that makes the check's fetcher does it inside
+    `direct_ok` (a tunnel wanted and down does not stop it)."""
+    from app import egress
+
+    monkeypatch.setattr(egress.settings, "egress_wanted", True)
+    monkeypatch.setattr(egress.settings, "egress_proxy", "")
+    made = []
+    real = polite.make
+
+    def make():
+        made.append(polite.default_transport())  # raises when this is a job search's fetcher
+        return real()
+
+    monkeypatch.setattr(polite, "make", make)
+    await _add(role("a", fit=6, apply_url="https://careers.example.test/open"))
+    async with db.session_factory()() as session:
+        roles = list((await session.scalars(select(Opportunity))).all())
+        await door(session, roles)
+        await session.commit()
+    assert made, "the door made its fetcher"
+
+
+def test_go_opens_the_employers_posting_of_a_role_found_on_a_job_board_never_the_boards_page():
+    """A role looked up at the read-next mark has its employer's address (`source_url`), and Go opens that: the job
+    board's page is not where the posting is checked (docs/PRD.md 32.3, 24.13)."""
+    from types import SimpleNamespace
+
+    from app.jobsearch.postings import sourced
+
+    board_page = "https://www.board.test/jobs/view/7001/"
+    employer = "https://careers.example.test/jobs/7001"
+    for url in (board_page, employer):  # `url` is the employer's once the role is sourced; before, still the board's
+        looked_up = SimpleNamespace(source_url=employer, source_kind=sourced.EMPLOYER, apply_url=board_page, url=url,
+                                    board_url=board_page)
+        assert go_checks.link_of(looked_up) == employer
+
+
+# --- a posting found closed while Hard pass keeps roles (PRD 15.1.7, 32.3g) ---------------------------------------
+
+
+async def _keep_closed_roles() -> None:
+    from tests.support import load_profile
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates={"close_when_posting_gone": False})
+        await session.commit()
+
+
+async def test_a_posting_found_closed_while_hard_pass_keeps_roles_is_not_opened_nor_stamped_open(js, pages):
+    """Found in the 2.49 audit: the role fell through `_settle`, was stamped open and Launch built a packet for a page
+    it had just found gone."""
+    await _keep_closed_roles()
+    await _add(role("a", fit=6, apply_url="https://careers.example.test/gone"))
+    out = await _prepare()
+    assert out.ready == []
+    [skipped] = out.skipped
+    assert skipped["why"] == "The posting is gone (Hard pass is set not to close it), so Launch did not open it."
+    got = (await _roles())["a"]
+    assert got.status == "ready_to_launch" and got.go_check != go_checks.OPEN and got.go_checked_at is None
+
+
+async def test_the_entry_check_stamps_nothing_on_a_closed_posting_hard_pass_keeps(js, pages):
+    await _keep_closed_roles()
+    await _add(role("a", fit=6, apply_url="https://careers.example.test/gone"))
+    async with db.session_factory()() as session:
+        await go_checks.check_entered(session, OWNER)
+        await session.commit()
+    got = (await _roles())["a"]
+    assert got.status == "ready_to_launch" and got.go_check != go_checks.ENTERED

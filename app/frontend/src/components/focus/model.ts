@@ -83,6 +83,8 @@ export interface RowView {
   title: string;
   company: string;
   fit: number | null;
+  /** Whether `fit` is an estimate (Haiku's listing rank, not yet read by Sonnet): the number is printed "est. 70". */
+  fitEstimate: boolean;
   /** The New tag: "New (+20)" with the points of the card's number that are its first hours (docs/PRD.md 24.15, 24.18), a
    * bare "New" when they add none, null for a role that is not new. */
   newTag: string | null;
@@ -167,6 +169,7 @@ export function fromCard(card: BoardCard, showStage: boolean): RowView {
     title: card.title,
     company: card.company,
     fit: card.score ?? card.fit_pct ?? null,
+    fitEstimate: card.score != null && card.score_estimate === true,
     newTag: newTag(card),
     meta: [card.work?.words, age].filter((x): x is string => !!x && x !== "Not stated"),
     pay: card.pay && !NO_PAY.has(card.pay) ? card.pay : null,
@@ -190,6 +193,7 @@ export function fromSearch(row: SearchRow): RowView {
     title: row.title,
     company: row.company,
     fit: row.fit_pct,
+    fitEstimate: false,
     newTag: null,
     meta: row.where ? [row.where] : [],
     pay: null,

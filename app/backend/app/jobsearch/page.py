@@ -15,15 +15,16 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 from fastapi import FastAPI
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app import db, log_setup, program, stopping, web
+from app import db, log_setup, night_log, program, stopping, web
 from app.jobsearch.factory import build_app, session_managers
 from app.jobsearch.pipeline import live, live_hub
-from app.jobsearch.work import door, engine_calls
+from app.jobsearch.work import door, engine_calls, resources
 from app.settings import APP_NAME, VERSION, settings
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ ROUTERS: tuple[str, ...] = (
     "app.jobsearch.employers.routes:router",
     "app.jobsearch.writing.routes:router",
     "app.jobsearch.routes.agent_ready:router",
+    "app.jobsearch.routes.measure_lines:router",
     "app.jobsearch.pool.routes:router",
 )
 
@@ -127,10 +129,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     program.start("page")
     engine_calls.install(engine_calls.Remote())  # the engine is another program: its work is asked for by bell
     log_setup.configure_logging()
+    log_setup.install_loop_handler()  # a task that failed unawaited is named, with nothing of its message
     log.info(door.start_line("page"))
+    night_log.emit("page", "start", program="page", version=VERSION, pid=os.getpid())
     settings.check_timezone()
     web.log_page()
     db.configure()
+    resources.start("page")  # the night's resource ledger: this program's sampler and write-turn counts
 
     async def listen() -> None:
         gate.listening = await live_hub.listen()
@@ -150,7 +155,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 await gate.listening.stop()
             gate.reset()  # the next start looks at the schema again
             engine_calls.install(None)  # whatever runs next in this process gets the local door
+            await resources.stop()  # the last window's lines (the page has no meter: it writes its own)
+            await db.dispose()  # the pooled connections close cleanly, not at the process's exit
+            night_log.emit("page", "stop", program="page", version=VERSION, pid=os.getpid())
 
 
 app = build_app("page", lifespan)
+app.add_middleware(log_setup.RouteTiming)  # debug mode's per-route timing (inside the gate)
 app.add_middleware(SchemaGate)  # outermost: a closed gate answers before the page's own layers

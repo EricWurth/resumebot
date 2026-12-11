@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import defusedxml.ElementTree as DET
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,7 +47,7 @@ from process_engine.config import config
 from process_engine.errors import ProcessLoadError
 from process_engine.loader import ProcessLibrary
 from process_engine.model import ProcessDef
-from process_engine.models import ProcVersion
+from process_engine.models import RUNNING, WAITING, ProcInstance, ProcVersion
 
 log = logging.getLogger(__name__)
 
@@ -134,17 +134,20 @@ def file_hash_of(xml: str) -> str:
     return hashlib.sha256(xml.encode("utf-8")).hexdigest()
 
 
-async def versions_of(session: AsyncSession, entity_id: uuid.UUID, key: str) -> list[ProcVersion]:
-    """Every household version of a process, oldest first."""
-    return list((await session.scalars(
-        select(ProcVersion).where(ProcVersion.entity_id == entity_id, ProcVersion.process_key == key)
-        .order_by(ProcVersion.number)
-    )).all())
+async def versions_of(
+    session: AsyncSession, entity_id: uuid.UUID, key: str, *, archived: bool = True,
+) -> list[ProcVersion]:
+    """Every household version of a process, oldest first. `archived=False` leaves out the ones marked as no longer
+    loading (`archive_dead`); the history and the run-to-version lookup keep them."""
+    query = select(ProcVersion).where(ProcVersion.entity_id == entity_id, ProcVersion.process_key == key)
+    if not archived:
+        query = query.where(ProcVersion.archived_at.is_(None))
+    return list((await session.scalars(query.order_by(ProcVersion.number))).all())
 
 
 async def latest(session: AsyncSession, entity_id: uuid.UUID, key: str) -> ProcVersion | None:
-    """The newest version saved, whether or not it still loads (`running` is the one in use)."""
-    rows = await versions_of(session, entity_id, key)
+    """The newest version saved that is not archived, whether or not it still loads (`running` is the one in use)."""
+    rows = await versions_of(session, entity_id, key, archived=False)
     return rows[-1] if rows else None
 
 
@@ -193,7 +196,7 @@ class Running:
 async def running(session: AsyncSession, entity_id: uuid.UUID, key: str) -> Running:
     """Which version of a process is in use for an owner, read as `refresh` reads it: the newest that loads."""
     skipped: list[tuple[int, str]] = []
-    for row in reversed(await versions_of(session, entity_id, key)):
+    for row in reversed(await versions_of(session, entity_id, key, archived=False)):
         defn, problem = _try_load(row.xml, key)
         if defn is not None:
             return Running(row.number, row.xml, tuple(skipped))
@@ -234,16 +237,26 @@ def _snapshot() -> tuple[dict[uuid.UUID, dict[str, list[ProcessDef]]], dict[uuid
     return held, active
 
 
-def _build(rows: Sequence[Any]) -> tuple[list[ProcessDef], str | None]:
+#: The (process, number) pairs already warned about in this program's life, so a dead row still live warns once.
+_warned: set[tuple[uuid.UUID | None, str, int]] = set()
+
+
+def _build(rows: Sequence[Any], skipped: list[tuple[int, str]] | None = None) -> tuple[list[ProcessDef], str | None]:
     """Load one process's versions (oldest first): the ones that load, and the hash of the newest of them, which is
-    the one new work starts on. One that doesn't load (a release renamed what it names) is left out and logged."""
+    the one new work starts on. One that doesn't load (a release renamed what it names) is left out. Each is logged
+    at DEBUG once, and added to `skipped` when the caller gives one, so it can say them all in one line."""
     defs: list[ProcessDef] = []
     active: str | None = None
     for row in rows:
         defn, problem = _try_load(row.xml, row.process_key)
         if defn is None:
-            log.warning("household version %s of %s doesn't load, so it is left out: %s",
-                        row.number, row.process_key, problem)
+            mark = (getattr(row, "entity_id", None), row.process_key, row.number)
+            if mark not in _warned:
+                _warned.add(mark)
+                log.debug("household version %s of %s doesn't load, so it is left out: %s",
+                          row.number, row.process_key, problem)
+                if skipped is not None:
+                    skipped.append((row.number, problem))
             continue
         defs.append(defn)
         active = defn.file_hash
@@ -276,8 +289,8 @@ async def refresh(session: AsyncSession, entity_id: uuid.UUID | None = None) -> 
     database with one writer at a time, parsing inside the transaction held everyone else's turn to write for as long.
     A session that holds work of its own keeps it, and its transaction goes on as it was."""
     ensure_registered()
-    query = select(ProcVersion.entity_id, ProcVersion.process_key, ProcVersion.number, ProcVersion.xml).order_by(
-        ProcVersion.entity_id, ProcVersion.process_key, ProcVersion.number)
+    query = select(ProcVersion.entity_id, ProcVersion.process_key, ProcVersion.number, ProcVersion.xml).where(
+        ProcVersion.archived_at.is_(None)).order_by(ProcVersion.entity_id, ProcVersion.process_key, ProcVersion.number)
     if entity_id is not None:
         query = query.where(ProcVersion.entity_id == entity_id)
     free = not session.in_transaction() and not (session.new or session.dirty or session.deleted)
@@ -289,12 +302,15 @@ async def refresh(session: AsyncSession, entity_id: uuid.UUID | None = None) -> 
         grouped.setdefault(row.entity_id, {}).setdefault(row.process_key, []).append(row)
     held: dict[uuid.UUID, dict[str, list[ProcessDef]]] = {}
     hashes: dict[uuid.UUID, dict[str, str]] = {}
+    skipped: list[tuple[int, str]] = []
     for owner, by_key in grouped.items():
         for key, rows in by_key.items():
-            defs, active = _build(rows)
+            defs, active = _build(rows, skipped)
             if defs and active:
                 held.setdefault(owner, {})[key] = defs
                 hashes.setdefault(owner, {})[key] = active
+    if skipped:  # nothing is deleted or marked: the rows stay in the store
+        log.warning("skipped %d old process versions that no longer load", len(skipped))
     if entity_id is None:
         loader.set_owner_versions(held, hashes)
         return
@@ -304,6 +320,50 @@ async def refresh(session: AsyncSession, entity_id: uuid.UUID | None = None) -> 
     everyone.update(held)
     everyone_active.update(hashes)
     loader.set_owner_versions(everyone, everyone_active)
+
+
+async def archive_dead(session: AsyncSession, entity_id: uuid.UUID | None = None) -> int:
+    """Mark the stored versions that no longer load (a release renamed what they name) as archived, so they stop
+    being built and warned about on every refresh. Rows are never deleted or edited, only marked: the history keeps
+    them, and a rollback is still a new version.
+
+    A row is archived only when a newer row of the same process loads, or when none loads and the shipped file is the
+    fallback (the newest of an all-dead process is kept and warned about once). The newest loading version is never
+    archived, and neither is a row a run still going started on (`ProcInstance.file_hash`). Nothing to archive takes no
+    writer turn: the rows are read and the transaction ended before any file is parsed. Returns how many were marked."""
+    ensure_registered()
+    query = select(ProcVersion.id, ProcVersion.entity_id, ProcVersion.process_key, ProcVersion.number,
+                   ProcVersion.xml, ProcVersion.file_hash).where(ProcVersion.archived_at.is_(None)).order_by(
+        ProcVersion.entity_id, ProcVersion.process_key, ProcVersion.number)
+    if entity_id is not None:
+        query = query.where(ProcVersion.entity_id == entity_id)
+    free = not session.in_transaction() and not (session.new or session.dirty or session.deleted)
+    saved = (await session.execute(query)).all()
+    running_on = set((await session.scalars(
+        select(ProcInstance.file_hash).where(ProcInstance.status.in_((RUNNING, WAITING))).distinct())).all())
+    if free:
+        await session.commit()
+    grouped: dict[tuple[uuid.UUID, str], list[Any]] = {}
+    for row in saved:
+        grouped.setdefault((row.entity_id, row.process_key), []).append(row)
+    dead: list[Any] = []
+    for rows in grouped.values():
+        loads = [_try_load(r.xml, r.process_key)[0] is not None for r in rows]
+        newest_loading = max((i for i, ok in enumerate(loads) if ok), default=None)
+        if newest_loading is None:
+            # every row is dead: the newest stays (warned once), the older ones are history the shipped file outlives
+            candidates = [r for r, ok in zip(rows, loads, strict=True) if not ok][:-1]
+        else:
+            candidates = [r for r, ok in zip(rows[:newest_loading], loads[:newest_loading], strict=True) if not ok]
+        dead.extend(r for r in candidates if r.file_hash not in running_on)
+    if not dead:
+        return 0
+    stamp = datetime.now(UTC)
+    for row in dead:
+        await session.execute(update(ProcVersion).where(ProcVersion.id == row.id).values(archived_at=stamp))
+    log.info("archived %d process versions that no longer load: %s", len(dead),
+             ", ".join(f"{r.process_key} v{r.number}" for r in dead))
+    return len(dead)
 
 
 #: What `current_for` last read from the database for each owner: every saved version's process, number and file hash,
@@ -500,7 +560,7 @@ async def rollback(
     """Go back to an earlier version (0 is the shipped file): a new version with that text. Running instances keep
     the file they started on. It compares the stored file hashes, so it works when the newest version no longer loads;
     the version gone back to must load (the shipped file always does)."""
-    rows = await versions_of(session, entity_id, key)
+    rows = await versions_of(session, entity_id, key, archived=False)
     if not rows:
         raise VersionError("nothing has been changed here, so there is nothing to go back to")
     newest = rows[-1]
@@ -548,8 +608,13 @@ async def list_versions(
     rows = await versions_of(session, entity_id, key)
     run = run or await running(session, entity_id, key)
     names = await config.member_names(session, entity_id) if config.member_names is not None else {}
-    newest = rows[-1].number if rows else SHIPPED
+    live = [r for r in rows if r.archived_at is None]
+    newest = live[-1].number if live else SHIPPED
     broken = dict(run.skipped)
+    for r in rows:
+        if r.archived_at is not None:
+            broken[r.number] = "archived (no longer loads)"
+
     out = [
         {
             "number": r.number, "kind": r.kind, "at": r.created_at.isoformat(), "current": r.number == run.number,
@@ -559,6 +624,7 @@ async def list_versions(
             "signed_off_at": r.signed_off_at.isoformat() if r.signed_off_at else None,
             "restored": r.restored_number, "can_restore": r.number != newest and r.number not in broken,
             "loads": r.number not in broken, "problem": broken.get(r.number),
+            "archived": r.archived_at is not None,
         }
         for r in reversed(rows)
     ]
@@ -566,6 +632,6 @@ async def list_versions(
         "number": SHIPPED, "kind": "shipped", "at": None, "current": run.number == SHIPPED,
         "what": config.shipped_label, "by": None, "wording": None, "readback": None, "old_rule": None,
         "new_rule": None, "decision": None, "signed_off_by": None, "signed_off_at": None, "restored": None,
-        "can_restore": bool(rows), "loads": True, "problem": None,
+        "can_restore": bool(live), "loads": True, "problem": None, "archived": False,
     })
     return out

@@ -3,11 +3,13 @@
 The queue rule: fit first; at the same fit the fresher posting wins; and a little of the fit
 can be made up by freshness, never a lot: a fresh posting (14 days old or newer) can outrank a stale one a few points of
 percent higher (early applicants get read), but a gap of seven or more always wins outright, whatever the age.
+(The numbers 14 days and 6 percent are the owner's settings, `Settings.fresh_days` and `fresh_bonus`, on Prioritization;
+what is said here is what they are until changed.)
 
 The fit is the percent the owner sees (`scoring.percent_of`), never the raw points: points are over each role's own
 decided points and each tab's own asks, so two roles' points are not comparable and their percents are.
 The rule is one number: the percent, plus
-`FRESH_BONUS_PERCENT` (6) when the posting is fresh. 6 is the share of the old scale of 25 that the rule's 1.5 points
+the fresh bonus (6) when the posting is fresh. 6 is the share of the old scale of 25 that the rule's 1.5 points
 were. It is over five and under seven, so a fresh 64 (70) beats a stale 69 (69), a stale 70 beats a fresh 63 (69), and
 at equal percent the fresh one is ahead. Ties after that go to the younger posting; a posting whose age is unknown
 counts as stale and sorts after a known age. A role with no percent (no score yet, or too little decided to give one)
@@ -20,17 +22,19 @@ much), one it can't date last. Roles of the same age then go in the order above.
 
 from datetime import date
 
-FRESH_DAYS = 14
-#: What a fresh posting adds to the percent it is ordered by (the 1.5 points the rule once added on a scale of 25).
-FRESH_BONUS_PERCENT = 6
+from app.jobsearch.profile.schema import FRESH_BONUS, FRESH_DAYS
 
 
-def effective_fit(percent: int | None, age_days: int | None) -> float:
-    fresh = age_days is not None and age_days <= FRESH_DAYS
-    return (percent if percent is not None else -99) + (FRESH_BONUS_PERCENT if fresh else 0.0)
+def effective_fit(percent: int | None, age_days: int | None, fresh_days: int = FRESH_DAYS,
+                  fresh_bonus: int = FRESH_BONUS) -> float:
+    """The percent a role is ordered by: its fit percent, plus `fresh_bonus` when the posting is `fresh_days` old or
+    newer (the owner's settings; the defaults are what they are until changed)."""
+    fresh = age_days is not None and age_days <= fresh_days
+    return (percent if percent is not None else -99) + (fresh_bonus if fresh else 0.0)
 
 
-def queue_key(percent: int | None, age_days: int | None, prob: float | None = None) -> tuple[float, float, float]:
+def queue_key(percent: int | None, age_days: int | None, prob: float | None = None, fresh_days: int = FRESH_DAYS,
+              fresh_bonus: int = FRESH_BONUS) -> tuple[float, float, float]:
     """Sort ascending by this: best first, on the fit percent (`scoring.percent_of`). A role with no percent (no score
     yet, since it waits for its research: docs/PRD.md 39.20; or too little decided to give one) comes after every one
     that has one, in the classifier's order: the likeliest first (`prob`, the classifier's probability for the posting
@@ -39,7 +43,7 @@ def queue_key(percent: int | None, age_days: int | None, prob: float | None = No
     age = age_days if age_days is not None else 10**6
     if percent is None:
         return (-effective_fit(None, None), -(prob if prob is not None else -1.0), age)
-    return (-effective_fit(percent, age_days), 0.0, age)
+    return (-effective_fit(percent, age_days, fresh_days, fresh_bonus), 0.0, age)
 
 
 def age_of(posted: date | None, found: date | None, today: date) -> int | None:

@@ -25,8 +25,8 @@ from app import db
 from app.jobsearch import stages
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fit import freshness
+from app.jobsearch.gating import age_out, gate_facts, regate
 from app.jobsearch.gating import check as gating
-from app.jobsearch.gating import gate_facts, regate
 from app.jobsearch.gating.role_gates import gate_results
 from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPosting
 from app.jobsearch.pipeline import deck
@@ -36,6 +36,7 @@ from app.jobsearch.research import prioritize
 from app.settings import settings
 from app.sites.models import Site
 from app.timeutil import owner_today, owner_zone, utc_now
+from app.trail import service as trail
 from tests.jobsearch.made_up_sites_b import made_up_boards  # noqa: F401 (used through pytestmark)
 from tests.support import FEW_ARGUMENTS, OWNER, POSTING_WORDS, PROFILE, bound_arguments, load_profile
 
@@ -183,15 +184,41 @@ def test_the_employers_newest_date_stands_whatever_a_job_board_says():
     assert freshness.posted_basis(None, ago(2), [*reqs, board(ago(12))]) == newest
 
 
-def test_with_no_employer_date_a_job_boards_date_counts_as_it_always_did():
-    """No employer date, so nothing to hold the board to: its newest card is the day (a lone board's card, a role the
-    employer's undated posting is a copy of), as before."""
+def test_with_no_employer_date_the_oldest_job_board_date_counts():
+    """No employer date, so nothing to hold the board to: its OLDEST card is the day (a lone board's card, a role the
+    employer's undated posting is a copy of). Edited 2026-11-19: it was the newest card; the owner: "If thats not
+    available it should use the oldest from the job board.\""""
     lone = freshness.posted_basis(None, ago(2), [board(ago(5)), board(ago(2))])
-    assert (lone.day, lone.basis) == (ago(2), freshness.POSTED)
+    assert (lone.day, lone.basis, lone.board) == (ago(5), freshness.POSTED, True)
+    assert freshness.posted_basis(None, ago(2), [board(ago(2)), board(ago(5))]) == lone, "the order decides nothing"
     undated = freshness.posted_basis(None, ago(5), [(None, seen(ago(30))), board(ago(5))])
     assert (undated.day, undated.basis) == (ago(5), freshness.POSTED), "an undated employer posting is no date"
     redated = freshness.posted_basis(None, ago(1), [board(ago(2), first=ago(20))])
     assert (redated.day, redated.basis) == (ago(20), freshness.SEEN), "still held to the day it was first seen"
+
+
+def test_a_board_copy_seen_later_never_makes_a_board_only_role_young_again():
+    """The live case: the role's own board card is dated 34 days ago; the board's copy of it, seen and dated 12 days
+    ago, is a later look. The role counts from the older (the owner, 2026-11-19)."""
+    own, later = board(ago(34)), board(ago(12))
+    got = freshness.posted_basis(ago(34), ago(33), [own, later], posted_from_board=True)
+    assert (got.day, got.basis, got.board) == (ago(34), freshness.POSTED, True)
+    assert freshness.posted_basis(ago(34), ago(33), [later, own], posted_from_board=True) == got
+
+
+def test_a_board_copy_dated_again_later_is_held_to_its_first_seen_day_and_the_oldest_still_wins():
+    got = freshness.posted_basis(None, ago(30), [board(ago(3), first=ago(10)), board(ago(20))])
+    assert (got.day, got.basis) == (ago(20), freshness.POSTED)
+    only = freshness.posted_basis(None, ago(30), [board(ago(3), first=ago(10))])
+    assert (only.day, only.basis, only.board) == (ago(10), freshness.SEEN, True)
+
+
+def test_the_employers_date_is_no_board_day_and_a_role_with_no_dates_is_unchanged():
+    employer = freshness.posted_basis(None, ago(3), [(ago(40), seen(ago(40))), board(ago(30)), board(ago(3))])
+    assert (employer.day, employer.basis, employer.board) == (ago(40), freshness.POSTED, False)
+    none = freshness.posted_basis(None, ago(7), [(None, seen(ago(9))), (None, seen(ago(4)))])
+    assert (none.day, none.basis, none.board) == (ago(9), freshness.SEEN, False)
+    assert freshness.posted_basis(None, ago(7), []) == freshness.PostedDay(ago(7), freshness.FOUND)
 
 
 def test_a_role_made_from_a_job_boards_posting_holds_that_boards_date_as_its_own():
@@ -249,6 +276,16 @@ def test_a_postings_subject_is_the_roles_rule_over_the_one_posting():
     undated = SimpleNamespace(**{**posting.__dict__, "posted": None})
     got = gating.posting_subject(undated, None)
     assert (got.posted, got.found, got.age_from) == (None, ago(30), freshness.SEEN)
+
+
+def test_the_sentence_names_a_job_boards_date_as_the_job_boards():
+    day = freshness.PostedDay(ago(28), freshness.POSTED, board=True)
+    subject = gating.role_subject(_role(), None, posted=day)
+    assert (subject.posted, subject.age_from, subject.age_board) == (ago(28), freshness.POSTED, True)
+    stop = gating.check(subject, gating.Rules.of(_profile(), today=TODAY, hard_pass=1, criteria=1))
+    assert stop is not None and stop.role_words == (
+        "The days since it was posted is within 15 days (the days since it was posted 28, counted from the job "
+        "board's date).")
 
 
 @pytest.mark.parametrize(("basis", "words"), [
@@ -472,13 +509,68 @@ async def test_a_role_a_job_board_re_listed_is_as_old_as_the_employers_posting_s
         assert await freshness.posted_of(session, role) == freshness.PostedDay(ago(40, owner_today()), freshness.POSTED)
 
 
-async def test_a_role_with_only_job_board_postings_is_counted_from_the_newest_of_them_as_before(js):
+async def test_a_role_with_only_job_board_postings_is_counted_from_the_oldest_of_them(js):
+    """Edited 2026-11-19 (the owner: "it should use the oldest from the job board"): it was the newest of them."""
     async with db.session_factory()() as session:
         card = BOARD_CARDS[0][1]
         role = await make_role(session, "Fabrikam", posted=ago(3, owner_today()), found_days=3, board_url=card)
         await add_posting(session, role, "old", posted_days=9, seen_days=9, ats="job_site", url=card)
         await add_posting(session, role, "new", posted_days=3, seen_days=3, ats="job_site", url=card)
-        assert await freshness.posted_of(session, role) == freshness.PostedDay(ago(3, owner_today()), freshness.POSTED)
+        assert await freshness.posted_of(session, role) == freshness.PostedDay(ago(9, owner_today()), freshness.POSTED)
+
+
+async def _later_board_copy(session, name: str, *, status: str = stages.FIRST_IMPRESSION, **role_more) -> Opportunity:
+    """The live shape: a board-only role whose own card is dated 20 days ago, and the board's copy of it, first seen and
+    dated 5 days ago."""
+    today = owner_today()
+    card = BOARD_CARDS[0][1]
+    role = await make_role(session, name, posted=ago(20, today), found_days=20, status=status, board_url=card)
+    await add_posting(session, role, "card", posted_days=20, seen_days=20, size=3000, ats="job_site", url=card)
+    await add_posting(session, role, "copy", posted_days=5, seen_days=5, ats="job_site", url=card)
+    return role
+
+
+async def test_a_board_copy_seen_later_does_not_rejuvenate_a_board_only_role_in_the_database(js):
+    async with db.session_factory()() as session:
+        role = await _later_board_copy(session, "Fabrikam")
+        got = await freshness.posted_of(session, role)
+        assert (got.day, got.basis, got.board) == (ago(20, owner_today()), freshness.POSTED, True)
+
+
+async def test_a_role_gated_out_for_age_is_not_released_by_a_newer_board_copy(js):
+    """Found in use: a role stopped for its age was released the day a later board copy of it was first seen."""
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates=GATES)
+        role = await _later_board_copy(session, "Fabrikam")
+        await regate.run(session, OWNER, cause="The Must on freshness changed")
+        await session.refresh(role)
+        assert role.status == stages.GATED_OUT
+        assert "counted from the job board's date" in role.screened_out_reason, role.screened_out_reason
+        await add_posting(session, role, "newer", posted_days=1, seen_days=1, ats="job_site", url=BOARD_CARDS[0][1])
+        report = await regate.run(session, OWNER, cause="A new posting arrived")
+        await session.refresh(role)
+        assert role.status == stages.GATED_OUT and report.roles_returned == 0
+
+
+async def test_the_age_out_stops_a_free_board_only_role_a_later_copy_made_young_and_leaves_a_held_one(js):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates=GATES)
+        free = await _later_board_copy(session, "Free")
+        held = await _later_board_copy(session, "Held", status=stages.READY_TO_LAUNCH)
+        await trail.record(session, OWNER, event="role_moved", sentence="You moved it.", actor="person",
+                           link=("opportunity", held.id))
+        free_id, held_id = free.id, held.id
+        await session.commit()
+    async with db.session_factory()() as session:
+        aged = await age_out.run(session, OWNER, today=owner_today())
+        await session.commit()
+    assert aged.closed == 1
+    async with db.session_factory()() as session:
+        free = await session.get(Opportunity, free_id)
+        held = await session.get(Opportunity, held_id)
+        assert free.status == stages.GATED_OUT
+        assert "counted from the job board's date" in free.screened_out_reason
+        assert held.status == stages.READY_TO_LAUNCH, "a role the owner moved by hand stays"
 
 
 async def test_a_role_the_employers_posting_does_not_date_is_counted_from_the_job_boards_card_as_before(js):

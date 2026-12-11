@@ -4,12 +4,12 @@ import logging
 import os
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: The app's name. Shown on the page and in /health.
 APP_NAME = "resumebot"
-VERSION = "2.9.2"
+VERSION = "3.1.6"
 
 #: The folder that is this install's own, outside the code (a local install: `app/scripts/local/stack.py` makes it and
 #: starts the app with this variable set). It holds the settings file `.env` (the owner, the time zone, the paths of the
@@ -27,10 +27,6 @@ def data_dir() -> Path | None:
 def _env_files() -> tuple[str, ...]:
     folder = data_dir()
     return (".env", str(folder / ".env")) if folder else (".env",)
-
-
-#: The file in the data folder the launcher writes the browser bridge's port to (app/scout/lanes-local.mjs).
-BROWSER_PORT_FILE = "browser-port"
 
 
 def _read(file: Path) -> str:
@@ -65,16 +61,6 @@ class JobSearchSettings(BaseSettings):
     #: lane's agent token and no browser token ever opens it. Made by `stack.py setup`. Unset or unreadable: the door
     #: answers 401 and nothing runs.
     owner_token_file: str = Field(default_factory=lambda: _secret_file("owner-token"))
-    #: The key every request to the browser bridge must carry (docs/PRD.md path 52; the owner, 2026-11-14), as a file
-    #: (chmod 600): made once by the launcher (app/scout/lanes-local.mjs) in the data folder's `secrets/bridge-key`.
-    #: The app's own code sends it with every call to the bridge. Unset or unreadable: it sends none, and the bridge
-    #: refuses.
-    bridge_key_file: str = Field(default_factory=lambda: _secret_file("bridge-key"))
-    #: The port of the browser bridge on this machine (the launcher's, 127.0.0.1 only: app/scout/own-chrome.mjs), which
-    #: the app's own code reaches the app's browser through (`browser/code.py`). The install's SCOUT_BROWSER_PORT.
-    #: Read as text, so a blank or odd value never stops the app: `bridge_port` falls back to 9333.
-    browser_port: str = Field(
-        default="9333", validation_alias=AliasChoices("JOBSEARCH_BROWSER_PORT", "SCOUT_BROWSER_PORT"))
     #: The key the mail login's app password is sealed with (`jobsearch/mail/seal.py`), as a file (chmod 600) in the
     #: install's secrets, never in the database. Missing: it is made the first time a login is saved.
     mail_key_file: str = Field(default_factory=lambda: _secret_file("mail-key"))
@@ -85,11 +71,6 @@ class JobSearchSettings(BaseSettings):
     #: How often a search starts by itself, in hours (0: only when asked). Read once, as the first schedule of the
     #: Scout the boards mission; after that the mission's own schedule is the one (docs/PRD.md 18.4).
     interval_hours: float = 24.0
-    #: A search the scout hasn't finished in this many minutes is closed as failed so the next can start.
-    stuck_minutes: int = 120
-    #: The folder a finished packet's resume and letter (PDF and Word) are saved to, one folder per role. The data
-    #: folder's `.env` names it as RESUMEBOT_PACKET_DIR (not JOBSEARCH_*). Empty: nothing is saved.
-    packet_dir: str = Field(default="", validation_alias="RESUMEBOT_PACKET_DIR")
     #: Extra Host headers the MCP door accepts (comma-separated), e.g. "home.lan:*".
     mcp_allowed_hosts: str = ""
     #: Extra names the whole app answers to (comma-separated host names, "*.example.org" allowed, ports ignored),
@@ -97,27 +78,28 @@ class JobSearchSettings(BaseSettings):
     #: (http_guard.py). The install's ALLOWED_HOSTS.
     allowed_hosts: str = ""
     public_url: str = ""
-    #: What the scout is told to search by when "Search now" gives no focus.
-    default_focus: str = "all of the profile's target functions"
     #: Where searches are scheduled and dates are read (an IANA name such as "Europe/Paris"); the install sets it.
     #: Blank counts as unset. Unset means UTC. A name that is not a zone stops the app at start (`check_timezone`).
     timezone: str = "UTC"
     run_schedule: bool = True
-    #: An agent that has not called the app for this many hours shows as offline on the Agents page. The scout checks
-    #: in at least twice a day on its own timer, so a day and a bit is "it is not running".
-    connected_hours: float = 26.0
+    #: Debug mode (the owner, 2026-12-04: "new installs don't need that level of debug logging. thats for us"). Off by
+    #: default; read at start, so a change takes effect at the next restart. On: crash dumps (`crash_dump.py`) and the
+    #: engine's stall logger (`work/resources.py`). The install's JOBSEARCH_DEBUG.
+    debug: bool = False
+    #: The address of the local HTTP proxy the launcher's WireGuard tunnel (wireproxy) listens on, set by `stack.py` for
+    #: the programs it starts when the owner gave a WireGuard config (docs/PRD.md 28.14). Blank: no tunnel is running.
+    #: The install's EGRESS_PROXY.
+    egress_proxy: str = ""
+    #: The address of the tunnel's byte counter (wireproxy's `-i` listener, on loopback), set by `stack.py` for the
+    #: engine only when the tunnel carries one (`fetch/tunnel_meter.py`). Blank: no counter.
+    egress_info: str = ""
+    #: Set by `stack.py` (JOBSEARCH_EGRESS_WANTED=1) when the owner gave a WireGuard config or a country: job searching
+    #: goes through the tunnel or not at all (`egress.down`). Blank: no VPN is wanted and reads leave directly.
+    egress_wanted: bool = False
     #: How many roles the catch-up after a tracker import keeps with the analyst at once (docs/PRD.md 2.9). Each is
     #: researched by one session, and the sessions are the pool's: set it to the number of them. One by default.
     #: The install's ANALYSTS.
     analysts: int = Field(default=1, ge=1, le=8)
-
-    #: The domains the browser's sessions may work on (comma-separated, subdomains included); empty: all of them. An
-    #: item for any other domain waits, held, until this is widened (`browser_pace.in_scope`). Code-first reads (the
-    #: app's own page fetches) are not limited by it. The install's BROWSER_DOMAINS.
-    browser_domains: str = ""
-
-    def browser_scope(self) -> tuple[str, ...]:
-        return tuple(d for d in (x.strip().lower().lstrip(".") for x in self.browser_domains.split(",")) if d)
 
     @model_validator(mode="before")
     @classmethod
@@ -158,20 +140,6 @@ class JobSearchSettings(BaseSettings):
 
     def owner_token_path(self) -> Path:
         return Path(self.owner_token_file)
-
-    def bridge_key(self) -> str:
-        """The key the browser bridge asks of every request, or "" when there is no key file yet."""
-        return _read(Path(self.bridge_key_file)).strip()
-
-    def bridge_port(self) -> int:
-        """The browser bridge's port: the one the launcher wrote to the data folder's `browser-port` as it started the
-        bridge (it may have taken a free port), else `browser_port`, else 9333."""
-        folder = data_dir()
-        for port in ((_read(folder / BROWSER_PORT_FILE) if folder else ""), self.browser_port):
-            port = port.strip()
-            if port.isdigit() and 0 < int(port) < 65536:
-                return int(port)
-        return 9333
 
 
 settings = JobSearchSettings()

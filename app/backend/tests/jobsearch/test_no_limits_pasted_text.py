@@ -179,6 +179,14 @@ def test_reading_a_file_has_no_most_of_its_own_text_only_the_5_mb_file_stays():
 # --- 25: the resume's own words in the agent's report ----------
 
 
+def _strings(value) -> list[str]:
+    """Every text in a report, in order."""
+    if isinstance(value, str):
+        return [value]
+    items = value.values() if isinstance(value, dict) else value
+    return [text for item in items for text in _strings(item)]
+
+
 def _long_report() -> dict:
     return {
         "summary": _words("summary", 5_000),
@@ -207,22 +215,25 @@ def test_a_resume_report_with_a_long_summary_bullet_area_and_term_is_accepted_wh
     assert len(clean["competencies"][0]["area"]) == 400 and len(clean["competencies"][0]["items"][0]) == 120
 
 
-def test_the_counts_of_a_resume_report_stay():
-    for fields, problem in [
-        ({"roles": [{"employer": "x"}] * 41}, "roles has 41; at most 40"),
-        ({"achievements": ["x"] * 41}, "achievements has 41; at most 40"),
-        ({"roles": [{"employer": "x", "bullets": ["b"] * 41}]}, "roles[0].bullets has 41; at most 40"),
-        ({"competencies": [{"area": "x", "items": ["t"] * 61}]}, "competencies[0].items has 61; at most 60"),
-    ]:
-        _, problems = resume_parse.check(fields)
-        assert problem in problems, problem
+def test_the_counts_of_a_resume_report_have_no_most():
+    """Old: 41 roles, 41 achievements, 41 bullets or 61 terms were refused ("at most 40"). New (the owner, 2026-11-19):
+    every entry a resume has is kept, however many."""
+    fields, problems = resume_parse.check({
+        "roles": [{"employer": "x", "bullets": ["b"] * 500}] * 200, "achievements": ["x"] * 300,
+        "competencies": [{"area": "x", "items": ["t"] * 400}] * 90, "education": [{"degree": "d"}] * 60,
+        "contact": {"links": ["https://example.test"] * 40}})
+    assert problems == []
+    assert (len(fields["roles"]), len(fields["roles"][0]["bullets"]), len(fields["achievements"])) == (200, 500, 300)
+    assert (len(fields["competencies"]), len(fields["competencies"][0]["items"])) == (90, 400)
+    assert (len(fields["education"]), len(fields["contact"]["links"])) == (60, 40)
 
 
 async def test_a_long_report_reaches_the_page_whole_through_the_two_tools(client, door):
     await parse_runner(seen=MINUTE)
-    job_id = (await _paste(client, _words("resume", 10_000))).json()["id"]
-    await mcp_server.jobs_parse_next(door)
     report = _long_report()
+    # The report is refused for a line that is not in the resume (PRD 19.6, 2.58.1), so the paste holds every line.
+    job_id = (await _paste(client, "\n".join(_strings(report)))).json()["id"]
+    await mcp_server.jobs_parse_next(door)
     reported = await mcp_server.jobs_parse_report(door, job_id, report)
     assert reported["ok"] is True, reported
     done = (await client.get(f"/api/v1/profile/parse/{job_id}")).json()

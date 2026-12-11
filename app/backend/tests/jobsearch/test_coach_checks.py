@@ -103,6 +103,13 @@ def test_a_question_with_no_story_and_no_gap_is_refused():
     assert any("Tell me about a time you led" in p for p in found)
 
 
+def test_a_string_item_in_questions_or_ask_returns_a_problem_list_not_a_crash():
+    found = broken(lambda r: r["questions"].append("What is your biggest weakness?"))
+    assert any("needs the question and the method" in p for p in found)
+    found = broken(lambda r: r["ask"].append("Why is the role open?"))
+    assert any("is missing" in p for p in found)
+
+
 def test_a_question_to_ask_without_its_good_and_bad_answer_is_refused():
     found = broken(lambda r: r["ask"][0].pop("bad_answer"))
     assert any("bad_answer" in p for p in found)

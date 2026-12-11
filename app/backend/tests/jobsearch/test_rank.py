@@ -70,11 +70,14 @@ async def _role(slug: str, *, text: str | None = TEXT, status="second_impression
         session.add(role)
         await session.flush()
         if text is not None:
-            session.add(JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id=slug,
-                                   company=company, title=role.title, location="Remote", text=text,
-                                   first_seen=NIGHT, last_seen=NIGHT, links=[], opportunity_id=role.id))
+            posting = JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id=slug,
+                                 company=company, title=role.title, location="Remote",
+                                 first_seen=NIGHT, last_seen=NIGHT, links=[], opportunity_id=role.id)
+            session.add(posting)
             await session.flush()
-            await raw_copies.keep_legacy(session, OWNER)
+            await raw_copies.keep_text(session, posting, text)
+            if len(text) >= cleansed.MIN_TEXT:  # a title and a header is no text, and the role names none
+                role.text_posting_id = posting.id  # the role's text is the posting's whole copy (postings/text.py)
         await session.commit()
         return role.id
 
@@ -184,7 +187,8 @@ async def test_a_session_ranks_the_batch_and_the_score_sits_beside_the_fit_perce
     first, second = await _role("a", fit=5), await _role("b", fit=1)
     await _queue()
     taken = await mcp_server.jobs_parse_next(door)
-    assert taken["kind"] == "rank" and taken["how"] == rank.HOW and "ranks:" in taken["response_template"]
+    assert taken["kind"] == "rank" and taken["how"] == rank.how(schema.Settings().ranking_bands)
+    assert "ranks:" in taken["response_template"]
     reported = await mcp_server.jobs_parse_report(door, taken["id"], _answer(taken, {1: 82, 2: 0}))
     assert reported["ok"] is True and reported["state"] == "done"
     stored = await _ranks()
@@ -297,11 +301,14 @@ async def test_the_roles_to_rank_are_found_with_a_few_arguments_however_many_rol
                  for n in range(FEW_ARGUMENTS + 1)]
         session.add_all(crowd)
         await session.flush()
-        session.add_all(JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id=role.slug,
-                                   company="Globex", title=role.title, location="Remote", text=TEXT, first_seen=NIGHT,
-                                   last_seen=NIGHT, links=[], opportunity_id=role.id) for role in crowd)
+        crowd_postings = [JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id=role.slug,
+                                     company="Globex", title=role.title, location="Remote", first_seen=NIGHT,
+                                     last_seen=NIGHT, links=[], opportunity_id=role.id) for role in crowd]
+        session.add_all(crowd_postings)
         await session.flush()
-        await raw_copies.keep_legacy(session, OWNER)
+        for role, posting in zip(crowd, crowd_postings, strict=True):
+            await raw_copies.keep_text(session, posting, TEXT)
+            role.text_posting_id = posting.id  # a role is ranked on its posting's text (PRD 24.24)
         await session.commit()
         crowded = {role.id for role in crowd}
     with bound_arguments() as bound:
@@ -519,7 +526,7 @@ async def test_by_day_the_pool_hands_out_a_rank_job_and_the_decks_research_and_n
     from app.jobsearch.work import hours as night
     from app.jobsearch.work import session_kinds
 
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)  # by day
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)  # by day
     await _profile()
     await _role("waiting", status=stages.FIRST_IMPRESSION)
     async with db.session_factory()() as session:
@@ -593,5 +600,7 @@ async def test_a_role_whose_posting_has_no_real_text_is_not_ranked_until_it_has_
         posting.text = TEXT
         # the text lands
         await raw_copies._keep_report(session, posting, TEXT, reader=f"adapter:{EXAMPLE_SYSTEM}", text=TEXT)
+        landed = await session.get(Opportunity, short)
+        landed.text_posting_id, landed.description = None, TEXT  # the role now holds the posting's text
         await session.flush()
         assert {r for r, _ in await rank.unranked(session, OWNER, 1)} == {short, full}

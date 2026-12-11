@@ -22,9 +22,11 @@ from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.models import Employer, JobPosting
 from app.jobsearch.postings import index as postings
+from app.jobsearch.work import engine_asks
 from app.sites import autostart, projects, read_probe, terms_read, where, where_view
 from app.sites.base import PlanEngineError
 from app.sites.models import AUTO, BY_APP, BY_BROWSER, READ_BYS, Site, effective_read, read_is
+from tests.night._clock import virtual
 from tests.support import EXAMPLE_SYSTEM, OPEN_PAGE, OWNER, load_profile, open_internet
 
 SITES = "/api/v1/sites"
@@ -33,8 +35,11 @@ HOST = "board.example.test"
 URL = f"https://{HOST}/jobs"
 OPEN = read_probe.OPEN_NOTE
 NOT_SET_UP = "Read in your browser: not set up yet"
-#: What a site the owner just added says while the engine's first recording of it is open (`site.learn`).
-LEARNING = "Learning how to read it now"
+#: What a site the owner just added says while its first recording waits for the map window (`site.learn`): old
+#: behaviour said "Learning how to read it now" here, though no session had taken it (docs/PRD.md 55.12; the owner,
+#: 2026-11-23: "if i add a site, or ask you to add it, it waits until midnight"). A site in the browser says what any
+#: such site says.
+LEARNING = "Starts tonight at 1:00 AM"
 BROWSER = BY_BROWSER
 
 
@@ -134,10 +139,10 @@ PROBES = [
     pytest.param(lambda r: httpx.Response(200, html="  \n "), None, (BROWSER, read_probe.EMPTY_NOTE),
                  id="an empty page goes to the browser"),
     pytest.param(_broken, None, (BROWSER, read_probe.NO_ANSWER_NOTE), id="no answer in time goes to the browser"),
-    pytest.param(LISTING, (500, "oops"), (BROWSER, read_probe.NO_ANSWER_NOTE),
-                 id="robots rules that fail go to the browser, without blaming the robots rules"),
-    pytest.param(LISTING, httpx.ConnectError("down"), (BROWSER, read_probe.NO_ANSWER_NOTE),
-                 id="robots rules that cannot be fetched go to the browser"),
+    pytest.param(LISTING, (500, "oops"), (BY_APP, OPEN), id="robots rules that fail allow the read (2026-11-28)"),
+    pytest.param(LISTING, (429, "slow down"), (BY_APP, OPEN), id="robots rules that answer 429 allow the read"),
+    pytest.param(LISTING, httpx.ConnectError("down"), (BY_APP, OPEN),
+                 id="robots rules that cannot be fetched allow the read"),
 ]
 
 
@@ -152,6 +157,7 @@ async def test_the_server_test_says_from_the_answer_how_a_site_is_read(page, rob
     assert (found.read, found.note) == expected
 
 
+@virtual
 async def test_the_test_never_takes_longer_than_its_limit(monkeypatch):
     assert read_probe.PROBE_SECONDS <= 15
     monkeypatch.setattr(read_probe, "PROBE_SECONDS", 0.05)
@@ -168,19 +174,17 @@ async def test_the_test_never_takes_longer_than_its_limit(monkeypatch):
     assert (found.read, found.note) == (BROWSER, read_probe.NO_ANSWER_NOTE)
 
 
-async def test_the_polite_fetcher_says_when_robots_could_not_be_read_and_can_decline_to_wait():
+async def test_the_polite_fetcher_reads_when_robots_could_not_be_read_and_can_decline_to_wait():
     down = fetcher(served(LISTING, (500, "oops")))
-    with pytest.raises(polite.RobotsRefused) as failing:
-        await down.get(URL)
-    assert failing.value.unreachable is True and isinstance(failing.value, polite.Refused)
+    assert (await down.get(URL)).status_code == 200  # a robots.txt that cannot be read allows the read (2026-11-28)
+    polite.forget_robots()  # the same host answers differently in the next case; the app keeps an answer a day
     shut = fetcher(served(LISTING, (200, "User-agent: *\nDisallow: /")))
     with pytest.raises(polite.RobotsRefused) as saying:
         await shut.get(URL)
-    assert saying.value.unreachable is False
-    # the night's read classes a robots.txt that says no as a refusal, and one that could not be read as the site being
-    # down tonight (a refusal retires a skill that works)
-    assert postings.fault_kind(saying.value) == "refused" and postings.fault_kind(failing.value) == "network"
+    # the night's read classes a robots.txt that says no as a refusal (it retires a skill that works)
+    assert postings.fault_kind(saying.value) == "refused"
     # "too many requests" comes back at once when the caller is not patient, not after the wait the site asked for
+    polite.forget_robots()
     busy = fetcher(served(status(429, **{"Retry-After": "30"})))
     reply = await asyncio.wait_for(busy.get(URL, patient=False), 3)
     assert reply.status_code == 429
@@ -189,10 +193,11 @@ async def test_the_polite_fetcher_says_when_robots_could_not_be_read_and_can_dec
 # --- adding a site, or switching it to "ask resumebot to find out" -----------------------------------------------
 
 
+@pytest.mark.usefixtures("map_window_open")
 @pytest.mark.parametrize("page, found, note, state, status_words", [
     (LISTING, "app", OPEN, "waiting", LEARNING),
-    (status(401), "browser", read_probe.SIGN_IN_NOTE, "browser", LEARNING),
-    (_broken, "browser", read_probe.NO_ANSWER_NOTE, "browser", LEARNING),
+    (status(401), "browser", read_probe.SIGN_IN_NOTE, "browser", NOT_SET_UP),
+    (_broken, "browser", read_probe.NO_ANSWER_NOTE, "browser", NOT_SET_UP),
 ])
 async def test_a_site_added_with_no_choice_is_tested_once_and_the_row_says_what_was_found(
         client, monkeypatch, page, found, note, state, status_words):
@@ -201,11 +206,17 @@ async def test_a_site_added_with_no_choice_is_tested_once_and_the_row_says_what_
     assert made.status_code == 200
     row = made.json()
     assert (row["read_by"], row["read_found"]) == ("auto", found)
-    # the engine also learns the site now (`site.learn`): its terms could not be read here, and the row says so
+    # the engine learns the site now (`site.learn`) and the request does not wait for it (`ask_apart`, in the
+    # one program too): what the row says at once is what the test found; once the learning ran, its terms could
+    # not be read here, and the row says so
+    assert row["read_note"] == note
+    await engine_asks.settled()
+    [row] = [r for r in (await client.get(SITES)).json()["sites"] if r["id"] == row["id"]]
     assert row["read_note"] == f"{note} {terms_read.note_of({'defaults': 'x'})}"
     assert (row["state"], row["status"], row["on"], row["needs"]) == (state, status_words, True, None)
 
 
+@pytest.mark.usefixtures("map_window_open")
 async def test_only_a_site_left_to_resumebot_is_tested_and_only_once(client, monkeypatch):
     tried: list[str] = []
 
@@ -390,3 +401,46 @@ async def test_the_nights_read_reads_sites_found_open_and_leaves_the_browsers_an
         board.asked.clear()
         assert (await actions.read_boards(session, None, {"owner": OWNER}))["employers"] == 1
         assert board.asked == ["delta"]
+
+
+# --- the app's own trouble is no answer of the site's (2026-12-01 code review, site-learning-08) --------------------
+
+OWN_TROUBLE = [polite.Rested("the host is resting"), polite.TurnLate("no turn"), polite.Stopped("stopped earlier"),
+               polite.OwnConnectionDown("our connection is down"), polite.EarlierRefusal("refused earlier")]
+
+
+@pytest.mark.parametrize("own", OWN_TROUBLE, ids=lambda e: type(e).__name__)
+async def test_a_visit_the_app_could_not_make_is_not_a_finding_and_the_site_is_tested_again(own):
+    class Fetch:
+        async def get(self, url, **_kw):
+            raise own
+
+    assert await read_probe.probe(URL, Fetch()) is None
+
+
+async def test_a_site_the_site_itself_refused_is_still_turned_away():
+    class Fetch:
+        async def get(self, url, **_kw):
+            raise polite.Refused("the host answered 403")
+
+    found = await read_probe.probe(URL, Fetch())
+    assert (found.read, found.note) == (BROWSER, read_probe.TURNED_AWAY_NOTE)
+
+
+@pytest.mark.parametrize("own", OWN_TROUBLE, ids=lambda e: type(e).__name__)
+async def test_settle_leaves_read_found_empty_when_the_app_could_not_visit(js, own):
+    class Fetch:
+        async def get(self, url, **_kw):
+            raise own
+
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        employer = Employer(owner=OWNER, key="e-own", name="Umber", ats=None, board={})
+        session.add(employer)
+        await session.flush()
+        site = Site(owner=OWNER, url=URL, kind="employer", on=True, employer_id=employer.id, read_by=AUTO,
+                    created_at=datetime.now(UTC))
+        session.add(site)
+        await session.flush()
+        assert await read_probe.settle(session, site, Fetch()) is None
+        assert site.read_found is None

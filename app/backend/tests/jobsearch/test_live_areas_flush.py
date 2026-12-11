@@ -2,24 +2,26 @@
 own commit (the local sink) and by the engine's (a datagram the page's hub turns into the same message). Everything is
 made up."""
 
+from datetime import timedelta
+
 import pytest
 from process_engine.models import ProcInstance, ProcToken
 from sqlalchemy import inspect as sa_inspect
 
 from app import db, notice
-from app.jobsearch import facts, stages
+from app.jobsearch import facts
 from app.jobsearch.models import (
     GapRun,
     GoRun,
     Interview,
     InterviewPrep,
     Mission,
-    Opportunity,
     ParseJob,
 )
 from app.jobsearch.pipeline import live, live_hub, live_read, live_sink
 from app.models.agent import AgentConnection, AgentRunner
 from app.settings import settings
+from tests.jobsearch.live_support import role as _role
 from tests.support import NOON, OWNER
 
 #: area name -> (a made-up new row, the areas its message names, the id the message carries).
@@ -81,12 +83,6 @@ async def _commit(*rows) -> None:
     async with db.session_factory()() as session:
         session.add_all(rows)
         await session.commit()
-
-
-def _role(slug: str) -> Opportunity:
-    return Opportunity(owner=OWNER, slug=slug, company=f"Co {slug}", title=f"Role {slug}",
-                       status=stages.FIRST_IMPRESSION, origin="scout", match_key=f"co {slug}|role {slug}",
-                       found=NOON.date())
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -151,12 +147,58 @@ async def test_a_changed_runner_and_a_paused_connection_are_told(listening):
         beat = await session.get(AgentRunner, runner.id)
         paused = await session.get(AgentConnection, connection.id)
         assert beat is not None and paused is not None
-        beat.seen_at = NOON
+        beat.state = "working"
         paused.paused = True
         await session.commit()
     await live_sink.settle()
     assert _by_area(_messages(listening)) == {"agents": {str(runner.id), str(connection.id)},
                                               "ready": {str(connection.id)}}
+
+
+async def _beat(runner_id, connection_id, at, *, runner_old=None, connection_old=None):
+    """Sets the beats of a runner and a connection to `at`, as a heartbeat does, and settles the stream."""
+    async with db.session_factory()() as session:
+        beat = await session.get(AgentRunner, runner_id)
+        seen = await session.get(AgentConnection, connection_id)
+        assert beat is not None and seen is not None
+        beat.seen_at = at
+        seen.last_seen_at = at
+        seen.checked_in_at = at
+        await session.commit()
+    await live_sink.settle()
+
+
+async def test_a_heartbeat_soon_after_another_is_not_told_to_the_agents_area_but_a_state_change_is(listening):
+    runner = AgentRunner(owner=OWNER, name="session-4", seen_at=NOON)
+    connection = AgentConnection(owner=OWNER, slug="scout", name="Scout", roles=[], last_seen_at=NOON,
+                                 checked_in_at=NOON)
+    await _commit(runner, connection)
+    await live_sink.settle()
+    _messages(listening)
+    await _beat(runner.id, connection.id, NOON + timedelta(seconds=10))
+    # The connection also feeds `ready`, which keeps hearing every column; `agents` hears neither beat.
+    assert _by_area(_messages(listening)) == {"ready": {str(connection.id)}}
+    async with db.session_factory()() as session:
+        beat = await session.get(AgentRunner, runner.id)
+        assert beat is not None
+        beat.seen_at = NOON + timedelta(seconds=20)
+        beat.state = "working"
+        await session.commit()
+    await live_sink.settle()
+    assert _by_area(_messages(listening)) == {"agents": {str(runner.id)}}
+
+
+async def test_a_heartbeat_after_a_silence_or_the_first_is_told_to_the_agents_area(listening):
+    runner = AgentRunner(owner=OWNER, name="session-5")
+    connection = AgentConnection(owner=OWNER, slug="scout", name="Scout", roles=[])
+    await _commit(runner, connection)
+    await live_sink.settle()
+    _messages(listening)
+    # The first beat (none before it) and then one after a silence: each can turn offline into online on the page.
+    for at in (NOON, NOON + timedelta(hours=3)):
+        await _beat(runner.id, connection.id, at)
+        assert _by_area(_messages(listening)) == {"agents": {str(runner.id), str(connection.id)},
+                                                  "ready": {str(connection.id)}}
 
 
 async def test_a_row_set_to_what_it_was_says_nothing(listening):
@@ -205,13 +247,13 @@ async def test_a_removed_row_is_told(listening):
 
 async def test_only_the_facts_a_screen_shows_are_told(listening):
     async with db.session_factory()() as session:
-        for key in ("night_left", "browser_down", "asked:researcher", "owner_asked:researcher",
+        for key in ("night_left", "night_spend", "asked:researcher", "owner_asked:researcher",
                     "last_pass:dispatcher", "ask:1", "answer:1", "said:profile:2"):
             await facts.put(session, OWNER, key, "made up")
         await session.commit()
     await live_sink.settle()
     assert _by_area(_messages(listening)) == {
-        "agents": {"night_left", "browser_down", "asked:researcher", "owner_asked:researcher"}}
+        "agents": {"night_left", "night_spend", "asked:researcher", "owner_asked:researcher"}}
 
 
 def test_every_watched_table_names_known_areas_an_owner_and_an_id_column():

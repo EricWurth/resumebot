@@ -3,7 +3,6 @@ after another. Synthetic names only; no database, since the builder is a stand-i
 
 import asyncio
 import uuid
-from datetime import date
 from typing import Any
 
 import pytest
@@ -12,6 +11,7 @@ from app import db
 from app.jobsearch import stages
 from app.jobsearch.models import Opportunity
 from app.jobsearch.pipeline import live, live_sink
+from tests.jobsearch.live_support import role as _role
 from tests.support import OWNER
 
 
@@ -168,12 +168,6 @@ def recorder(js, monkeypatch: pytest.MonkeyPatch) -> Recorder:
     rec = Recorder()
     monkeypatch.setattr(live_sink, "_sink", rec)
     return rec
-
-
-def _role(slug: str) -> Opportunity:
-    return Opportunity(owner=OWNER, slug=slug, company=f"Co {slug}", title=f"Role {slug}",
-                       status=stages.FIRST_IMPRESSION, origin="scout", match_key=f"co {slug}|role {slug}",
-                       found=date(2030, 1, 2))
 
 
 async def test_a_commit_keeps_ids_and_tags_and_hands_them_to_the_sink(recorder):

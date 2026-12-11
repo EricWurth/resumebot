@@ -293,6 +293,9 @@ class PostedDay:
     day: date | None
     basis: str | None
     at: datetime | None = field(default=None, compare=False)
+    #: True when the day is a job board's date (no employer's date exists, so the oldest board date stands), which the
+    #: sentence that says why a role was stopped names as the job board's, not the employer's. No part of equality.
+    board: bool = field(default=False, compare=False)
 
     @property
     def posted(self) -> date | None:
@@ -332,7 +335,10 @@ def posted_basis(posted: date | None, found: date | None, postings: Iterable[Hel
       under a new id and a new date, so a role looks newer on its card than it is by the employer's posting). When any
       employer date exists, the board's dates are left out of the newest: the role is counted from the employer's, and a
       board's older date does not make it older (a newer req of the employer's is still the newest, as above). With no
-      employer date the board's stand, the newest of them, as they always did.
+      employer date the board's stand, the OLDEST of them (the owner, 2026-11-19: "It should use the employers site if
+      thats available. If thats not available it should use the oldest from the job board."), each still held to the
+      day the app first saw it, so a board copy seen later never makes the role look young again; that day is
+      `PostedDay.board`.
     - With no date at all, the earliest local day a posting was first seen or the role was found (the evidence nearest
       the first time the role was up). The day the app first saw a posting says only that the role is at least that old,
       never that it was posted then, so it stands in for a date only when no posting of the role has one, and then the
@@ -356,12 +362,16 @@ def posted_basis(posted: date | None, found: date | None, postings: Iterable[Hel
             dated.append((seen, SEEN, moment, board) if seen is not None and when > seen
                          else (when, POSTED, None, board))
     if dated:
-        counted = [(d, basis, at) for d, basis, at, board in dated if not board] or [
-            (d, basis, at) for d, basis, at, _ in dated]  # a board's dates count only when there is no employer's
-        newest = max(d for d, _, _ in counted)
-        if any(d == newest and basis == POSTED for d, basis, _ in counted):
-            return PostedDay(newest, POSTED)
-        return PostedDay(newest, SEEN, min(at for d, _, at in counted if d == newest and at is not None))
+        employer = [(d, basis, at) for d, basis, at, board in dated if not board]
+        counted = employer or [(d, basis, at) for d, basis, at, _ in dated]
+        # The employer's newest; with no employer date, the OLDEST of the job boards' (the owner, 2026-11-19: a board
+        # copy seen later never makes a role look young again).
+        pick = max if employer else min
+        day = pick(d for d, _, _ in counted)
+        on_board = not employer
+        if any(d == day and basis == POSTED for d, basis, _ in counted):
+            return PostedDay(day, POSTED, board=on_board)
+        return PostedDay(day, SEEN, min(at for d, _, at in counted if d == day and at is not None), board=on_board)
     if found is not None and (earliest is None or found < earliest):
         return PostedDay(found, FOUND)
     return PostedDay(earliest, SEEN if earliest is not None else None, earliest_at)

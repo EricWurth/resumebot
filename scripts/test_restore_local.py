@@ -4,10 +4,12 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import backup_local as b  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import backupfile as backups_lib  # noqa: E402
 import restore_local as r  # noqa: E402
 
 
@@ -108,9 +110,9 @@ class Restore(unittest.TestCase):
                             and line.rstrip().endswith("smoke") for line in self.log))
         self.assertFalse(any("py -3" in line for line in self.log))
 
-    def test_a_backup_made_by_backup_local_restores_end_to_end(self):
+    def test_a_compressed_backup_made_by_the_shared_code_restores_end_to_end(self):
         (self.data / "backups").mkdir()
-        made = b.backup_sqlite(self.live, self.data / "backups", 14, lambda _t: None)
+        made = backups_lib.make(self.live, self.data / "backups", 7, datetime(2026, 11, 22, tzinfo=UTC), lambda _t: None)
         conn = sqlite3.connect(self.live)
         conn.execute("DELETE FROM item")
         conn.commit()

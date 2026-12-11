@@ -11,7 +11,8 @@ so the app's questions of a reader (`type(reader).detail is not Adapter.detail`)
 Nothing here names a system: a new plain feed is a runbook and no code."""
 
 from app.jobsearch.adapters._address import Address
-from app.jobsearch.adapters._common import Adapter, Listing, Posting, Probed
+from app.jobsearch.adapters._ask import Ask
+from app.jobsearch.adapters._common import Adapter, Listing, Posting
 from app.jobsearch.fetch.polite import Fetcher
 from app.sites import address_rules, feed_read, feed_schema, registry
 from app.sites.schema import Runbook
@@ -46,10 +47,12 @@ class FeedAdapter(_Feed):
         self.drawn = flags.drawn
         self.why_not = flags.why_not
         self.places = flags.places
-        self.probe_names = flags.probe_names
         #: A list that is a page holds its postings in the page, and a list that needs a page read first is asked as the
         #: site's own page asks it; any other is a feed that answers with them.
-        self.how = "pages" if read.kind == "embedded" or read.steps else "feed"
+        #: A system whose list route is disallowed (`posting_only`) is read in the owner's browser: `hard`.
+        self.how = "hard" if flags.posting_only else "pages" if read.kind == "embedded" or read.steps else "feed"
+        #: A list that is newest first can be asked for what is new, between full reads (`read_asked`).
+        self.filters = bool(read.paging and read.paging.newest_first)
         #: A system with no answer for one posting is asked for the whole board, and the posting is picked from it.
         self.detail_is_item = bool(read.detail and read.detail.from_list)
 
@@ -71,6 +74,9 @@ class FeedAdapter(_Feed):
 
     async def read(self, fetch: Fetcher, board: dict) -> Listing:
         return await feed_read.read_board(fetch, self.feed, board, who=self.name, hosts=self.domains)
+
+    async def read_asked(self, fetch: Fetcher, board: dict, ask: Ask) -> Listing:
+        return await feed_read.read_board(fetch, self.feed, board, who=self.name, hosts=self.domains, ask=ask)
 
 
 class _Posts(_Feed):
@@ -108,14 +114,6 @@ class _Details(_Feed):
         return await feed_read.read_detail(fetch, self.feed, board, posting, who=self.name, hosts=self.domains)
 
 
-class _Probes(_Feed):
-    """The runbook has a feed to ask whether a board by a name exists."""
-
-    async def probe(self, fetch: Fetcher, slug: str) -> Probed | None:
-        spec = self.runbook.probe
-        return await feed_read.probe(fetch, spec, slug) if spec is not None else None
-
-
 def adapter_for(runbook: Runbook) -> FeedAdapter:
     """The reader of a runbook that has a plain feed to read: a `FeedAdapter` that has what the runbook gives it and
     nothing it does not (see the module text)."""
@@ -128,8 +126,7 @@ def adapter_for(runbook: Runbook) -> FeedAdapter:
         # A page's own shape is the address the reader reads one posting from, unless some rule says otherwise.
         (_Shapes, any(rule.form or rule not in named for rule in one_posting)),
         (_Applies, bool(address_rules.rules(runbook, "apply_page"))),
-        (_Details, read.detail is not None),
-        (_Probes, runbook.probe is not None and runbook.probe.url is not None))
+        (_Details, read.detail is not None))
     mixins = tuple(cls for cls, present in has if present)
     cls = type("FeedAdapter", (*mixins, FeedAdapter), {}) if mixins else FeedAdapter
     return cls(runbook)

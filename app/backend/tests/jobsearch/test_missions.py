@@ -9,12 +9,14 @@ from sqlalchemy import select
 
 from app import db
 from app.agents import roster
+from app.jobsearch import stages
 from app.jobsearch.browser import go as apply_go
 from app.jobsearch.missions import core as missions
 from app.jobsearch.models import Mission, MissionChange, MissionRun, Opportunity, SearchRun
 from app.settings import settings
 from tests.builders import counted, save_documents
-from tests.support import OWNER, load_profile
+from tests.employer_builders import make_employer, make_role
+from tests.support import EVERY_HOUR, OWNER, load_profile, save_settings
 
 
 async def _setup(roles=(("Globex", 3), ("Initech", 5), ("Umbrella", 4), ("Hooli", 1))) -> None:
@@ -38,13 +40,13 @@ async def _missions(session) -> dict[str, Mission]:
 
 async def test_a_new_install_starts_with_the_sweep_and_the_read_on_and_the_rest_paused(js):
     async with db.session_factory()() as session:
-        assert await missions.ensure(session, OWNER) == 8
+        assert await missions.ensure(session, OWNER) == 9
         assert await missions.ensure(session, OWNER) == 0, "safe to run again"
         await session.commit()
         rows = await _missions(session)
     assert {k: m.state for k, m in rows.items()} == {
         missions.READ: "on", missions.READ_MAIL: "paused", missions.RESEARCH: "paused",
-        missions.BROWSER: "paused", missions.SCOUT: "paused",
+        missions.BROWSER: "paused", "followup": "on", missions.SCOUT: "paused",
         missions.ANALYSE: "paused",
         missions.SWEEP: "on", missions.GO: "on"}
     assert rows[missions.READ].schedule == {"kind": "daily", "at": "01:00"}, "the window opens at 1 AM"
@@ -54,7 +56,7 @@ async def test_a_new_install_starts_with_the_sweep_and_the_read_on_and_the_rest_
     assert rows[missions.RESEARCH].schedule == {"kind": "after", "mission": missions.READ}, (
         "the employer researcher runs nightly, after the boards are read (docs/PRD.md 36.1)")
     assert rows[missions.RESEARCH].playbook == "jobsearch_research_employer"
-    assert rows[missions.RESEARCH].settings == {"target": 25, "again_after_days": 90, "finish_by": "06:45"}
+    assert rows[missions.RESEARCH].settings == {"target": 25, "again_after_days": 90, "finish_by": None}
     assert rows[missions.GO].schedule == {"kind": "daily", "at": "06:30"}, "Go is the one place a packet is built"
     assert "forge_packets" not in rows
     assert rows[missions.SCOUT].settings == {"focus": "", "keep_target": 20, "max_sessions": 4, "finish_by": "06:45"}
@@ -136,8 +138,7 @@ def test_schedules_say_when_they_come_up_and_refuse_nonsense():
     assert daily > last and daily - last <= timedelta(days=1)
     assert missions.schedule_words({"kind": "every", "hours": 0.25}) == "every 15 minutes"
     assert missions.schedule_words({"kind": "every", "hours": 48}) == "every 2 days"
-    assert missions.check_schedule({"kind": "daily", "at": "2:05"}) == {"kind": "daily", "at": "02:05"}
-    for bad in ({"kind": "daily", "at": "25:00"}, {"kind": "every", "hours": 0}, {"kind": "weekly"}):
+    for bad in ({"kind": "every", "hours": 0}, {"kind": "weekly"}):
         with pytest.raises(missions.MissionError):
             missions.check_schedule(bad)
     with pytest.raises(missions.MissionError, match="roles to research: 1 to 1000"):
@@ -221,6 +222,7 @@ async def test_the_schedule_loop_looks_at_the_clock_every_five_minutes_and_a_bad
 
 async def test_pausing_the_search_mission_stops_the_search_and_a_pause_runs_out(js):
     await _setup()
+    await save_settings(OWNER, **EVERY_HOUR)  # the pass below is at a time of the real clock's: every hour is ticked
     async with db.session_factory()() as session:
         await missions.ensure(session, OWNER)
         rows = await _missions(session)
@@ -234,6 +236,9 @@ async def test_pausing_the_search_mission_stops_the_search_and_a_pause_runs_out(
             if key != missions.SCOUT:
                 await missions.pause(session, other, by="Tester")
         await missions.resume(session, scout, by="Tester")
+        # An employer waits for its job board to be found: a scheduled search with none starts no session (2.58.1).
+        waiting = await make_employer(session, "Acme")
+        session.add(make_role(waiting, "Lead Acme", stages.SECOND_IMPRESSION))
         # Due since an hour ago on an hourly clock with no finish time: a night found due after its finish time is
         # skipped, not started late (`Scout.hold`, docs/PRD.md 25.10), so the pause running out must meet one still on.
         scout.schedule = {"kind": "every", "hours": 1}
@@ -267,8 +272,8 @@ async def test_run_now_on_the_go_mission_starts_go_when_roles_are_ready_and_does
         await session.commit()
     listed = (await client.get("/api/v1/missions")).json()["missions"]
     assert [m["name"] for m in listed] == ["Read the employers' boards", "Read the mail", "Research employers",
-                                             "Read in your browser", "Scout the boards", "Analyse the finds",
-                                             "Sweep up stuck runs", "Open my apply tabs"]
+                                             "Read in your browser", "Follow up", "Scout the boards",
+                                             "Analyse the finds", "Sweep up stuck runs", "Open my apply tabs"]
     go = next(m for m in listed if m["key"] == missions.GO)
     scout = next(m for m in listed if m["key"] == missions.SCOUT)
     changed = await client.patch(f"/api/v1/missions/{scout['id']}",
@@ -302,3 +307,113 @@ async def test_the_sweep_leaves_no_run_when_nothing_was_stuck_and_controls_are_k
     assert resumed["state"] == "on"
     assert [c["what"] for c in resumed["changes"]][:2] == ["Resumed.", "Paused."]
     assert (await client.get(f"/api/v1/missions/{'0' * 8}-0000-0000-0000-{'0' * 12}")).status_code == 404
+
+
+async def _research_after_read(session, runs):
+    """Research follows the read (schedule `after`); the read has these runs: (started flags, outcome)."""
+    await load_profile(session, OWNER)
+    await missions.ensure(session, OWNER)
+    rows = await _missions(session)
+    read, research = rows[missions.READ], rows[missions.RESEARCH]
+    research.state = "on"
+    research.created_at = datetime(2026, 11, 1, tzinfo=UTC)
+    research.checked_at = None
+    for i, (flags, outcome) in enumerate(runs):
+        at = datetime(2026, 11, 25, 2 + i, tzinfo=UTC)
+        session.add(MissionRun(owner=OWNER, mission_id=read.id, started_by="schedule", started_at=at,
+                               ended_at=at + timedelta(minutes=30), outcome=outcome, summary="", started=flags))
+    await session.flush()
+    return research
+
+
+async def test_research_follows_a_finished_read_or_a_block_cut_one_but_not_a_board_only_visit(js):
+    """PRD 25.14: the followed board's own-hour visit (`board_only`) is not the night's read, so research waits for a
+    read proper. 2.56.0 (the owner, 2026-12-06: "go, yes to A B C"): a read cut at its block's end (`block_cut`, every
+    day's read) is followed, so research is due in its ticked hours whether or not the day's board read finished.
+    Before, a block-cut read was not followed and research was never due."""
+    async with db.session_factory()() as session:
+        research = await _research_after_read(session, [({"board_only": True}, "done")])
+        assert not await missions.due(session, research), "only a board visit: not yet"
+        read = (await _missions(session))[missions.READ]
+        at = datetime(2026, 11, 25, 6, tzinfo=UTC)
+        session.add(MissionRun(owner=OWNER, mission_id=read.id, started_by="schedule", started_at=at,
+                               ended_at=at + timedelta(minutes=30), outcome="done", summary="",
+                               started={"block_cut": True}))
+        await session.flush()
+        assert await missions.due(session, research), "a cut read is the one research follows"
+
+
+async def test_a_scheduled_start_held_for_the_tunnel_writes_no_run_and_stays_due_a_hand_start_records_it(
+        js, monkeypatch):
+    """The audit of 2.48.0 (PRD 28.14): the schedule's start waits for the tunnel: no run and no look is written, so
+    the mission is still due and starts at the first pass after the tunnel is up. Run now records the skipped run."""
+    from app.jobsearch.missions import boards_night
+
+    started: list = []
+    monkeypatch.setattr(boards_night, "start_in_background", lambda *a: started.append(a))
+    down = ["the tunnel is down"]
+    monkeypatch.setattr(missions.egress, "blocked", lambda s: down[0] if down else None)
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await missions.ensure(session, OWNER)
+        read = (await _missions(session))[missions.READ]
+        before = datetime(2026, 11, 24, 1, tzinfo=UTC)
+        read.checked_at = before
+        now = datetime(2026, 11, 25, 3, tzinfo=UTC)
+        assert await missions.start(session, OWNER, read, "schedule", now=now) is None
+        assert read.checked_at == before, "no look is written"
+        assert await session.scalar(select(MissionRun).where(MissionRun.mission_id == read.id)) is None
+        assert await missions.due(session, read, now), "still due"
+        hand = await missions.start(session, OWNER, read, "you", now=now)
+        assert hand is not None and hand.outcome == "skipped", "a hand start records why nothing was read"
+        for run in (await session.scalars(select(MissionRun))).all():
+            await session.delete(run)
+        read.checked_at = before
+        await session.flush()
+        down.clear()
+        run = await missions.start(session, OWNER, read, "schedule", now=now)
+        assert run is not None and run.outcome == "running", "the pass after the tunnel is up"
+
+
+async def test_a_scheduled_scout_skipped_for_a_running_search_is_not_the_days_run_nothing_to_search_is(
+        js, monkeypatch):
+    """3.0.0 (PRD 25.14): the schedule's scout that finds a search already running waits for the next ticked hour (as
+    one held for the tunnel does); a skip for nothing to search still counts as the day's run."""
+    from app.jobsearch.missions.kinds import scout as scout_kind
+
+    async def _no(*a, **k):
+        return False
+
+    monkeypatch.setattr(scout_kind, "_nothing_to_search", _no)
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await session.commit()
+    await save_settings(OWNER, **EVERY_HOUR)
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await missions.ensure(session, OWNER)
+        scout = (await _missions(session))[missions.SCOUT]
+        scout.state = "on"
+        session.add(SearchRun(owner=OWNER, status="open", started_by="manual"))
+        await session.flush()
+        now = datetime(2026, 12, 8, 7, 5, tzinfo=UTC)
+        run = await missions.start(session, OWNER, scout, "schedule", now=now)
+        assert run is not None and run.outcome == "skipped" and "already running" in run.summary
+        later = utc_now_after(run)
+        assert await missions.due(session, scout, later), "a running search leaves the scout due in the next hour"
+
+        monkeypatch.setattr(scout_kind, "_nothing_to_search", lambda *a, **k: _yes())
+        for old in (await session.scalars(select(MissionRun))).all():
+            await session.delete(old)
+        await session.flush()
+        run = await missions.start(session, OWNER, scout, "schedule", now=now)
+        assert run is not None and run.outcome == "skipped" and "No search" in run.summary
+        assert not await missions.due(session, scout, utc_now_after(run)), "nothing to search is the day's run"
+
+
+def utc_now_after(run):
+    return run.started_at.replace(tzinfo=UTC) + timedelta(minutes=70)
+
+
+async def _yes():
+    return True

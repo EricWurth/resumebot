@@ -5,7 +5,6 @@ from pathlib import Path
 
 from httpx import ASGITransport, AsyncClient
 
-from tests.split import fresh
 from tests.support import OWNER
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -56,9 +55,3 @@ async def test_the_page_app_answers_agent_ready_from_the_database(js, monkeypatc
         got = await client.get(READY)
     assert got.status_code == 200
     assert got.json() == {"ready": False, "why": "No agent has checked in yet."}
-
-
-def test_the_page_app_does_not_import_the_lane_doors():
-    (loaded,) = fresh.loaded_after_importing("app.jobsearch.page")
-    assert "app.jobsearch.routes.agent_ready" in loaded, "the page did not load agent_ready"
-    assert "app.jobsearch.routes.runner" not in loaded, "the page imported the lane doors"

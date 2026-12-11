@@ -58,7 +58,7 @@ export const CLASS_NAMES: Record<string, string> = { U: "Unproven", T: "Transfer
 /** Where a gate sits when none was stored (backend profile.GATE_HOME), from what it is and never from its words: a
  * sentence goes to Description, where the owner places it; an employer rule is about the company and a posting age about
  * the posting. */
-export const GATE_HOME: Record<Gate["kind"], SectionId> = { rule: "description", employer_fact: "company", posting_age: "posting", job_fact: "posting" };
+export const GATE_HOME: Record<Gate["kind"], SectionId> = { rule: "description", employer_fact: "company", posting_age: "posting", job_fact: "posting", posting_terms: "description" };
 
 /** The part a gate is in. */
 export const gateSection = (g: Gate): SectionId => g.section ?? GATE_HOME[g.kind] ?? "description";
@@ -75,8 +75,8 @@ export function placeGates(gates: GateSet): GateSet {
  * a "part" (a part is one of the seven sections of a posting). */
 export const SET_WORDS = {
   best: {
-    title: "First match (top wins)",
-    hint: "The first one that is true counts. Put the best at the top.",
+    title: "Tiers",
+    hint: "The best one that is met counts once. Put the best at the top.",
     /** The id a new statement or row starts from. */
     row: "statement",
     sentence: "The statement, one sentence about a posting",
@@ -91,7 +91,7 @@ export const SET_WORDS = {
   },
   any: {
     title: "Any of these",
-    hint: "Earns its points once, when any one of these is true.",
+    hint: "Earns its weight once, when any one of these is true.",
     row: "statement",
     sentence: "The statement, one sentence about a posting",
     more: "Add a statement",
@@ -135,20 +135,6 @@ export const MATCH_WEIGHT_START = 0.5;
 export const GRADE_WORDS = {
   check: "Let the app grade the requirements",
   hint: "The analyst rates each requirement in a posting as Proven, Transferable or Unproven. With this on, each one earns the points set here.",
-} as const;
-
-/** The band at the head of Prioritization while a suggestion is left for the owner to use or put off. */
-export const BAND_WORDS = {
-  head: "Some of your asks look like choices between each other.",
-  lead:
-    "Two asks that cannot both be true of one posting, counted one by one, let a role earn both and keep every role under 100%. " +
-    "Putting them in one row fixes that. Nothing changes until you save.",
-  use: "Use this row",
-  later: "Not now",
-  /** The second block, only while the requirements are graded: asks that count what grading counts again. */
-  overlapHead: "Grading counts the same things as some of your asks.",
-  overlapLead: "Keeping both counts a requirement twice. Nothing changes until you save.",
-  drop: "Remove these asks",
 } as const;
 
 /** The sections of Hard pass that have a switch, in the page's order: the seven of the outline. */

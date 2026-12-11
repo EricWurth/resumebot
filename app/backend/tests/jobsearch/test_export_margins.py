@@ -16,7 +16,7 @@ from app.jobsearch.writing import docs_render
 from tests.builders import LETTER, written_packet
 from tests.support import OWNER
 
-REFUSED = "page margins must be between 0.25 and 1.5 inches"
+REFUSED = "page margins must be at least 0.25 inches"
 #: What the export has when no margin is set: left and right, top and bottom, as they have always been.
 OWN = (0.7, 0.7, 0.6, 0.6)
 PERSON = {"name": "Pat Example", "contact": ["pat@example.test"], "roles": []}
@@ -53,8 +53,6 @@ def test_the_margin_is_all_four_sides_of_the_resume_and_of_the_letter(inches):
 def test_with_no_margin_the_export_keeps_its_own_margins_exactly():
     assert margins(docs_render.resume_docx(PERSON)) == [OWN]
     assert margins(docs_render.letter_docx(LETTER, PERSON, "Globex")) == [OWN]
-    assert margins(docs_render.resume_docx(PERSON, margin_inches=None)) == [OWN]
-    assert margins(docs_render.letter_docx(LETTER, PERSON, "Globex", margin_inches=None)) == [OWN]
 
 
 async def test_the_downloads_of_a_packet_use_the_margin_in_the_writing_rules_in_force(client):
@@ -86,19 +84,19 @@ def test_a_new_install_has_no_margin_set():
     assert Writing(page_margin_inches=None).page_margin_inches is None
 
 
-@pytest.mark.parametrize("inches", [0.25, 0.3, 0.5, 0.7, 1, 1.5])
-def test_a_margin_from_a_quarter_inch_to_an_inch_and_a_half_is_accepted(inches):
+@pytest.mark.parametrize("inches", [0.25, 0.3, 0.5, 0.7, 1, 1.5, 2, 8])
+def test_a_margin_of_a_quarter_inch_or_more_is_accepted_with_no_most(inches):
     assert Writing(page_margin_inches=inches).page_margin_inches == inches
 
 
-@pytest.mark.parametrize("inches", [0, -0.5, 0.1, 0.24, 1.51, 2, 8, float("nan"), float("inf")])
-def test_a_margin_outside_that_is_refused_in_plain_words(inches):
+@pytest.mark.parametrize("inches", [0, -0.5, 0.1, 0.24, float("nan"), float("inf")])
+def test_a_margin_below_the_least_is_refused_in_plain_words(inches):
     with pytest.raises(ValidationError, match=REFUSED):
         Writing(page_margin_inches=inches)
 
 
-async def test_a_margin_outside_the_range_is_refused_by_the_save_and_nothing_is_stored(client):
-    for inches in (0.2, 1.6, 3, -1):
+async def test_a_margin_below_the_least_is_refused_by_the_save_and_nothing_is_stored(client):
+    for inches in (0.2, 0.1, -1):
         refused = await client.put("/api/v1/profile/writing", json={"data": {"page_margin_inches": inches}})
         assert refused.status_code == 422
         assert refused.json()["detail"] == f"the writing don't fit: page_margin_inches: {REFUSED}"
@@ -113,7 +111,8 @@ async def test_the_margin_saves_and_is_read_back_and_can_be_emptied(client):
     assert emptied.json()["version"] == 2
     assert (await client.get("/api/v1/documents")).json()["writing"]["page_margin_inches"] is None
     versions = (await client.get("/api/v1/profile/writing/history")).json()["versions"]
-    assert [v["changed"] for v in versions] == [["cleared page margin inches"], ["set page margin inches"]]
+    assert [[c for c in v["changed"] if "page margin" in c] for v in versions] == [
+        ["cleared page margin inches"], ["set page margin inches"]]
 
 
 async def test_a_margin_saved_with_the_rules_leaves_the_rules_as_they_were(client):

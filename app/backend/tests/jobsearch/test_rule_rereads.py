@@ -12,6 +12,7 @@ from app.jobsearch.gating import check as gating
 from app.jobsearch.gating import sentence_gates
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import JobPosting, Opportunity
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.profile import gates as pg
 from app.jobsearch.profile import schema as p
 from app.jobsearch.profile import store as profile_store
@@ -50,12 +51,15 @@ async def _read(session, company, answers, *, prob=None, target=None, status=sta
     session.add(role)
     await session.flush()
     if posting:
-        session.add(JobPosting(
+        made = JobPosting(
             owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=f"R-{company}", company=company,
             title="Programs Lead", match_key=match_key(company, "Programs Lead"), url=role.url, location="Remote",
-            work_mode="remote", text=f"The whole posting for {company}.", route=route, judged_by=judged.TITLE_CHECK,
+            work_mode="remote", route=route, judged_by=judged.TITLE_CHECK,
             first_seen=NOW, last_seen=NOW, filtered_at=NOW, links=[], fit_prob=prob, opportunity_id=role.id,
-            target_role=target))
+            target_role=target)
+        session.add(made)
+        await session.flush()
+        await raw_copies.keep_text(session, made, f"The whole posting for {company}.", NOW)
     return role
 
 

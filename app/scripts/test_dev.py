@@ -154,8 +154,15 @@ class CheckBackendTests(unittest.TestCase):
         gate = dev.Gate()
         tree = dev.Tree(Path("repo"))
         with mock.patch.dict(os.environ, environ, clear=False), mock.patch.object(dev, "run", fake_run), \
-                mock.patch.object(dev, "app_python", lambda t: Path("py")), quiet():
+                mock.patch.object(dev, "app_python", lambda t: Path("py")), \
+                quiet():
             dev.check_backend(gate, tree, plan or dev.plan_check(["backend"], []))
+        # basedpyright, pytest and the engine's tests run on three threads, so arrival order is not fixed: put the calls
+        # in step order (ruff, basedpyright, app pytest with workers, engine pytest without).
+        def step(call):
+            cmd = call[0]
+            return 0 if "ruff" in cmd else 1 if "basedpyright" in cmd else 2 if "-n" in cmd else 3
+        calls.sort(key=step)
         return gate, calls
 
     def test_pytest_runs_every_test_on_workers_with_no_database_to_name_and_no_plugin_to_leave_tests_out(self):
@@ -177,6 +184,27 @@ class CheckBackendTests(unittest.TestCase):
             self.assertEqual(command.count("-p"), 1, "only the cache provider is switched off: no test is left out")
             self.assertNotIn("pytest_no_database", " ".join(command))
         self.assertEqual({r.note for r in gate.results}, {""}, "no step has a test it left out to say")
+
+    def test_ruff_basedpyright_pytest_and_the_engines_tests_start_together_and_the_summary_is_as_it_was(self):
+        # Each of the four waits at a barrier that only opens when all four are inside `run` at once: run one after
+        # another, the barrier breaks, the step fails and this test with it. No sleep.
+        barrier = threading.Barrier(4, timeout=20)
+        order = []
+
+        def fake_run(cmd, *, cwd=None, env=None, quiet=False):
+            order.append("started")
+            barrier.wait()
+            return 0
+
+        gate = dev.Gate()
+        app_python = mock.patch.object(dev, "app_python", lambda t: Path("py"))
+        with mock.patch.object(dev, "run", fake_run), app_python, quiet():
+            dev.check_backend(gate, dev.Tree(Path("repo")), dev.plan_check(["backend"], []))
+        self.assertEqual(order, ["started"] * 4)
+        self.assertEqual([(r.name, r.status) for r in gate.results], [
+            ("backend: ruff", "ok"), ("backend: basedpyright", "ok"), ("backend: pytest", "ok"),
+            ("backend: the process engine's own tests", "ok"),
+        ])
 
     def test_an_environment_that_cannot_be_built_is_tried_once_not_once_for_each_step(self):
         calls = []
@@ -253,10 +281,26 @@ class CheckOtherSidesTests(unittest.TestCase):
             dev.check_scripts(gate, tree)
         discovered = [cmd[cmd.index("-s") + 1] for cmd, _ in calls if "unittest" in cmd]
         self.assertEqual(discovered, [str(tree.scripts), str(tree.root / "scripts")])
-        self.assertEqual(len(gate.results), 4)  # ruff, this folder's tests, the repository's tests, the rehearsal
+        # ruff, this folder's tests, the repository's tests, migrations, the rehearsal
+        self.assertEqual(len(gate.results), 5)
         rehearsals = [cmd for cmd, _ in calls if any(part.endswith("rehearse.py") for part in cmd)]
         # the fast tier: no --slow
         self.assertEqual(rehearsals, [["python", str(tree.scripts / "local" / "rehearse.py")]])
+
+    def test_the_scripts_stage_runs_the_migrations_check_against_origin_main(self):
+        calls = []
+        tree = dev.Tree(Path("repo"))
+        gate = dev.Gate()
+
+        def fake_run(cmd, **kw):
+            calls.append((list(map(str, cmd)), kw.get("cwd")))
+            return 0
+
+        with mock.patch.object(dev, "run", fake_run), mock.patch.object(dev, "app_python", lambda t: "python"), quiet():
+            dev.check_scripts(gate, tree)
+        ran = [cmd for cmd, _ in calls if any(part.endswith("check_migrations.py") for part in cmd)]
+        self.assertEqual(ran, [[sys.executable, str(tree.root / "scripts" / "check_migrations.py"), "origin/main"]])
+        self.assertIn("scripts: migrations only go forward", [r.name for r in gate.results])
 
     def test_rehearse_passes_its_options_to_the_script_in_the_apps_python(self):
         calls = []
@@ -278,7 +322,7 @@ class CheckOtherSidesTests(unittest.TestCase):
             with mock.patch.object(sys, "platform", platform), mock.patch.object(dev, "run", fake_run), \
                     mock.patch.object(dev, "tool", lambda name, hint: name), quiet():
                 dev.check_runner(gate, tree)
-            self.assertEqual(calls, [["node", "--test"]], platform)
+            self.assertEqual(calls, [["node", "--test", "--test-concurrency=4"]], platform)
             self.assertEqual(gate.results[0].status, "ok", platform)
 
     def test_shellcheck_findings_are_compared_with_the_baseline_by_file_rule_and_line_text(self):
@@ -309,12 +353,88 @@ class CheckOtherSidesTests(unittest.TestCase):
 # --- the environments ---------------------------------------------------------------------------------------------
 
 
+GRANDCHILD_PARENT = (
+    "import subprocess, sys, time\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+    "open(sys.argv[1], 'w').write(str(g.pid))\n"
+    "time.sleep(120)\n"
+)
+
+
+class StageDeadlineTests(unittest.TestCase):
+    def _hung_run(self, *, quiet_mode: bool) -> tuple[float, str, int]:
+        with tempfile.TemporaryDirectory() as tmp:
+            script, pid_file = os.path.join(tmp, "parent.py"), os.path.join(tmp, "pid")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write(GRANDCHILD_PARENT)
+            dev._LINES.deadline, dev._LINES.stage = 2.0, "hung stage"
+            began = time.monotonic()
+            try:
+                with quiet(), self.assertRaises(dev.Stop) as caught:
+                    dev.run([sys.executable, script, pid_file], quiet=quiet_mode)
+            finally:
+                dev._LINES.deadline = None
+            took = time.monotonic() - began
+            with open(pid_file, encoding="utf-8") as handle:
+                return took, str(caught.exception), int(handle.read())
+
+    def _assert_gone(self, pid: int) -> None:
+        end_by = time.monotonic() + 10
+        while dev.pid_alive(pid) and time.monotonic() < end_by:
+            time.sleep(0.1)
+        self.assertFalse(dev.pid_alive(pid))
+
+    def test_a_hung_quiet_command_is_ended_with_its_grandchild_and_stops_the_stage(self):
+        took, message, grandchild = self._hung_run(quiet_mode=True)
+        self.assertLess(took, 20)
+        self.assertIn("hung stage", message)
+        self._assert_gone(grandchild)
+        self.assertEqual([t for t in threading.enumerate() if isinstance(t, threading.Timer)], [])
+
+    def test_a_hung_plain_command_is_ended_with_its_grandchild(self):
+        _took, message, grandchild = self._hung_run(quiet_mode=False)
+        self.assertIn("hung stage", message)
+        self._assert_gone(grandchild)
+
+    def test_a_step_that_passes_its_deadline_fails_by_name_and_the_next_step_runs(self):
+        gate = dev.Gate()
+        ran = []
+
+        def hung() -> int:
+            return dev.run([sys.executable, "-c", "import time; time.sleep(120)"], quiet=True)
+
+        with quiet():
+            gate.step("slow stage", hung, deadline=1)
+            gate.step("next stage", lambda: ran.append(1) or 0)
+        self.assertEqual([(r.name, r.status) for r in gate.results], [("slow stage", "FAILED"), ("next stage", "ok")])
+        self.assertEqual(ran, [1])
+        self.assertIsNone(getattr(dev._LINES, "deadline", None))
+
+    def test_a_command_with_no_deadline_returns_its_exit_code_and_shows_quiet_output_on_failure(self):
+        with quiet() as (out, _err):
+            code = dev.run([sys.executable, "-c", "print('boom'); raise SystemExit(3)"], quiet=True)
+            ok = dev.run([sys.executable, "-c", "pass"])
+        self.assertEqual((code, ok), (3, 0))
+        self.assertIn("boom", out.getvalue())
+
+    def test_every_stage_has_a_deadline_and_the_slow_ones_have_their_own(self):
+        self.assertEqual(dev.stage_deadline("backend: pytest"), 900)
+        self.assertEqual(dev.stage_deadline("backend: basedpyright"), 300)
+        self.assertEqual(dev.stage_deadline("backend: ruff"), 120)
+        self.assertEqual(dev.stage_deadline("frontend: vitest"), dev.DEFAULT_STAGE_DEADLINE)
+
+    def test_pytest_is_told_to_print_the_stacks_of_a_hung_test(self):
+        for workers in (True, False):
+            command = dev.pytest_command(Path(sys.executable), [], workers=workers)
+            self.assertIn("faulthandler_timeout=120", command)
+
+
 class WorkerCountTests(unittest.TestCase):
-    def test_one_worker_for_each_core_at_most_eight(self):
-        self.assertEqual([dev.worker_count(c) for c in (1, 2, 4, 8, 16, 32)], [1, 2, 4, 8, 8, 8])
+    def test_one_worker_for_each_core_at_most_twelve(self):
+        self.assertEqual([dev.worker_count(c) for c in (1, 2, 4, 8, 12, 16, 32)], [1, 2, 4, 8, 12, 12, 12])
 
     def test_this_machine_gets_a_count_in_range(self):
-        self.assertTrue(1 <= dev.worker_count() <= 8)
+        self.assertTrue(1 <= dev.worker_count() <= 12)
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -412,10 +532,50 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertEqual(dev.find_python(), str(managed))
             self.assertEqual(asked, [["uv-path", "python", "find", "--managed-python", "3.12"]])
 
+    def test_a_python_uv_reports_through_a_junction_is_returned_by_its_real_path(self):
+        with scratch() as root:
+            real = root / "cpython-3.12.16" / "python.exe"
+            through_junction = root / "cpython-3.12" / "python.exe"
+
+            def fake_realpath(path):
+                return str(real) if os.fsdecode(path) == str(through_junction) else os.fsdecode(path)
+
+            with mock.patch.object(dev.shutil, "which", return_value="uv-path"), \
+                    mock.patch.object(dev, "output", lambda cmd: f"{through_junction}\n"), \
+                    mock.patch.object(Path, "is_file", lambda self: True), \
+                    mock.patch.object(dev.os.path, "realpath", fake_realpath):
+                self.assertEqual(dev.find_python(), str(real))
+
+    def test_where_realpath_changes_nothing_the_found_python_is_unchanged(self):
+        with scratch() as root:
+            managed = root / "managed-python.exe"
+            managed.write_bytes(b"")
+            with mock.patch.object(dev.shutil, "which", return_value="uv-path"), \
+                    mock.patch.object(dev, "output", lambda cmd: f"{managed}\n"), \
+                    mock.patch.object(dev.os.path, "realpath", lambda path: os.fsdecode(path)):
+                self.assertEqual(dev.find_python(), str(managed))
+
+    def test_the_app_environment_key_changes_with_the_resolved_python(self):
+        with scratch() as root:
+            tree = dev.Tree(root)
+            tree.backend.mkdir(parents=True)
+            tree.lock.write_bytes(b"a==1 --hash=sha256:x\n")
+            seen = []
+            with mock.patch.dict(os.environ, {"RESUMEBOT_DEV_HOME": str(root / "home")}), \
+                    mock.patch.object(dev, "environment", lambda path, install, what: seen.append(path) or Path("py")):
+                for python in ("/uv/cpython-3.12.15/python", "/uv/cpython-3.12.16/python",
+                               "/uv/cpython-3.12.16/python"):
+                    with mock.patch.object(dev, "find_python", lambda python=python: python):
+                        dev.app_python(tree)
+            first, second, third = seen
+            self.assertNotEqual(first, second)
+            self.assertEqual(second, third)
+
     def test_when_uv_has_no_python_3_12_the_lookup_falls_back_to_the_running_one(self):
         with mock.patch.object(dev.shutil, "which", return_value="uv-path"), \
                 mock.patch.object(dev, "output", return_value=""), \
                 mock.patch.object(dev.sys, "version_info", (3, 12, 1, "final", 0)), \
+                mock.patch.object(dev.os.path, "realpath", lambda path: os.fsdecode(path)), \
                 mock.patch.object(dev.sys, "executable", "the-running-python"):
             self.assertEqual(dev.find_python(), "the-running-python")
 
@@ -430,6 +590,7 @@ class EnvironmentTests(unittest.TestCase):
                 return Path("py")
 
             with mock.patch.dict(os.environ, {"RESUMEBOT_DEV_HOME": str(root / "home")}), \
+                    mock.patch.object(dev, "find_python", lambda: "the-python"), \
                     mock.patch.object(dev, "environment", fake_environment):
                 tree.lock.write_bytes(b"a==1 --hash=sha256:x\n")
                 dev.app_python(tree)
@@ -494,7 +655,7 @@ class FileHelperTests(unittest.TestCase):
             self.assertFalse(tree.exists())
             self.assertEqual((modules / "pkg.js").read_text(encoding="utf-8"), "x")
             listed = subprocess.run(["git", "-C", str(repo), "worktree", "list"], capture_output=True, text=True).stdout
-            self.assertNotIn("wt", listed)
+            self.assertNotIn(tree.as_posix(), listed)
 
     def test_a_link_to_somewhere_else_is_replaced_and_a_real_folder_in_the_way_is_refused(self):
         with scratch() as root:

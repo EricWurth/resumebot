@@ -28,13 +28,13 @@
     },
     {
       "check": "sql",
-      "db": "{data}/backups/install-*/resumebot.db",
+      "db": "{data}/backups/install-*/resumebot.db.gz",
       "query": "PRAGMA quick_check",
       "equals": "ok"
     },
     {
       "check": "sql",
-      "db": "{data}/backups/install-*/resumebot.db",
+      "db": "{data}/backups/install-*/resumebot.db.gz",
       "query": "SELECT count(*) FROM rh_probe",
       "equals": 1
     },

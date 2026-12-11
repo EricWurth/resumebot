@@ -1,7 +1,7 @@
 {
   "name": "resumebot-frontend",
   "private": true,
-  "version": "2.9.2",
+  "version": "3.1.6",
   "type": "module",
   "scripts": {
     "dev": "vite",

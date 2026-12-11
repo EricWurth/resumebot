@@ -11,19 +11,19 @@ import { NARROW, useMedia } from "../../lib/useMedia";
 import { useSearch, useSearchStore } from "../../state/searchStore";
 import { Rail, RailEntry, RailGroup } from "../focus/parts";
 import { useToast } from "../toast/ToastProvider";
-import AlsoPart from "./AlsoPart";
 import AboutPart from "./AboutPart";
 import HardPassPart from "./HardPassPart";
 import LookForPart from "./LookForPart";
 import PrioritizationPart from "./PrioritizationPart";
+import SchedulePart from "./SchedulePart";
 import WherePart from "./WherePart";
 
 export const PART_LABEL: Record<ProfileTab, string> = {
   where: "Where to look",
+  schedule: "Schedule",
   criteria: "What to look for",
   gates: "Hard pass",
   scoring: "Prioritization",
-  also: "Also sent to agents",
   about: "About",
 };
 
@@ -76,7 +76,7 @@ export default function SearchScreen() {
   // A target role the address named that is not there opens nothing.
   const shown = picked?.startsWith("role:") && status === "ready" && !roleIds.split(" ").includes(picked.slice(5)) ? null : picked;
   const props: PartProps = { open: shown, onOpen, narrow };
-  const wide = part === "about" || part === "also";
+  const wide = part === "about" || part === "schedule";
 
   return (
     <div className={`fi fi-ss${wide ? " is-wide" : ""}${shown && !wide ? " is-on-role" : ""}`}>
@@ -98,6 +98,8 @@ export default function SearchScreen() {
         <WherePart {...props} />
       ) : part === "about" ? (
         <AboutPart />
+      ) : part === "schedule" ? (
+        <SchedulePart />
       ) : status === "error" ? (
         <section className="fi-list" aria-label={PART_LABEL[part]}>
           <p className="fi-alert" role="alert">
@@ -111,8 +113,6 @@ export default function SearchScreen() {
         <section className="fi-list" aria-label={PART_LABEL[part]}>
           <p className="fi-empty">Loading…</p>
         </section>
-      ) : part === "also" ? (
-        <AlsoPart />
       ) : part === "criteria" ? (
         <LookForPart {...props} />
       ) : part === "gates" ? (

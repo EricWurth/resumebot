@@ -25,6 +25,10 @@ hours, Claude's usage limit, or no agent checked in. It is not "held", which is 
 which is a hard gate on a role. `availability.barred(session, owner, question)` answers None when Claude may work;
 `availability.standing` lists every reason that stands, for a caller with a rule of its own.
 
+## Day tally
+
+The engine's per-day record of what the day's work counted (`tally:<date>`, `work/day_tally.py`): requests and bytes, page loads, the hosts reached, the **page browser's use by caller** (night read, catch-up, research, board visit, launch, session), the hours a mission was **held** and why, and what a read **owed** and **did** (boards and posting texts). It is flushed once a minute and at stop, so an engine restart loses none of it. A figure the day never recorded is unknown, not zero (`counters_measured`, `counters_from`). docs/PRD.md 28.8c.
+
 ## Mission, and mission kind
 
 A **mission** is a piece of the standing work the owner sees on Missions, one row each (`js_missions`): Read the employers'
@@ -33,9 +37,11 @@ Open my apply tabs. It has a schedule (every N hours, daily at a time, after ano
 app's own for the browser), is on or paused, and keeps its **runs** (`js_mission_runs`) and its history of changes. A
 **run** is one start of it: who started it (the schedule, you, Claude through the door, the browser's session, or the
 import for the catch-up beside Analyse the finds' night), how it ended, and a JSON bag of what it kept (`started`). A
-**night** is the stretch of work a Claude mission does; its **done conditions** (number of matches, most searches, roles or
+**day** (stored keys and older paragraphs still say **night**) is one calendar day of the owner's zone, worked in the hours ticked on the missions' grids. A Claude mission's **done conditions** (number of matches, most searches, roles or
 employers to research, a finish time) say when it is over. A sentence names a mission by the work it does ("the scouting
 mission"), never by its title.
+
+The **grid** ("When it runs", the Schedule tab of Search Settings) is a 7 x 24 table of hour cells, one for each scheduled mission: Read the employers' boards, Scout the boards, Read in your browser, Research employers, Analyse the finds, Read the mail and Open my apply tabs. A **ticked hour** is a cell the owner shaded: a real clock hour of a weekday in the owner's zone, and "a block is an hour"; a **block** is a run of ticked hours joined, across midnight and from Sunday into Monday. Nothing scheduled runs outside the ticked hours of its mission's grid; what the owner starts himself runs at any time. **Pause search activity** is the big button under the grids that holds everything the schedule runs until Resume, which is not Agent Settings' **Pause all** (the Claude session kinds only) and not a mission's own pause. A pause "for a day" is the time of the refusal plus 24 hours (48 for a site the user added), then the first ticked hour of the grid at or after it (docs/PRD.md 25.14).
 
 A **mission kind** is one file in `app/backend/app/jobsearch/missions/kinds/` (one class, one instance, `KIND`): a
 mission's **facts** (its name and the word a sentence uses, whether Claude's work and so held by peak hours, the robot
@@ -46,6 +52,15 @@ back when the finish time comes or Claude's usage runs out (**stop**), and what 
 `core.py` is the one interface: the schedule, pause, run now, the schedule pass and what the page reads; it reads only
 the **common keys** of a run's bag (`record.COMMON_KEYS`) and every other key is its kind's own. A new mission is one
 kind file, its key in `record.py`, one line in `core._wired()` and its wording. Spec: `docs/architecture.md`.
+
+## Posting link
+
+The address stored for a posting (its `url`, `apply_url` and the `links` it appeared under, and a role's `url`,
+`apply_url` and `board_url`). It keeps its path and only the query parameters that **name the posting** (an id the job
+system or the employer's page reads: `jobId`, `gh_jid`, a runbook's `address.keep_query`); its fragment, its tracking
+(`utm_*`, `source`, `gh_src`) and its view parameters (`sort`, `page`, `lang`) are never stored (`posting_link.clean`,
+docs/PRD.md 32.7). A link that is a search or a listing keeps its filters. Two links that differ only in what is dropped
+are one posting.
 
 ## Site to avoid, and a site read in your browser
 
@@ -62,8 +77,12 @@ The browser learns the site there, and what it reads there is the site's posting
 ## A site the user added, its search template and its terms read
 
 A site the user adds under Where to look is read after the terms warning, with no switch (docs/PRD.md 55.12): a
-robots.txt Disallow and a terms clause do not stop it, a refusal pauses its host until the owner's next off hours, and its
+robots.txt Disallow and a terms clause do not stop it, a refusal pauses its host for two days (48 hours, then the first ticked hour of the grid), and its
 pace is the strictest of its own ask, its Crawl-delay and the app's default (never over 600 seconds).
+
+A **location to search** is a place the owner lists under Locations to search on What to look for (`criteria.search_locations`): every typed search that takes a place uses these and only these, each title in each place ("Remote" asks a board's remote-only filter; none listed: titles are searched with no place). The Work location gate never supplies a search place; it only decides which roles pass (PRD 30.5a).
+
+**Posted within** is how many days back every search looks (What to look for, `criteria.posted_within_days`, two unless the owner sets it): the job board searches, the browser's search item, a site's recency filter and the look-back of a read between full reads all use it (PRD 30.5c). **Most roles one search run keeps** (`criteria.max_roles_per_run`, 400) is how many of the scout's reported roles a search run holds; the rest are left out and the run's report says how many. **Most searches a night** (`settings.board_searches_a_night`, 60, on the Read mission) is how many searches the night's job board read makes. Target roles, example titles and a resume's entries have no most.
 
 A **search template** is what the app learns of a job board's own search when the site is added: the address or request a
 search makes, with a `{phrase}` blank where the owner's title goes and, when the page's own request shows the typed place,
@@ -81,6 +100,13 @@ A **refusal table** is the small closed table, kept as data with a learned recip
 what a refusal is: an HTTP status to `rest`, `skip` or `stop`, and the words of a sign-in page, a bot check and an empty
 results page. It tells a page that says there is nothing (a good night) from a refusal (the site rests or stops), and a
 learned entry can only make the read more careful. Spec: docs/PRD.md 37.17.
+
+**Two refusals** is the rule for a host that refuses the app (a 403 from a listing or search page, or a bot-check page; a bare 403 on one posting's own page is no refusal, the posting is gone, the owner, 2026-11-23: "only the first two. Two postings being removed isn't a sign the site is blocking us."; the owner, 2026-11-19: "make it
+two refusals"): the first refusal **pauses** the host for a day (24 hours, then the first ticked hour of the grid), its items wait and no
+try is used, and a refusal after that pause is the second and **stops it for good**. A refusal while a stop is in
+force counts nothing, a successful read of the host forgets the count, and a site that is down or in maintenance (a
+5xx, a closed connection, a timeout) is never a refusal. A site whose runbook says it stops until the next off hours is
+stopped for a day at every refusal and never counted. Spec: docs/PRD.md 28.5.
 
 The **terms read** is the one reading, once, of an added site's terms page, which reports four things as data: the seconds
 between requests it asks for (1 to 600), the hours it asks not to be read in, what it asks a reader to say about itself and a
@@ -102,10 +128,10 @@ it yet; no watch is kept for that.
 The **log** is the posting index: every posting the app has read, from a board, a site or the owner's browser, and a
 posting of every role (a tracker role's, whose system is `import`; a role the scout reported's, `scout`), each with the
 role it became. A posting is **open** while its board still lists it and the app still reads that board, **closed** when
-a whole read no longer finds it, and **Not checked** when the app no longer reads its board (the owner switched the
+a browser read of its page finds it gone (a board's read no longer closes a posting, 2026-11-24), and **Not checked** when the app no longer reads its board (the owner switched the
 employer, the site or its job system off, the app turned the site off, or the employer is gated). A Not checked posting
-is not closed, since nothing says the employer took it down: it keeps the day it was last seen, no stage works it and
-the log counts it as open nowhere. Reading its board again settles it, open or closed.
+is not closed, since nothing says the employer took it down: no stage works it and
+the log counts it as open nowhere. Reading its board again opens the ones that board lists.
 
 ## Gone Quiet, "No word came back", and "Still worth it?"
 
@@ -115,10 +141,10 @@ closed (Gone Quiet), kept with the reason and a history line. The owner's own ro
 with a packet, or from their tracker) are never closed as noise. Not the `noise` of `migrate/noise.py`, which is the raw
 copy a migration drops.
 
-Three rules end or question idle roles, in code, with the reason kept (`quiet.py`, `still_worth.py`). **The posting
-went**: the night's read, after its filter, moves a role in play (Found, Needs Drafted, Ready to Apply or Applied, never
-Active Discussion) to Gone Quiet when the employer's own board no longer lists its posting and nothing else says it is
-still up. **No word came back** (end reason `no_reply`) moves an Applied role to Gone Quiet when it has had no word for
+Two rules end or question idle roles, in code, with the reason kept (`quiet.py`, `still_worth.py`). **The posting
+went** is no rule of the night since 2026-11-24 (the owner: "We don't care if a posting is 'seen' until we go to
+apply"): a role ends for it only where its posting was looked at (a text read, a browser read of its page, the check
+when it goes to apply). **No word came back** (end reason `no_reply`) moves an Applied role to Gone Quiet when it has had no word for
 the owner's number of days ("Applied roles go quiet after" on Read the employers' boards), counted from the later of the
 day it became Applied and its last matched mail (no mail is read yet, so for now from the Applied day). A rule never
 moves a role the owner moved by hand since the evidence it acts on, and never moves one back out of Gone Quiet: the
@@ -156,6 +182,22 @@ roles it reaches (read, in play, the rule applies, no answer in its words now) a
 reading. Saving What to look for judges nothing again: it changes only what future searches look for. The app also runs
 the re-gate and the re-score by itself, at every start and at the start of the night's read, when a release left stops
 under an older Hard pass or scores under an older Prioritization (`keep_current.py`).
+
+**Title screen.** The one code gate for a board's listing row alone (2026-11-24): a row whose title holds none of the
+meaningful words of the owner's search words (each target role's titles and name and the search plan, less the generic
+ones, such as manager, senior, lead, director, I/II/III, and with the short forms a built-in list gives, such as ePMO) is stopped with the line "no word of your target titles in the title", so its page is never opened
+and no detail is fetched. One shared word passes it; the later gates catch the false hits. It reads the title only, and
+with no titles, or only generic ones, it passes every row, except that (2.53.0, the owner, 2026-12-03) a target title or search phrase of two or more words that are all generic, such as "chief of staff", is matched as a whole phrase: a title passes it when its words hold the phrase in a row (one generic word alone never counts). The rows are all stored. `gating/title_screen.py`.
+
+**Place screen.** The question "is this place a clear mismatch with the owner's own place rule?" (2026-12-02): yes only when the work location gate's own location line fails for it; remote, several places, an unreadable place and no place are never a mismatch. Asked of a listed row, a link's place, a posting page's top and the waiting roles; a mismatch is kept as Gated out with the place reason.
+
+**Row screen.** The place screen applied to a board's results row beside the title screen: a clear mismatch is never opened.
+
+**Link place.** The place a job link's path clearly names (one place only), taken by the gate when the row states none, so the check runs before a read is queued.
+
+**Employer screen.** (2026-11-25) A posting a job board brought, of an employer whose own board the night reads (by name
+or alias), is stored and stopped with the line "its employer's own board is read": its page is not opened and no role is
+made of it, since the employer's own board gives the same posting. `gating/employer_screen.py`; PRD 30.1, step 3b.
 
 ## Settled
 
@@ -219,6 +261,12 @@ when something is wrong or waits on the owner (`role_row.Row`; the page's `Board
 answer to a star are the same row for the same role, and the screen draws it without rewording it. It is not a **row**
 of Prioritization (an ask with points: see the next entry), which the screens also call a row.
 
+*Planned (release 2.10.0, PRD 30.12; the owner, 2026-11-17/18):* a **row** is also one line of the Hard pass or Prioritization checklist: a sentence built from a field, a condition and a value, with a tick; a Prioritization row also has a **weight** (the screens' word for what the entries below call points) toward a role's place in the queue. The screens then say "row" for "ask" and "weight" for "points". A role is stopped when any ticked Hard pass row fails, and that row is its reason. Until built, the entries below use ask and points.
+
+**Fits no role** is the What to look for list of the roles the owner pursued, and of this week's postings, that none of their target roles claims (PRD 31.3). Each row has **Add this role to search** (a new target role made from its title: it gets its own tab, its titles are searched and roles like it are matched to it) and **Gate this role** (its title is added, as one whole phrase, to the Title words line of Hard pass as a new version, and the role is gated out by it if still open; the owner can remove the phrase on Hard pass). The old "Fine" mark is no longer offered.
+
+**Stop reason order:** when a role fails more than one Hard pass gate, the reason it shows is the one whose part of the posting comes first in the seven (Company, Job posting, Description, Responsibilities, Qualifications, Preferred, Benefits / Compensation), then the first row within that part. Only the reason shown depends on it, never whether the role is stopped (PRD 30.12).
+
 ## The Ranked list, and Work in progress
 
 The **Ranked list** is the Pipeline's one list of the roles First Impression, Second Impression and Ready to Launch
@@ -242,6 +290,25 @@ gate facts), so no caller says them. A role is made holding a posting's own whol
 posting's text with its raw copy: those are not taking, nor are the three bridges that stay until nothing needs them
 (`postings/text.py` says which they are). What counts as a text is one rule (`postings/whole.py`: `whole.why_not`,
 `whole.of_posting`, `whole.thin` and, for a text handed in whole, `whole.refusal`).
+
+## A posting's text: raw and cleaned
+
+A posting's text is stored twice. **Raw** is the record of what a read brought (`js_raw_postings`): replayable, never
+edited, not an archive (a raw row goes seven days after a newer one replaces it, unless a whole cleaned copy was made
+from it). **Cleaned** is the one working copy (`js_cleansed_postings.text_clean`, made by `postings/cleanse.py`): what
+the gates, the classifier, the analyst, the writer and the role page read. The cleaner takes out the equal-opportunity
+statement, benefit runs, how-to-apply lines and embedded data, and never a line with a dollar figure; pay written
+without one is not protected. The posting names its **current copy** (`current_cleansed_id`) and a role names the
+posting its text comes from (`text_posting_id`). A copy is **whole** when it is not empty, not `partial` and has 300 or
+more characters (`cleansed.MIN_TEXT`). `js_postings.text` and a role's duplicate `description` are the two copies PRD 58
+removes: not "the text", and not a place to read from once the layers hold it. Spec: `docs/spec/backlog/database-plan.md`,
+Wave 3.
+
+## A posting's parts
+
+A posting's text is cut by code (`research/posting_parts.cut`) into the outline's text parts: **Description** (the whole text), **Responsibilities**, **Qualifications**, **Preferred** and **Benefits / Compensation**. A part is the posting's own lines, verbatim, or **not found** (None); a gate that searches a part it cannot find passes the role with a note and never reads the whole text instead. No model cuts a part and none is stored.
+
+A **terms gate** is a Hard pass line (kind `posting_terms`) that searches one of those text parts for the terms the user lists (whole words, any case) and stops a role whose part holds one; the stop reason names the part, the sentence and the term. A posting without the part passes with a note. With its **Claude check** on, only the matching sentences go to the short Claude read, which must quote the line it rests on (PRD 30.12). **Leads business development** and **Main work** are terms gates too (release 2.13.0): each says which part it searches (the whole posting for now) and shows its terms, with the Claude check on, and the Claude read is given only the matching sentences. Leads business development's terms are the user's, an empty list on a new install (the read is off until one exists); Main work's are its words (PRD 30.12, 46.4). Hard pass lists its rows in four stages, in the order the app checks them (When the job is found; When the posting is read; After the employer is researched or the role analysed; All the time), and the reason a role shows follows that order, then the row; a terms gate's pane says the part it searches, its terms and the Claude check (PRD 30.12).
 
 ## A row, a first match, an any of, graded requirements, decided
 
@@ -341,3 +408,37 @@ an hour tick); the hour's janitor deletes the old ones nothing takes.
 ## Page program, engine program, notice and bell
 
 The app runs as two programs on one SQLite file. The **page program** (`app/backend/app/jobsearch/page.py`) is the one at the owner's address (port 8430): it serves the built page, every read, every click of the owner, the live stream and the owner's action door, and it runs no schedule and no work. The **engine program** (`engine.py`, the page's port plus 100) runs the schedule, the work queue, the fetchers and the doors the lanes use (`/mcp`, `/mcp-browser` and the runner's routes under `/api/v1/agent/`). Say "the engine program" for this process: "the engine" alone in older text can also mean the **process engine** (the vendored BPMN runner, `app/packages/process-engine`), which runs inside the engine program. The **notice** (`app/notice.py`) is the one small datagram the engine program sends the page program after it commits something the owner can see (ids and tags, never row data); the page reads the rows and pushes them to the open screens. A page that missed one, or an engine that restarted, is caught up by one **resync**, which makes the screens read again. The **bell** is the same kind of datagram the other way: a hint to the engine that there is work, never the only record of it (the work is a row first).
+
+## Challenger and held
+
+A **challenger** is a ranked, unread First Impression role (one whose posting text the app holds; a role without it has no number and is no challenger, PRD 24.24) whose number is above the weakest Second Impression number (the bar); while Second Impression has open seats there is no bar and only as many of the best unread roles as there are open seats are challengers (PRD 24.15b). Every challenger is worked best number first until it is read, or the bar rises above it, or it is gated out or closed. A challenger is **held** when it cannot be worked now (its board is stopped, its host is resting, the employer gap, no way to read it, waiting for ranking, waiting for off hours, given up): it carries one reason and a time on its card, takes no read or lookup place, and never stops the next challenger being taken.
+
+**First Impression** holds only roles whose posting's own text the app holds and Haiku has ranked against it; a rank made from a title, a listing blurb or a search snippet places nothing there (PRD 24.24, 2.44.3).
+
+**Followup needed** also holds every role without its posting's text, with no number and no scout fit, chased best title first (the most words of the owner's target titles, then youngest first) until the text comes; a stored role whose title the title screen fails is closed as Gated out, once, by the owner's `followup.title_screen` (PRD 30.3a, 39.14, 2.44.4); then it goes the normal way (PRD 24.24). Since 2.45.0 it holds only job-board data that truly needs follow-up (a board row with no way yet to the original posting, pasted or scout data): a posting from an employer's own site, or a board row whose own data gives the original address, is Sourced at once and waits in Landing Zone, never here (the owner, 2026-11-30, PRD 32.6a).
+
+The **employer gap** holds every further role at an employer once two applications there began within the days set (60); an actively rejected application (Rejected, or closed as "they said no") no longer counts, so a rejection frees a spot; Withdrawn and Gone Quiet still count. The card says the day a spot is next expected (PRD 24.24, 2.44.3).
+
+## Follow up, the Kanban rule and figures (2.52.0)
+
+**Follow up** (mission key `followup`, "Follow up" on the Schedule tab) is the scheduled mission for the code-only part of the browser queue: the source, read and listing items of the roles in Followup needed. It has its own 7 x 24 grid (default: Read in your browser's cells at migration, else 1 to 7 AM), joins the missions that search, has no Claude and nothing of its own to start, and also holds the lookup of a board's own site and, since 2.53.0, the card lookup on the owner's search engine; the research step's careers-page loads are in the Research employers grid's hours. **Read in your browser** is now the session and browser work only. (PRD 25.14, 32.6.)
+
+**The Kanban rule** (the owner, 2026-12-03: "the card more to the right goes first before starting new work") says that in a job system's group, the item reads and sources for roles the app already holds go before the next board read. A board turn starts only when no waiting item of that group can run now; a board in flight is never cut; the yield is bounded; no pace, rest, refusal or stop rule changes. (PRD 28.5k.)
+
+**A figure** (`app/backend/app/jobsearch/figures/`) is one measure of the day, registered by name, returning a door part under `night.summary`'s `measures`, or nothing when the day recorded nothing (never an invented zero). Figures are read on a reader and take no writer's turn; since 2.53.0 some also feed a measure line on a screen. (PRD 50.5a, 50.5b.)
+
+**A duplicate role** (Followup needed) is one that shares an employer and a posting address with a kept role; the merge closes it as Gone Quiet with the reason Duplicate and names the kept role. Nothing is deleted. (PRD 32.6b.)
+
+## Measure lines, archived versions and the watch task (2.53.0)
+
+**A measure line** is one quiet line of plain words on a screen (the Schedule tab's backlog, Agents' cost and backup, Where to look, a Pipeline stage, Ready to Launch, the profile's History sheet), built from a figure by `GET /api/v1/measures/{screen}` on a reader. It shows minutes, cents and counts, never seconds, and is left out when the day recorded nothing. (PRD 50.5b.)
+
+**An archived version** is a stored version of a process (`proc_versions.archived_at` set) that no longer loads and has a newer one that does: the engine skips it, the history still lists it, and nothing is deleted. (PRD 16.2.)
+
+**The card lookup** finds the employer's own site for a role that has a title and a company but no link, by asking the owner's own search engine ("<company> careers"), in the Follow up grid's hours. (PRD 28.14, 32.3i.)
+
+**The watch task** (`resumebot-start-watch`) was removed in 2.54.0: the owner ruled a watcher of the watcher circular (2026-12-04), so the install registers none, `stack.py revive` is gone, and setup removes one a 2.53.0 install left. (docs/local-instance.md, docs/install.md.)
+
+## Posting ask
+
+A sentence planted in a posting that asks its reader for a specific word, phrase or marker. Two kinds: `person`, addressed to the human reader to show they read it, and `ai`, about AI use or addressed to an AI, LLM, agent, assistant or model. The analyst lists them (`posting_asks`, each with the quote, the kind, the word asked for and where it goes); one is never followed by a model. A `person` ask is added by code as one standard line at the end of the document, `Adding per instructions: <ask>`; an `ai` ask is added only when the owner says yes on that role. (docs/PRD.md 43.11.)

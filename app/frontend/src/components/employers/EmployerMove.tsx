@@ -161,7 +161,7 @@ export function SplitForm({ employer, onSplit, onCancel }: { employer: Employer;
   const roles = employer.roles ?? [];
   const [chosen, setChosen] = useState<string[]>([]);
   const [name, setName] = useState("");
-  const [review, setReview] = useState<EmployerSplitPreview | null>(null);
+  const [review, setReview] = useState<{ preview: EmployerSplitPreview; ids: string[]; name: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // A change to the choice is a new question: what was shown no longer fits it.
@@ -170,14 +170,19 @@ export function SplitForm({ employer, onSplit, onCancel }: { employer: Employer;
     setChosen((was) => (on ? [...was, id] : was.filter((x) => x !== id)));
   };
 
+  // A preview counts only while it answers the choice now on the screen.
+  const shown = review && review.name === name.trim() && review.ids.length === chosen.length && review.ids.every((x) => chosen.includes(x)) ? review : null;
+
   async function next() {
+    const ids = [...chosen];
+    const to = name.trim();
     setBusy(true);
     setError(null);
     try {
-      if (review) onSplit(await store.split(employer.id, chosen, name.trim()));
-      else setReview(await store.splitPreview(employer.id, chosen, name.trim()));
+      if (shown) onSplit(await store.split(employer.id, shown.ids, shown.name));
+      else setReview({ preview: await store.splitPreview(employer.id, ids, to), ids, name: to });
     } catch (err) {
-      setError(errorMessage(err, review ? "Couldn't split them out." : "Couldn't work out what a split would move."));
+      setError(errorMessage(err, shown ? "Couldn't split them out." : "Couldn't work out what a split would move."));
     } finally {
       setBusy(false);
     }
@@ -189,7 +194,7 @@ export function SplitForm({ employer, onSplit, onCancel }: { employer: Employer;
       aria-label="Split roles out of this employer"
       onSubmit={(ev) => {
         ev.preventDefault();
-        if (review || (chosen.length && name.trim())) void next();
+        if (shown || (chosen.length && name.trim())) void next();
       }}
     >
       {roles.length === 0 ? (
@@ -222,17 +227,17 @@ export function SplitForm({ employer, onSplit, onCancel }: { employer: Employer;
         }}
         // Enter asks what would move; once that is shown, only the button splits.
         onKeyDown={(ev) => {
-          if (ev.key === "Enter" && review) ev.preventDefault();
+          if (ev.key === "Enter" && shown) ev.preventDefault();
         }}
       />
-      {review && <p className="fi-emp-words">{splitWords(review)}</p>}
+      {shown && <p className="fi-emp-words">{splitWords(shown.preview)}</p>}
       {error && (
         <p className="fi-alert" role="alert">
           {error}
         </p>
       )}
       <div className="fi-actions">
-        {review ? (
+        {shown ? (
           <button type="submit" className="fi-btn fi-btn-go" disabled={busy}>
             Split them out
           </button>

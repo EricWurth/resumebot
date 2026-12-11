@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import jsonsql
 from app.jobsearch import process
 from app.jobsearch.models import Employer, Opportunity
-from app.settings import settings
+from app.jobsearch.profile import store as profile_store
 
 log = logging.getLogger(__name__)
 
@@ -38,13 +38,15 @@ async def cancel_instance(session: AsyncSession, instance_id: uuid.UUID | None, 
 
 
 async def settle_stuck[Row](
-    session: AsyncSession, *, now: datetime | None, since: datetime | None, what: str,
+    session: AsyncSession, owner: str, *, now: datetime | None, since: datetime | None, what: str,
     find: Callable[[datetime], Awaitable[list[Row]]], close: Callable[[Row], Awaitable[None]],
 ) -> int:
-    """Close the work `find` names as stuck: what has shown no sign of life since `stuck_minutes` ago (counted from
+    """Close the work `find` names as stuck: what has shown no sign of life since the owner's `silent_run_minutes`
+    (Agent Settings; read now, so a change counts at the next sweep) ago (counted from
     `since` when that is later: the end of peak hours, when work was held). Each is closed in its own savepoint, so one
     that fails is logged and the rest are still closed. Returns how many were closed."""
-    cutoff = (now or datetime.now(UTC)) - timedelta(minutes=settings.stuck_minutes)
+    silent = (await profile_store.current(session, owner)).settings.silent_run_minutes
+    cutoff = (now or datetime.now(UTC)) - timedelta(minutes=silent)
     if since is not None and since >= cutoff:
         return 0
     closed = 0
@@ -57,6 +59,9 @@ async def settle_stuck[Row](
             continue
         closed += 1
     await session.flush()
+    from app.jobsearch.figures import silent  # late: the figures read the work's modules
+
+    silent.note("stuck_runs_closed", closed)
     return closed
 
 

@@ -2,6 +2,7 @@
 versions, and the code Check that runs the newest skill and counts (`sites/site_check.py`). Every site is made up and
 sits behind a mock transport; nothing touches the network."""
 
+import asyncio
 import json
 import time
 import uuid
@@ -13,7 +14,7 @@ import pytest
 from app import db
 from app.jobsearch import adapters, ats
 from app.jobsearch.fetch import polite
-from app.jobsearch.fetch.polite import Fetcher, Refused
+from app.jobsearch.fetch.polite import Fetcher, Refused, TurnLate
 from app.sites import registry, skills
 from app.sites.models import Project, Site, SiteSkill
 from app.sites.site_check import expected_count, site_check
@@ -737,21 +738,49 @@ async def test_the_check_reads_with_a_time_limit(js, monkeypatch):
     assert 0 < made[0].deadline - time.monotonic() <= skills.TRY_SECONDS, "a long site is cut short, not waited for"
 
 
-async def test_a_check_read_cut_short_by_its_time_says_so_beside_the_count(js, monkeypatch):
+async def test_a_check_read_cut_short_by_its_own_time_is_not_checked_against_the_count(js, monkeypatch):
     data = await _site_with(_request(page={"param": "page", "size": 2}))
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/jobs":
             page = int(request.url.params["page"])
-            if page == 2:
-                made[0].deadline = time.monotonic() - 1  # the time runs out as the second page is answered
+            if page == 1:
+                made[0].deadline = time.monotonic() - 1  # the time runs out as the first page is answered
             return httpx.Response(200, json={"data": {"results": [_job(2 * page - 1), _job(2 * page)]}})
         return httpx.Response(200, text="a posting")
 
     made, _ = _use(monkeypatch, handle)
     found = await _check(_with_item(data, result={"expected_count": 40}))
-    assert found["on_plan"] is False and found["count"] == 4
-    assert found["found"][0]["detail"] == "4 came back, 40 were expected (the read was cut short)"
+    # was: off plan, "4 came back, 40 were expected (the read was cut short)"; the check's own time box is no fault of
+    # the plan (2026-12-01 code review, site-learning-05), so it is not checked, like a turn that never came. This is
+    # the time running out before paging was proven (page 1 of the trial); a time box that runs out after page 2 has
+    # brought new postings leaves the paging proven and the count no finding (tests/sites/test_paging_check.py).
+    assert found["on_plan"] is True and found["not_checked"] is True and found["found"] == []
+
+
+async def test_trace_records_pages_and_the_end_and_changes_no_night_read(js):
+    """`run_recipe(trace=)` is the Check's alone: without it a read behaves as it always did (no extra request, the same
+    postings and note), with it the pages, the end and the page past a short one are noted and never added."""
+    recipe = _request(page={"param": "page", "size": 20})
+    rows = [_job(n) for n in range(1, 8)]
+
+    def paged(request: httpx.Request) -> httpx.Response:  # a site that pages: seven rows, all on page 1
+        page = int(request.url.params.get("page", "1"))
+        answer = rows if page == 1 else []
+        return httpx.Response(200, json={"data": {"results": answer}})
+
+    plain_fetch, plain_seen = _fetcher(paged)
+    plain = await run_recipe(plain_fetch, recipe)
+    assert len(plain_seen) == 1 and len(plain.postings) == 7 and plain.note is None
+    traced_fetch, traced_seen = _fetcher(paged)
+    trace = skills.Trace(min_pages=2, probe_short=True)
+    traced = await run_recipe(traced_fetch, recipe, trace=trace)
+    assert [p["title"] for p in traced.postings] == [p["title"] for p in plain.postings] and traced.note == plain.note
+    assert trace.pages == [(7, 7)] and trace.ended is True and trace.requests == 2 and len(traced_seen) == 2
+    assert (trace.past_rows, trace.past_short) == (0, 0)
+    quiet = skills.Trace()
+    await run_recipe(_fetcher(paged)[0], recipe, trace=quiet)
+    assert quiet.requests == 1 and quiet.past_short is None, "no probe unless it is asked for"
 
 
 async def test_the_site_can_come_from_the_project_given_as_its_id(js, monkeypatch):
@@ -849,7 +878,52 @@ async def test_a_sample_link_the_site_refuses_is_off_plan(js, monkeypatch):
 
     _use(monkeypatch, handle)
     found = await _check(data)
-    assert found["on_plan"] is False and found["found"][0]["what"] == "A sample link was refused"
+    assert found["on_plan"] is False and found["found"][0]["what"] == "A sample link did not open"
+
+
+async def test_a_sample_link_the_apps_own_turn_queue_gave_no_turn_is_not_a_finding(js, monkeypatch):
+    data = await _site_with(_request())
+    world = _world()
+    asked: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return world(request)
+
+    made, _ = _use(monkeypatch, handle)
+
+    async def no_turn(self, url, **kw):
+        if "/jobs/" in url:
+            raise TurnLate("the turn of a site of system:x did not come in time (the read's time ran out)")
+        return await real_get(self, url, **kw)
+
+    real_get = Fetcher.get
+    monkeypatch.setattr(Fetcher, "get", no_turn)
+    found = await _check(data)
+    assert found["on_plan"] is True and found["found"] == [] and found["count"] == 4
+    assert [u.rsplit("/", 1)[-1] for u in found["not_opened"]] == ["1", "3"]
+    assert not any(p.startswith("/jobs/") for p in asked), "nothing was asked of the site"
+
+
+async def test_a_listing_the_apps_own_turn_queue_gave_no_turn_is_not_a_finding(js, monkeypatch):
+    data = await _site_with(_request())
+    world = _world()
+    asked: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return world(request)
+
+    _use(monkeypatch, handle)
+
+    async def no_turn(self, *args, **kw):
+        raise TurnLate("the turn of a site of system:x did not come in time (the read's time ran out)")
+
+    monkeypatch.setattr(Fetcher, "get", no_turn)
+    monkeypatch.setattr(Fetcher, "request", no_turn)
+    found = await _check(data)
+    assert found["on_plan"] is True and found["found"] == [] and found["not_checked"] is True
+    assert not asked, "nothing was asked of the site"
 
 
 async def test_only_two_links_are_opened_and_never_a_private_one(js, monkeypatch):
@@ -941,3 +1015,13 @@ def test_every_problem_with_a_recipe_is_named_not_only_the_first():
     assert skills.recipe_problems(_browser()) == []
     assert skills.recipe_problems("text") == ["a recipe is a JSON object"]
     assert skills.recipe_problems({"kind": "script"})[0].startswith("unknown recipe kind")
+
+
+def test_run_recipe_and_the_door_share_one_list():
+    from tests.sites.test_recipe_shapes import NOT_RUN
+
+    assert skills.TRY_KINDS == tuple(k for k in skills.KINDS if k not in skills._NOT_FETCHED)
+    assert set(skills._NOT_FETCHED) == {"browser", "posting", "page", "html_posting"}
+    for recipe in NOT_RUN.values():
+        with pytest.raises(SkillError):
+            asyncio.run(run_recipe(None, recipe))

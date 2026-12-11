@@ -182,6 +182,8 @@
   background: var(--fi-chip);
 }
 .fi-fit.is-high { background: var(--fi-teal-wash); color: var(--fi-teal-text); }
+.fi-fit.is-estimate { align-content: center; line-height: 1.1; }
+.fi-fit-est { display: block; font-size: var(--fi-size-xs); font-weight: var(--fi-weight-bold); color: var(--fi-faint); }
 .fi-fit.is-none { font-weight: var(--fi-weight-bold); color: var(--fi-faint); }
 .fi-row-text { min-inline-size: 0; }
 .fi-row-title {

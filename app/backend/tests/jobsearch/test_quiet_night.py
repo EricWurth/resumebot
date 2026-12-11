@@ -31,7 +31,7 @@ from app.models.work import TrailEvent
 from app.settings import settings
 from app.sites import where
 from app.timeutil import owner_today
-from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, gate_says, load_profile
+from tests.support import EXAMPLE_SYSTEM, NO_SCREEN, OWNER, PROFILE, gate_says, load_profile
 
 TITLE = "Director, Data Governance"
 SEEN = datetime(2026, 10, 1, 5, 0, tzinfo=UTC)
@@ -60,7 +60,9 @@ def test_the_step_sits_between_the_filter_and_the_descriptions_with_the_flows_th
         SERVICE, "Move roles that went quiet", "jobs.quiet_roles", "quiet")
     assert step.lane == library.elements["Filter_postings"].lane == library.elements["Read_descriptions"].lane
     flows = {f.id: (f.source, f.target) for f in library.flows.values()}
-    assert flows["S_Filter_postings__Quiet_roles"] == ("Filter_postings", "Quiet_roles")
+    # Since 2.14.0 the filter leads to a gateway (the board-only read ends there); the whole read goes on to the step.
+    assert flows["S_Filter_postings__Gw_after_filter"] == ("Filter_postings", "Gw_after_filter")
+    assert flows["F_filter_on"] == ("Gw_after_filter", "Quiet_roles")
     assert flows["S_Quiet_roles__Read_descriptions"] == ("Quiet_roles", "Read_descriptions")
     assert "S_Filter_postings__Read_descriptions" not in flows, "the old flow is gone"
     assert ("Filter_postings", "Read_descriptions") not in set(flows.values())
@@ -222,7 +224,8 @@ def listed(monkeypatch):
 async def _world(*, days: int | None = None) -> uuid.UUID:
     """An employer whose board the night reads, and the owner's profile, with the no-reply number set or blank."""
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], "search_plan": ["data governance"]},
+        await load_profile(session, OWNER,
+                           criteria={**PROFILE["criteria"], **NO_SCREEN, "search_plan": ["data governance"]},
                            settings={**PROFILE["settings"], "no_reply_days": days})
         fab = await employers.find_or_make(session, OWNER, "Fabrikam")
         fab.ats, fab.board = EXAMPLE_SYSTEM, {"slug": "fabrikam"}
@@ -260,19 +263,6 @@ async def _instance() -> ProcInstance:
             ProcInstance.process_key == process.READ_BOARDS))).one()
 
 
-async def test_a_whole_read_runs_the_step_after_the_filter_and_before_the_descriptions(js, listed):
-    await _world()
-    listed.postings = [_listed("1", TITLE)]
-    outcome, _summary, counts = await boards_night.read_boards(OWNER, details_per_night=5)
-    assert outcome == "done"
-    steps = await _completed_steps(counts["instances"][0])
-    at = steps.index("Filter_postings")
-    assert steps[at:at + 3] == ["Filter_postings", "Quiet_roles", "Read_descriptions"]
-    instance = await _instance()
-    assert instance.status == COMPLETED
-    assert instance.data["quiet"] == {"went": 0, "silent": 0, "days": None}, "the answer, as the playbook names it"
-
-
 async def test_a_repost_the_filter_links_to_its_role_leaves_the_role_where_it_is(js, listed):
     """The step runs after the filter because the filter is what links a repost to its role (R1.5): the old posting is
     gone from the board and the new one is the same job under another address."""
@@ -283,25 +273,30 @@ async def test_a_repost_the_filter_links_to_its_role_leaves_the_role_where_it_is
     assert outcome == "done"
     async with db.session_factory()() as session:
         rows = {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
-    assert rows["old"].closed_at is not None, "the read that could have returned it no longer finds it"
+    assert rows["old"].closed_at is None, "a read that no longer lists it closes nothing (the owner, 2026-11-24)"
     assert rows["new"].opportunity_id == role_id and rows["new"].closed_at is None, "the filter linked the repost"
     assert await _status("kept") == ("applied", None)
     assert counts["posting_went"] == 0
+    steps = await _completed_steps(counts["instances"][0])
+    at = steps.index("Filter_postings")
+    assert steps[at:at + 3] == ["Filter_postings", "Quiet_roles", "Read_descriptions"]
+    instance = await _instance()
+    assert instance.status == COMPLETED
+    assert instance.data["quiet"] == {"went": 0, "silent": 0, "days": None}, "the answer, as the playbook names it"
 
 
-async def test_a_role_whose_posting_is_only_gone_moves_with_its_evidence_and_the_report_has_no_line_for_it(js, listed):
+async def test_a_role_whose_posting_the_board_no_longer_lists_stays_where_it_is_until_it_goes_to_apply(js, listed):
     fab = await _world()
     await _applied_with_posting("gone", fab, "old")
     listed.postings = [_listed("other", "Payroll Specialist")]
     outcome, summary, counts = await boards_night.read_boards(OWNER, details_per_night=5)
     assert outcome == "done"
-    assert await _status("gone") == ("gone_quiet", "posting_gone")
-    assert (counts["posting_went"], counts["no_reply"]) == (1, 0)
-    assert "moved" not in summary and "Gone Quiet" not in summary, "rule 1 has no line in the run's report"
+    assert await _status("gone") == ("applied", None), "no read closes the posting, so no rule moves the role"
+    assert (counts["posting_went"], counts["no_reply"]) == (0, 0)
+    assert "Gone Quiet" not in summary
     async with db.session_factory()() as session:
-        (line,) = (await session.scalars(select(TrailEvent).where(TrailEvent.event == "posting_went"))).all()
-    assert line.sentence == "Gone Quiet: the posting went."
-    assert line.detail is not None and f'no longer lists "{TITLE}"' in line.detail
+        assert (await session.scalars(select(TrailEvent).where(TrailEvent.event == "posting_went"))).all() == []
+        assert (await session.scalar(select(JobPosting.closed_at).where(JobPosting.ext_id == "old"))) is None
 
 
 async def test_applied_roles_with_no_word_move_and_the_report_says_so_before_what_was_stopped(js, listed):
@@ -319,8 +314,9 @@ async def test_applied_roles_with_no_word_move_and_the_report_says_so_before_wha
         ("gone_quiet", "no_reply"), ("gone_quiet", "no_reply"), ("applied", None)]
     assert (counts["posting_went"], counts["no_reply"], counts["no_reply_days"]) == (0, 2, 30)
     assert summary == (
-        "Read 1 employer board: 2 new postings.\n1 passed the filter.\n"
-        f"2 Applied roles moved to Gone Quiet: no word in 30 days.\nStopped:\n1 {gate_says()['location']}")
+        "Read 1 employer board: 2 new postings.\n1 kept.\n"
+        f"2 Applied roles moved to Gone Quiet: no word in 30 days.\nStopped:\n1 {gate_says()['location']}\n"
+        "Downloaded tonight: 2 plain requests, 0 bytes (as sent over the wire, compressed).")
 
 
 async def test_with_the_number_blank_no_applied_role_moves_and_the_report_says_nothing_of_it(js, listed):

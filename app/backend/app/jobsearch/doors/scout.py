@@ -16,6 +16,7 @@ has landed. No tool writes a check result.
 import logging
 from typing import Any
 
+from app import db
 from app.agents import roster
 from app.jobsearch.doors import tools
 from app.jobsearch.gaps import tools as gap_tools
@@ -25,7 +26,7 @@ from app.jobsearch.jobs import parse as role_parse
 from app.jobsearch.mail import haiku as mail_haiku
 from app.jobsearch.research import analysis as analysis_service
 from app.jobsearch.research import employer as employer_research
-from app.jobsearch.work import session_kinds
+from app.jobsearch.work import heartbeat, session_kinds
 from app.jobsearch.work.door import Door, token_matches, transport_security
 from app.jobsearch.work.door import caller as door_caller
 from app.settings import settings
@@ -82,6 +83,7 @@ async def _handed(session, owner: str, kind: str, reply: dict[str, Any], *, empt
     """Tell the backstop (`session_kinds.saw`) what a kind's hand-out gave: a session handed nothing holds the kind
     until what waits for it changes. Only the call that takes the work counts (part `task`)."""
     if part == "task":
+        heartbeat.count(f"handed.{kind}.{'empty' if empty else 'work'}")
         await session_kinds.saw(session, owner, kind, empty=empty, sid=door_caller.get().session_id)
     return reply
 
@@ -104,10 +106,16 @@ mcp = door.mcp
         "responsibilities, qualifications, preferred and compensation), the hard gates (each says who checks it) and "
         "how to score fit (the owner's asks, by the part of a posting). With no open search it says to stop."
     ),
+    reads=True,  # answered on a reader; the one write (the kept copy of a hand-out) takes its own short turn
 )
 async def jobs_profile(session, owner):
     who = door_caller.get()
-    reply = await tools.profile_reply(session, owner)
+    handout = await tools.profile_read(session, owner)
+    reply = handout.reply
+    if handout.writes:
+        async with db.session_factory()() as writer:
+            await tools.profile_handed(writer, owner, handout)
+            await writer.commit()
     if (who.session_id or "").startswith(SCOUT_SESSION):  # the scout's own session: no task is its hand-out empty
         await _handed(session, owner, session_kinds.SEARCH, reply, empty=reply.get("task") is None)
     return reply
@@ -134,10 +142,10 @@ async def jobs_titles_next(session, owner):
     (
         "Answer the items you were handed, a list with the id as given. For an item of kind role, answer {id, role}: "
         "the id of the target role it matches, or none. For an item of kind facts, answer {id, kind: facts, facts: "
-        "{work_mode, location, pay, leads_bd, main_work: each {value, quote}}, rules: [{id, answer, quote}]}; "
+        "{work_mode, location, pay, leads_bd, main_work: each {value, quote}}}; "
         "main_work "
         "is one of the owner's mw_words or none: a quote is the "
-        "words of the lines you were given, and a fact or a fail without one is thrown away. Answers that can't be "
+        "words of the lines you were given, and a fact without one is thrown away. Answers that can't be "
         "taken are named; the rest are kept. The reply says whether to go on with jobs.titles_next."
     ),
 )
@@ -490,7 +498,11 @@ async def task_complete(
         "checked (1-10 short lines: where you looked) and reason: only_you_know (the owner types the answer), "
         "only_you_decide (send 2-8 options [{id, label, description}] and recommended as an option id) or "
         "only_you_can_do (the owner says when it is done). The task waits for their answer. "
-        "Only the task you hold can be escalated. "
+        "Only the task you hold can be escalated. Ask only for what only the owner knows (a choice they own, a fact "
+        "from their life): never for something you could look up, and never for a company or board address. On a "
+        "site resumebot found, the owner is not asked at all: only_you_decide takes your recommended option, and any "
+        "other reason ends the project and switches the site off. On a site the owner added, name the site and its "
+        "employer in the question. "
         "A site you can't read asks nothing of the owner. If a browser might read it (its listings only load in one, "
         "it asks for a sign-in or a token, a bot check) send reason needs_browser; if it refuses to be read (its "
         "robots rules or terms) send reason cannot_be_read. Either way question is one plain clause of why (at most "

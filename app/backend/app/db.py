@@ -18,8 +18,10 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import gc
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -37,15 +39,13 @@ from fastapi import Depends
 from sqlalchemy import String, Uuid, bindparam, event, func, inspect, select, text
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session as SyncSession
-from sqlalchemy.sql.base import Executable
 from sqlalchemy.types import TypeEngine
 from sqlalchemy.util import await_only
 
-from app import program
+from app import night_log, program
 from app.config import settings as base_settings
 from app.errors import Busy
 from app.settings import settings
@@ -70,9 +70,11 @@ OWNED_TABLES = frozenset({
     "js_story_library", "js_seat_runs", "js_structured_records", "js_raw_postings", "js_cleansed_postings",
     "js_role_ranks", "js_site_recordings", "js_site_recipes", "js_hand_outs",
     "js_interviews", "js_interview_preps", "js_employer_list",
-    "js_open_tabs", "js_action_runs", "js_mail_messages", "js_mail_logins",
+    "js_action_runs", "js_mail_messages", "js_mail_logins",
     "js_gap_cards", "js_gap_not_true", "js_gap_coach_jobs", "js_proposals", "js_todos", "js_queue_dirty",
-    "js_engine_facts",
+    "js_engine_facts", "js_bot_checks", "js_read_groups", "js_cloudflare_hosts",
+    "js_robots_copies", "js_claude_api_requests", "js_packet_folders",
+    "js_board_reads",
 })
 
 #: backend/ (the folder with alembic.ini and migrations/), from backend/app/db.py.
@@ -112,19 +114,17 @@ BACKGROUND_STATEMENT_TIMEOUT_MS = 300_000
 #: The shared pool, and how long a call waits for a free connection in it before it is answered `Busy`. It is sized for
 #: the work that really is in flight at once: a call holds a connection only while it runs a statement or a short
 #: transaction (a wait on a row lock is made in the app first, `browser_pace.lock_mission`, and pages are read with none
-#: open), and in the busiest hour that is the night's read and its steps, the two code-first workers, up to ten browser
-#: sessions' calls, the five lanes' tool calls, the schedule's and housekeeping's passes and the owner's page loads.
+#: open), and in the busiest hour that is the night's read and its steps, the three code-first workers, up to ten
+#: browser sessions' calls, the five lanes' tool calls, the schedule's and housekeeping's passes and the owner's page
+#: loads.
 #: 10 + 10 covers them with room, and with the lifeline pool (4) stays far under Postgres's 100 connections.
 POOL_SIZE, POOL_OVERFLOW, POOL_WAIT_SECONDS = 10, 10, 10
 #: The lifeline pool (/health, heartbeats): small, quick and strict.
 LIFELINE_SIZE, LIFELINE_OVERFLOW, LIFELINE_WAIT_SECONDS = 2, 2, 5
 LIFELINE_LOCK_TIMEOUT_MS, LIFELINE_STATEMENT_TIMEOUT_MS = 3_000, 5_000
 
-#: SQLSTATEs that mean "busy for a moment": a lock not granted in time (55P03), a statement past its time (57014).
-#: (the Postgres SQLSTATEs, kept while the Postgres copy tool exists.)
-BUSY_STATES = frozenset({"55P03", "57014"})
-#: The SQLite result codes that mean the same, from `sqlite_errorcode` (its low byte): SQLITE_BUSY, SQLITE_LOCKED and
-#: SQLITE_INTERRUPT (a statement stopped at its limit).
+#: The SQLite result codes that mean "busy for a moment", from `sqlite_errorcode` (its low byte): SQLITE_BUSY,
+#: SQLITE_LOCKED and SQLITE_INTERRUPT (a statement stopped at its limit).
 SQLITE_BUSY, SQLITE_LOCKED, SQLITE_INTERRUPT = 5, 6, 9
 
 _lifeline_engine: AsyncEngine | None = None
@@ -136,12 +136,13 @@ def sqlite_url(path: Path) -> str:
     return f"sqlite+aiosqlite:///{path.as_posix()}"
 
 
-def _pragmas(busy_ms: int) -> Callable[[Any, Any], None]:
+def _pragmas(busy_ms: int, ceiling_ms: int | None = None) -> Callable[[Any, Any], None]:
     """What every new connection is told: no transaction of the driver's own (`isolation_level = None`: the driver
     would begin one only before a write, so a savepoint opened after reads alone is the outermost transaction and its
     release commits everything; `_guard` begins each transaction itself), WAL (readers never wait for the writer),
     foreign keys on (SQLite leaves them off unless asked on each connection), a lock held by another process waited for
-    `busy_ms` before the call is answered busy, and a sync at each checkpoint rather than each commit (safe in WAL: a
+    `busy_ms` before the call is answered busy (`ceiling_ms`, the most `_busy_for` may set later, is `busy_ms` unless
+    given), and a sync at each checkpoint rather than each commit (safe in WAL: a
     power cut can lose the last commit, never the file)."""
 
     def on_connect(dbapi_connection: Any, record: Any) -> None:
@@ -157,7 +158,8 @@ def _pragmas(busy_ms: int) -> Callable[[Any, Any], None]:
         finally:
             cursor.close()
         if record is not None:  # what `_busy_for` compares against, kept in the pooled connection's info
-            record.info[_BUSY_BASE] = record.info[_BUSY_NOW] = int(busy_ms)
+            record.info[_BUSY_BASE] = int(busy_ms if ceiling_ms is None else ceiling_ms)
+            record.info[_BUSY_NOW] = int(busy_ms)
 
     return on_connect
 
@@ -183,6 +185,48 @@ def optimize(cursor: Any, statement: str) -> None:
         log.debug("%s did not run", statement, exc_info=True)
 
 
+#: Why `PRAGMA optimize` leaves `sqlite_stat1` at old row counts (measured on SQLite 3.49: a table analysed at 100,000
+#: rows and grown to 400,000 is left as it was; at 1,100,000 it is analysed): optimize re-analyses a table only when
+#: its size has grown about tenfold (or never had statistics), by design, so a table that grows 1.4 times a month
+#: (165,265 postings in the statistics against 227,000 in the table) is never refreshed, whoever says it and when.
+#: Nothing in it can be set to a smaller ratio, so `refresh_statistics` (the hour tick, once a day) analyses each table
+#: itself, one index at a time, each in a short turn of its own.
+#: The analysis reads every entry (`ANALYSIS_LIMIT` 0). A sample of 1000 entries (what the daily refresh took until
+#: 2026-11-23, and what `PRAGMA optimize` takes) reads the first owner's rows as 1001 per value whatever the table
+#: holds, and scales a partial index's row count from the sample: the planner then took slow plans (found when the
+#: Where to look list timed out). Measured on a copy of the live file (4.9 GB, 238,000 postings): all 118 indexes in
+#: 2.0 s, the slowest one (the postings search index) 0.12 s, so no turn is long.
+ANALYSIS_LIMIT = 0
+
+
+async def statistics_tables() -> list[str]:
+    """The tables that have an index, so that statistics matter for them."""
+    async with read_session_factory()() as session:
+        rows = await session.execute(text("SELECT DISTINCT tbl_name FROM sqlite_master WHERE type = 'index'"))
+        return sorted(name for (name,) in rows.all() if not name.startswith("sqlite_"))
+
+
+async def refresh_statistics(table: str, limit: int = ANALYSIS_LIMIT) -> None:
+    """Analyse one table's indexes (`PRAGMA analysis_limit` of `limit`, 0 for every entry), each index in a short write
+    turn of its own, and put the connection's limit back. An index that fails is not left half done: the turn is
+    rolled back and the error raised."""
+    async with read_session_factory()() as session:
+        rows = await session.execute(
+            text("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = :table"),
+            {"table": table})
+        indexes = sorted(name for (name,) in rows.all())
+    for index in indexes:
+        async with session_factory()() as session:
+            connection = await session.connection()
+            quoted = '"' + index.replace('"', '""') + '"'
+            try:
+                await connection.exec_driver_sql(f"PRAGMA analysis_limit={int(limit)}")
+                await connection.exec_driver_sql(f"ANALYZE {quoted}")
+            finally:
+                await connection.exec_driver_sql("PRAGMA analysis_limit=0")
+            await session.commit()
+
+
 def _optimize_at_close(dbapi_connection: Any, _record: Any) -> None:
     if program.PROGRAM == "page":
         return
@@ -196,11 +240,13 @@ def _optimize_at_close(dbapi_connection: Any, _record: Any) -> None:
         log.debug("the connection could not say %s", OPTIMIZE_CLOSE, exc_info=True)
 
 
-def _new_engine(url: str, size: int, overflow: int, wait: int, busy_ms: int, *, lifeline: bool = False) -> AsyncEngine:
+def _new_engine(url: str, size: int, overflow: int, wait: int, busy_ms: int, *, lifeline: bool = False,
+                ceiling_ms: int | None = None) -> AsyncEngine:
     if not url.startswith("sqlite+aiosqlite:"):
         raise RuntimeError("the app's database is SQLite: set JOBSEARCH_DATABASE_URL to a sqlite+aiosqlite URL")
     made = create_async_engine(url, pool_pre_ping=True, pool_size=size, max_overflow=overflow, pool_timeout=wait)
-    event.listen(made.sync_engine, "connect", _pragmas(busy_ms))
+    _time_pool(made.sync_engine.pool)
+    event.listen(made.sync_engine, "connect", _pragmas(busy_ms, ceiling_ms))
     event.listen(made.sync_engine, "close", _optimize_at_close)
     _guard(made.sync_engine, str(made.url.database), _lifeline_limits if lifeline else _limits)
     return made
@@ -212,7 +258,10 @@ def configure(url: str | None = None) -> AsyncEngine:
     global _engine, _sessions, _read_sessions, _lifeline_engine, _lifeline_sessions
     from app.jobsearch.work.queue import hook  # noqa: F401 - registers the work queue's session listeners
     url = url or database_url()
-    _engine = _new_engine(url, POOL_SIZE, POOL_OVERFLOW, POOL_WAIT_SECONDS, LOCK_TIMEOUT_MS)
+    # The shared pool serves the foreground, the brief and the background limits: its connections may wait for the file
+    # as long as the longest of them (`_busy_for` sets each transaction's own).
+    _engine = _new_engine(url, POOL_SIZE, POOL_OVERFLOW, POOL_WAIT_SECONDS, LOCK_TIMEOUT_MS,
+                          ceiling_ms=max(LOCK_TIMEOUT_MS, BACKGROUND_LOCK_TIMEOUT_MS))
     _sessions = async_sessionmaker(_engine, expire_on_commit=False, sync_session_class=AppSession)
     # The same pool and the same turn, with every transaction a reader's (`READ_ONLY` as the engine's own option, so a
     # session that commits and goes on is a reader still).
@@ -222,6 +271,14 @@ def configure(url: str | None = None) -> AsyncEngine:
                                    LIFELINE_LOCK_TIMEOUT_MS, lifeline=True)
     _lifeline_sessions = async_sessionmaker(_lifeline_engine, expire_on_commit=False, sync_session_class=AppSession)
     return _engine
+
+
+async def dispose() -> None:
+    """End of the program: close the pooled connections of both engines, so each says its `OPTIMIZE_CLOSE` before it
+    goes (`_optimize_at_close`) and none is left open at exit. An engine used again later opens a new pool."""
+    for made in (_engine, _lifeline_engine):
+        if made is not None:
+            await made.dispose()
 
 
 def engine() -> AsyncEngine:
@@ -276,15 +333,31 @@ ReadSession = Annotated[AsyncSession, Depends(get_read_session)]
 LifelineSession = Annotated[AsyncSession, Depends(get_lifeline_session)]
 
 
-async def ping(seconds: float = 3.0) -> bool:
-    """Whether the database answers a plain query on the lifeline pool within `seconds` (/health)."""
+_stuck_probes: set[asyncio.Task[bool]] = set()
+
+
+async def _probe() -> bool:
     try:
-        async with asyncio.timeout(seconds), lifeline_session_factory()() as session:
+        async with lifeline_session_factory()() as session:
             await read_only(session)  # a reader takes no turn: /health answers while a writer holds it
             await session.execute(text("SELECT 1"))
         return True
     except Exception:  # any failure means the same thing here
         return False
+
+
+async def ping(seconds: float = 3.0) -> bool:
+    """Whether the database answers a plain query on the lifeline pool within `seconds` (/health). The probe runs as a
+    task that is waited for `seconds` and then cancelled without waiting for its cleanup: closing a stuck connection
+    waits on its thread, which kept /health past its own timeout (found 2026-12-03)."""
+    task = asyncio.ensure_future(_probe())
+    done, _ = await asyncio.wait({task}, timeout=seconds)
+    if task in done:
+        return task.result()
+    _stuck_probes.add(task)  # held so it is not collected mid-cleanup
+    task.add_done_callback(lambda t: (_stuck_probes.discard(t), t.cancelled() or t.exception()))
+    task.cancel()
+    return False
 
 
 @functools.cache
@@ -328,34 +401,11 @@ def is_busy(exc: BaseException | None) -> bool:
     while exc is not None and seen < 8:
         if isinstance(exc, PoolTimeout | Busy):
             return True
-        if (getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)) in BUSY_STATES:
-            return True
         if ((getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF) in (SQLITE_BUSY, SQLITE_LOCKED, SQLITE_INTERRUPT):
             return True
         exc = getattr(exc, "orig", None) or exc.__cause__ or exc.__context__
         seen += 1
     return False
-
-
-async def try_lock(session: AsyncSession, statement: Executable) -> bool:
-    """Take the row lock(s) `statement` asks for (a SELECT ... FOR UPDATE), in a savepoint: True when taken (held to the
-    end of the transaction), False when another transaction held them past the lock wait. The caller then skips its
-    turn (hands out nothing, says to wait) and its transaction goes on, so no request errors and none queues."""
-    try:
-        async with session.begin_nested():
-            await session.execute(statement)
-    except (DBAPIError, Busy) as exc:
-        if not is_busy(exc):
-            raise
-        log.info("a row lock was busy, so this turn is skipped: %s", statement)
-        return False
-    return True
-
-
-async def lock_or_busy(session: AsyncSession, statement: Executable, why: str) -> None:
-    """`try_lock`, raising `Busy(why)` when the lock is busy: for a call that must not go on without the row."""
-    if not await try_lock(session, statement):
-        raise Busy(why)
 
 
 # --- a list of ids as one argument -------------------------------------------------------------------------------
@@ -604,17 +654,128 @@ _TURN_FACTS = "db_turn_facts"
 #: Set to `module:function:line` of the code that took the turn while `turn_ends` is being called (None otherwise): the
 #: callbacks keep their two arguments and read it here (`turn_log`).
 ending_place: str | None = None
+#: The same for the turn's function (what the task that took it was doing, `work/functions.py`), the seconds its
+#: statements ran and the seconds its `BEGIN IMMEDIATE` waited for the file (another program's turn): read by
+#: `work/resources.py`'s ledger, which splits a turn's hold into statement time and idle hold.
+ending_function: str | None = None
+ending_stmt: float = 0.0
+ending_file_wait: float = 0.0
+#: How many frames of the app's code name where a turn was taken (`_place_of_turn`).
+_PLACE_FRAMES = 4
 _NOT_A_PLACE = ("app.db", "app.jobsearch.as_read", "app.turn_log", "sqlalchemy", "asyncio", "greenlet", "contextlib")
 #: In the same `info`: the connection's own busy wait in ms (set at connect) and the one it has now (`_busy_for`).
 _BUSY_BASE = "db_busy_base_ms"
 _BUSY_NOW = "db_busy_now_ms"
+#: In the same `info`: the seconds the turn's statements have run (the cursor hooks), the seconds `BEGIN IMMEDIATE`
+#: waited, and when the statement now running began.
+_STMT = "db_stmt_s"
+_FILE_WAIT = "db_file_wait_s"
+_STMT_AT = "db_stmt_at"
 #: A writer that waited less than this for its turn in the program keeps the connection's full wait for the file.
 TURN_WAIT_COUNTED = 0.25
+
+
+#: A turn held longer than this (seconds) is logged once, when it ends, with who held it (`_warn_long_hold`).
+HOLD_WARN_SECONDS = 2.0
+#: How long a note that is only bookkeeping (a check-in note) waits for the turn before it is skipped.
+NOTE_LOCK_TIMEOUT_MS = 1_000
+#: Who holds the turns this task takes: "mcp jobs.titles_next", "POST /api/v1/agent/heartbeat" and the like, set by
+#: `turn_for` where a request, a tool call or a pass begins. Unset, the log names the code that took the turn.
+_holder: ContextVar[str | None] = ContextVar("db_turn_holder", default=None)
+_brief: ContextVar[bool] = ContextVar("db_brief_wait", default=False)
+
+#: The turn held now, by whom and where, for the line that names the holder behind a refusal: (holder, place, when it
+#: was taken on `time.monotonic`). There is one turn for the file in a program, so there is one holder.
+_current: tuple[str, str | None, float] | None = None
+#: A minute's refusals of the turn (`_Refusals`): the line of the minute is written when the next one begins.
+REFUSALS_WINDOW = 60.0
+#: The line is a WARNING over this many refusals in a minute, or when the holder at the last refusal had held the turn
+#: this many seconds; otherwise it is INFO.
+REFUSALS_WARN_COUNT = 20
+REFUSALS_WARN_HOLD = 10.0
+#: How many places the line names.
+REFUSALS_TOP = 5
+
+
+class _Refusals:
+    """What the writers refused their turn in this minute: how many, where each was taken, the holder at the last one
+    and the longest wait. `roll` writes the minute's one line (nothing when nothing was refused) once the minute is
+    over, and is asked by every refusal and every turn that ends, so no timer is needed; `flush` writes what is open
+    (at a stop). Writing a line never raises."""
+
+    def __init__(self) -> None:
+        self.began: float | None = None
+        self.places: dict[str, int] = {}
+        self.total = 0
+        self.longest = 0.0
+        self.holder: tuple[str, float] | None = None
+
+    def note(self, place: str | None, waited: float, now: float) -> None:
+        self.roll(now)
+        if self.began is None:
+            self.began = now
+        self.total += 1
+        where = (place or "?").split(" < ")[0]
+        if where in self.places or len(self.places) < 64:  # a bounded record
+            self.places[where] = self.places.get(where, 0) + 1
+        self.longest = max(self.longest, waited)
+        held = _current
+        self.holder = (held[0], now - held[2]) if held is not None else None
+
+    def roll(self, now: float) -> None:
+        if self.began is not None and now - self.began >= REFUSALS_WINDOW:
+            self.flush()
+
+    def flush(self) -> None:
+        total, places, longest, holder = self.total, self.places, self.longest, self.holder
+        self.began, self.places, self.total, self.longest, self.holder = None, {}, 0, 0.0, None
+        if not total:
+            return
+        try:
+            top = sorted(places.items(), key=lambda kv: (-kv[1], kv[0]))[:REFUSALS_TOP]
+            held_for = holder[1] if holder else 0.0
+            loud = total > REFUSALS_WARN_COUNT or held_for >= REFUSALS_WARN_HOLD
+            text = night_log.line(
+                "turn.refused", refused=str(total), places=",".join(f"{w}={n}" for w, n in top),
+                holder=holder[0] if holder else "none", held_s=f"{held_for:.1f}", longest_s=f"{longest:.1f}")
+            logging.getLogger(f"{night_log.LOGGER}.db").log(logging.WARNING if loud else logging.INFO, text)
+        except Exception:
+            return
+
+
+refusals = _Refusals()
+
+
+def flush_refusals() -> None:
+    """Write the open minute's refusal line now (a program stopping)."""
+    refusals.flush()
+
+
+@contextlib.contextmanager
+def turn_for(name: str) -> Iterator[None]:
+    """Name what the turns taken in this block belong to (a request, a tool call, a pass), for `_warn_long_hold`."""
+    token = _holder.set(name)
+    try:
+        yield
+    finally:
+        _holder.reset(token)
+
+
+@contextlib.contextmanager
+def brief_wait() -> Iterator[None]:
+    """Transactions begun in this block wait only `NOTE_LOCK_TIMEOUT_MS` for the turn (a note nothing depends on)."""
+    token = _brief.set(True)
+    try:
+        yield
+    finally:
+        _brief.reset(token)
 
 
 def _limits() -> tuple[float, float]:
     """(seconds to wait for the writer's turn, seconds a statement may run) of a request, a tool call or, in
     `background`, one of the app's own passes."""
+    if _brief.get():
+        return NOTE_LOCK_TIMEOUT_MS / 1000, STATEMENT_TIMEOUT_MS / 1000
     if _background.get():
         return BACKGROUND_LOCK_TIMEOUT_MS / 1000, BACKGROUND_STATEMENT_TIMEOUT_MS / 1000
     return LOCK_TIMEOUT_MS / 1000, STATEMENT_TIMEOUT_MS / 1000
@@ -626,33 +787,133 @@ def _lifeline_limits() -> tuple[float, float]:
 
 
 def _place_of_turn() -> str | None:
-    """Where the turn is being taken: the first frame outside this file, `turn_log`, SQLAlchemy, asyncio and
-    contextlib, as `module:function:line`. SQLAlchemy runs its sync code in a greenlet, so the task's own frames are
-    those of the greenlet's parent (the stack above this one is only SQLAlchemy's). A short walk of `f_back`; None
-    when nothing is found."""
+    """Where the turn is being taken: up to `_PLACE_FRAMES` frames of the app's own code, innermost first, as
+    `module:function:line` joined by " < " (the frames outside this file, `turn_log`, SQLAlchemy, asyncio and
+    contextlib; a long hold names its holder by them). SQLAlchemy runs its sync code in a greenlet, so the task's own
+    frames are those of the greenlet's parent (the stack above this one is only SQLAlchemy's). A short walk of
+    `f_back`; with no app frame the first frame outside those modules, None when nothing is found."""
     from greenlet import getcurrent
 
     here = getcurrent()
     frames = [sys._getframe(1)]
     if here.parent is not None and here.parent.gr_frame is not None:
         frames.append(here.parent.gr_frame)
+    found: list[str] = []
+    first: str | None = None
     for frame in frames:
-        while frame is not None:
+        while frame is not None and len(found) < _PLACE_FRAMES:
             name = str(frame.f_globals.get("__name__", ""))
             if not any(name == m or name.startswith(m + ".") for m in _NOT_A_PLACE):
-                return f"{name}:{frame.f_code.co_name}:{frame.f_lineno}"
+                here_at = f"{name}:{frame.f_code.co_name}:{frame.f_lineno}"
+                first = first or here_at
+                if name == "app" or name.startswith("app.") or name.startswith("tests"):
+                    found.append(here_at)
             frame = frame.f_back
-    return None
+        if found:
+            break
+    return " < ".join(found) if found else first
 
 
-def _end_turn(waited: float, held: float | None, place: str | None) -> None:
-    global ending_place
-    ending_place = place
+def _warn_long_hold(held: float | None, place: str | None, holder: str | None) -> None:
+    """One WARNING for a turn held over `HOLD_WARN_SECONDS`: how long, what held it and the code that took it. Every
+    other writer queued behind a long hold is told `Busy` after its own wait, and nothing else names the holder."""
+    if held is not None and held > HOLD_WARN_SECONDS:
+        log.warning("the write turn was held %.1f s by %s (taken at %s); writers queued behind it were told busy",
+                    held, holder or "no named call", place or "?")
+
+
+def _explain_long_hold(held: float | None, place: str | None, holder: str | None, stmt: float,
+                       file_wait: float) -> None:
+    """Debug mode only (`JOBSEARCH_DEBUG`): for a turn held over `HOLD_WARN_SECONDS`, one line saying what the hold was
+    spent on, as far as the turn's own clocks tell (3.0.0, PRD 17.12): waiting for the file's lock (another program's
+    turn, a checkpoint or a reader), SQLite running the turn's statements, or neither (the holder's own code, with the
+    turn open). Names the holder and the call site. Nothing in normal mode; never raises."""
+    try:
+        if held is None or held <= HOLD_WARN_SECONDS or not settings.debug:
+            return
+        waited_on = []
+        if file_wait >= 0.25:
+            waited_on.append(f"the file lock for {file_wait:.1f} s (another program's turn, a checkpoint or a reader)")
+        if stmt >= 0.25:
+            waited_on.append(f"SQLite running its statements for {stmt:.1f} s")
+        if not waited_on:
+            waited_on.append("its own code, with the turn open and no database work")
+        log.warning("the write turn held %.1f s by %s (taken at %s) waited on %s", held, holder or "no named call",
+                    place or "?", " and ".join(waited_on))
+    except Exception:
+        return
+
+
+def _busy_note(reason: str, function: str | None = None) -> None:
+    """A writer was refused (`turn_timeout`, `pool_timeout`, `interrupt`, `file_lock`): counted in the night's resource
+    ledger by function (`work/resources.py`). Never raises."""
+    try:
+        from app.jobsearch.work import resources
+
+        resources.busy(reason, function or _function_now())
+    except Exception:
+        return
+
+
+#: A wait for a pooled connection longer than this is counted (`work/resources.py`).
+POOL_WAIT_COUNTED = 0.25
+
+
+def _time_pool(pool: Any) -> None:
+    """Time the waits for a free pooled connection: the ones past `POOL_WAIT_COUNTED` and the ones that timed out."""
+    original = getattr(pool, "_do_get", None)
+    if original is None:
+        return
+
+    def timed() -> Any:
+        began = time.perf_counter()
+        timed_out = False
+        try:
+            return original()
+        except PoolTimeout:
+            timed_out = True
+            raise
+        finally:
+            waited = time.perf_counter() - began
+            if timed_out or waited > POOL_WAIT_COUNTED:
+                try:
+                    from app.jobsearch.work import resources
+
+                    resources.pool_wait(waited, timed_out=timed_out)
+                    if timed_out:
+                        _busy_note("pool_timeout")
+                except Exception:
+                    pass
+
+    pool._do_get = timed
+
+
+def _function_now() -> str | None:
+    """What the task taking a turn is doing (`work/functions.py`), None when that cannot be said. Imported at the first
+    use: the module is above this one's layer."""
+    try:
+        from app.jobsearch.work import functions
+
+        return functions.current()
+    except Exception:
+        return None
+
+
+def _end_turn(waited: float, held: float | None, place: str | None, holder: str | None = None,
+              function: str | None = None, stmt: float = 0.0, file_wait: float = 0.0) -> None:
+    global ending_place, ending_function, ending_stmt, ending_file_wait
+    _warn_long_hold(held, place, holder)
+    _explain_long_hold(held, place, holder, stmt, file_wait)
+    if held is None:
+        refusals.note(place, waited, time.monotonic())
+    else:
+        refusals.roll(time.monotonic())
+    ending_place, ending_function, ending_stmt, ending_file_wait = place, function, stmt, file_wait
     try:
         for end in list(turn_ends):
             end(waited, held)
     finally:
-        ending_place = None
+        ending_place, ending_function, ending_stmt, ending_file_wait = None, None, 0.0, 0.0
 
 
 def _let_go_turn(info: dict[str, Any] | None) -> None:
@@ -660,10 +921,16 @@ def _let_go_turn(info: dict[str, Any] | None) -> None:
     (its commit, its rollback and the connection's return to the pool each say it), it lets go once."""
     lock = info.pop(_TURN, None) if info is not None else None
     facts = info.pop(_TURN_FACTS, None) if info is not None else None
+    stmt = info.pop(_STMT, 0.0) if info is not None else 0.0
+    file_wait = info.pop(_FILE_WAIT, 0.0) if info is not None else 0.0
+    if info is not None:
+        info.pop(_STMT_AT, None)
     if lock is not None and lock.locked():
+        global _current
+        _current = None
         lock.release()
         if facts is not None:
-            _end_turn(facts[0], time.perf_counter() - facts[1], facts[2])
+            _end_turn(facts[0], time.perf_counter() - facts[1], facts[2], facts[3], facts[4], stmt, file_wait)
 
 
 def _disarm(info: dict[str, Any] | None) -> None:
@@ -674,15 +941,16 @@ def _disarm(info: dict[str, Any] | None) -> None:
 
 
 def _busy_for(conn: Connection, limit: float, waited: float) -> None:
-    """Before `BEGIN IMMEDIATE`: the wait for the file (`busy_timeout`) is what is left of `limit` after the `waited`
-    seconds spent on the program's own turn, never more than the connection's own, and never under 50 ms. A writer that
-    waited under `TURN_WAIT_COUNTED` keeps the full wait (no statement is said for it). Another program holding the
-    file is what this wait is for (the page and the engine take turns through SQLite's own lock)."""
+    """Before `BEGIN IMMEDIATE`: the wait for the file (`busy_timeout`) is what is left of `limit` (the wait this
+    transaction is given: a call's, a note's or the background's) after the `waited` seconds spent on the program's own
+    turn, never under 50 ms and never more than the connection's ceiling. A writer that waited under
+    `TURN_WAIT_COUNTED` keeps the whole `limit`. Another program holding the file is what this wait is for (the page
+    and the engine take turns through SQLite's own lock)."""
     info = conn.info
-    base = info.get(_BUSY_BASE)
-    if base is None:  # an engine not made by `_pragmas`
+    ceiling = info.get(_BUSY_BASE)
+    if ceiling is None:  # an engine not made by `_pragmas`
         return
-    want = base if waited < TURN_WAIT_COUNTED else min(base, max(50, int((limit - waited) * 1000)))
+    want = min(ceiling, int(limit * 1000) if waited < TURN_WAIT_COUNTED else max(50, int((limit - waited) * 1000)))
     if info.get(_BUSY_NOW) != want:
         conn.exec_driver_sql(f"PRAGMA busy_timeout={want}")
         info[_BUSY_NOW] = want
@@ -692,6 +960,162 @@ def _interrupt(driver: Any) -> None:
     """Stop the statement the driver's connection is running (`sqlite3`'s `interrupt`, safe from any thread)."""
     with contextlib.suppress(Exception):  # the connection may have closed meanwhile
         driver._conn.interrupt()
+
+
+#: A pooled connection's open `sqlite3` cursors (weakly), under this key in its `info`: the dialect makes a cursor for
+#: each statement as a local, closes it after the fetch, and a cancel at an await in between leaves it stepped and never
+#: closed, held by the traceback; no one else can reach it (`_track_cursor`).
+_CURSORS = "db_cursors"
+
+
+def _track_cursor(info: dict[str, Any], cursor: Any) -> None:
+    """Remember the `sqlite3` cursor under the dialect's cursor a statement is about to use (weakly)."""
+    with contextlib.suppress(Exception):
+        inner = getattr(getattr(cursor, "_cursor", None), "_cursor", None)
+        if isinstance(inner, sqlite3.Cursor):
+            seen = info.get(_CURSORS)
+            if seen is None:
+                seen = info[_CURSORS] = weakref.WeakSet()
+            seen.add(inner)
+
+
+def _roll_back_on_worker(driver: Any, info: Any = None) -> None:
+    """Queue, on the driver's own thread (behind what it runs now), the close of every cursor the connection opened and
+    a ROLLBACK. A cancel makes SQLAlchemy invalidate the connection without rolling it back, and the close it queues
+    leaves the write lock held while a SELECT stepped and never fetched is still referenced (the 6-hour jam of
+    2026-12-04). The cursors go first: the interrupt that stopped the statement stays pending while any statement is
+    active, and every ROLLBACK is answered "interrupted" until then. Safe from the loop thread; never raises."""
+    try:
+        conn = driver._conn
+        cursors = list((info or {}).get(_CURSORS, ()))
+
+        def roll_back() -> None:
+            for cursor in cursors:
+                with contextlib.suppress(Exception):
+                    cursor.close()
+            for _ in range(3):
+                try:
+                    if not conn.in_transaction:
+                        return
+                    conn.rollback()
+                except Exception:  # interrupted, or the connection has closed meanwhile
+                    continue
+
+        driver._tx.put_nowait((None, roll_back))
+    except Exception:
+        return
+
+
+def _left_in_transaction(dbapi_connection: Any, when: str, info: Any = None) -> None:
+    """A connection that held the turn is let go: if it is still in a transaction, say so and queue its ROLLBACK."""
+    driver = getattr(dbapi_connection, "driver_connection", None)
+    if driver is not None and _in_transaction(driver):
+        log.warning("a connection was let go of the write turn still in a transaction (at %s); rolling it back", when)
+        _roll_back_on_worker(driver, info)
+
+
+def _in_transaction(driver: Any) -> bool:
+    try:
+        return bool(driver._conn.in_transaction)
+    except Exception:  # closed, or not a driver connection
+        return False
+
+
+#: The pool's records, to read the connections' states when writes are refused on the file lock (`watchdog`), and the
+#: drivers of connections invalidated (a cancelled statement's), kept weakly so the watchdog can still reach them.
+_records: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_invalidated: list["weakref.ref[Any]"] = []
+_ZOMBIES_KEPT = 64
+
+
+def _remember_invalidated(driver: Any) -> None:
+    with contextlib.suppress(Exception):
+        _invalidated.append(weakref.ref(driver))
+        del _invalidated[:-_ZOMBIES_KEPT]
+
+
+# --- the watchdog: a lock that stays held is freed within minutes -------------------------------------------------
+
+#: Every write in this program refused on the file's lock for this long, and the lock is taken to be stuck.
+STUCK_AFTER = 120.0
+#: After the heal, writes still refused this much later: the program ends and its supervisor starts it again.
+STUCK_EXIT_AFTER = 60.0
+#: A refusal older than this no longer counts as "still refused".
+STUCK_RECENT = 30.0
+_wrote_at = time.monotonic()  # the last time a writer's BEGIN IMMEDIATE got the file
+_refused_at: float | None = None  # the last refusal on the file's lock since then
+_first_refused_at: float | None = None  # the first refusal of the current streak (none gone quiet for STUCK_RECENT)
+_healed_at: float | None = None
+_exit: Callable[[int], Any] = os._exit  # the test seam
+
+
+def _note_wrote() -> None:
+    global _wrote_at, _refused_at, _first_refused_at, _healed_at
+    _wrote_at, _refused_at, _first_refused_at, _healed_at = time.monotonic(), None, None, None
+
+
+def _note_file_refused() -> None:
+    global _refused_at, _first_refused_at
+    now = time.monotonic()
+    if _refused_at is None or _first_refused_at is None or now - _refused_at > STUCK_RECENT:
+        _first_refused_at = now
+    _refused_at = now
+
+
+def _states() -> str:
+    """Each pooled connection's state, for the log: `idle` or `out`, and whether it is in a transaction."""
+    parts = []
+    for record in list(_records):
+        try:
+            driver = record.driver_connection
+        except Exception:
+            driver = None
+        if driver is not None:
+            where = "out" if record.fairy_ref is not None else "idle"
+            parts.append(f"{where}:{'tx' if _in_transaction(driver) else '-'}")
+    live = [d for d in (ref() for ref in _invalidated) if d is not None]
+    parts.extend(f"invalidated:{'tx' if _in_transaction(d) else '-'}" for d in live)
+    return ",".join(parts) or "none"
+
+
+def watchdog(now: float | None = None) -> None:
+    """Said every second by the sampler (`work/resources.py`). When every write in this program has been refused on the
+    file's lock for `STUCK_AFTER` seconds since the streak's first refusal (not the last write), log the connections'
+    states, roll back each idle or invalidated connection still in a transaction and collect garbage (a stepped
+    cursor nothing refers to holds the lock until it is freed). Refused still `STUCK_EXIT_AFTER` seconds later, log
+    an error and, in the engine (its supervisor starts it again), end the program. Never raises."""
+    global _healed_at
+    try:
+        now = time.monotonic() if now is None else now
+        if _refused_at is None or _first_refused_at is None or now - _refused_at > STUCK_RECENT:
+            return
+        if now - _first_refused_at < STUCK_AFTER:
+            return
+        if _healed_at is None:
+            _healed_at = now
+            log.warning("every write has been refused on the file lock for %.0f s; pooled connections: %s; freeing "
+                        "what is idle in a transaction", now - _first_refused_at, _states())
+            for record in list(_records):
+                try:
+                    driver = record.driver_connection
+                    if driver is not None and record.fairy_ref is None and _in_transaction(driver):
+                        _roll_back_on_worker(driver, record.info)
+                except Exception:
+                    continue
+            for ref in list(_invalidated):
+                driver = ref()
+                if driver is not None and _in_transaction(driver):
+                    _roll_back_on_worker(driver)
+            gc.collect()
+        elif now - _healed_at >= STUCK_EXIT_AFTER and _current is None:
+            log.error("writes are still refused on the file lock %.0f s after it was freed; pooled connections: %s",
+                      now - _healed_at, _states())
+            _healed_at = now
+            if program.PROGRAM == "engine":
+                logging.shutdown()
+                _exit(75)
+    except Exception:
+        log.debug("the lock watchdog failed", exc_info=True)
 
 
 def _guard(sync_engine: Any, path: str, limits: Callable[[], tuple[float, float]]) -> None:
@@ -735,16 +1159,23 @@ def _guard(sync_engine: Any, path: str, limits: Callable[[], tuple[float, float]
         waited = time.perf_counter() - asked
         for watch in list(turn_watchers):
             watch(waited)
-        place = _place_of_turn() if turn_ends else None
+        place, holder, function = _place_of_turn(), _holder.get(), _function_now()
         if not taken:
-            _end_turn(waited, None, place)
+            _end_turn(waited, None, place, function=function)
+            _busy_note("turn_timeout", function)
             raise Busy("another call is writing and this one's turn did not come in time; nothing was changed, "
                        "call again in a few seconds")
         conn.info[_TURN] = lock
-        conn.info[_TURN_FACTS] = (waited, time.perf_counter(), place)
+        conn.info[_TURN_FACTS] = (waited, time.perf_counter(), place, holder, function)
+        global _current
+        _current = (holder or (place or "no named call").split(" < ")[0], place, time.monotonic())
         try:
             _busy_for(conn, limit, waited)
+            asked_file = time.perf_counter()
             conn.exec_driver_sql("BEGIN IMMEDIATE")
+            conn.info[_FILE_WAIT] = time.perf_counter() - asked_file  # the wait for the other program's turn
+            _note_wrote()
+            conn.info[_STMT] = 0.0  # the statement time of the turn begins after its BEGIN
         except BaseException:
             _let_go_turn(conn.info)
             raise
@@ -758,6 +1189,8 @@ def _guard(sync_engine: Any, path: str, limits: Callable[[], tuple[float, float]
                     info = dbapi_connection.info
                 except NotImplementedError:  # the engine's first-connect check, on a connection not yet pooled
                     info = None
+                if info is not None and _TURN in info:
+                    _left_in_transaction(dbapi_connection, "its commit or rollback", info)
                 _let_go_turn(info)
 
         return run
@@ -766,17 +1199,35 @@ def _guard(sync_engine: Any, path: str, limits: Callable[[], tuple[float, float]
         setattr(sync_engine.dialect, name, let_go_after(getattr(sync_engine.dialect, name)))
 
     @event.listens_for(sync_engine.pool, "checkin")
-    def returned(_dbapi_connection: Any, record: Any) -> None:  # whatever way the transaction ended, it is over now
+    def returned(dbapi_connection: Any, record: Any) -> None:  # whatever way the transaction ended, it is over now
         if record is not None:
+            if _TURN in record.info:
+                _left_in_transaction(dbapi_connection, "its return to the pool", record.info)
             _let_go_turn(record.info)
             _disarm(record.info)
 
+    @event.listens_for(sync_engine.pool, "connect")
+    def pooled(_dbapi_connection: Any, record: Any) -> None:
+        with contextlib.suppress(Exception):
+            _records.add(record)
+
+    @event.listens_for(sync_engine.pool, "invalidate")
+    def invalidated(dbapi_connection: Any, record: Any, _exception: Any) -> None:
+        # Rolled back before the close the pool queues, and the turn (let go at checkin, after this) is not let go
+        # while the file's lock is still held.
+        driver = getattr(dbapi_connection, "driver_connection", None)
+        if driver is not None:
+            _roll_back_on_worker(driver, getattr(record, "info", None))
+            _remember_invalidated(driver)
+
     @event.listens_for(sync_engine, "before_cursor_execute")
-    def arm(conn: Connection, _cursor: Any, statement: str, *_: Any) -> None:
+    def arm(conn: Connection, cursor: Any, statement: str, *_: Any) -> None:
         if conn.get_execution_options().get("db_read_only") and _verb(statement) in WRITES:
             _reader_wrote(statement)
         info = conn.info
         _disarm(info)
+        _track_cursor(info, cursor)
+        info[_STMT_AT] = time.perf_counter()
         driver = conn.connection.driver_connection
         if driver is None:
             return
@@ -790,6 +1241,9 @@ def _guard(sync_engine: Any, path: str, limits: Callable[[], tuple[float, float]
     @event.listens_for(sync_engine, "after_cursor_execute")
     def done(conn: Connection, *_: Any) -> None:
         _disarm(conn.info)
+        began = conn.info.pop(_STMT_AT, None)
+        if began is not None:
+            conn.info[_STMT] = conn.info.get(_STMT, 0.0) + (time.perf_counter() - began)
 
     @event.listens_for(sync_engine, "handle_error")
     def interrupted(context: Any) -> Exception | None:
@@ -799,8 +1253,15 @@ def _guard(sync_engine: Any, path: str, limits: Callable[[], tuple[float, float]
                 # The caller gave up on the statement, but the driver's thread is still running it, holding the file's
                 # write lock and the turn, and the rollback queues behind it: with its timer disarmed it would run to
                 # its end, however long. Stop it now (a connection with nothing running ignores the interrupt).
-                _interrupt(context.connection.connection.driver_connection)
-        if (getattr(context.original_exception, "sqlite_errorcode", None) or 0) & 0xFF == SQLITE_INTERRUPT:
+                driver = context.connection.connection.driver_connection
+                _interrupt(driver)
+                _roll_back_on_worker(driver, context.connection.connection.info)  # it is invalidated without one
+        code = (getattr(context.original_exception, "sqlite_errorcode", None) or 0) & 0xFF
+        if code in (SQLITE_BUSY, SQLITE_LOCKED):
+            _busy_note("file_lock")
+            _note_file_refused()
+        if code == SQLITE_INTERRUPT:
+            _busy_note("interrupt")
             return Busy("a statement ran past its time limit and was stopped; nothing was changed, call again in a "
                         "few seconds")
         return None
@@ -969,6 +1430,7 @@ def outside_transaction(what: str) -> None:
     (with where), or raised when `strict_io` is on. Use `read_fetch_write` to keep the rule."""
     if not in_transaction():
         return
+    what = night_log.scrub(what)  # a URL in it keeps its host only: a query string may hold a key or the owner's words
     site = ("?", 0)
     for frame in reversed(traceback.extract_stack()[:-1]):  # the first caller outside this module and the fetcher
         name = Path(frame.filename)
@@ -1107,8 +1569,8 @@ def create_schema(connection: Connection) -> None:
 
 
 async def init_schema(bind: AsyncEngine | None = None, revision: str = "head") -> None:
-    """Bring the database to the current schema (Alembic `upgrade head`). Safe to run on every start: on a database
-    `create_all` made before Alembic, the baseline creates only what is missing and stamps it."""
+    """Bring the database to the current schema (Alembic `upgrade head`). Safe to run on every start: an empty file is
+    made by `create_schema` from the models and stamped at head, and only migrations written after that run."""
     from app.jobsearch import models  # noqa: F401 - registers the tables
     from app.models import agent, handout, work  # noqa: F401
     from app.sites import models as site_models  # noqa: F401

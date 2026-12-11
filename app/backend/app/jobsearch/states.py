@@ -139,7 +139,7 @@ class StopGate(StrEnum):
     RULE = "rule"
     SITE = "site"
     OTHER = "other"
-    #: The limit of two open applications per employer (`employer_limit.py`), not a gate on the role itself.
+    #: The limit on open applications per employer (`employer_limit.py`), not a gate on the role itself.
     LIMIT = "limit"
 
 
@@ -220,10 +220,12 @@ class BrowserKind(StrEnum):
     READ = "read"
     SCAN = "scan"
     MAP = "map"
-    #: The app's own code loads a site's listings in its Chrome and keeps the traffic (`browser/recipes/record.py`); no
+    #: The app's own code loads a site's listings in the page browser and keeps the traffic
+    #: (`browser/recipes/record.py`); no
     #: session.
     RECORD = "record"
-    #: The app's own code reads a board role's posting page in its Chrome and keeps the text for the stage, the gates
+    #: The app's own code reads a board role's posting page in the board's own browser and keeps the text for the
+    #: stage, the gates
     #: and the rank (`browser/code.py` `listing_by_code`, docs/PRD.md 48.14); no session.
     LISTING = "listing"
 
@@ -260,12 +262,3 @@ class PrepState(StrEnum):
     READY = "ready"
     FAILED = "failed"
     LAPSED = "lapsed"
-
-
-class TabKind(StrEnum):
-    """Whose a tab in the app's Chrome is (`js_open_tabs.kind`, docs/PRD.md path 52): a browser session's, a code job's,
-    or one Launch opened for the owner (kept open until its role leaves Ready to Launch)."""
-
-    SESSION = "session"
-    CODE = "code"
-    GO = "go"

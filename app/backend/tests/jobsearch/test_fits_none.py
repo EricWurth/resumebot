@@ -1,6 +1,7 @@
 """Fits none of my roles (docs/PRD.md 31.3): the roles the owner pursued with no target role and the postings found this
-week whose role no target role claims, counted from the database; a role or posting marked fine as it is stays out of
-the count; a draft target role made from one. Synthetic data only."""
+week whose role no target role claims, counted from the database; a role or posting marked fine (a mark from before,
+or made by Gate this role) stays out of the count; Gate this role adds the title to Hard pass; a draft target role is
+made from one. Synthetic data only."""
 
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from app.jobsearch.main import app
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import FitsNoneOk, JobPosting, Opportunity
 from app.settings import settings
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
 
 NOW = datetime.now(UTC)
@@ -24,13 +26,16 @@ OPS = {"id": "ops", "name": "Operations", "titles": ["Operations Manager"],
        "description": "Keeps the organization running: facilities, vendors and the budget."}
 TWO_ROLES = {**PROFILE["criteria"], "target_roles": [BUILDERS, OPS]}
 DAY = timedelta(days=1)
+#: Hard pass with no sentence rule: a save of it is refused while a line asks a reader (the made-up
+#: one has such a line).
+NO_RULE_GATES = {**PROFILE["gates"], "other": []}
 
 
 @pytest.fixture
 async def client(js, monkeypatch):
     monkeypatch.setattr(settings, "owner", OWNER)
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, criteria=TWO_ROLES)
+        await load_profile(session, OWNER, criteria=TWO_ROLES, gates=NO_RULE_GATES)
         await session.commit()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
@@ -69,12 +74,12 @@ FITS_NONE = {1, 4, 7, 10}
 def _posting(employer, i: int, **more) -> JobPosting:
     """A posting first seen `i` hours ago (unless `first_seen` is given) that passed the filter, not yet a role."""
     title = f"Week Title {i}"
-    fields = {"first_seen": NOW - timedelta(hours=i), "route": "roles",
-              "text": f"The start of the posting for {title}. " + "More words. " * 40, **more}
-    return JobPosting(
+    fields = {"first_seen": NOW - timedelta(hours=i), "route": "roles", **more}
+    text = fields.pop("text", f"The start of the posting for {title}. " + "More words. " * 40)
+    return holding(JobPosting(
         owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=f"W-{i}", company=employer.name, title=title,
         match_key=match_key(employer.name, title), location="Remote", work_mode="remote",
-        url=f"https://jobs.example.test/W-{i}", last_seen=NOW, filtered_at=NOW, links=[], **fields)
+        url=f"https://jobs.example.test/W-{i}", last_seen=NOW, filtered_at=NOW, links=[], **fields), text)
 
 
 async def _found_posting(session, employer, i: int, **more) -> JobPosting:
@@ -110,6 +115,7 @@ async def _week() -> dict[str, JobPosting]:
             "K": _posting(employer, 31, route="reader"),                              # waits for a reader: no role
         }
         session.add_all(rows.values())
+        await enter_texts(session)
         await session.commit()
         return rows
 
@@ -244,6 +250,7 @@ async def test_the_week_is_the_last_seven_days(client):
         employer = await employers.find_or_make(session, OWNER, "Fabrikam")
         await _found_posting(session, employer, 1, first_seen=NOW - 6 * DAY - timedelta(hours=23))
         await _found_posting(session, employer, 2, first_seen=NOW - 7 * DAY - timedelta(hours=1))
+        await enter_texts(session)
         await session.commit()
     got = (await _get(client))["this_week"]
     assert [i["title"] for i in got["items"]] == ["Week Title 1"]
@@ -253,6 +260,7 @@ async def test_a_posting_counts_until_a_target_role_claims_it(client):
     async with db.session_factory()() as session:
         employer = await employers.find_or_make(session, OWNER, "Fabrikam")
         await _found_posting(session, employer, 5)
+        await enter_texts(session)
         await session.commit()
     assert (await _get(client))["this_week"]["count"] == 1
     async with db.session_factory()() as session:
@@ -267,6 +275,7 @@ async def test_this_weeks_list_is_paged(client):
         employer = await employers.find_or_make(session, OWNER, "Fabrikam")
         for n in range(1, 16):
             await _found_posting(session, employer, n)
+        await enter_texts(session)
         await session.commit()
     first = await _get(client, limit=5)
     assert first["this_week"]["count"] == 15 and len(first["this_week"]["items"]) == 5
@@ -275,58 +284,131 @@ async def test_this_weeks_list_is_paged(client):
     assert rest["pursued"]["items"] == []
 
 
-# --- fine as it is ----------
+# --- gate this role ----------
 
 
-async def test_a_role_marked_fine_is_stored_and_left_out_of_the_count_and_the_list(client):
+async def _hard_pass():
+    """The Hard pass document in force, and its saved versions as (version, why)."""
+    from app.jobsearch.profile import store as profile_store
+    async with db.session_factory()() as session:
+        gates = (await profile_store.current(session, OWNER)).gates
+        history = await profile_store.history(session, OWNER, "gates")
+    return gates, [(v["version"], v["why"]) for v in history]
+
+
+def _title_line(gates):
+    return [g for g in gates.other if g.kind == "job_fact" and g.fact == "title"]
+
+
+async def test_gate_this_role_makes_the_title_words_line_and_saves_a_version_naming_the_title(client):
     ids = await _scenario()
-    done = await client.post(f"/api/v1/profile/fits-none/{ids[4]}/dismiss")
-    assert done.status_code == 200
-    assert done.json() == {"id": str(ids[4]), "kind": "role", "dismissed": True, "pursued": 3, "this_week": 0}
-    got = (await _get(client))["pursued"]
-    assert got["count"] == 3 == (await _counted_in_sql())[0]
-    assert [i["title"] for i in got["items"]] == ["Role Title 1", "Role Title 7", "Role Title 10"]
+    before_version = len((await _hard_pass())[1])
+    done = await client.post(f"/api/v1/profile/fits-none/{ids[4]}/gate")
+    assert done.status_code == 200, done.text
+    assert done.json()["added"] is True and done.json()["title"] == "Role Title 4"
+    assert (done.json()["pursued"], done.json()["this_week"]) == (3, 0)
+    gates, versions = await _hard_pass()
+    line = _title_line(gates)
+    assert len(line) == 1 and line[0].value == "Role Title 4" and line[0].op == "excludes" and line[0].roles == []
+    assert len(versions) == before_version + 1 and "Role Title 4" in versions[0][1], "a visible, removable version"
+
+
+async def test_gate_this_role_adds_to_the_existing_line_once_and_keeps_its_other_words(client):
+    ids = await _scenario()
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, criteria=TWO_ROLES, gates={**NO_RULE_GATES, "other": [
+            {"id": "mine", "kind": "job_fact", "section": "posting", "fact": "title", "op": "excludes",
+             "value": "Intern, role-title 1", "except_words": "Senior Intern", "roles": []}]})
+        await session.commit()
+    again = await client.post(f"/api/v1/profile/fits-none/{ids[1]}/gate")
+    assert again.json()["added"] is False, "the phrase is in the line already (any case, hyphen for space)"
+    first = await client.post(f"/api/v1/profile/fits-none/{ids[4]}/gate")
+    second = await client.post(f"/api/v1/profile/fits-none/{ids[4]}/gate")
+    assert first.json()["added"] is True and second.json()["added"] is False
+    gates, _ = await _hard_pass()
+    (line,) = _title_line(gates)
+    assert (line.id, line.value, line.except_words) == ("mine", "Intern, role-title 1, Role Title 4", "Senior Intern")
+
+
+async def test_gate_this_role_adds_the_phrase_but_says_gated_false_when_the_title_words_line_is_switched_off(client):
+    ids = await _scenario()
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, criteria=TWO_ROLES, gates={**NO_RULE_GATES, "other": [
+            {"id": "mine", "kind": "job_fact", "section": "posting", "fact": "title", "op": "excludes",
+             "value": "Intern", "roles": [], "on": False}]})
+        await session.commit()
+    done = await client.post(f"/api/v1/profile/fits-none/{ids[4]}/gate")
+    assert done.status_code == 200, done.text
+    assert done.json()["added"] is True and done.json()["gated"] is False
+    gates, _ = await _hard_pass()
+    (line,) = _title_line(gates)
+    assert line.value == "Intern, Role Title 4" and line.on is False, "the phrase is added; the line stays off"
+    async with db.session_factory()() as session:
+        assert (await session.get(Opportunity, ids[4])).status != "gated_out", "nothing was gated"
+
+
+async def test_gate_this_role_moves_an_open_role_to_gated_out_with_the_rule_and_leaves_an_ended_one_ended(client):
+    ids = await _scenario()
+    for n in (4, 7):
+        assert (await client.post(f"/api/v1/profile/fits-none/{ids[n]}/gate")).status_code == 200
+    async with db.session_factory()() as session:
+        open_role, ended = await session.get(Opportunity, ids[4]), await session.get(Opportunity, ids[7])
+        assert open_role.status == "gated_out" and "Title words" in (open_role.screened_out_reason or "")
+        assert ended.status == "rejected", "an ended role is not moved"
+
+
+async def test_gate_this_role_takes_the_row_off_the_list_even_when_the_role_cannot_move(client):
+    ids = await _scenario()
+    done = await client.post(f"/api/v1/profile/fits-none/{ids[7]}/gate")
+    assert done.json()["pursued"] == 3 == (await _counted_in_sql())[0]
+    assert "Role Title 7" not in [i["title"] for i in (await _get(client))["pursued"]["items"]]
     async with db.session_factory()() as session:
         marks = (await session.scalars(select(FitsNoneOk))).all()
-        assert [(m.owner, m.subject_id, m.kind) for m in marks] == [(OWNER, ids[4], "role")], "stored"
-        role = await session.get(Opportunity, ids[4])
-        assert role.target_role is None and role.status == "ready_to_launch", "the role itself is untouched"
-
-
-async def test_marking_a_role_fine_twice_changes_nothing_and_each_role_is_marked_on_its_own(client):
-    ids = await _scenario()
-    for _ in range(2):
-        again = await client.post(f"/api/v1/profile/fits-none/{ids[1]}/dismiss")
-        assert again.status_code == 200 and again.json()["pursued"] == 3
-    other = await client.post(f"/api/v1/profile/fits-none/{ids[10]}/dismiss")
-    assert other.json()["pursued"] == 2
+        assert [(m.owner, m.subject_id, m.kind) for m in marks] == [(OWNER, ids[7], "role")]
+        assert await session.scalar(select(func.count()).select_from(FitsNoneOk)) == 1
+    await client.post(f"/api/v1/profile/fits-none/{ids[7]}/gate")
     async with db.session_factory()() as session:
-        assert await session.scalar(select(func.count()).select_from(FitsNoneOk)) == 2
+        assert await session.scalar(select(func.count()).select_from(FitsNoneOk)) == 1, "marked once"
 
 
-async def test_a_role_or_posting_that_is_not_the_owners_cannot_be_marked_fine(client):
+async def test_a_role_or_posting_that_is_not_the_owners_cannot_be_gated(client):
     async with db.session_factory()() as session:
         stranger = _role(1, "applied", owner="someone-else")
         session.add(stranger)
         await session.commit()
     for key in (str(stranger.id), str(uuid.uuid4()), "not-an-id"):
-        res = await client.post(f"/api/v1/profile/fits-none/{key}/dismiss")
+        res = await client.post(f"/api/v1/profile/fits-none/{key}/gate")
         assert res.status_code == 404 and res.json()["detail"] == "no role has that id", key
     async with db.session_factory()() as session:
         assert await session.scalar(select(func.count()).select_from(FitsNoneOk)) == 0
+    assert _title_line((await _hard_pass())[0]) == []
 
 
-async def test_a_posting_marked_fine_leaves_this_weeks_count_and_so_does_a_posting_whose_role_was_marked(client):
+async def test_a_title_with_a_comma_is_refused_in_words_and_changes_nothing(client):
+    async with db.session_factory()() as session:
+        role = _role(1, "ready_to_launch")
+        role.title = "Manager, Sales"
+        session.add(role)
+        await session.commit()
+    res = await client.post(f"/api/v1/profile/fits-none/{role.id}/gate")
+    assert res.status_code == 422 and "comma" in res.json()["detail"]
+    assert _title_line((await _hard_pass())[0]) == []
+
+
+async def test_gating_a_this_week_row_gates_its_role_and_the_row_leaves_the_list(client):
     rows = await _week()
-    done = await client.post(f"/api/v1/profile/fits-none/{rows['I'].id}/dismiss")
-    assert done.json() == {"id": str(rows["I"].id), "kind": "posting", "dismissed": True, "pursued": 0, "this_week": 2}
-    assert (await _counted_in_sql())[1] == 2
-    assert [i["title"] for i in (await _get(client))["this_week"]["items"]] == ["Week Title 24", "Week Title 72"]
-    role_id = rows["B"].opportunity_id
-    again = await client.post(f"/api/v1/profile/fits-none/{role_id}/dismiss")
-    assert again.json()["kind"] == "role" and again.json()["this_week"] == 1, "its posting is the same thing"
-    assert (await _counted_in_sql())[1] == 1
-    assert [i["title"] for i in (await _get(client))["this_week"]["items"]] == ["Week Title 24"]
+    async with db.session_factory()() as session:  # a role is named for its posting
+        (await session.get(Opportunity, rows["I"].opportunity_id)).title = rows["I"].title
+        await session.commit()
+    done = await client.post(f"/api/v1/profile/fits-none/{rows['I'].id}/gate")
+    assert done.json()["kind"] == "posting" and done.json()["added"] is True
+    titles = [i["title"] for i in (await _get(client))["this_week"]["items"]]
+    assert "Week Title 144" not in titles and {"Week Title 24", "Week Title 72"} <= set(titles)
+    async with db.session_factory()() as session:
+        role = await session.get(Opportunity, rows["I"].opportunity_id)
+        assert role.status == "gated_out"
+        marked = (await session.scalars(select(FitsNoneOk.subject_id))).all()
+        assert marked == [rows["I"].id]
 
 
 # --- make this a role ----------
@@ -364,6 +446,7 @@ async def test_a_draft_takes_its_text_from_the_posting_the_role_was_found_in_whe
     async with db.session_factory()() as session:
         employer = await employers.find_or_make(session, OWNER, "Fabrikam")
         session.add(_posting(employer, 3, opportunity_id=ids[4], text="Plans events. Books venues. Runs the day."))
+        await enter_texts(session)
         await session.commit()
     draft = (await _draft(client, ids[4])).json()
     assert draft["name"] == "Role Title 4" and draft["description"] == "Plans events. Books venues. Runs the day."

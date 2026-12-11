@@ -9,6 +9,7 @@ readers), then the doors, the schedule, the dispatcher and the workers.
 this module for its lists, so a top-level import would be circular. That costs memory, not behaviour, and the doors are
 built once for the process (`factory._door`). `_start` is the one place that reaches `main`, and a test replaces it."""
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 
@@ -16,12 +17,14 @@ from fastapi import FastAPI
 
 from app import notice
 from app.jobsearch.factory import build_app
+from app.jobsearch.fetch import tunnel_meter
 from app.jobsearch.pipeline import live_sink
+from app.settings import settings
 from app.sites import added
 
 #: The routers the engine puts on its app ("package.module:attribute"): the lane doors (the runner's hand-out,
 #: instructions, context, heartbeat, drain, busy, tabs and reconcile, capabilities and seat).
-ROUTERS: tuple[str, ...] = ("app.jobsearch.routes.runner:router",)
+ROUTERS: tuple[str, ...] = ("app.jobsearch.routes.runner:router", "app.jobsearch.routes.otlp:router")
 
 #: The doors the engine mounts (paths in `factory.MOUNTS`): the scout's door and the browser door, which the pool's
 #: sessions call and whose tools hold the browser's state.
@@ -48,9 +51,25 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             # again at each bell, since the page rings it after a change the owner made.
             await added.reload()
             notice.observe(added.heard)
+            meter = asyncio.create_task(tunnel_meter.loop(), name="tunnel-meter") if settings.egress_info else None
             try:
                 yield
             finally:
+                from app.jobsearch.fetch import day_counts
+                from app.jobsearch.missions import catch_up
+                from app.jobsearch.work import day_tally, old_bodies
+
+                # A loop that holds a tab (up to PAGE_SECONDS) must not write after the teardown below. (The Go
+                # pre-check's task, `loops.schedule.start_go_precheck`, is not cancelled here: it is left as it was.)
+                await catch_up.stop_looking()
+                if meter is not None:
+                    meter.cancel()
+                    await asyncio.gather(meter, return_exceptions=True)
+                    await tunnel_meter.stop()  # the last bytes go to the day's row
+                day_counts.note()  # the last change of the meter, before the final flush
+                with contextlib.suppress(Exception):
+                    await day_tally.flush(settings.owner)  # the day's numbers outlive this process
+                await old_bodies.stop()  # the clear of old page bodies ends at once; it keeps no progress
                 notice.unobserve(added.heard)
                 await added.settled()
     finally:

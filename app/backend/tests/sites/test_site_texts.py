@@ -1,5 +1,5 @@
 """The site projects' texts (docs/PRD.md path 29): the three step instructions and their
-templates, the scout's role text, the kind and the vocab. They load through the harness; each instruction describes
+templates, the scout's role text, the kind. They load through the harness; each instruction describes
 one step; and the closing rule that keeps Act from running extra rounds stays."""
 
 from pathlib import Path
@@ -102,13 +102,9 @@ def test_the_plan_template_carries_its_limits_block():
     assert "`proposal`: 1 to 3 bullets" in text
 
 
-def test_the_kind_and_vocab_load_and_agree():
-    if not (Path(settings.kinds_path).is_dir() and Path(settings.vocab_path).is_dir()):
-        pytest.skip("kinds/ and vocab/ are not in this image yet (they are copied with the content)")
+def test_the_kind_loads():
+    if not (Path(settings.kinds_path).is_dir()):
+        pytest.skip("kinds/ is not in this image yet (they are copied with the content)")
     content = harness()
     explore = content.kinds["porter.explore"]
     assert explore.risk == "read_only" and explore.enabled and explore.check.by == "porter"
-    assert {"porter.core", "porter"} <= set(content.vocab)
-    assert {"done", "off_plan", "not_attempted", "on_plan", "not_checked", "scout", "owner"} <= content.vocab_ids(
-        "porter.core")
-    assert content.reference_problems() == []

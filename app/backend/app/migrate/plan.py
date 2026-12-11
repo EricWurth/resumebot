@@ -28,8 +28,13 @@ ADDED_DAYS = {
     "js_opportunities": {"created_day": "created_at"},
     "js_postings": {"seen_day": "first_seen"},
 }
-#: Columns the SQLite schema adds that the copy leaves empty: `raw_copies.repoint` sets them once every table is in.
-ADDED_POINTERS = {"js_postings": {"current_cleansed_id"}}
+#: Columns the SQLite schema adds that the copy leaves empty: `raw_copies.repoint` sets the pointer to the current
+#: copy once every table is in; the two text pointers (docs/PRD.md 58) stay empty until the clear pass sets them.
+ADDED_POINTERS = {
+    "js_postings": {"current_cleansed_id", "text_let_go_at", "listed_updated_at", "text_stale_at",
+                    "no_text_reads", "no_text_note"},
+    "js_opportunities": {"text_posting_id"},
+}
 #: Columns the copy writes, and the app then works out again for every role (`stored_order.settle`): the check of a
 #: copy leaves them out.
 RECOMPUTED = {"js_opportunities": {"queue_points", "queue_day", "queue_moment", "queue_until"}}

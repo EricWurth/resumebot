@@ -1,5 +1,6 @@
-"""What every profile document is built from: the kinds, `Part` and `Note`, and the outline of a posting that What to
-look for, Gates and Scoring are all written by. Nothing here holds anyone's preferences. See `profile/schema.py`."""
+"""What every profile document is built from: the kinds, `Part` and `Note` (the master resume's), and the outline of a
+posting that What to look for, Gates and Scoring are all written by. Nothing here holds anyone's preferences. See
+`profile/schema.py`."""
 
 from typing import Literal
 
@@ -22,6 +23,27 @@ class Note(Part):
 
     text: str
     source: str = ""
+
+
+#: What a profile document once held and no longer does (the owner, 2026-11-19: "Either they are real settings or they
+#: aren't"): `positioning` on What to look for, and the `notes` every document kept for text an old profile had no
+#: field for. A stored version may still hold them: it loads, they are read past, and the next save leaves them out.
+GONE_FIELDS = frozenset({"positioning", "notes"})
+
+
+def drop_gone_fields(data):
+    """`data` without the fields a profile document no longer has (`GONE_FIELDS`); anything else comes back as it is."""
+    if isinstance(data, dict) and GONE_FIELDS & data.keys():
+        return {k: v for k, v in data.items() if k not in GONE_FIELDS}
+    return data
+
+
+def count_gone_fields(data) -> tuple[int, bool]:
+    """How many notes and whether a positioning a stored document holds that a save now leaves out."""
+    if not isinstance(data, dict):
+        return 0, False
+    notes = data.get("notes")
+    return (len(notes) if isinstance(notes, list) else 0), bool(str(data.get("positioning") or "").strip())
 
 
 # --- the outline: the parts of a posting that What to look for, Gates and Scoring are all written by -----------------

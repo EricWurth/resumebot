@@ -33,6 +33,7 @@ Services flush; the import command, the
 schedule pass and the heartbeat commit.
 """
 
+import asyncio
 import copy
 import logging
 import re
@@ -51,6 +52,7 @@ from sqlalchemy.orm.exc import StaleDataError
 from app import db
 from app.errors import DomainError
 from app.jobsearch import ats, process, stages
+from app.jobsearch.browser import use
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.employers import resolve
 from app.jobsearch.fetch import polite
@@ -58,9 +60,10 @@ from app.jobsearch.fit import classifier, freshness, scoring
 from app.jobsearch.fit import role_order as queue
 from app.jobsearch.missions import record
 from app.jobsearch.models import ORIGIN_TRACKER, Employer, MissionRun, Opportunity
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis, line
-from app.jobsearch.work import availability, engine_calls, tagging
+from app.jobsearch.work import availability, engine_calls, functions, schedule_gate, tagging
 from app.jobsearch.work import hours as night
 from app.settings import settings
 from app.timeutil import aware, owner_today, utc_now
@@ -74,11 +77,16 @@ ROLE_TRIES = 3
 #: a second to each host).
 BOARDS_A_PASS = 20
 
+#: What a hold's `why` says when the owner paused search activity (`work/schedule_gate.py`).
+SEARCH_PAUSED = "search_paused"
 #: Why no research is handed out (`availability`'s reasons, as a run stores them in its hold): the scout is paused,
-#: Claude is at its usage limit, or it is inside the peak hours the owner avoids. The Missions text's own words.
+#: Claude is at its usage limit, it is inside the peak hours the owner avoids, it is not a ticked hour of the owner's
+#: grid (what an import brings in waits for them, the owner, 2026-11-23 and 2026-11-28), or search activity is paused.
+#: The Missions text's own words.
 HOLD_WORDS: dict[str, str] = {availability.Reason.PAUSED: "the scout is paused",
                               availability.Reason.USAGE: availability.USAGE_LIMIT,
-                              availability.Reason.PEAK: "Claude's peak hours"}
+                              availability.Reason.PEAK: "Claude's peak hours",
+                              availability.Reason.DAY: "your hours", SEARCH_PAUSED: "search activity is paused"}
 
 #: The messages the process waits on (`catch_up.bpmn`), and which wait each ends.
 MATCHED, FREE, RESEARCHED, PASS = "catch_up.matched", "catch_up.free", "catch_up.researched", "catch_up.pass"
@@ -117,7 +125,7 @@ def new_state() -> dict:
         "inflight": [], "tries": {}, "gave_up": [],
         #: The employers of the tracker's roles, how many of them wanted a job system looked for at the start, those
         #: that had one then, and those looked at since.
-        "employers": [], "to_look": 0, "boards": {"before": [], "looked": []},
+        "employers": [], "to_look": 0, "boards": {"before": [], "looked": [], "waiting": []},
         #: Why nothing is handed out now ({why, until}); when Claude's usage limit was met ({until, seen_at, text});
         #: and who to wake once the work is saved ([id, reason]).
         "hold": None, "limit": None, "knock": [],
@@ -301,16 +309,20 @@ async def in_order(session: AsyncSession, owner: str, roles: list[Opportunity]) 
     where
     the owner has enough history for it to have a model, then the queue rule (fit percent, then the fresher posting)."""
     today, now = owner_today(), utc_now()
-    span = scoring.bounds(await profile_store.current(session, owner))
+    profile = await profile_store.current(session, owner)
+    span = scoring.bounds(profile)
+    fresh_days, fresh_bonus = profile.settings.fresh_days, profile.settings.fresh_bonus
     model = await classifier.train(session, owner) if any(r.status not in IN_MOTION for r in roles) else None
     seen = await freshness.first_seen_by_role(session, owner) if roles else {}
+    held = await posting_text.role_texts(session, roles) if model else {}  # what each role has: its text or its copy
 
     def key(role: Opportunity) -> tuple:
-        by_queue = queue.queue_key(scoring.percent_of(role, span), queue.age_of(role.posted, role.found, today))
+        by_queue = queue.queue_key(scoring.own_percent(role, span), queue.age_of(role.posted, role.found, today),
+                                   None, fresh_days, fresh_bonus)
         if role.status in IN_MOTION:
             day = last_dated(role, today)
             return 0, day is None, -(day.toordinal() if day else 0), *by_queue, str(role.id)
-        likely = model.predict(classifier.text_of(role.title, None, role.description)) if model else 0.0
+        likely = model.predict(classifier.text_of(role.title, None, held.get(role.id))) if model else 0.0
         if role.status == stages.READY_TO_LAUNCH:
             return 1, False, -likely, *by_queue, str(role.id)
         undated, hours = freshness.youngest_first(role.posted, role.found, seen.get(role.id), today, now)
@@ -331,7 +343,7 @@ async def action_pick(session, instance, data):
     st.update({"roles": ids, "queue": list(ids), "employers": taking.employers, "to_look": taking.looking,
                "tracker_count": len(taking.brought), "left_out": len(taking.brought) - len(ids),
                "phase": "matching" if ids else "boards"})
-    st["boards"] = {"before": [str(i) for i in with_system.all()], "looked": []}
+    st["boards"] = {"before": [str(i) for i in with_system.all()], "looked": [], "waiting": []}
     save(entry, st, target=len(ids), done=0)
     return {"count": len(ids), "brought": len(taking.brought), "left_out": len(taking.brought) - len(ids)}
 
@@ -359,6 +371,8 @@ async def _held(session: AsyncSession, owner: str, now: datetime | None) -> dict
     """Why no research is handed out now, and until when (None: Claude can be used): the catch-up's question to
     `availability`, so a limit a lane met holds it as it holds the pool (docs/PRD.md 2.9: it starts no Claude work of
     any kind until the limit lifts), not only the limit its own run learned."""
+    if await schedule_gate.paused(session, owner):
+        return {"why": SEARCH_PAUSED, "until": None}
     stop = await availability.barred(session, owner, availability.Question.CATCH_UP, now=now)
     if stop is None:
         return None
@@ -496,49 +510,78 @@ def _looking(employer: Employer) -> bool:
 
 
 async def _unknown(session: AsyncSession, st: dict) -> list[Employer]:
-    ids = [uuid.UUID(i) for i in st["employers"] if i not in set(st["boards"]["looked"])]
+    gone = set(st["boards"]["looked"]) | set(st["boards"].get("waiting", []))  # waiting ones: asked again next run
+    ids = [uuid.UUID(i) for i in st["employers"] if i not in gone]
     if not ids:
         return []
     rows = (await session.scalars(select(Employer).where(Employer.id.in_(ids)).order_by(Employer.name))).all()
     return [e for e in rows if _looking(e)]
 
 
-#: The two reads the catch-up still makes inside a transaction (`db.io_held_knowingly`), and why. The import saves
-#: nothing unless the catch-up starts, and starting it hands the analyst its first roles, whose first steps read their
-#: postings; and the pass's few employers' job systems are looked for inside the catch-up's process step, in the
-#: schedule pass's savepoint. Each wants the step run outside the engine's call (`process.run_deferred`), which changes
-#: when the import is saved and how a pass recovers.
+async def _waiting(session: AsyncSession, st: dict) -> int:
+    """How many employers whose look was skipped this run (a stopped host and the like) still want a job system."""
+    ids = [uuid.UUID(i) for i in st["boards"].get("waiting", [])]
+    if not ids:
+        return 0
+    rows = (await session.scalars(select(Employer).where(Employer.id.in_(ids)))).all()
+    return sum(1 for e in rows if _looking(e))
+
+
+#: The read the catch-up still makes inside a transaction (`db.io_held_knowingly`), and why. The import saves nothing
+#: unless the catch-up starts, and starting it hands the analyst its first roles, whose first steps read their
+#: postings. It wants the step run outside the engine's call (`process.run_deferred`), which changes when the import
+#: is saved.
 START_READS = "the catch-up's start hands out its first roles inside the import's transaction"
-BOARDS_READS = "the catch-up's job system look-ups run inside its process step, in the schedule pass's savepoint"
 
 
+@functions.tagged(functions.RESEARCHING, explicit=True)
 async def action_boards(session, instance, data):
+    with use.by("catch_up"):  # the page browser's use is counted as the catch-up's (`browser/use.py`)
+        return await _action_boards(session, instance, data)
+
+
+async def _action_boards(session, instance, data):
     """Look for the job system of some of the tracker's employers that have none, with the app's own detection: from the
-    links it holds (the research has added each employer's careers page), the pages those links name, and the open
-    feeds. A few employers a pass; nothing here asks Claude."""
+    links it holds (the research has added each employer's careers page), the pages those links name, and one search
+    of the owner's own engine each. A few employers a pass; nothing here asks Claude. It reads the network, so the
+    engine stops at it (`process.READS_NETWORK`) and `look_for_boards` runs it outside the engine's call, with no
+    transaction open while a page is read: each lookup below lets the session go before it asks the far side (found
+    2026-11-30, when the lookups ran in the schedule pass's savepoint, held the file's one write turn for minutes,
+    and a robots.txt saved through a second writer waited on it for good)."""
     from app.sites import where  # it imports much of the sites package, which reads the job-search tables
 
     entry = await _entry(session, data)
     st = state_of(entry)
     owner = entry.owner
     st["phase"] = "boards"
+    st["boards"]["stopped"] = False  # set below when the look ended early; the loop reads it (`boards_wanted`)
     chunk = (await _unknown(session, st))[:BOARDS_A_PASS]
     ids = {e.id for e in chunk}
     await resolve.from_links(session, owner)
+    skipped: set[str] = set()
     if ids:
         fetch = polite.make()
         try:
-            with db.io_held_knowingly(BOARDS_READS):
-                await resolve.complete_boards(session, owner, fetch, limit=len(ids), only=ids)
-                await resolve.from_pages(session, owner, fetch, limit=len(ids), only=ids)
-                await resolve.probe(session, owner, fetch, only=ids)
+            await resolve.complete_boards(session, owner, fetch, limit=len(ids), only=ids)
+            await resolve.from_pages(session, owner, fetch, limit=len(ids), only=ids)
+            looks = await resolve.look(session, owner, limit=len(ids), only=ids, go_on=research_hours_go_on(owner))
+            skipped = {str(i) for i in looks.get("skipped", [])}  # not looked at: they wait for a later run
+            if looks.get("ended"):
+                st["boards"]["stopped"] = True  # the page browser or our own line is gone: the loop ends here
+            searched = await resolve.find_by_search(session, owner, only=ids)  # one search of the owner's engine each
+            skipped |= {str(i) for i in searched.get("skipped", [])}  # no answer from the engine: asked another day
         finally:
             await fetch.close()
     await where.seed_employer_sites(session, owner)
-    st["boards"]["looked"] = [*st["boards"]["looked"], *(str(i) for i in ids)]
+    # The looked list holds only employers whose page was really looked at; a skipped one is kept out of the rest of
+    # this run's passes (no spin on a stopped host), reported as `waiting` (never in `left`: the
+    # run's loop ends when none is left to look at, and a stopped host would hold it open), offered again next run.
+    st["boards"]["looked"] = [*st["boards"]["looked"], *(str(i) for i in ids if str(i) not in skipped)]
+    st["boards"]["waiting"] = [*dict.fromkeys([*st["boards"].get("waiting", []), *sorted(skipped)])]
     left = len(await _unknown(session, st))
+    waiting = await _waiting(session, st)
     save(entry, st)
-    return {"left": left, "looked": len(st["boards"]["looked"]), "found": await _found(session, st)}
+    return {"left": left, "waiting": waiting, "looked": len(st["boards"]["looked"]), "found": await _found(session, st)}
 
 
 async def _found(session: AsyncSession, st: dict) -> int:
@@ -620,14 +663,21 @@ async def _ready(session: AsyncSession, entry: MissionRun, message: str, heavy: 
         return await _researched(session, entry)
     if message == FREE:
         return await _held(session, entry.owner, now) is None
-    return message == PASS and heavy
+    if message != PASS or not heavy:
+        return False
+    # A few employers' job systems are looked for (their pages are read): only in a ticked hour of the grid of the
+    # mission that reads employers, and while search activity runs.
+    settings = (await profile_store.current(session, entry.owner)).settings
+    return await schedule_gate.running(session, entry.owner, settings, "research_employers", now)
 
 
 async def _advance_one(session: AsyncSession, entry: MissionRun, heavy: bool, now: datetime | None) -> None:
     st = state_of(entry)
     if not st.get("instance"):
         return
-    engine, instance_id = process.engine(), uuid.UUID(st["instance"])
+    # A reading engine: a pass delivered here stops at the step that looks for job systems, which `look_for_boards` runs
+    # once the savepoint is over and the session can be let go.
+    engine, instance_id = process.reading_engine(), uuid.UUID(st["instance"])
     for _ in range(4):  # one delivery can reach a wait that is already over
         where = await engine.where_is(session, instance_id)
         if where["status"] not in ("running", "waiting"):
@@ -673,7 +723,178 @@ async def advance(session: AsyncSession, owner: str, *, heavy: bool = True,
             continue
         knocks += woken
     await session.flush()
+    if heavy and db.can_release(session):  # a caller in a savepoint runs it itself once the savepoint is over
+        knocks += await look_for_boards(session, owner)
     return knocks
+
+
+async def look_for_boards(session: AsyncSession, owner: str) -> list[tuple[str, str]]:
+    """Run the step that looks for the employers' job systems (`action_boards`) for each running catch-up a pass has
+    stopped there, outside the engine's call (`process.run_deferred`): what the pass did is committed first and no
+    transaction is open while a page is read. Never in a savepoint: a session that cannot be let go runs nothing. A
+    run whose step fails is logged and left waiting at the step, for the next pass; it undoes nothing the other runs
+    did. Returns who to wake."""
+    if not db.can_release(session):
+        return []
+    # The look reads other sites' pages: only in a ticked hour of the Research employers grid, and while search
+    # activity runs (deep review 2, item 26; docs/PRD.md 25.14), as the pass's own look is (`_matched` and the loop).
+    settings = (await profile_store.current(session, owner)).settings
+    if not await schedule_gate.running(session, owner, settings, "research_employers", utc_now()):
+        return []
+    moving = process.reading_engine()
+    stopped: list[tuple[uuid.UUID, uuid.UUID]] = []
+    for entry in await running(session, owner):
+        instance = state_of(entry).get("instance")
+        if instance and any(w["kind"] == "deferred"
+                            for w in (await moving.where_is(session, uuid.UUID(instance)))["waiting_for"]):
+            stopped.append((entry.id, uuid.UUID(instance)))
+    await db.release(session)  # each run goes on in a session of its own: one that fails leaves the others' sound
+    knocks: list[tuple[str, str]] = []
+    for entry_id, instance_id in stopped:
+        async with db.session_factory()() as own:
+            try:
+                await process.run_deferred(own, moving, instance_id, leave_on_failure=True)
+            except Exception as exc:
+                level = log.warning if isinstance(exc, StaleDataError) else log.exception
+                level("the catch-up %s couldn't look for job systems this pass; it goes on at the next pass", entry_id)
+                continue
+            entry = await own.get(MissionRun, entry_id, populate_existing=True)
+            if entry is None:
+                continue
+            await refresh(own, entry)
+            st = state_of(entry)
+            knocks += _take_knocks(st)
+            save(entry, st)
+            await own.commit()
+    return knocks
+
+
+# --- the continuous look inside the Research employers hours (2.51.0) -----------------------------
+#
+# The schedule pass looks for one chunk of employers (`BOARDS_A_PASS`) and then sleeps `SCHEDULE_CHECK_SECONDS`; with
+# hundreds to look at that was about 37 employers an hour (the 2026-12-02 night left 231). While the Research employers
+# grid is ticked and search activity runs, one background task for the owner goes on with the next chunk the moment a
+# chunk is stored, until none is left, the hour ends, activity is paused, or the page browser or the line is gone. Each
+# round is a session of its own, committed. The pass never awaits it, and while it lives the pass leaves the network
+# step to it (two runners on one process instance would conflict). It is no new setting and no new screen
+# (docs/PRD.md 25.14).
+
+_looping: dict[str, asyncio.Task] = {}
+
+
+def looping(owner: str) -> bool:
+    """Whether the continuous look is alive for this owner."""
+    task = _looping.get(owner)
+    return task is not None and not task.done()
+
+
+async def _looked_total(session: AsyncSession, owner: str) -> int:
+    """How many employers the running catch-ups have looked at in all (a round that adds none made no progress)."""
+    return sum(len(state_of(e)["boards"]["looked"]) for e in await running(session, owner, fresh=True))
+
+
+async def boards_wanted(session: AsyncSession, owner: str) -> bool:
+    """Whether a running catch-up waits at the look for job systems with employers still to look at, and its last look
+    did not end early (that one is tried again by the next pass, never at once)."""
+    moving = process.reading_engine()
+    for entry in await running(session, owner):
+        st = state_of(entry)
+        if not st.get("instance") or st["boards"].get("stopped"):
+            continue
+        where = await moving.where_is(session, uuid.UUID(st["instance"]))
+        at_pass = any(w["kind"] == "catch_message" and w["message"] == PASS for w in where["waiting_for"])
+        if at_pass and await _unknown(session, st):
+            return True
+    return False
+
+
+async def looks_wanted(session: AsyncSession, owner: str) -> bool:
+    """Whether employers wait for a look at their careers page (2.56.0): the look needs no tracker import to be open.
+    Read only."""
+    return await resolve.count_wanting_look(session, owner) > 0
+
+
+def research_hours_go_on(owner: str):
+    """The `go_on` a careers-page look is given inside the Research employers hours: asked before each employer and
+    after each wait for its turn, it says whether the hour is still ticked and search activity runs, so the hour's end
+    stops a round after the look in flight, not after all of it. It asks on a reader: the look's own session holds the
+    writer's turn. It admits no owner-started run: it asks the Research employers grid only, as the catch-up's own
+    start gate does, so a catch-up the owner starts is held to the same hours (no pool.owner_running exemption)."""
+    async def go_on() -> bool:
+        async with db.read_session_factory()() as asking:
+            live = (await profile_store.current(asking, owner)).settings
+            return await schedule_gate.running(asking, owner, live, "research_employers")
+
+    return go_on
+
+
+async def _free_look_round(owner: str) -> bool:
+    """One chunk of employers' careers pages looked at with no catch-up run (the owner, 2026-12-06: "go, yes to A B C":
+    the look loop is always on in the Research employers hours while employers wait for one), in a session of its own
+    and committed. True when the loop goes on: some were looked at and the page browser and the line are still there."""
+    from app.jobsearch.research import employer as employer_research  # it imports the employers' package
+
+    async with db.session_factory()() as session:
+        settings = (await profile_store.current(session, owner)).settings
+        if not await schedule_gate.running(session, owner, settings, "research_employers"):
+            return False
+        if not await looks_wanted(session, owner):
+            return False
+        looks = await resolve.look(session, owner, limit=BOARDS_A_PASS, go_on=research_hours_go_on(owner))
+        await session.commit()
+    if looks.get("looked"):
+        employer_research.tally_hour()
+    return bool(looks.get("looked")) and not looks.get("ended")
+
+
+async def keep_looking(owner: str) -> None:
+    """The loop: round after round, each in a session of its own and committed, while the Research employers grid says
+    run (asked again before each round, so the hour's end stops it after the round in flight and nothing new starts). A
+    running catch-up's employers are looked at through its process (`boards_wanted`); with none waiting, the employers
+    whose careers page wants a look are looked at directly (`looks_wanted`, 2.56.0). A round that moved nothing on, or
+    whose look ended early, ends it. What a round asks to wake (the analyst) is sent after its commit. An exception is
+    logged and ends the task: the next pass starts it again."""
+    try:
+        with use.by("catch_up"):  # the page browser's use is counted as the catch-up's (`browser/use.py`)
+            while True:
+                async with db.session_factory()() as session:
+                    settings = (await profile_store.current(session, owner)).settings
+                    if not await schedule_gate.running(session, owner, settings, "research_employers"):
+                        return
+                    before = await _looked_total(session, owner)
+                    knocks = await advance(session, owner, heavy=True)
+                    await session.commit()
+                    wanted = await boards_wanted(session, owner)
+                    after = await _looked_total(session, owner)
+                await engine_calls.knocks(knocks)  # the engine's own call; the page-side scan wants it named
+                if wanted:
+                    if after <= before:
+                        return
+                elif not await _free_look_round(owner):  # no run waits: the employers wanting a look are looked at
+                    return
+                await asyncio.sleep(0)
+    except Exception:
+        log.exception("the catch-up's continuous look for job systems failed; the next schedule pass starts it again")
+
+
+def start_looking(owner: str) -> bool:
+    """Start the loop in the background; False (and nothing made) when it is alive already: never two."""
+    if looping(owner):
+        return False
+    task = asyncio.create_task(keep_looking(owner), name=f"catch-up-boards:{owner}")
+    _looping[owner] = task
+    task.add_done_callback(lambda done: _looping.pop(owner, None) if _looping.get(owner) is done else None)
+    return True
+
+
+async def stop_looking() -> None:
+    """End every loop and wait for it: the engine's end calls this before anything it tears down, so a loop that holds
+    a tab (up to `PAGE_SECONDS`) cannot write after the teardown."""
+    tasks = list(_looping.values())
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    _looping.clear()
 
 
 async def hand_on(session: AsyncSession, owner: str) -> None:
@@ -723,7 +944,7 @@ async def read_ahead(session: AsyncSession, owner: str, now: datetime | None = N
     answers: dict = {}
     for role in await _roles(session, picked):
         if role.sourced_at is not None:
-            answers.update(await analysis.read_ahead(session, role))
+            answers.update(await analysis.read_ahead(session, role, boards))
     return answers
 
 
@@ -820,7 +1041,9 @@ async def refresh(session: AsyncSession, entry: MissionRun) -> None:
     done = await _researched_count(session, st)
     save(entry, st, target=len(st["roles"]), done=done)
     instance = await session.get(ProcInstance, uuid.UUID(st["instance"])) if st.get("instance") else None
-    if instance is not None and instance.status == COMPLETED:
+    if instance is None and st.get("instance"):  # its process row is not there: nothing can ever move the run on
+        _close(entry, "failed", "The catch-up stopped: its process is gone.")
+    elif instance is not None and instance.status == COMPLETED:
         text = await words(session, entry)
         failed = bool(st["roles"]) and done == 0
         _close(entry, "failed" if failed else "done", ("No role could be researched. " if failed else "") + text,
@@ -829,6 +1052,26 @@ async def refresh(session: AsyncSession, entry: MissionRun) -> None:
         _close(entry, "failed", f"The catch-up stopped: {instance.error or instance.status}.", at=instance.ended_at)
     else:
         entry.summary = await words(session, entry)
+
+
+async def settle_stuck(session: AsyncSession, owner: str, since: datetime | None = None) -> int:
+    """The sweep of stuck runs, for the catch-ups: bring each running one up to date (`refresh`), so one whose process
+    ended or is gone is closed, as the pass that carries a run on would have closed it. A catch-up whose process is
+    merely waiting (for its boards' next pass, for Claude's peak hours or usage limit) is not stuck and stays open;
+    the nightly backup does not count one that has shown no sign for the owner's `silent_run_minutes` as work
+    (`work/night_backup.py`). Each is brought up to date in a savepoint of its own. Returns how many it closed."""
+    closed = 0
+    for entry in await running(session, owner, fresh=True):
+        entry_id = entry.id
+        try:
+            async with session.begin_nested():
+                await refresh(session, entry)
+        except Exception:
+            log.exception("couldn't bring the catch-up %s up to date in the sweep", entry_id)
+            continue
+        closed += 1 if entry.outcome != "running" else 0
+    await session.flush()
+    return closed
 
 
 def _close(entry: MissionRun, outcome: str, summary: str, at: datetime | None = None) -> None:

@@ -264,8 +264,63 @@ async def test_a_gated_out_role_moved_back_by_hand_keeps_why_it_was_gated_and_no
     assert "96,000" in held, "the re-gate ran, and went on holding the one nobody moved"
 
 
+async def test_a_role_moved_back_to_followup_needed_is_gated_out_again_at_once_if_a_gate_still_stops_it(client):
+    """The owner, 2026-11-19 (PRD 23.8, 39.14): a move back is no hold from the gates at Followup needed, and the
+    move itself checks the role, so a gate that still stops it closes it in the same request with its reason; a role
+    no gate stops stays where it was put."""
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates=_floor(95_000))
+        low = role("low", stages.GONE_QUIET, comp="$70,000-$80,000", location="Remote", move_type="remote")
+        high = role("high", stages.GONE_QUIET, comp="$100,000-$120,000", location="Remote", move_type="remote")
+        session.add_all([low, high])
+        await session.flush()
+        for row in (low, high):
+            session.add(StageMove(owner=OWNER, role_id=row.id, from_status=stages.FOLLOWUP_NEEDED,
+                                  to_status=stages.GONE_QUIET))
+        await session.commit()
+        ids = {"low": low.id, "high": high.id}
+    for slug in ids:
+        back = await client.post(f"/api/v1/roles/{ids[slug]}/move-back")
+        assert back.status_code == 200, back.text
+    low_row, high_row = await _row(ids["low"]), await _row(ids["high"])
+    assert low_row.status == stages.GATED_OUT and "Pay must" in low_row.screened_out_reason
+    assert high_row.status == stages.FOLLOWUP_NEEDED
+
+
 async def test_moving_a_role_to_the_stage_it_is_in_changes_nothing(client):
     role_id = await _make(status=FIRST)
     same = await _move(client, role_id, FIRST)
     assert same.status_code == 200 and same.json()["status"] == FIRST
     assert await _lines(role_id) == [] and await _moves_of(role_id) == {(None, FIRST)}
+
+
+async def test_a_move_back_from_closed_holds_no_role_from_the_gates_but_any_other_hand_move_does(client):
+    """The owner, 2026-11-19 (PRD 23.8, 39.14): a move back from Closed is an undo, not a choice to pursue the role, so
+    it holds a role from the gates at no stage; a move between open stages is still the owner's hand. Old behaviour:
+    every hand move held a role from the gates but at Followup needed."""
+    from app.trail import service as trail
+
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates=_floor(95_000))
+        rows = {}
+        for slug, status in (("undo-first", FIRST), ("undo-ready", LAUNCH), ("hand-first", FIRST),
+                             ("hand-ready", LAUNCH)):
+            rows[slug] = role(slug, status, comp="$70,000-$80,000", location="Remote", move_type="remote",
+                              **(counted() if status == LAUNCH else {}))
+        session.add_all(rows.values())
+        await session.flush()
+        for slug, row in rows.items():
+            await trail.record(
+                session, OWNER, event=placement.MOVED_EVENT, actor="person", who="Owner", sentence=f"Moved {slug}.",
+                link=("opportunity", row.id),
+                detail=placement.MOVED_BACK_NOTE if slug.startswith("undo") else "a choice of mine")
+        await session.flush()
+        report = await regate.run(session, OWNER, cause="a test set it up")
+        await session.commit()
+        ids = {s: r.id for s, r in rows.items()}
+    assert report.roles_stopped == 2
+    for slug in ("undo-first", "undo-ready"):
+        row = await _row(ids[slug])
+        assert row.status == stages.GATED_OUT and "Pay must" in row.screened_out_reason
+    for slug, status in (("hand-first", FIRST), ("hand-ready", LAUNCH)):
+        assert (await _row(ids[slug])).status == status

@@ -26,8 +26,28 @@ from app.jobsearch.profile.documents import Resume, Writing, master_texts
 SECTIONS = ("core_need", "good_looks_like", "stage_read", "staples", "questions", "problem", "ask", "reference",
             "open_gaps")
 ROUNDS = ("recruiter_screen", "hiring_manager", "panel", "executive")
-#: First-choice questions to ask, by round (docs/PRD.md 15.2.8).
-BUDGET = {"recruiter_screen": 2, "hiring_manager": 5, "panel": 1, "executive": 2}
+
+
+def budget_of(settings: Any) -> dict[str, int]:
+    """The owner's first-choice questions to ask, by round (Missions, Find Gaps and the Coach; docs/PRD.md 15.2.8)."""
+    return {kind: getattr(settings, f"coach_first_{kind}") for kind in ROUNDS}
+
+
+def budget_numbers(settings: Any) -> dict[str, int]:
+    """The same numbers by the placeholders the Coach's instruction carries (`{{coach_first_recruiter_screen}}`...)."""
+    return {f"coach_first_{kind}": n for kind, n in budget_of(settings).items()}
+
+
+def opener_numbers(settings: Any) -> dict[str, int]:
+    """The owner's opener length (Missions, Find Gaps and the Coach): what fills the placeholders of the Coach's
+    instruction and report template. A pair given the wrong way round reads in order."""
+    out: dict[str, int] = {}
+    for kind in ("seconds", "words"):
+        low, high = getattr(settings, f"opener_{kind}_fewest"), getattr(settings, f"opener_{kind}_most")
+        out[f"opener_{kind}_fewest"], out[f"opener_{kind}_most"] = min(low, high), high
+    return out
+
+
 #: The most answers one job may carry when the master holds at least `CAP_FROM` jobs (docs/PRD.md 15.2.7).
 MOST_ON_ONE_JOB, CAP_FROM = 2, 3
 ASK_PARTS = ("question", "diagnoses", "good_answer", "bad_answer", "follow_up")
@@ -53,9 +73,12 @@ class Context:
     round_kind: str
     today: date
     has_interview_rules: bool
+    #: The owner's first-choice questions to ask, by round (`budget_of`).
+    budget: dict[str, int]
 
     @staticmethod
-    def make(*, resume: Resume, writing: Writing, stories: dict[str, str], people: list[dict], round_kind: str,
+    def make(*, budget: dict[str, int], resume: Resume, writing: Writing, stories: dict[str, str],
+             people: list[dict], round_kind: str,
              today: date, has_interview_rules: bool) -> "Context":
         jobs: dict[str, str] = {}
         names: dict[str, str] = {}
@@ -66,11 +89,17 @@ class Context:
             jobs.update({e.id: role.id for e in role.evidence})
         return Context(resume=resume, writing=writing, master=master_texts(resume), jobs=jobs, job_names=names,
                        stories=stories, people=people, round_kind=round_kind, today=today,
-                       has_interview_rules=has_interview_rules)
+                       has_interview_rules=has_interview_rules, budget=budget)
 
 
 def _text(value: Any) -> str:
     return " ".join(str(value or "").split())
+
+
+def _obj(value: Any) -> dict:
+    """`value` when it is an object, else an empty one: a reply's part of the wrong shape is a problem to name, never a
+    crash."""
+    return value if isinstance(value, dict) else {}
 
 
 def _cited(line: Any, ctx: Context, where: str, out: list[str], *, may_ask: bool = False) -> list[str]:
@@ -129,28 +158,28 @@ def _fact(item: Any, ctx: Context, where: str, out: list[str], *, always: bool =
 def _spoken(report: dict) -> list[tuple[str, str]]:
     """Each line the owner would say, with where it is: where banned phrases and certifications are searched."""
     out: list[tuple[str, str]] = []
-    staples = report.get("staples") or {}
+    staples = _obj(report.get("staples"))
     for n, line in enumerate(staples.get("opener") or []):
-        out.append((f"opener, line {n + 1}", _text((line or {}).get("text"))))
+        out.append((f"opener, line {n + 1}", _text(_obj(line).get("text"))))
     for n, line in enumerate(staples.get("why_here") or []):
         if isinstance(line, dict) and line.get("from"):
             out.append((f"why here, line {n + 1}", _text(line.get("text"))))
-    leaving = staples.get("why_leaving") or {}
-    out.append(("why leaving", _text(leaving.get("text"))))
-    for person in (report.get("stage_read") or {}).get("interviewers") or []:
-        connection = person.get("connection") or {}
-        out.append((f"connection to {_text(person.get('name'))}", _text(connection.get("text"))))
+    out.append(("why leaving", _text(_obj(staples.get("why_leaving")).get("text"))))
+    interviewers = _obj(report.get("stage_read")).get("interviewers")
+    for person in interviewers if isinstance(interviewers, list) else []:
+        connection = _obj(_obj(person).get("connection"))
+        out.append((f"connection to {_text(_obj(person).get('name'))}", _text(connection.get("text"))))
     for q in report.get("questions") or []:
-        answer = q.get("answer") or {}
+        answer = _obj(_obj(q).get("answer"))
         for part in ("title", "text", "result"):
-            out.append((f"answer to {_text(q.get('question'))[:40]!r}, {part}", _text(answer.get(part))))
+            out.append((f"answer to {_text(_obj(q).get('question'))[:40]!r}, {part}", _text(answer.get(part))))
     return [(where, text) for where, text in out if text]
 
 
 def _answers_by_job(report: dict, ctx: Context, out: list[str]) -> None:
     by_job: dict[str, list[str]] = {}
     for q in report.get("questions") or []:
-        answer = q.get("answer")
+        answer = _obj(q).get("answer")
         if not isinstance(answer, dict):
             continue
         ids = [str(i) for i in answer.get("from") or []]
@@ -179,12 +208,12 @@ def check_report(report: Any, ctx: Context) -> list[str]:
     if out:
         return out
 
-    if not _text((report["core_need"] or {}).get("text")):
+    if not _text(_obj(report["core_need"]).get("text")):
         out.append("core_need needs one sentence in text.")
     for n, item in enumerate(report["good_looks_like"] or []):
         _fact(item, ctx, f"good_looks_like, item {n + 1}", out)
 
-    staples = report["staples"] or {}
+    staples = _obj(report["staples"])
     opener = staples.get("opener") or []
     if not opener:
         out.append("staples.opener needs the lines of the opener, each citing the master.")
@@ -214,8 +243,9 @@ def check_report(report: Any, ctx: Context) -> list[str]:
             if problem:
                 out.append(f"The market range {problem}.")
 
-    cards = {_text(p.get("name")).lower(): p for p in report["stage_read"].get("interviewers") or []
-             if isinstance(p, dict)}
+    interviewers = _obj(report["stage_read"]).get("interviewers")
+    cards = {_text(p.get("name")).lower(): p for p in interviewers if isinstance(p, dict)} if isinstance(
+        interviewers, list) else {}
     for person in ctx.people:
         name = _text(person.get("name"))
         card = cards.get(name.lower())
@@ -232,7 +262,7 @@ def check_report(report: Any, ctx: Context) -> list[str]:
             out.append(f"The card for {name} says nothing was found but holds a background: leave it empty.")
 
     for q in report["questions"] or []:
-        label = _text((q or {}).get("question")) or "A question"
+        label = _text(_obj(q).get("question")) or "A question"
         if not isinstance(q, dict) or not _text(q.get("question")) or not _text(q.get("method")):
             out.append(f"{label!r} needs the question and the method (what the interviewer is really asking for).")
             continue
@@ -258,7 +288,7 @@ def check_report(report: Any, ctx: Context) -> list[str]:
 
     firsts: dict[str, int] = {}
     for q in report["ask"] or []:
-        label = _text((q or {}).get("question")) or "A question to ask"
+        label = _text(_obj(q).get("question")) or "A question to ask"
         missing = [part for part in ASK_PARTS if not isinstance(q, dict) or not _text(q.get(part))]
         if missing:
             out.append(f"{label!r} is missing {', '.join(missing)}: each question to ask carries what it diagnoses, a "
@@ -270,9 +300,9 @@ def check_report(report: Any, ctx: Context) -> list[str]:
             firsts[q["round"]] = firsts.get(q["round"], 0) + 1
     if not ctx.has_interview_rules:
         for kind, count in firsts.items():
-            if count > BUDGET[kind]:
+            if count > ctx.budget[kind]:
                 out.append(f"{count} first-choice questions for the {kind.replace('_', ' ')} round: the budget is "
-                           f"{BUDGET[kind]}. Make the rest second choice.")
+                           f"{ctx.budget[kind]}. Make the rest second choice.")
 
     for n, item in enumerate(report["reference"] or []):
         _fact(item, ctx, f"reference, item {n + 1}", out, always=True)

@@ -3,7 +3,7 @@
 Copied from another project's code (app/PROVENANCE.md). Not here: Equip (a plan waiting for a Teacher to write the
 skills it needs), standing notes, the owner's decision on a plan (go ahead, send it back, pause, stop:
 the owner is never asked about a plan), the destructive-kind permission rules approval used to write, and the plan's
-`stuck` record (the round budget is the only going-in-circles rule, and it is the app's, `autostart.ROUND_CAP`, never
+`stuck` record (the round budget is the only going-in-circles rule, and it is the owner's `learn_rounds`, never
 the owner's question). A plan starts by the process file itself (`round_process.drive_proposed`, step PR-6S), never by a
 rule in this module.
 """

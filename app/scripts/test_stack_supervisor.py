@@ -28,6 +28,7 @@ class Kid:
         self.proc = None
         self.started, self.delay = 0.0, 5.0
         self.up, self.starts = False, 0
+        self.ended_why = None
 
     def start(self) -> None:
         self.starts += 1
@@ -160,6 +161,36 @@ class ChildOutput(unittest.TestCase):
     def test_the_lanes_are_started_with_a_log_file_in_logs(self) -> None:
         source = Path(stack.__file__).read_text(encoding="utf-8")
         self.assertRegex(source, r'(?s)Child\("lanes",.{0,200}config\.logs / "lanes-stdout\.log"')
+
+
+class CrashDumpTests(unittest.TestCase):
+    """Debug mode (JOBSEARCH_DEBUG): the supervisor's own crash dump is opened only when it is on."""
+
+    def tearDown(self) -> None:
+        import faulthandler
+
+        faulthandler.disable()
+        if stack._crash_file is not None:
+            stack._crash_file.close()
+            stack._crash_file = None
+
+    def test_off_opens_no_crash_file(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            config = stack.Config(Path(tmp), environ={})
+            self.assertIsNone(stack.crash_dump(config))
+            self.assertFalse((Path(tmp) / "logs" / "crash-supervisor.log").exists())
+
+    def test_on_in_the_settings_file_opens_it(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            (Path(tmp) / ".env").write_text("JOBSEARCH_DEBUG=true" + chr(10), encoding="utf-8")
+            config = stack.Config(Path(tmp), environ={})
+            self.assertEqual(stack.crash_dump(config), Path(tmp) / "logs" / "crash-supervisor.log")
+            self.assertTrue((Path(tmp) / "logs" / "crash-supervisor.log").exists())
+
+    def test_on_in_the_environment_opens_it(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            config = stack.Config(Path(tmp), environ={"JOBSEARCH_DEBUG": "1"})
+            self.assertIsNotNone(stack.crash_dump(config))
 
 
 if __name__ == "__main__":

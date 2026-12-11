@@ -12,6 +12,11 @@ Four lists, each of rules; the key says what a rule that matches means:
   - `apply_page`: an application form's link and the posting page that follows from it by a fixed rule (`template`).
   - `board_url`: how to write a link a person can open to see a stored board (`needs`: the parts it takes).
 
+Two more keys are no list of rules. `keep_query`: the lower-case query parameters a posting's stored link keeps besides
+those the `one_posting` rules read (`posting_link.clean`). `search_query`: the lower-case query parameters of that list
+that hold search words and not a posting's own address: a link that carries one and names no posting is a saved search
+on the board's careers home, never opened cold (`posting_link.search_state`; the owner, 2026-12-06).
+
 A rule is a mapping of any of these keys (an unknown key is a failure to load, so a typo is never silently no rule):
 
   - `host`: a regular expression the whole host must match.
@@ -152,6 +157,14 @@ def check(address: object) -> None:
         raise ValueError("address is a mapping")
     for key, value in address.items():
         if key == "own_careers_paths":
+            continue
+        if key == "keep_query":
+            if not isinstance(value, list) or any(not isinstance(n, str) or not n or n != n.lower() for n in value):
+                raise ValueError("address.keep_query is a list of lower-case query parameter names")
+            continue
+        if key == "search_query":
+            if not isinstance(value, list) or any(not isinstance(n, str) or not n or n != n.lower() for n in value):
+                raise ValueError("address.search_query is a list of lower-case query parameter names")
             continue
         if key not in KEYS:
             raise ValueError(f"address has no key {key!r}")

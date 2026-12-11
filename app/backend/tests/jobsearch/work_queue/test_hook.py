@@ -90,15 +90,28 @@ ALSO = {
        for c in ("closed_at", "not_checked_at", "url", "apply_url")},
 }
 
-COLUMNS = [pytest.param(e.model, c, id=f"{e.model.__name__}.{c}") for e in WATCHED for c in sorted(e.watched_columns())]
-IGNORED = [pytest.param(e.model, c, id=f"{e.model.__name__}.{c}")
-           for e in WATCHED for c in sorted(e.ignore) if c not in ("id",)]
+COLUMNS = [(e.model, c) for e in WATCHED for c in sorted(e.watched_columns())]
+IGNORED = [(e.model, c) for e in WATCHED for c in sorted(e.ignore) if c not in ("id",)]
 
 
-@pytest.mark.parametrize(("model", "column"), COLUMNS)
-async def test_every_watched_column_posts_when_it_changes(js, model, column):
-    key = (model.__name__, column)
-    async with db.session_factory()() as session:
+async def _each_column_on_one_database(columns, check):
+    """Run `check(session, model, column)` for each column on the one database the test holds, each in a session
+    rolled back after it, and fail once naming every `Model.column` that failed."""
+    failures = []
+    for model, column in columns:
+        async with db.session_factory()() as session:
+            try:
+                await check(session, model, column)
+            except Exception as error:
+                failures.append(f"{model.__name__}.{column}: {type(error).__name__}: {error}")
+            finally:
+                await session.rollback()
+    assert not failures, "\n".join(failures)
+
+
+async def test_every_watched_column_posts_when_it_changes(js):
+    async def check(session, model, column):
+        key = (model.__name__, column)
         await without_links(session)
         start = {column: STARTS[key]} if key in STARTS else {}
         row = blank(model, **ALSO.get(key, {}), **start)
@@ -110,19 +123,20 @@ async def test_every_watched_column_posts_when_it_changes(js, model, column):
         assert await posted(session), f"changing {model.__name__}.{column} posted nothing"
         causes = set((await session.scalars(select(Todo.cause))).all())
         assert any(c.startswith(f"hook:{model.__name__}.") for c in causes)
-        await session.rollback()
+
+    await _each_column_on_one_database(COLUMNS, check)
 
 
-@pytest.mark.parametrize(("model", "column"), IGNORED)
-async def test_changes_to_unwatched_columns_post_nothing(js, model, column):
-    async with db.session_factory()() as session:
+async def test_changes_to_unwatched_columns_post_nothing(js):
+    async def check(session, model, column):
         await without_links(session)
         row = blank(model)
         await saved(session, row)
         setattr(row, column, a_value(model, column, getattr(row, column), different=True))
         await session.flush()
         assert await posted(session) == [], f"changing {model.__name__}.{column} posted"
-        await session.rollback()
+
+    await _each_column_on_one_database(IGNORED, check)
 
 
 CREATED = [pytest.param(e.model, id=e.model.__name__) for e in WATCHED if e.created]
@@ -311,7 +325,7 @@ async def test_a_new_role_with_thin_text_asks_for_its_details_and_one_in_an_appl
 # --- postings ---------------------------------------------------------------------------------------------------------
 
 
-async def test_a_new_posting_is_sifted_and_a_text_that_arrives_settles_its_role(js):
+async def test_a_new_posting_is_sifted_and_the_read_that_brings_its_text_settles_its_role(js):
     role_id = uuid.uuid4()
     async with db.session_factory()() as session:
         await without_links(session)
@@ -320,7 +334,7 @@ async def test_a_new_posting_is_sifted_and_a_text_that_arrives_settles_its_role(
         assert await posted(session) == [("posting.sift", "")]
         posting = (await session.scalars(select(JobPosting))).one()
         await session.execute(Todo.__table__.delete())
-        posting.text = "the whole text of the posting"
+        posting.detail_at = datetime(2026, 1, 1, tzinfo=UTC)  # the text's arrival: a read dates its posting
         await session.flush()
         # and, since phase 4, the browser's queue: a role's own read text is no browser read
         assert set(await posted(session)) == {("role.settle", str(role_id)), ("role.details", ""),
@@ -328,11 +342,11 @@ async def test_a_new_posting_is_sifted_and_a_text_that_arrives_settles_its_role(
         await session.rollback()
 
 
-async def test_a_posting_with_no_role_whose_text_arrives_settles_no_role(js):
+async def test_a_posting_with_no_role_whose_read_brings_its_text_settles_no_role(js):
     async with db.session_factory()() as session:
         posting = make_posting()
         await saved(session, posting)
-        posting.text = "the whole text of the posting"
+        posting.detail_at = datetime(2026, 1, 1, tzinfo=UTC)
         await session.flush()
         assert await posted(session) == [("role.details", "")]
         await session.rollback()
@@ -428,26 +442,6 @@ async def test_a_closed_posting_linked_to_a_role_asks_for_no_details(js):
         assert set(await posted(session)) == {("posting.roles", ""), ("browser.reconcile", ""), ("pool.owed", "")}, (
             "a closed posting's copy is the role's current one all the same (`cleansed._CURRENT`)")
         await session.rollback()
-
-
-async def test_a_posting_loaded_without_its_text_and_linked_to_a_role_still_posts(js):
-    """A board's read loads the known postings with their text deferred (`index.store`): the hook must not read it."""
-    from sqlalchemy.orm import defer
-
-    role_id = uuid.uuid4()
-    async with db.session_factory()() as session:
-        await without_links(session)
-        posting = make_posting(text="x" * 400)
-        await saved(session, posting)
-        await session.commit()
-        posting_id = posting.id
-    async with db.session_factory()() as session:
-        await without_links(session)  # before the read: the keys are set for a connection before its transaction
-        posting = (await session.scalars(select(JobPosting).where(JobPosting.id == posting_id).options(
-            defer(JobPosting.text)))).one()
-        posting.opportunity_id = role_id
-        await session.commit()
-        assert ("role.details", "") in await posted(session)
 
 
 async def test_a_posting_that_opens_but_is_still_not_checked_asks_for_no_sift_and_no_roles(js):
@@ -730,7 +724,7 @@ def test_the_stages_the_watch_list_calls_built_out_are_the_ones_the_queue_reads(
 
 async def test_what_the_browser_reads_of_a_posting_asks_for_its_queue(js):
     role_id = uuid.uuid4()
-    for column, value in (("text", "the whole text"), ("detail_at", datetime(2026, 1, 1, tzinfo=UTC))):
+    for column, value in (("detail_at", datetime(2026, 1, 1, tzinfo=UTC)),):
         got = await _changes(JobPosting, made={"opportunity_id": role_id}, changes={column: value})
         assert ("browser.reconcile", str(role_id)) in got, column
     became = await _changes(JobPosting, changes={"opportunity_id": role_id})
@@ -773,7 +767,7 @@ async def test_a_scan_that_is_done_asks_for_the_queue_again_when_the_sites_scan_
         due = sorted(r.not_before - r.posted_at for r in rows)
         await session.rollback()
     assert len(due) == 2 and due[0] < timedelta(seconds=1), "one now, for the queue the result changed"
-    assert abs(due[1] - browser_queue.SCAN_EVERY) < timedelta(seconds=5), "and one when the scan is owed again"
+    assert abs(due[1] - browser_queue.scan_every()) < timedelta(seconds=5), "and one when the scan is owed again"
 
 
 # --- phase 4, found in review: what the pull and the browser's queue read that nothing asked for ----------------------
@@ -854,10 +848,32 @@ async def test_a_role_coming_into_the_stages_the_pool_researches_asks_it_and_one
     assert (("pool.owed", "") in got) is asks
 
 
-async def test_the_stages_the_pool_researches_are_the_ones_the_employer_research_reads():
-    from app.jobsearch.research import employer
+async def _status_change_asks_pool(chosen, before, after) -> bool:
+    """Whether a role moving `before` to `after` asks the pool, with `chosen` saved as the stages (None: none)."""
+    async with db.session_factory()() as session:
+        await without_links(session)
+        if chosen is not None:
+            session.add(blank(ProfileVersion, owner=OWNER, kind="settings", version=1,
+                              data={"research_stages": chosen}))
+        row = blank(Opportunity, owner=OWNER, status=before)
+        await saved(session, row)
+        row.status = after
+        await session.flush()
+        got = ("pool.owed", "") in set(await posted(session))
+        await session.rollback()
+    return got
 
-    assert watch.WORTH_RESEARCH == employer.WORTH_RESEARCH
+
+async def test_a_stage_in_the_owners_research_stages_wakes_the_pool_on_entry_and_the_default_has_it_too(js):
+    entering = (stages.GATED_OUT, stages.READY_TO_LAUNCH)
+    assert await _status_change_asks_pool(None, *entering), "nothing saved: the schema's default stages"
+    assert await _status_change_asks_pool(["ready_to_launch"], *entering), "the owner added it back"
+
+
+async def test_a_stage_the_owner_removed_from_research_does_not_wake_the_pool_on_entry(js):
+    entering = (stages.GATED_OUT, stages.READY_TO_LAUNCH)
+    assert not await _status_change_asks_pool(["applied"], *entering)
+    assert not await _status_change_asks_pool([], *entering)
 
 
 async def test_a_role_that_changes_employer_asks_the_pool_which_employers_to_research(js):

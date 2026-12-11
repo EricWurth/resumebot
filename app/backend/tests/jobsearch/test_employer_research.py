@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from app import db
 from app.agents import roster
-from app.jobsearch import stages
+from app.jobsearch import process, stages
 from app.jobsearch.employers import pairs as employer_pairs
 from app.jobsearch.employers import records as employer_records
 from app.jobsearch.fetch import polite
@@ -239,6 +239,7 @@ async def test_a_stopped_night_sends_back_the_employers_no_session_began_and_the
     left = await _employer("Beta")
     async with db.session_factory()() as session:
         mission = await _mission(session)
+        mission.settings = {**mission.settings, "finish_by": "06:45"}  # no finish time is the default since PRD 25.10
         entry = await missions.start(session, OWNER, mission, by="you")
         await session.commit()
         run_id = entry.id
@@ -988,9 +989,10 @@ async def test_a_session_of_the_researcher_shows_on_the_agents_page_as_researchi
         await roster.touch(session, OWNER, alive=True, kind=roster.RESEARCHER)
         conn = await roster.connection_by_slug(session, OWNER, roster.SCOUT)
         shown = await roster.work_of(session, OWNER, conn)
+        held = await roster.clocks(session, OWNER)
         await session.commit()
     assert (shown.kind, shown.title) == (roster.RESEARCHER, "Researching Acme")
-    assert roster._status(conn, shown, datetime.now(UTC))[0] == "working"
+    assert roster._status(conn, shown, datetime.now(UTC), held)[0] == "working"
 
 
 async def test_the_researchers_process_is_the_analysts_role_with_an_instruction_file_of_its_own(js):
@@ -1005,3 +1007,202 @@ async def test_the_researchers_process_is_the_analysts_role_with_an_instruction_
     async with db.session_factory()() as session:
         instance = (await session.get(Employer, acme.id)).research_instance_id
         assert await process.engine().where_is(session, instance) is not None, "it waits at the researcher's step"
+
+
+# --- the report is answered once the facts are taken (PRD 36.3a) -----------------------------------------------------
+
+
+async def _cut_board(monkeypatch) -> Employer:
+    """An employer whose researcher reported while the board step was cut (it raised, as a request cut at the call
+    limit would leave it): the facts are stored and the process waits at the board step."""
+
+    async def cut(*_args, **_kwargs):
+        raise RuntimeError("the request was cut")
+
+    await _world()
+    acme = await _employer("Acme")
+    await _send(acme.id)
+    with monkeypatch.context() as patch:
+        patch.setattr(R, "find_board", cut)
+        reply = await _report(acme.id)
+    assert reply["taken"] and reply["set"], "the report is answered once the facts are taken"
+    return acme
+
+
+async def _step_of(employer_id) -> str | None:
+    async with db.session_factory()() as session:
+        employer = await session.get(Employer, employer_id)
+        where = await process.reading_engine().where_is(session, employer.research_instance_id)
+        return where.get("step")
+
+
+async def test_a_report_is_answered_with_the_facts_taken_while_the_board_step_is_cut(js, monkeypatch):
+    acme = await _cut_board(monkeypatch)
+    kept = await _get(Employer, acme.id)
+    assert kept.website == FOUND["website"], "the facts are stored"
+    assert kept.research_state == R.WAITING and await _step_of(acme.id) == "Find_board"
+
+
+async def test_a_second_report_for_a_researched_employer_is_answered_taken_and_starts_nothing(js, monkeypatch):
+    acme = await _cut_board(monkeypatch)
+    again = await _report(acme.id, {"industry": "Other"}, {"industry": "somewhere"})
+    assert again["taken"] and again["set"] == []
+    kept = await _get(Employer, acme.id)
+    assert kept.industry == FOUND["industry"] and await _step_of(acme.id) == "Find_board"
+
+
+async def test_a_taken_report_is_never_handed_out_again_or_failed_for_a_missing_one(js, monkeypatch):
+    acme = await _cut_board(monkeypatch)
+    later = datetime.now(UTC) + timedelta(hours=9)
+    async with db.session_factory()() as session:  # a session had taken it, long ago and as often as the cap allows
+        employer = await session.get(Employer, acme.id)
+        employer.research_claimed_at = datetime.now(UTC) - timedelta(hours=2)
+        employer.research = {**employer.research, "claims": hand_outs.MAX_CLAIMS}
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert await R.free(session, OWNER, later) == []
+        assert await R.claim_next(session, OWNER, later) is None
+        assert await R.settle_stuck(session, OWNER, now=later) == 0
+        await session.commit()
+    kept = await _get(Employer, acme.id)
+    assert kept.research_state == R.WAITING
+    async with db.session_factory()() as session:
+        assert (await session.scalars(select(TrailEvent).where(TrailEvent.event == "employer_research_failed"))
+                ).first() is None
+
+
+async def test_a_stuck_board_step_is_finished_by_code_with_no_session(js, monkeypatch):
+    acme = await _cut_board(monkeypatch)
+    async with db.session_factory()() as session:
+        assert await R.finish_boards(session, OWNER) == 1
+        await session.commit()
+    kept = await _get(Employer, acme.id)
+    assert kept.research_state == R.DONE and kept.research["came_to"]["roles"] == 1
+    async with db.session_factory()() as session:
+        assert await R.finish_boards(session, OWNER) == 0
+
+
+async def test_an_employer_that_fails_inside_a_savepoint_does_not_roll_the_callers_whole_turn_back(js, monkeypatch):
+    """Found in a week of nights (diagnosis F8): the failure of one employer's board step rolled the session back even
+    inside a savepoint (the 2.37.5 sweep bug), which ended the caller's whole turn and every mission after it. New: the
+    failure is logged and the savepoint's own work stays; the step still waits for the pass that runs outside one."""
+    acme = await _cut_board(monkeypatch)
+    async with db.session_factory()() as session:
+        async with session.begin_nested():
+            employer = await session.get(Employer, acme.id)
+            employer.name = "Kept by the savepoint"
+            await session.flush()
+            assert await R.finish_boards(session, OWNER) == 0, "a savepoint is no place for the step: it waits"
+        await session.commit()
+    kept = await _get(Employer, acme.id)
+    assert kept.name == "Kept by the savepoint" and kept.research_state == R.WAITING
+
+
+async def test_an_employer_the_old_bug_failed_with_its_facts_stored_gets_its_board_step_run_by_code(js, monkeypatch):
+    acme = await _cut_board(monkeypatch)
+    async with db.session_factory()() as session:  # what the sweep did to it before: cancelled and failed
+        employer = await session.get(Employer, acme.id)
+        employer.research = {k: v for k, v in employer.research.items() if k != R.TAKEN}
+        await R._give_up(session, employer, "no session managed to send its report")
+        await session.commit()
+    assert (await _get(Employer, acme.id)).research_state == R.FAILED
+    async with db.session_factory()() as session:
+        assert await R.finish_boards(session, OWNER) == 1
+        await session.commit()
+    kept = await _get(Employer, acme.id)
+    assert kept.research_state == R.DONE and kept.research["came_to"]["roles"] == 1
+
+
+async def test_the_sweep_run_by_the_schedule_pass_finishes_a_taken_employers_board_step_and_completes(js, monkeypatch):
+    # Found live (2.37.5): the schedule pass runs a mission in a savepoint, where `db.release` raises, so the board step
+    # failed for every stuck employer and the whole sweep was lost (PRD 36.3a).
+    acme = await _cut_board(monkeypatch)
+    monkeypatch.setattr(missions.night, "in_peak", lambda *a, **k: False)
+
+    async def due(session, mission, now=None):
+        return mission.key == missions.record.SWEEP
+
+    monkeypatch.setattr(missions, "due", due)
+    async with db.session_factory()() as session:
+        await missions.ensure(session, OWNER)
+        await session.commit()
+        await missions.schedule_pass(session, OWNER)
+        await session.commit()
+    assert (await _get(Employer, acme.id)).research_state == R.DONE
+    async with db.session_factory()() as session:
+        runs = (await session.scalars(select(MissionRun))).all()
+    # No run is asked for: the sweep finds nothing stuck and a schedule start that finds nothing writes no run, and a
+    # run by another mission's part (a board's read time, 0 to 40 minutes drawn) exists only at some times of the day,
+    # so the test said yes or no with the clock. What it pins is that no run failed, and the employer above.
+    assert all(r.outcome != "failed" for r in runs), [r.summary for r in runs]
+
+
+async def test_finding_a_board_reads_and_keeps_its_hosts_robots_txt_once(js, monkeypatch):
+    """New (the owner, 2026-11-29; PRD 28.5): each board's host has a robots.txt of its own, read once when the board is
+    found and kept, so the night never asks. A board the employer had before asks nothing."""
+    asked: list[list] = []
+
+    async def learn(addresses, fetch=None):
+        asked.append(list(addresses))
+        return 1
+
+    monkeypatch.setattr(employer_research.robots_kept, "learn", learn)
+    await _world()
+    acme = await _employer("Acme")
+    async with db.session_factory()() as session:
+        employer = await session.get(Employer, acme.id)
+        employer.research = {"report": {"board": {"ats": "slugsys", "board": {"slug": "acme"}}}}
+        await session.flush()
+        reply = await employer_research.find_board(session, OWNER, employer)
+        assert reply["found"] is True
+        await employer_research.find_board(session, OWNER, employer)  # it has the board now: nothing new is found
+        await session.commit()
+    assert len(asked) == 1
+
+
+# --- the employer's stated mission and values (docs/PRD.md 36.2) --------------------------------------------------
+
+VALUES = {"mission": "Make clinics run on time.",
+          "values": [{"name": "Own the outcome", "definition": "We finish what we start."}, {"name": "Be kind"}]}
+
+
+async def test_stated_values_with_a_source_are_kept_and_stored_on_the_employer(js):
+    await _world()
+    acme = await _employer("Acme")
+    await _send(acme.id)
+    reply = await _report(acme.id, {"industry": "Software", "values": VALUES},
+                          {"industry": "its About page", "values": "https://www.acme-corp.test/values"})
+    assert "values" in reply["set"]
+    stored = await _get(Employer, acme.id)
+    assert stored.values == VALUES
+    assert stored.sources["values"]["source"] == "https://www.acme-corp.test/values"
+
+
+async def test_stated_values_without_a_source_are_refused_and_the_rest_stands(js):
+    await _world()
+    acme = await _employer("Acme")
+    await _send(acme.id)
+    reply = await _report(acme.id, {"industry": "Software", "values": VALUES}, {"industry": "its About page"})
+    assert "values" not in reply["set"] and "industry" in reply["set"]
+    assert any(r["field"] == "values" and "no source" in r["reason"] for r in reply["refused"])
+    assert (await _get(Employer, acme.id)).values is None
+
+
+async def test_values_with_no_mission_and_no_value_are_left_out_not_stored(js):
+    await _world()
+    acme = await _employer("Acme")
+    await _send(acme.id)
+    reply = await _report(acme.id, {"industry": "Software", "values": {"values": [{"name": " "}]}},
+                          {"industry": "its About page", "values": "its About page"})
+    assert "values" not in reply["set"] and not reply["refused"]
+    assert (await _get(Employer, acme.id)).values is None
+
+
+@pytest.mark.parametrize("named", [{"a": 1}, "Integrity", 7])
+def test_employer_values_that_are_not_a_list_are_refused_as_a_bad_shape(named):
+    # Found in the resumebot 3 check: a values field sent as a mapping raised KeyError past the validator (a server
+    # error, not the "send it again like this" refusal), and a bare string was stored as one value a letter.
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        analysis.EmployerFacts(values={"mission": "To help.", "values": named})

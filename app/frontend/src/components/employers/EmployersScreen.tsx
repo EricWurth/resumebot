@@ -12,6 +12,7 @@ import { routeFor } from "../../lib/route";
 import { NARROW, useMedia } from "../../lib/useMedia";
 import { useEmployers, useEmployersStore } from "../../state/employersStore";
 import { useToast } from "../toast/ToastProvider";
+import LayoffWindow from "./LayoffWindow";
 import { ListHead, Pane, Rail, RailEntry, RailGroup, Row, Switch } from "../focus/parts";
 import EmployerPane from "./EmployerPane";
 
@@ -160,6 +161,7 @@ export default function EmployersScreen() {
               ))}
             </select>
           </label>
+          <LayoffWindow />
           {notice && (
             <p className="fi-alert" role="alert">
               {notice}{" "}

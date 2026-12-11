@@ -22,7 +22,7 @@ from tests.jobsearch.test_pipeline_deck import _role, _with_copy
 from tests.support import OWNER, load_profile
 
 TODAY = owner_today()
-ROLES = 500
+ROLES = 100  # enough for the judging to span many give-backs (EVERY is 5 ms)
 TEXT = "The team builds programs for the neighbourhood and plans its work with care. " * 260  # 20 KB
 
 
@@ -136,8 +136,8 @@ async def test_an_employer_gated_between_the_read_and_the_turn_is_not_started(js
         await session.commit()
     real = employer_research.deck_research_ids
 
-    async def ids_then_gate(reader, owner, days, now=None):
-        found = await real(reader, owner, days, now)
+    async def ids_then_gate(reader, owner, days, now=None, **more):
+        found = await real(reader, owner, days, now, **more)
         assert len(found) == 2
         async with db.session_factory()() as other:  # another writer gates one employer after the read
             (await employers.find_or_make(other, OWNER, "Later")).gated = True

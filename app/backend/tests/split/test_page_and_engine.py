@@ -44,11 +44,19 @@ async def test_the_pages_start_says_it_is_the_page_and_takes_no_instance_lock(mo
     monkeypatch.setattr(db, "configure", lambda url=None: ran.append("configure"))
     monkeypatch.setattr(page, "session_managers", lambda role: [])
     monkeypatch.setattr(db, "schema_is_current", _schema_is_current)  # no database is set up in this test
+
     async with page.lifespan(page.app):
         assert program.PROGRAM == "page"
         assert ran == ["logging", "configure"]
 
 
-def test_importing_the_page_program_loads_no_engine_route_module_and_no_loop():
+def test_importing_the_page_program_loads_its_own_routes_and_none_of_the_engines_side():
     (loaded,) = fresh.loaded_after_importing("app.jobsearch.page")
-    assert [name for name in NOT_LOADED if name in loaded] == []
+    wanted = (
+        ("app.jobsearch.routes.agent_ready", True), ("app.jobsearch.missions.routes", True),
+        ("app.jobsearch.pool.routes", True), ("app.jobsearch.gating.stated_place", True),
+        ("app.jobsearch.missions.asked", False), ("app.jobsearch.pool.asked", False),
+        ("app.jobsearch.gating.regate", False), *((name, False) for name in NOT_LOADED))
+    wrong = [f"{name} {'was not loaded' if must else 'was loaded'}"
+             for name, must in wanted if (name in loaded) != must]
+    assert wrong == [], "the page program's imports are wrong: " + "; ".join(wrong)

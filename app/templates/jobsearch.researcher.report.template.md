@@ -15,6 +15,9 @@ facts:                                    # only what you found; leave out what 
   founded: 1998
   ai_native: false                        # only when you are sure
   events: []                              # only when you searched for layoffs: [] means searched and found none (give sources.events); leave out when you did not search
+  values:                                 # only from the employer's own site (About, Careers, Values, Culture), copied word for word; leave out when not found there (give sources.values)
+    mission: "Its own mission sentence, verbatim"
+    values: [{name: "A value as the page names it", definition: "its definition, verbatim, when given"}]   # up to 8
 sources:                                  # where each fact came from, by field: a web address or words; a fact with none is refused
   website: "https://... the page that showed it"
   employees: "https://..."

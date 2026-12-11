@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import type { LiveHandler } from "../api/live";
+import type { LiveState } from "./live";
 import type { Board, BoardCard, LaneCounts, RoleDetail } from "../api/types/pipeline";
 import { createPipelineStore, FAVORITES, type PipelineApi } from "./pipelineStore";
 import { makeCard } from "./rowFixtures";
@@ -45,7 +46,8 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function setup(overrides: Partial<PipelineApi> = {}) {
+// `coalesceMs` is 0 here so the tests below that push a `resync` read at once; the 1.2 s default is tested on its own, last.
+function setup(overrides: Partial<PipelineApi> = {}, coalesceMs: number | null = 0) {
   let push: LiveHandler = () => {};
   const api = {
     board: vi.fn(async () => board()),
@@ -61,14 +63,17 @@ function setup(overrides: Partial<PipelineApi> = {}) {
     ...overrides,
   } as unknown as PipelineApi;
   const close = vi.fn();
+  let state: (s: LiveState) => void = () => {};
   const store = createPipelineStore({
     api,
-    openLive: (onEvent) => {
+    coalesceMs: coalesceMs ?? undefined,
+    openLive: (onEvent, onState) => {
       push = onEvent;
+      state = onState;
       return { close };
     },
   });
-  return { store, api, push: ((e, d) => push(e, d)) as LiveHandler, close };
+  return { store, api, push: ((e, d) => push(e, d)) as LiveHandler, close, setState: (x: LiveState) => state(x) };
 }
 
 async function started(overrides: Partial<PipelineApi> = {}) {
@@ -673,5 +678,153 @@ describe("the pipeline store, Launch in Browser's progress", () => {
     await store.launch();
     expect(store.getState().launch?.phase).toBe("checking");
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("the pipeline store's Show more", () => {
+  const many = (from: number, n: number) => Array.from({ length: n }, (_, i) => card(`r${from + i}`, "first_impression", { score: 99 - (from + i) }));
+  const column = (cards: BoardCard[], count: number, page: number): Board => ({ columns: [{ key: "ranked", label: "Ranked", count, cards, page, pages: 9 }] });
+
+  it("drops a page that a board reload overtook: the lane keeps the fresh first page and its page number", async () => {
+    const late = deferred<Board>();
+    const read = vi.fn(async (_c?: string, _r?: string, _l?: number, _x?: string, page?: number) => {
+      if (page === 3) return late.promise;
+      return column(page === 2 ? many(3, 3) : many(0, 3), 9, page ?? 1);
+    });
+    const { store } = await started({ board: read as unknown as PipelineApi["board"] });
+    await store.loadGroup("ranked");
+    await store.loadMore("ranked");
+    expect(store.getState().lanes.ranked.page).toBe(2);
+    const pending = store.loadMore("ranked");
+    await store.reload();
+    late.resolve(column(many(6, 3), 9, 3));
+    await pending;
+    const lane = store.getState().lanes.ranked;
+    expect(lane.cards.map((c) => c.id)).toEqual(["r0", "r1", "r2"]);
+    expect(lane.page).toBe(1);
+    expect(lane.loadingMore).toBe(false);
+  });
+
+  it("asks for the page that starts at the cards held, so a role a removal shifted up is still shown", async () => {
+    const all = many(0, 9);
+    let gone = false;
+    const read = vi.fn(async (_c?: string, _r?: string, _l?: number, _x?: string, page?: number) => {
+      const rows = gone ? all.filter((c) => c.id !== "r0") : all;
+      const p = page ?? 1;
+      return column(rows.slice((p - 1) * 3, p * 3), rows.length, p);
+    });
+    const { store, push } = await started({ board: read as unknown as PipelineApi["board"] });
+    await store.loadGroup("ranked");
+    gone = true;
+    push("role", { ...card("r0", "first_impression"), id: "r0", from: "first_impression", to: "applied", lane_to: "applied", label: "Applied", closed_reason: null, reason: null, favorite: false, changed: ["status"] } as never);
+    expect(store.getState().lanes.ranked.cards.length).toBe(2);
+    await store.loadMore("ranked");
+    const held = store.getState().lanes.ranked.cards.map((c) => c.id);
+    expect(held).toContain("r3");
+    expect(new Set(held).size).toBe(held.length);
+  });
+
+  it("reloads the lane when a page adds nothing and the lane still holds fewer cards than its count", async () => {
+    const read = vi.fn(async (_c?: string, _r?: string, _l?: number, _x?: string, page?: number) => column(page === 1 ? many(0, 2) : [], 5, page ?? 1));
+    const { store } = await started({ board: read as unknown as PipelineApi["board"] });
+    await store.loadGroup("ranked");
+    const before = read.mock.calls.length;
+    await store.loadMore("ranked");
+    await vi.waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(before + 1));
+    expect(store.getState().lanes.ranked.loadingMore).toBe(false);
+  });
+});
+
+describe("the pipeline store's search paging", () => {
+  const rows = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ kind: "role", id: `s${from + i}`, title: "t", company: "c", where: null, status: "applied", label: "Applied", lane: "applied", closed_reason: null, closed_label: null, reason: null, favorite: false, fit_pct: 1, found_at: null, url: null }));
+  const page = (q: string, items: unknown[], p: number) => ({ q, page: p, size: 100, pages: 3, total: 250, roles: 250, postings: 0, stages: { applied: 250 }, closed: 0, items });
+
+  it("reads the next page of matches and appends it without repeats", async () => {
+    const search = vi.fn(async (q: string, p?: number) => (p === 2 ? page(q, [...rows(95, 10)], 2) : page(q, rows(0, 100), 1)));
+    const { store } = await started({ search: search as unknown as PipelineApi["search"] });
+    await store.search("acme");
+    await store.searchMore();
+    expect(search).toHaveBeenLastCalledWith("acme", 2, 100);
+    const items = store.getState().search.result!.items;
+    expect(items.length).toBe(105);
+    expect(new Set(items.map((r) => r.id)).size).toBe(105);
+  });
+
+  it("drops a page of an older search", async () => {
+    const late = deferred<unknown>();
+    const search = vi.fn(async (q: string, p?: number) => (p === 2 ? late.promise : page(q, rows(0, 100), 1)));
+    const { store } = await started({ search: search as unknown as PipelineApi["search"] });
+    await store.search("acme");
+    const more = store.searchMore();
+    await store.search("other");
+    late.resolve(page("acme", rows(100, 100), 2));
+    await more;
+    expect(store.getState().search.q).toBe("other");
+    expect(store.getState().search.result!.items.length).toBe(100);
+    expect(store.getState().search.loadingMore).toBeFalsy();
+  });
+});
+
+describe("the pipeline store, reads the stream asks for come together", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("reads the board once for a night's resyncs and reconnects within the wait, and sets no repeating timer", async () => {
+    vi.useFakeTimers();
+    const { store, api, push, setState } = setup({}, null);
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.board).toHaveBeenCalledTimes(1);
+    setState("open");
+    for (let i = 0; i < 5; i++) {
+      push("resync", {});
+      setState("closed");
+      setState("open");
+      await vi.advanceTimersByTimeAsync(200);
+    }
+    expect(api.board).toHaveBeenCalledTimes(1); // nothing read yet: the wait is on
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(api.board).toHaveBeenCalledTimes(2);
+    expect(api.favorites).toHaveBeenCalledTimes(2);
+    expect(api.applyGoProgress).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.board).toHaveBeenCalledTimes(2);
+  });
+
+  it("a resync after the wait is read again, and the wait is not one that goes on", async () => {
+    vi.useFakeTimers();
+    const { store, api, push } = setup({}, null);
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    push("resync", {});
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(api.board).toHaveBeenCalledTimes(2);
+    push("resync", {});
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(api.board).toHaveBeenCalledTimes(3);
+  });
+
+  it("the owner's own reload and the screen's start read at once", async () => {
+    vi.useFakeTimers();
+    const { store, api } = setup({}, null);
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.board).toHaveBeenCalledTimes(1);
+    void store.reload();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.board).toHaveBeenCalledTimes(2);
+  });
+
+  it("a wait that is on when the last screen leaves reads nothing", async () => {
+    vi.useFakeTimers();
+    const { store, api, push } = setup({}, null);
+    const stop = store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    push("resync", {});
+    stop();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(api.board).toHaveBeenCalledTimes(1);
   });
 });

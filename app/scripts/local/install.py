@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import gzip
 import hashlib
 import json
 import os
@@ -238,6 +239,21 @@ def venv_python(code: Path) -> Path:
     return code / "app" / "backend" / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
 
 
+def venv_home_is_real(code: Path) -> bool:
+    """False when the environment's `home` (its pyvenv.cfg) has a link in it, such as uv's junction (the 2026-11-25
+    finding: every file access through it leaves kernel memory that is never freed)."""
+    try:
+        text = (venv_python(code).parent.parent / "pyvenv.cfg").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    for line in text.splitlines():
+        name, _, value = line.partition("=")
+        if name.strip() == "home" and value.strip():
+            home = value.strip()
+            return os.path.normcase(os.path.realpath(home)) == os.path.normcase(os.path.normpath(home))
+    return True
+
+
 def resumebot_program(code: Path) -> Path:
     return code / "app" / "backend" / ".venv" / ("Scripts/resumebot.exe" if WINDOWS else "bin/resumebot")
 
@@ -403,6 +419,61 @@ def read_env(path: Path) -> dict[str, str]:
             key, _, value = line.partition("=")
             values[key.removeprefix("export ").strip()] = value.strip().strip("\"'")
     return values
+
+
+INSTALL_BACKUP = re.compile(r"install-\d{8}-\d{6}")
+
+
+def compress_copy(copy: Path) -> Path:
+    """The checked database copy, gzipped beside itself as `<name>.gz` (as the app's own backups are), read back to its
+    end to prove the file is whole, and the plain copy removed. Raises OSError when the gzip does not read back."""
+    packed = copy.with_name(copy.name + ".gz")
+    with copy.open("rb") as raw, gzip.open(packed, "wb", compresslevel=6) as out:
+        shutil.copyfileobj(raw, out)
+    try:
+        with gzip.open(packed, "rb") as back:
+            while back.read(1 << 20):
+                pass
+    except (OSError, EOFError) as error:
+        packed.unlink(missing_ok=True)
+        raise OSError("the compressed copy could not be read back") from error
+    copy.unlink()
+    return packed
+
+
+def _plain_size(file: Path) -> int:
+    """A database file's size as a plain copy: a gzip's own trailer says how big it was before packing, so a packed
+    and a plain backup of one database compare equal."""
+    if file.suffix != ".gz":
+        return file.stat().st_size
+    try:
+        with file.open("rb") as packed:
+            packed.seek(-4, os.SEEK_END)
+            return int.from_bytes(packed.read(4), "little")
+    except OSError:
+        return file.stat().st_size
+
+
+def _database_size(folder: Path) -> int:
+    return sum(_plain_size(f) for f in folder.iterdir() if f.is_file() and f.name.startswith("resumebot.db"))
+
+
+def prune_install_backups(kept: Path) -> list[str]:
+    """Only the newest installer backup stays: the other `install-<stamp>` folders beside `kept` are deleted once
+    `kept` is whole, and only when its database is at least half the size of the one it replaces. Nothing that is not
+    an installer backup by name (a nightly or update backup, any other file) is touched, and `kept` never is."""
+    if not kept.is_dir():
+        return []
+    size = _database_size(kept)
+    gone = []
+    for old in kept.parent.iterdir():
+        if old == kept or not old.is_dir() or not INSTALL_BACKUP.fullmatch(old.name):
+            continue
+        if size * 2 < _database_size(old):
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+        gone.append(old.name)
+    return gone
 
 
 def file_hash(path: Path) -> str:
@@ -612,6 +683,7 @@ class Install:
                     checked = copy.execute("PRAGMA quick_check").fetchone()
                 if not checked or checked[0] != "ok":
                     raise OSError("the copy did not pass PRAGMA quick_check")
+                compress_copy(target / database.name)
             for entry in self.data.iterdir():
                 if (entry.name in SKIP_IN_BACKUP or entry.name == database.name
                         or entry.name.startswith(database.name + "-")):
@@ -627,6 +699,7 @@ class Install:
                        "free some disk space or close programs holding the data folder, then run this again; "
                        "nothing was changed") from error
         self.backed_up = True
+        prune_install_backups(final)
         self.journal.state["backup"] = str(final)
         self.journal.step("backup", "done", f"backed up the data to {final}")
 
@@ -662,6 +735,8 @@ class Install:
         python = venv_python(self.code)
         if not python.exists() or not resumebot_program(self.code).exists():
             return False
+        if not venv_home_is_real(self.code):  # made through uv's junction: made again from the real folder
+            return False
         probe = self.host.run([str(python), "-c", "import pip, sqlite3, sys; print(sqlite3.sqlite_version)"],
                               timeout=60)
         return probe.rc == 0
@@ -678,6 +753,7 @@ class Install:
             self.child("setup", ["uv", "python", "install", "3.12"], timeout=900)
             found = self.host.run(["uv", "python", "find", "--managed-python", "3.12"], timeout=60)
             python = found.out.strip().splitlines()[0] if found.rc == 0 and found.out.strip() else ""
+            python = os.path.realpath(python) if python else python  # not through uv's junction (2026-11-25)
             if not python:
                 raise Fail(SETUP_FAILED, "setup", "uv could not find Python 3.12",
                            "run `uv python install 3.12`, then run this again", found.out)

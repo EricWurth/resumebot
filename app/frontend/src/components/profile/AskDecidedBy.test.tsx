@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import type { Ask } from "../../api/types/profile";
-import AskDecidedBy from "./AskDecidedBy";
+import AskDecidedBy, { LayoffWindowContext } from "./AskDecidedBy";
 
 // Made up: no real person's asks, employers or pay.
 
@@ -62,6 +62,19 @@ describe("who decides an ask", () => {
   it("a reader's ask that holds a fact the app uses once the record has it is the app's too", () => {
     render(<Held start={{ ...READER, fact: "employees", op: "<", value: "50" }} />);
     expect(screen.getByText(/^Answered by: the company record/)).toBeInTheDocument();
+  });
+
+  it("names the layoff count's window from the owner's setting, two years (730 days) when it is not given", () => {
+    const layoffs = { ...BY_RECORD, fact: "layoffs_in_2_years" };
+    const { unmount } = render(<Held start={layoffs} />);
+    expect(screen.getByText("Answered by: the company record (layoffs in the last 730 days)")).toBeInTheDocument();
+    unmount();
+    render(
+      <LayoffWindowContext.Provider value={90}>
+        <Held start={layoffs} />
+      </LayoffWindowContext.Provider>,
+    );
+    expect(screen.getByText("Answered by: the company record (layoffs in the last 90 days)")).toBeInTheDocument();
   });
 
   it("has nothing to offer an ask that is not a plain one: a pay tier, a posting's age, the requirement classes, one counted for each item, or the built-in ask", () => {

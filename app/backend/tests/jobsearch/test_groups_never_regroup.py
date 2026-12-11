@@ -42,7 +42,9 @@ async def test_ticking_the_graded_requirements_takes_no_ask_out_and_a_stored_sug
     read = (await client.get("/api/v1/profile")).json()["scoring"]
     assert [a["id"] for a in read["asks"] if not a.get("derived")] == ["ask-a", "ask-b", "ask-c"], "no ask was removed"
     assert [s["id"] for s in read["suggestions"]] == ["sug-r", "sug-g"] and read["groups"] == []
-    assert read["grade_requirements"] == GRADED_ON
+    # Edited for PRD 30.6 (the owner, 2026-11-17/18): the graded row now also carries the ticks of its two rows
+    # (old: the five weights and `on` only; new: `required_on` and `preferred_on` too, read as on).
+    assert read["grade_requirements"] == {**GRADED_ON, "required_on": True, "preferred_on": True}
 
 
 def test_a_suggestion_is_a_note_and_changes_no_score():

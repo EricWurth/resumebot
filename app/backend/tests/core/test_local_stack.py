@@ -55,6 +55,11 @@ def test_the_settings_file_is_read_the_way_the_lanes_read_it(stack):
                       "E": "C:\\data\\me\\x"}
 
 
+def test_a_comment_after_a_quoted_value_is_dropped_and_a_hash_inside_the_quotes_kept(stack):
+    parsed = stack.parse_env("A=\"v\" # c\nB='v' #c\nC=v # c\nD=\"a # b\"\nE=\"a # b\" # c\n")
+    assert parsed == {"A": "v", "B": "v", "C": "v", "D": "a # b", "E": "a # b"}
+
+
 def test_the_apps_address_is_this_machines_and_names_its_port(stack, tmp_path):
     assert config(stack, tmp_path).app_url == "http://127.0.0.1:8430"
     assert config(stack, tmp_path).port == 8430
@@ -104,7 +109,7 @@ def test_a_start_that_cannot_work_says_why_in_plain_sentences(stack, tmp_path):
     said = " ".join(stack.problems(cfg, hold=True))
     assert "Python environment" in said and "JOBSEARCH_DATABASE_URL" in said and "agent-token" in said
     assert "Node.js" not in said, "a held start has no lanes, so it needs no Node"
-    ready = config(stack, tmp_path, "JOBSEARCH_DATABASE_URL=postgresql+asyncpg://a:b@127.0.0.1:1/c",
+    ready = config(stack, tmp_path, "JOBSEARCH_DATABASE_URL=sqlite+aiosqlite:///x.db",
                    RESUMEBOT_VENV=str(tmp_path / "venv"))
     (ready.secrets).mkdir()
     for name in ("agent-token", "wake-secret"):
@@ -193,16 +198,8 @@ class _App:
         return True
 
 
-def _fake_pg(stack, monkeypatch, tmp_path) -> None:
-    script = tmp_path / "pg_fake.py"
-    script.write_text("import sys\nprint('pid | state | blocked_by')\nprint('41 | idle in transaction | {}')\n"
-                      "print('42 | active | {41}')\nprint(sys.argv[1])\n", encoding="utf-8")
-    monkeypatch.setattr(stack, "PG_SCRIPT", script)
-
-
-def test_an_app_that_stops_answering_is_restarted_after_a_snapshot_of_the_database(stack, monkeypatch, tmp_path):
-    _fake_pg(stack, monkeypatch, tmp_path)
-    cfg = config(stack, tmp_path, "JOBSEARCH_DATABASE_URL=postgresql+asyncpg://a:b@127.0.0.1:1/c")
+def test_an_app_that_stops_answering_is_restarted_after_a_snapshot_of_the_database(stack, tmp_path):
+    cfg = _sqlite_config(stack, tmp_path)
     cfg.logs.mkdir()
     (cfg.logs / "app.log").write_text("the last thing the app said\n", encoding="utf-8")
     app, watch = _App(log=cfg.logs / "app.log"), stack.Watch(every=1, fails=3, grace=0)
@@ -213,7 +210,7 @@ def test_an_app_that_stops_answering_is_restarted_after_a_snapshot_of_the_databa
     (kept,) = cfg.logs.glob("db-snapshot-*.txt")
     said = kept.read_text(encoding="utf-8")
     assert "did not answer /health 3 times in a row" in said
-    assert "42 | active | {41}" in said and "snapshot" in said, "pg.py snapshot was asked"
+    assert "app.db: not there" in said
     assert "the last thing the app said" in said
 
 
@@ -231,9 +228,8 @@ def test_an_app_that_answers_is_never_restarted_and_a_look_waits_its_turn(stack,
     assert len(asked) == 2 and app.ended == 0
 
 
-def test_only_the_newest_snapshots_are_kept(stack, monkeypatch, tmp_path):
-    _fake_pg(stack, monkeypatch, tmp_path)
-    cfg = config(stack, tmp_path, "JOBSEARCH_DATABASE_URL=postgresql+asyncpg://a:b@127.0.0.1:1/c")
+def test_only_the_newest_snapshots_are_kept(stack, tmp_path):
+    cfg = _sqlite_config(stack, tmp_path)
     cfg.logs.mkdir()
     for n in range(stack.SNAPSHOTS_KEPT + 3):
         (cfg.logs / f"db-snapshot-20260101-0000{n:02d}.txt").write_text("old", encoding="utf-8")
@@ -264,20 +260,9 @@ def _sqlite_config(stack, tmp_path, **environ):
     return config(stack, tmp_path, f"JOBSEARCH_DATABASE_URL=sqlite+aiosqlite:///{file}", **environ)
 
 
-def test_a_sqlite_url_names_its_file_and_a_postgres_url_names_none(stack, tmp_path):
+def test_a_sqlite_url_names_its_file(stack, tmp_path):
     lite = _sqlite_config(stack, tmp_path)
-    assert not lite.uses_postgres and lite.db_file == tmp_path / "db" / "app.db"
-    pg = config(stack, tmp_path, "JOBSEARCH_DATABASE_URL=postgresql+asyncpg://a:b@127.0.0.1:1/c")
-    assert pg.uses_postgres and pg.db_file is None
-
-
-def test_no_postgres_is_run_or_asked_with_a_sqlite_url(stack, monkeypatch, tmp_path):
-    def never(*args, **kwargs):
-        raise AssertionError("pg.py was run")
-
-    monkeypatch.setattr(stack.subprocess, "run", never)
-    lite = _sqlite_config(stack, tmp_path)
-    assert [stack.postgres(lite, action) for action in ("start", "stop", "status")] == [0, 0, 0]
+    assert lite.db_file == tmp_path / "db" / "app.db"
 
 
 def test_a_sqlite_start_does_not_demand_the_database_file_to_exist(stack, tmp_path):
@@ -286,21 +271,11 @@ def test_a_sqlite_start_does_not_demand_the_database_file_to_exist(stack, tmp_pa
     assert "database" not in " ".join(stack.problems(lite, hold=True)).lower().replace("jobsearch_database_url", "")
 
 
-def test_no_database_address_is_never_taken_for_postgres_and_points_to_init(stack, monkeypatch, tmp_path):
-    def never(*args, **kwargs):
-        raise AssertionError("pg.py was run")
-
-    monkeypatch.setattr(stack.subprocess, "run", never)
+def test_no_database_address_points_to_init(stack, tmp_path):
     bare = config(stack, tmp_path, RESUMEBOT_VENV=str(tmp_path / "venv"))
-    assert not bare.uses_postgres and bare.db_file is None
-    assert [stack.postgres(bare, action) for action in ("start", "stop", "status")] == [0, 0, 0]
+    assert bare.db_file is None
     said = " ".join(stack.problems(bare, hold=True))
-    assert "resumebot init" in said and "pg.py" not in said
-
-
-def test_both_spellings_of_a_postgres_address_still_mean_postgres(stack, tmp_path):
-    for url in ("postgresql+asyncpg://a:b@127.0.0.1:1/c", "postgresql://a:b@127.0.0.1:1/c", "postgres://a@h/c"):
-        assert config(stack, tmp_path, f"JOBSEARCH_DATABASE_URL={url}").uses_postgres
+    assert "resumebot init" in said
 
 
 def test_the_default_data_folder_is_the_users_own_the_one_init_makes(stack):
@@ -308,19 +283,6 @@ def test_the_default_data_folder_is_the_users_own_the_one_init_makes(stack):
 
     assert stack.default_data_folder() == setup_cli.default_data_folder()
     assert "openintellect" not in str(stack.default_data_folder()).lower()
-
-
-def test_pg_py_without_a_named_folder_uses_the_same_users_own_folder_as_the_launcher(stack, monkeypatch):
-    spec = importlib.util.spec_from_file_location("resumebot_pg_under_test", STACK.with_name("pg.py"))
-    pg = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = pg
-    spec.loader.exec_module(pg)
-    monkeypatch.delenv("RESUMEBOT_DATA_DIR", raising=False)
-
-    assert pg.data_dir() == stack.default_data_folder()
-    assert "openintellect" not in str(pg.data_dir()).lower()
-    monkeypatch.setenv("RESUMEBOT_DATA_DIR", "named")
-    assert pg.data_dir() == Path("named")
 
 
 def test_the_secret_files_setup_makes_are_found_by_the_settings_in_a_folder_init_made(stack, monkeypatch, tmp_path):
@@ -346,16 +308,12 @@ def test_setup_builds_the_page_unless_told_not_to(stack, monkeypatch, tmp_path):
 def test_what_setup_says_next_is_resumebot_init_until_the_folder_has_a_database_address(stack, tmp_path):
     fresh = config(stack, tmp_path)
     said = stack.next_step(fresh)
-    assert "resumebot init" in said and "by hand" not in said and "pg.py" not in said
+    assert "resumebot init" in said and "by hand" not in said
     ready = _sqlite_config(stack, tmp_path)
     assert "resumebot init" not in stack.next_step(ready) and "stack.py start" in stack.next_step(ready)
 
 
-def test_the_snapshot_of_a_sqlite_database_is_its_file_and_wal_sizes(stack, monkeypatch, tmp_path):
-    def never(*args, **kwargs):
-        raise AssertionError("pg.py was run")
-
-    monkeypatch.setattr(stack.subprocess, "run", never)
+def test_the_snapshot_of_a_sqlite_database_is_its_file_and_wal_sizes(stack, tmp_path):
     lite = _sqlite_config(stack, tmp_path)
     lite.logs.mkdir()
     (tmp_path / "db").mkdir()
@@ -390,20 +348,21 @@ def test_the_engine_listens_on_the_pages_port_plus_the_notice_offset(stack, tmp_
     assert moved.engine_port == 9100
 
 
-def test_the_lanes_are_sent_to_the_engine_and_the_browser_window_to_the_page(stack, tmp_path):
+def test_the_lanes_are_sent_to_the_engine(stack, tmp_path):
     cfg = config(stack, tmp_path, "", RESUMEBOT_APP_URL="http://127.0.0.1:8430")
     env = cfg.lanes_environment()
     assert env["RESUMEBOT_APP_URL"] == "http://127.0.0.1:8530"
-    assert env["RESUMEBOT_PAGE_URL"] == "http://127.0.0.1:8430"
+    assert "RESUMEBOT_PAGE_URL" not in env, "no browser window of the app's own takes the page's address"
     bare = config(stack, tmp_path).lanes_environment()
-    assert (bare["RESUMEBOT_APP_URL"], bare["RESUMEBOT_PAGE_URL"]) == ("http://127.0.0.1:8530", "http://127.0.0.1:8430")
+    assert bare["RESUMEBOT_APP_URL"] == "http://127.0.0.1:8530"
 
 
 def test_each_program_is_started_with_its_own_module_port_and_log(stack, tmp_path):
     cfg = config(stack, tmp_path)
     engine = stack.program_command(cfg, "engine", "app.jobsearch.engine:app", cfg.engine_port)
     assert engine[2:] == ["serve", str(cfg.logs / "engine.log"), "app.jobsearch.engine:app", "--host", "127.0.0.1",
-                          "--port", "8530", "--no-server-header"]
+                          "--port", "8530", "--no-server-header",
+                          "--timeout-graceful-shutdown", str(stack.SERVER_GRACE)]
 
 
 def test_a_start_needs_the_engines_port_free(stack, monkeypatch, tmp_path):
@@ -469,6 +428,9 @@ class _FakeChild:
     def alive(self):
         return self.up
 
+    def ask(self):
+        _FakeChild.log.append(("ask", self.name))
+
     def finish(self, grace):
         self.up = False
         _FakeChild.log.append(("finish", self.name, grace))
@@ -507,11 +469,12 @@ def _supervised(stack, monkeypatch, tmp_path, *, hold=False, engine_up=True):
 def test_two_programs_start_together_the_lanes_wait_for_the_engine_and_stop_in_reverse(stack, monkeypatch, tmp_path):
     cfg, log, made, seen = _supervised(stack, monkeypatch, tmp_path)
     assert log == [("start", "page"), ("start", "engine"), ("start", "lanes"),
-                   ("finish", "lanes", 210), ("finish", "engine", 60), ("finish", "page", 60)]
+                   ("finish", "lanes", stack.LANES_GRACE), ("ask", "page"), ("ask", "engine"),
+                   ("finish", "engine", stack.PROGRAM_GRACE), ("finish", "page", stack.PROGRAM_GRACE)]
     assert seen["code"] == 0
     assert "app.jobsearch.engine:app" in made["engine"].command and "8530" in made["engine"].command
     assert "app.jobsearch.page:app" in made["page"].command and "8430" in made["page"].command
-    assert made["lanes"].env["RESUMEBOT_PAGE_URL"] == cfg.app_url
+    assert made["lanes"].env["RESUMEBOT_APP_URL"] == cfg.engine_url
 
 
 def test_held_two_programs_start_no_lanes_and_only_the_engine_has_its_schedule_off(stack, monkeypatch, tmp_path):
@@ -525,7 +488,8 @@ def test_an_engine_that_never_answers_leaves_the_page_up_starts_no_lanes_and_doe
         stack, monkeypatch, tmp_path):
     _, log, _, seen = _supervised(stack, monkeypatch, tmp_path, engine_up=False)
     assert seen["code"] == 0, "it ends cleanly when the stop is asked"
-    assert log == [("start", "page"), ("start", "engine"), ("finish", "engine", 60), ("finish", "page", 60)]
+    assert log == [("start", "page"), ("start", "engine"), ("ask", "page"), ("ask", "engine"),
+                   ("finish", "engine", stack.PROGRAM_GRACE), ("finish", "page", stack.PROGRAM_GRACE)]
 
 
 def test_the_supervisor_is_started_with_no_flag_for_the_programs(stack):
@@ -655,6 +619,7 @@ class _Kid:
         self.name, self.world, self.log = name, world, log
         self.proc = None
         self.started, self.delay = 0.0, 5.0
+        self.ended_why = None  # a Child declares it now
         self.up, self.starts, self.finishes = False, 0, 0
 
     def start(self) -> None:
@@ -803,6 +768,9 @@ class _SuperKid:
     def alive(self) -> bool:
         return self.up
 
+    def ask(self) -> None:
+        pass
+
     def finish(self, grace: float) -> bool:
         if self.proc is None:
             return True
@@ -855,6 +823,42 @@ def test_the_lanes_start_when_the_engine_first_answers_and_stop_first(stack, mon
     code, kids, _ = _whole_run(stack, monkeypatch, tmp_path, engine_answers_after=3)
     assert code == 0 and kids["lanes"].proc is not None
     assert _ENDED == ["lanes", "engine", "page"]
+
+
+def test_a_transient_oserror_on_the_stop_file_check_does_not_end_the_children(stack, monkeypatch, tmp_path, capsys):
+    """12-02 04:10: WinError 1450 from Path.exists() escaped the loop and took the whole app down."""
+    real = stack.Path.exists
+    calls = {"n": 0}
+
+    def exists(self, *args, **kwargs):
+        if self.name == "stop":
+            calls["n"] += 1
+            if calls["n"] in (3, 4):
+                raise OSError(1450, "Insufficient system resources exist to complete the requested service")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(stack.Path, "exists", exists)
+    code, kids, _ = _whole_run(stack, monkeypatch, tmp_path, engine_answers_after=3)
+    assert code == 0 and calls["n"] > 4, "it went on after the error"
+    assert _ENDED == ["lanes", "engine", "page"], "the children were ended only at the real stop"
+    assert "supervisor" in capsys.readouterr().out, "the run was logged, and the look that failed said no"
+
+
+def test_a_transient_oserror_in_tend_does_not_end_the_children(stack, monkeypatch, tmp_path, capsys):
+    real = stack.tend
+    calls = {"n": 0}
+
+    def tend(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(1450, "Insufficient system resources exist to complete the requested service")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stack, "tend", tend)
+    code, _, _ = _whole_run(stack, monkeypatch, tmp_path, engine_answers_after=3)
+    assert code == 0 and calls["n"] > 2
+    assert _ENDED == ["lanes", "engine", "page"]
+    assert "a transient error in the supervisor loop" in capsys.readouterr().out
 
 
 def test_supervise_takes_only_the_config_and_the_hold_and_there_is_no_app_command(stack):
@@ -971,11 +975,13 @@ def test_an_error_that_is_not_a_stop_is_in_start_log_too(stack, monkeypatch, tmp
 
 def test_a_supervisor_that_stops_by_a_stop_writes_start_log(stack, monkeypatch, tmp_path):
     cfg = _sqlite_config(stack, tmp_path)
-    monkeypatch.setattr(stack, "postgres", lambda *a: 1)
-    monkeypatch.setattr(stack.Config, "uses_postgres", property(lambda self: True))
+    def refuse(config):
+        raise stack.Stop("the tunnel did not start")
+
+    monkeypatch.setattr(stack, "tunnel_child", refuse)
     monkeypatch.setattr(stack.signal, "signal", lambda *args: None)
     assert stack.supervise(cfg, hold=True) == 1
-    assert "Postgres did not start" in (cfg.logs / "start.log").read_text(encoding="utf-8")
+    assert "the tunnel did not start" in (cfg.logs / "start.log").read_text(encoding="utf-8")
 
 
 def test_an_env_file_that_is_not_utf8_is_one_sentence_and_a_bom_is_fine(stack, tmp_path):
@@ -1061,6 +1067,7 @@ def _setup_recorder(stack, monkeypatch, states):
     monkeypatch.setattr(stack, "site_packages", lambda c: c.data / "site-packages")
     monkeypatch.setattr(stack, "say", lambda text: None)
     monkeypatch.setattr(stack, "taken_ports", lambda *a, **k: pytest.fail("setup ran a port preflight"))
+    monkeypatch.setattr(stack, "ensure_camoufox_build", lambda config: None)  # its own test is below
     return ran
 
 
@@ -1130,6 +1137,24 @@ def test_a_second_supervisor_does_not_start_beside_a_live_one(stack, monkeypatch
         stack.supervise(cfg, hold=True)
 
 
+def test_a_start_at_sign_in_while_the_app_is_already_up_launches_nothing_and_succeeds(stack, monkeypatch, tmp_path):
+    # The owner, 2026-12-10: the start task also runs at sign-in; a start with the app already up must do nothing.
+    cfg = _sqlite_config(stack, tmp_path)
+    cfg.run.mkdir(parents=True)
+    parent = os.getppid()
+    stack.PidFile(cfg.run, "supervisor").path.write_text(
+        json.dumps({"pid": parent, "mark": stack.process_mark(parent)}), encoding="utf-8")
+    monkeypatch.setattr(stack, "problems", lambda *args: [])
+    monkeypatch.setattr(stack, "status", lambda config: 0)
+    monkeypatch.setattr(stack, "say", lambda text: None)
+
+    def launched(*args, **kwargs):
+        raise AssertionError("a second supervisor was launched")
+
+    monkeypatch.setattr(stack, "launch_supervisor", launched)
+    assert stack.start(cfg, hold=False, wait=0) == 0
+
+
 def test_the_supervisor_takes_its_pid_file_before_anything_else(stack, monkeypatch, tmp_path):
     cfg = _sqlite_config(stack, tmp_path)
     seen = {}
@@ -1190,10 +1215,10 @@ def test_a_supervisor_that_died_is_explained_from_both_logs(stack, monkeypatch, 
     monkeypatch.setattr(stack.subprocess, "Popen", lambda *a, **k: Dead())
     monkeypatch.setattr(stack, "say", lambda text: None)
     cfg.logs.mkdir(parents=True, exist_ok=True)
-    (cfg.logs / "start.log").write_text("2026 supervise: Postgres did not start\n", encoding="utf-8")
+    (cfg.logs / "start.log").write_text("2026 supervise: the tunnel did not start\n", encoding="utf-8")
     with pytest.raises(stack.Stop, match=r"it stopped \(3\)") as stopped:
         stack.start(cfg, hold=True, wait=300)
-    assert "start.log" in str(stopped.value) and "Postgres did not start" in str(stopped.value)
+    assert "start.log" in str(stopped.value) and "the tunnel did not start" in str(stopped.value)
 
 
 def test_a_stop_waits_at_least_as_long_as_the_lanes_grace_and_two_minutes(stack):
@@ -1411,7 +1436,7 @@ def test_no_other_subprocess_call_is_made_but_the_steps_the_supervisor_and_its_c
     that keep the user's own console, or stay running, are listed here and nowhere else."""
     import ast
 
-    allowed = {"quiet_run", "run_step", "start"}  # start: the supervisor's launch; Child.start: the programs
+    allowed = {"quiet_run", "run_step", "start", "launch_supervisor"}  # start moved to launch_supervisor
     tree = ast.parse(STACK.read_text(encoding="utf-8"))
     found = []
 
@@ -1458,3 +1483,335 @@ def test_the_lanes_are_asked_again_for_a_minute_before_one_is_called_down(stack,
     clock.update(now=0.0, asks=0)
     monkeypatch.setattr(stack, "lane_health", lambda port: False)
     assert stack.lanes_answer(cfg) == [False] * 5 and clock["now"] >= 60, "given up only after the whole minute"
+
+
+# --- the tunnel for the app's reads (docs/PRD.md 28.14) ---------------------------------------------------------------
+
+USER_VPN_FILE = "vpn/mine.conf"
+
+
+def _settings_db(cfg, data: dict | None, version: int = 1) -> None:
+    import sqlite3
+
+    cfg.db_file.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(cfg.db_file) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS profile_versions (kind TEXT, version INTEGER, data TEXT)")
+        if data is not None:
+            db.execute("INSERT INTO profile_versions VALUES ('settings', ?, ?)", (version, json.dumps(data)))
+        db.commit()
+
+
+def test_the_tunnels_names_and_port_are_the_ones_the_app_and_the_runner_read(stack, tmp_path):
+    from app.settings import JobSearchSettings
+
+    assert stack.EGRESS_VARIABLE == "JOBSEARCH_" + "EGRESS_PROXY" and "egress_proxy" in JobSearchSettings.model_fields
+    scout = STACK.parents[2] / "scout" / "scout.mjs"
+    assert stack.EGRESS_VARIABLE in scout.read_text(encoding="utf-8")
+    cfg = config(stack, tmp_path)
+    assert stack.EGRESS_OFFSET == 200 and cfg.egress_port == cfg.port + 200
+    assert cfg.egress_url == f"http://127.0.0.1:{cfg.egress_port}"
+    assert stack.INFO_VARIABLE == "JOBSEARCH_" + "egress_info".upper()
+    assert "egress_info" in JobSearchSettings.model_fields
+    assert stack.INFO_OFFSET == 300 and cfg.info_port == cfg.port + 300
+    assert cfg.info_url == f"http://127.0.0.1:{cfg.info_port}"
+
+
+def test_the_programs_get_the_proxy_only_when_a_tunnel_runs_and_never_a_stale_one(stack, tmp_path):
+    cfg = config(stack, tmp_path, "", JOBSEARCH_EGRESS_PROXY="http://127.0.0.1:1")
+    assert stack.EGRESS_VARIABLE not in cfg.app_environment(False)
+    assert stack.EGRESS_VARIABLE not in cfg.lanes_environment()
+    assert cfg.app_environment(True, cfg.egress_url)[stack.EGRESS_VARIABLE] == cfg.egress_url
+    assert cfg.lanes_environment(cfg.egress_url)[stack.EGRESS_VARIABLE] == cfg.egress_url
+
+
+def test_the_programs_and_lanes_are_told_when_a_vpn_is_wanted_so_a_failed_tunnel_reads_nothing(stack, tmp_path):
+    from app.settings import JobSearchSettings
+
+    cfg = config(stack, tmp_path, "", JOBSEARCH_EGRESS_WANTED="1")
+    assert stack.EGRESS_WANTED_VARIABLE == "JOBSEARCH_" + "EGRESS_WANTED"
+    assert "egress_wanted" in JobSearchSettings.model_fields
+    assert stack.EGRESS_WANTED_VARIABLE not in cfg.app_environment(False, "")
+    assert stack.EGRESS_WANTED_VARIABLE not in cfg.lanes_environment("")
+    assert cfg.app_environment(False, "", True)[stack.EGRESS_WANTED_VARIABLE] == "1"
+    assert cfg.app_environment(True, "", True).get(stack.EGRESS_VARIABLE) is None, "wanted, but no tunnel: no proxy"
+    assert cfg.lanes_environment("", True)[stack.EGRESS_WANTED_VARIABLE] == "1"
+
+
+def test_the_launcher_reads_the_two_settings_from_the_newest_saved_version_and_never_fails_for_them(stack, tmp_path):
+    cfg = _sqlite_config(stack, tmp_path)
+    assert stack.egress_settings(cfg) == ("", ""), "no database file yet"
+    _settings_db(cfg, {"wireguard_config": "old.conf", "search_from": "FR"}, 1)
+    _settings_db(cfg, {"wireguard_config": f" {USER_VPN_FILE} ", "search_from": "de"}, 2)
+    assert stack.egress_settings(cfg) == (USER_VPN_FILE, "DE")
+    (tmp_path / "x").mkdir()
+    other = _sqlite_config(stack, tmp_path / "x")
+    _settings_db(other, None)
+    assert stack.egress_settings(other) == ("", ""), "no settings saved"
+    cfg.db_file.write_bytes(b"not a database")
+    assert stack.egress_settings(cfg) == ("", "")
+
+
+def test_the_wireproxy_file_points_at_the_owners_file_without_reading_it(stack, tmp_path):
+    cfg = config(stack, tmp_path)
+    mine = tmp_path / "vpn" / "mine.conf"
+    made = stack.wireproxy_config(cfg, str(mine))
+    assert made == cfg.run / "wireproxy.conf"
+    assert made.read_text(encoding="utf-8") == (
+        f"WGConfig = {mine.as_posix()}\n\n[http]\nBindAddress = 127.0.0.1:{cfg.egress_port}\n")
+    assert not (tmp_path / "vpn").exists(), "the owner's file is never copied or opened"
+
+
+def test_the_tunnel_is_a_child_only_when_the_config_file_and_the_program_are_there(stack, monkeypatch, tmp_path):
+    monkeypatch.setattr(stack, "supervisor_say", lambda text: None)
+    cfg = _sqlite_config(stack, tmp_path)
+    vpn = tmp_path / "mine.conf"
+    _settings_db(cfg, {})
+    assert stack.tunnel_child(cfg) is None, "the feature is off"
+    _settings_db(cfg, {"wireguard_config": str(vpn), "search_from": "DE"}, 2)
+    assert stack.tunnel_child(cfg) is None, "no config file"
+    vpn.write_text("[Interface]\n", encoding="utf-8")
+    assert stack.tunnel_child(cfg) is None, "no wireproxy yet"
+    cfg.wireproxy_exe.parent.mkdir(parents=True)
+    cfg.wireproxy_exe.write_bytes(b"x")
+    child = stack.tunnel_child(cfg)
+    assert child.name == "wireproxy"
+    # Changed on purpose (the owner, 2026-12-01, the tunnel counter; PRD 28.18): the command now carries the counter's
+    # loopback listener, `-i`, when its port is free. It was [exe, "-s", "-c", conf].
+    assert child.command == [str(cfg.wireproxy_exe), "-s", "-c", str(cfg.run / "wireproxy.conf"),
+                             "-i", f"127.0.0.1:{cfg.info_port}"]
+    assert "[Interface]" not in (cfg.run / "wireproxy.conf").read_text(encoding="utf-8")
+
+
+def _archive(stack, name: str) -> bytes:
+    import io
+    import tarfile
+
+    body = io.BytesIO()
+    with tarfile.open(fileobj=body, mode="w:gz") as tar:
+        data = b"fake program"
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    return body.getvalue()
+
+
+def test_setup_fetches_the_pinned_wireproxy_only_when_a_config_is_set_and_it_is_missing(stack, monkeypatch, tmp_path):
+    import hashlib
+
+    monkeypatch.setattr(stack, "say", lambda text: None)
+    monkeypatch.setattr(stack, "wireproxy_platform", lambda: "windows_amd64")
+    cfg = _sqlite_config(stack, tmp_path)
+    archive = _archive(stack, cfg.wireproxy_exe.name)
+    monkeypatch.setitem(stack.WIREPROXY_SHA256, "windows_amd64", hashlib.sha256(archive).hexdigest())
+    asked: list[str] = []
+
+    def fetch(url):
+        asked.append(url)
+        return archive
+
+    _settings_db(cfg, {})
+    stack.ensure_wireproxy(cfg, fetch)
+    assert asked == [] and not cfg.wireproxy_exe.exists(), "the feature is off: nothing is fetched"
+    _settings_db(cfg, {"wireguard_config": USER_VPN_FILE}, 2)
+    stack.ensure_wireproxy(cfg, fetch)
+    assert asked == ["https://github.com/pufferffish/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz"]
+    assert cfg.wireproxy_exe.read_bytes() == b"fake program"
+    stack.ensure_wireproxy(cfg, fetch)
+    assert len(asked) == 1, "kept: not fetched again"
+
+
+def test_a_download_that_is_not_the_pinned_release_is_refused_and_nothing_is_kept(stack, monkeypatch, tmp_path):
+    monkeypatch.setattr(stack, "say", lambda text: None)
+    monkeypatch.setattr(stack, "wireproxy_platform", lambda: "windows_amd64")
+    cfg = _sqlite_config(stack, tmp_path)
+    _settings_db(cfg, {"wireguard_config": USER_VPN_FILE})
+    with pytest.raises(stack.Stop, match="checksum does not match"):
+        stack.ensure_wireproxy(cfg, lambda url: _archive(stack, cfg.wireproxy_exe.name))
+    assert not cfg.wireproxy_exe.parent.exists()
+
+
+def test_the_pinned_wireproxy_release_and_its_platforms(stack, monkeypatch):
+    assert stack.WIREPROXY_VERSION == "v1.1.3"
+    assert stack.WIREPROXY_SHA256 == {
+        "windows_amd64": "bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f",
+        "darwin_amd64": "5d89742a0f381d9508d3ad828a0d300dceee24fa49015427eaff42a23f7a50bd",
+        "darwin_arm64": "28d34342c48c309b628d9c06ab4efc05b82fba49821f360605c02139c02547a5"}
+    monkeypatch.setattr(stack, "WINDOWS", True)
+    monkeypatch.setattr(stack.platform, "machine", lambda: "AMD64")
+    assert stack.wireproxy_platform() == "windows_amd64"
+    monkeypatch.setattr(stack.platform, "machine", lambda: "ARM64")
+    assert stack.wireproxy_platform() is None, "no Windows build for ARM is pinned"
+    monkeypatch.setattr(stack, "WINDOWS", False)
+    monkeypatch.setattr(stack.sys, "platform", "darwin")
+    assert stack.wireproxy_platform() == "darwin_arm64"
+    monkeypatch.setattr(stack.sys, "platform", "linux")
+    assert stack.wireproxy_platform() is None
+
+
+def test_setup_fetches_the_pinned_camoufox_build_and_requires_its_recorded_sha256_in_full(stack, monkeypatch):
+    from app.jobsearch.browser import camoufox as page_browser
+
+    assert stack.CAMOUFOX_BUILD == page_browser.BROWSER_BUILD
+    monkeypatch.setattr(stack, "say", lambda text: None)
+    monkeypatch.setattr(stack.sys, "platform", "win32")
+    cfg = SimpleNamespace(python=Path("python"))
+    ran: list[list[str]] = []
+    run = lambda command, **kw: ran.append(command)  # noqa: E731
+    pinned = stack.CAMOUFOX_SHA256
+    stack.ensure_camoufox_build(cfg, probe=lambda command: pinned, run=run)
+    assert ran == [], "found: nothing is fetched"
+    answers = iter([None, pinned])
+    stack.ensure_camoufox_build(cfg, probe=lambda command: next(answers), run=run)
+    assert ran == [["python", "-m", "camoufox", "fetch", stack.CAMOUFOX_BUILD]]
+    near = pinned[:8] + "0" * 56  # the first eight characters alone do not pin it
+    with pytest.raises(stack.Stop, match="not the pinned"):
+        stack.ensure_camoufox_build(cfg, probe=lambda command: near, run=run)
+    monkeypatch.setattr(stack.sys, "platform", "darwin")
+    ran.clear()
+    stack.ensure_camoufox_build(cfg, probe=lambda command: None, run=run)
+    assert ran == [], "no Mac build is pinned: nothing is fetched"
+
+
+def test_the_page_browser_pins_are_the_ones_the_install_docs_name(stack):
+    """R-BRW-13: the build and the sha256 `docs/install.md` tells a person to fetch, the launcher's pins, the page
+    browser's build and the locked package version are one and the same."""
+    from app.jobsearch.browser import camoufox as page_browser
+
+    build = "official/152.0.4-beta.31"
+    sha256 = "ed63ea51d2a07f99bacdae0f43b9ff5518bfc9ac2f15d84e2251fe06c7141e81"
+    assert stack.CAMOUFOX_BUILD == build == page_browser.BROWSER_BUILD
+    assert stack.CAMOUFOX_SHA256 == sha256
+    backend = Path(__file__).resolve().parents[2]
+    assert '"camoufox==0.5.9"' in (backend / "pyproject.toml").read_text(encoding="utf-8")
+    assert "\ncamoufox==0.5.9 " in (backend / "requirements.lock").read_text(encoding="utf-8")
+    install = backend.parents[1] / "docs" / "install.md"
+    if install.exists():  # the docs are not in the backend's image
+        text = install.read_text(encoding="utf-8")
+        assert build in text and sha256 in text and "`camoufox` 0.5.9" in text
+
+
+def test_a_child_is_asked_to_finish_once_and_a_second_ask_sends_nothing(stack, monkeypatch, tmp_path):
+    """The server quits without finishing on a second Ctrl+Break, so the page and the engine, asked together by the stop
+    and then finished one after the other, are signalled once each (2026-12-01: a stop takes seconds)."""
+    sent = []
+    child = stack.Child("engine", ["x"], tmp_path, {}, None, tmp_path)
+    child.proc = SimpleNamespace(send_signal=sent.append, poll=lambda: None, pid=1, wait=lambda timeout=None: 0)
+    child.ask()
+    child.ask()
+    assert child.finish(5) is True
+    assert len(sent) == 1
+
+
+# --- a slow-starting program is not killed (found in the 2026-12-01 review: db-turn-01, -08, -10, -11) ---------------
+
+
+def test_the_engines_grace_outlasts_the_wait_the_smoke_test_gives_a_first_start(stack):
+    assert stack.WATCH_ENGINE_GRACE > stack.SMOKE_ENGINE_WAIT
+
+
+def test_a_page_that_says_it_is_starting_is_not_counted_against_even_past_its_grace(stack, monkeypatch, tmp_path):
+    cfg = _sqlite_config(stack, tmp_path)
+    page, watch = _App("page"), stack.Watch(every=1, fails=2, grace=5)
+    watch.restart(0)
+    starting = {"status": "starting"}
+    ended = [stack.watch_child(cfg, page, watch, cfg.app_url, t, ask=lambda url: starting) for t in range(1, 40)]
+    assert not any(ended) and page.ended == 0
+
+
+def test_a_page_that_answered_once_and_then_says_starting_is_counted(stack, monkeypatch, tmp_path):
+    cfg = _sqlite_config(stack, tmp_path)
+    page, watch = _App("page"), stack.Watch(every=1, fails=2, grace=5)
+    watch.restart(0)
+    answers = iter([{"status": "ok"}, {"status": "starting"}, {"status": "starting"}])
+    ended = [stack.watch_child(cfg, page, watch, cfg.app_url, t, ask=lambda url: next(answers)) for t in (1, 2, 3)]
+    assert ended == [False, False, True]
+
+
+def test_an_engine_that_has_not_answered_yet_is_not_ended_within_its_grace(stack, monkeypatch, tmp_path):
+    cfg = _sqlite_config(stack, tmp_path)
+    engine, watch = _App("engine"), stack.Watch(every=15, fails=6, grace=stack.WATCH_ENGINE_GRACE)
+    watch.restart(0)
+    ended = [stack.watch_child(cfg, engine, watch, cfg.engine_url, t, ask=lambda url: None)
+             for t in range(15, int(stack.SMOKE_ENGINE_WAIT) + 1, 15)]
+    assert not any(ended) and engine.ended == 0
+
+
+def test_the_smoke_test_waits_out_a_page_that_says_starting(stack, monkeypatch, tmp_path):
+    cfg = _sqlite_config(stack, tmp_path)
+    waited = []
+    monkeypatch.setattr(stack, "health", lambda url: {"status": "starting"})
+
+    def wait(url, seconds, alive=None):
+        waited.append((url, seconds))
+        return None
+
+    monkeypatch.setattr(stack, "wait_for_health", wait)
+    monkeypatch.setattr(stack, "fetch", lambda *a, **k: (200, {}, b"PK"))
+    monkeypatch.setattr(stack, "live_events", lambda *a, **k: ["hello", "resync"])
+    stack.smoke(cfg, lanes=False)
+    assert (cfg.app_url, stack.SMOKE_PAGE_WAIT) in waited
+
+
+def test_off_windows_a_pid_file_whose_start_time_differs_is_not_ours(stack, monkeypatch, tmp_path):
+    monkeypatch.setattr(stack, "WINDOWS", False)
+    monkeypatch.setattr(stack, "_start_stamp", lambda pid: 111)
+    monkeypatch.setattr(stack.sys, "platform", "linux")  # the real probe is never reached
+    monkeypatch.setattr(stack, "_alive", lambda pid: True)
+    mine = stack.PidFile(tmp_path, "child")
+    mine.write(os.getpid())
+    assert mine.live() == os.getpid()
+    monkeypatch.setattr(stack, "_start_stamp", lambda pid: 222)  # the number now belongs to a later process
+    assert mine.live() is None
+    mine.path.write_text(json.dumps({"pid": os.getpid(), "mark": 0}), encoding="utf-8")
+    assert mine.live() == os.getpid(), "a file written before start times were kept is still honoured"
+
+
+def test_on_real_windows_a_process_mark_never_sends_signal_zero(stack, monkeypatch):
+    """os.kill(pid, 0) on Windows is CTRL_C_EVENT, sent to every process on the console: the nightly check died of it.
+    The WINDOWS flag is faked off here and the probe is recorded, so nothing is ever sent."""
+    sent = []
+    monkeypatch.setattr(stack.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    monkeypatch.setattr(stack, "WINDOWS", False)
+    monkeypatch.setattr(stack.sys, "platform", "win32")
+    monkeypatch.setattr(stack, "_filetime", lambda pid: 5)
+    assert stack.process_mark(4321) == 5
+    assert (4321, 0) not in sent and sent == []
+
+
+def test_a_start_time_is_read_for_a_live_process_off_windows(stack, monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("Windows keeps its own creation time")
+    monkeypatch.setattr(stack, "WINDOWS", False)
+    if not Path("/proc/self/stat").exists() and not stack.shutil.which("ps"):
+        pytest.skip("no /proc and no ps here")
+    first = stack.process_mark(os.getpid())
+    assert first and first == stack.process_mark(os.getpid())
+    assert stack.process_mark(999999999) is None
+
+
+def test_a_child_declares_why_it_ended(stack, tmp_path):
+    child = stack.Child("x", ["x"], tmp_path, {}, None, tmp_path)
+    assert child.ended_why is None
+
+
+def test_a_taken_counter_port_starts_the_tunnel_without_its_counter_and_says_so(stack, monkeypatch, tmp_path):
+    said: list[str] = []
+    monkeypatch.setattr(stack, "supervisor_say", said.append)
+    monkeypatch.setattr(stack, "port_is_free", lambda port, udp: False)
+    cfg = _sqlite_config(stack, tmp_path)
+    vpn = tmp_path / "mine.conf"
+    vpn.write_text("x", encoding="utf-8")
+    _settings_db(cfg, {"wireguard_config": str(vpn), "search_from": "DE"})
+    cfg.wireproxy_exe.parent.mkdir(parents=True)
+    cfg.wireproxy_exe.write_bytes(b"x")
+    child = stack.tunnel_child(cfg)
+    assert child.command == [str(cfg.wireproxy_exe), "-s", "-c", str(cfg.run / "wireproxy.conf")]
+    assert any(f"port {cfg.info_port} is taken" in line for line in said)
+
+
+def test_the_counter_address_reaches_the_engine_only_when_given_and_never_the_lanes(stack, tmp_path, monkeypatch):
+    cfg = config(stack, tmp_path)
+    monkeypatch.setitem(cfg.environ, stack.INFO_VARIABLE, "http://127.0.0.1:1")
+    assert stack.INFO_VARIABLE not in cfg.app_environment(False, cfg.egress_url), "an old shell's value never leaks"
+    assert cfg.app_environment(False, cfg.egress_url, False, cfg.info_url)[stack.INFO_VARIABLE] == cfg.info_url
+    assert stack.INFO_VARIABLE not in cfg.lanes_environment(cfg.egress_url, True)

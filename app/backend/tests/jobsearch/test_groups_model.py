@@ -208,7 +208,7 @@ def test_a_built_in_ask_takes_no_id_of_a_group_or_a_statement():
 
 
 OLD = {"sections_off": [], "asks": [ask("ask-a", points=2, section="posting")], "by_role": {}, "old_scale": None,
-       "notes": [], "built_ins_given": ["responsibilities"]}
+       "built_ins_given": ["responsibilities"]}
 
 
 def test_a_document_with_no_groups_reads_as_before_and_dumps_with_the_new_fields_empty():

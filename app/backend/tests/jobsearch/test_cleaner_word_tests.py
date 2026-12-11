@@ -44,7 +44,8 @@ YEARS = ["Minimum 5 years of experience.", "Min. of 4 years in a similar role.",
          "10 or more years of relevant experience.", "2 to 4 years in a related role.", "Needs 6 years of experience.",
          "At least 1 year of experience."]
 YEARS_FILLED = ["Requires 7 years of experience.", "Needs 3-5 years of experience in programs.",
-                "8 years in a related field is required.", "We want 10+ years of experience leading a team."]
+                "8 years of experience in a related field is required.",
+                "We want 10+ years of experience leading a team."]
 DEGREES = [
     "A PhD is required.", "Ph.D required.", "Doctorate required.", "A doctoral degree is required.",
     "A Juris Doctor is required.", "Master's degree required.", "Masters degree is required.",
@@ -69,15 +70,6 @@ CLEARANCE = [
     "Security clearance.", "Interim clearance.", "Active clearance.", "Public trust position.", "Polygraph required.",
     "Clearance is required.", "Clearance needed.", "Secret clearance preferred.", "No clearance required.",
     "This role does not require a clearance.", "Clearance is not required.", "A clearance isn't required."]
-SELLING = [
-    "Sales experience is required.", "Selling to enterprise accounts.", "Own business development for the region.",
-    "Business-development lead.", "Biz dev manager role.", "Biz-dev partner.", "New business growth.",
-    "Carry a quota every quarter.", "Quotas are set yearly.", "Track bookings weekly.", "A booking target.",
-    "Own the sales pipeline.", "Manage the revenue pipeline.", "Own deal pipelines.", "A client pipeline.",
-    "A customer pipeline.", "The prospect pipeline.", "An opportunity pipeline.", "The account pipeline.",
-    "Hit the revenue target.", "Revenue goals matter.", "Find new clients.", "Win new customers.",
-    "Open new accounts.", "Land new logos.", "Close deals every month.", "Closing the sale.",
-    "Closed two big contracts.", "Close 3 new business."]
 EQUAL_OPPORTUNITY = [
     "We are an equal opportunity employer and a great place to work for all of us.",
     "Equal employment opportunity statement for every applicant here.",
@@ -113,7 +105,7 @@ QUIET = ["We make widgets and love our team.", "Lead the weekly review with the 
 #: patterns alone do.
 READERS = [
     (pf.experience_from_text, YEARS), (sf.years_from_text, YEARS_FILLED), (_degrees, DEGREES),
-    (sf.degree_from_text, DEGREES_FILLED), (pf.clearance_from_text, CLEARANCE), (pf.bd_candidates, SELLING),
+    (sf.degree_from_text, DEGREES_FILLED), (pf.clearance_from_text, CLEARANCE),
     (_boilerplate, EQUAL_OPPORTUNITY), (_boilerplate, BENEFITS[:-1]), (_shortened, SHORTENED)]
 
 
@@ -148,7 +140,7 @@ def test_a_word_test_never_says_no_where_an_ignore_case_search_for_the_word_woul
 
 
 def test_a_stem_is_lower_case_so_it_can_be_found_in_the_lowered_sentence():
-    lists = (cleanse._EEO_STEMS, cleanse._BENEFIT_STEMS, pf._DEGREE_STEMS, pf._CLEARANCE_STEMS, pf._BD_STEMS,
+    lists = (cleanse._EEO_STEMS, cleanse._BENEFIT_STEMS, pf._DEGREE_STEMS, pf._CLEARANCE_STEMS,
              sf._DEGREE_STEMS, whole._SHORT_STEMS)
     assert all(stem and stem == stem.lower() for stem_list in lists for stem in stem_list)
 

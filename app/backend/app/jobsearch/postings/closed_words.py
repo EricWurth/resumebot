@@ -1,5 +1,5 @@
 """The words a page uses when the posting it was meant to show is closed or missing: one list, for every check that
-reads a page for that (Go's checks in code and in the app's Chrome, `go_checks.closed_words`; the code-first browser
+reads a page for that (Go's checks in code, `go_checks.closed_words`; the code-first browser
 worker's removed listing, `browser_code.page_state`).
 
 It is a quick extra signal beside Go's main check, which compares the page with the posting held
@@ -51,7 +51,6 @@ CLOSED_PHRASES: tuple[str, ...] = (
     r"(?:is (?:now |already )?|has (?:now |already )?been )(?:no longer available|removed|closed|filled|expired)",
     r"(?:job|posting|listing) (?:posting )?(?:has )?(?:now |already )?expired",
     r"(?:job|posting|position|opportunity) (?:is|has) (?:now |already )?closed",
-    r"\bno longer available\b",
     r"(?:job|position|posting|page|opportunity) (?:you (?:are|were) looking for )?no longer exists",
     # The page, or the job, is not there.
     r"(?:page|job|position|posting|opportunity) (?:that )?you(?: are|'re| were)? (?:looking for|trying to (?:reach|"

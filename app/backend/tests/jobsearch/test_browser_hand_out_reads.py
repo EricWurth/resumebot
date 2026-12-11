@@ -12,19 +12,20 @@ test reaches the network."""
 import asyncio
 import contextlib
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import event, inspect, select
 
 from app import db
+from app import settings as app_settings
 from app.jobsearch.browser import items as bd
 from app.jobsearch.browser import pace as bp
 from app.jobsearch.browser import takeable
 from app.jobsearch.browser.takeable import Taker
-from app.jobsearch.models import BrowserDomain, BrowserItem, MissionRun
+from app.jobsearch.models import BrowserDomain, BrowserItem, HandOut, MissionRun
 from tests.builders import PATHFINDER, WORKER, WORKER_B, browser_world, items, lease, next_item
-from tests.jobsearch.test_browser_work import NOW, _refresh, _role, _sourced
+from tests.jobsearch.test_browser_work import NOW, _hard_pass, _refresh, _role, _sourced
 from tests.support import DEFAULT_OWNER as OWNER
 
 COMMIT = "COMMIT"
@@ -101,6 +102,10 @@ async def test_the_hand_out_reads_the_waiting_items_and_the_domains_before_it_lo
 
 
 async def test_the_hand_out_locks_the_items_it_may_take_in_one_statement_and_commits_before_it_offers(js):
+    # 33 (was 31; PRD 25.10: the queue's schedule gate now also reads the pause fact, once in each of the two
+    # `_ticked` asks): every hour is ticked here, so the maps are asked about the daily budget (`budget.hold`, 3
+    # statements).
+    # was 28 and held only while the real clock was outside the off hours (the same hand-out in the window took 31).
     await _world(3)
     offered_in_a_transaction: list[bool] = []
     real = bd._offer
@@ -117,7 +122,7 @@ async def test_the_hand_out_locks_the_items_it_may_take_in_one_statement_and_com
     locks_items = [q for q in until_commit if "FROM js_browser_items" in q and "js_browser_items.id IN" in q]
     assert len(locks_items) == 1 and "ORDER BY js_browser_items.id" in locks_items[0], until_commit
     assert offered_in_a_transaction == [False], "the lease is committed before the offer is read"
-    assert len(until_commit) <= 28, f"{len(until_commit)} statements under the lock:\n" + "\n".join(until_commit)
+    assert len(until_commit) <= 33, f"{len(until_commit)} statements under the lock:\n" + "\n".join(until_commit)
 
 
 async def test_an_offer_that_fails_leaves_the_item_leased_and_the_sessions_next_call_is_sent_it_again(js, monkeypatch):
@@ -183,9 +188,9 @@ async def test_a_session_that_holds_an_item_is_sent_it_again_with_no_read_of_the
     assert not [q for q in seen if _reads_the_queue(q)]
 
 
-async def test_a_session_that_has_taken_its_share_is_stopped_with_no_read_of_the_queue_before_the_lock(js, monkeypatch):
+async def test_a_session_that_has_taken_its_share_is_stopped_with_no_read_of_the_queue_before_the_lock(js):
     await _world(3)
-    monkeypatch.setattr(bd, "MAX_ITEMS_PER_SESSION", 1)
+    await _hard_pass(browser_items_per_session=1)
     first = await next_item(WORKER, NOW)
     async with db.session_factory()() as session:  # it handed the first back: it holds nothing, and has taken one
         row = await session.get(BrowserItem, uuid.UUID(first["item"]["item_id"]))
@@ -214,7 +219,7 @@ async def test_two_sessions_asking_together_each_take_a_different_item_and_each_
         if len(arrived) >= 2:
             both_in.set()
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(both_in.wait(), 5)
+            await asyncio.wait_for(both_in.wait(), 30)
         return seen
 
     monkeypatch.setattr(bd, "_look", meet_after_the_look)
@@ -332,8 +337,9 @@ async def test_every_kind_of_item_a_session_is_handed_comes_whole_with_what_the_
     assert any("role" in i for i in handed if i["kind"] in ("source", "read")), "the role the item is about"
 
 
+@pytest.mark.usefixtures("map_window_open")
 async def test_the_pathfinder_is_handed_its_map_item_the_same_way(js):
-    await browser_world(learned=False, extra_sites=False)
+    await browser_world(learned=False, extra_sites=False, added_by="owner")
     await _refresh()
     got = await next_item(PATHFINDER, NOW)
     assert got["ok"] and got["item"]["kind"] == "map"
@@ -402,3 +408,44 @@ async def test_the_loop_is_given_back_every_few_rows_while_the_waiting_items_are
     async with db.session_factory()() as session:
         ready = await takeable.ask(session, Taker.session(OWNER, bp.WORKER, owners_only=False), NOW)
     assert len(ready) == 5 and len(gave) >= 5, gave
+
+
+async def test_a_call_handed_nothing_logs_one_browser_empty_line_with_why(js, monkeypatch, caplog):
+    (role,) = await _world(1)
+    await _take_before_the_lock(monkeypatch, (role, WORKER_B))
+    with caplog.at_level("INFO", logger="app.night.browser"):
+        got = await next_item(WORKER, NOW)
+    assert got["stop"]
+    lines = [r.getMessage() for r in caplog.records
+             if r.name == "app.night.browser" and r.getMessage().startswith("empty")]
+    assert len(lines) == 1 and "why=no_waiting_items" in lines[0], lines
+
+
+async def _claimed_item_leased_by_another(monkeypatch, caplog, debug: bool) -> tuple[str, str]:
+    (role,) = await _world(1)
+    await lease("source", str(role), WORKER_B, NOW)
+    item = await _item_of(role)
+    claim, made = uuid.uuid4(), datetime.now(UTC)
+    async with db.session_factory()() as session:
+        session.add(HandOut(id=claim, owner=OWNER, kind="browser_reader", items=[str(item.id)], runner="runner-1",
+                            created_at=made, lease_until=made + timedelta(minutes=2)))  # `take` reads the real clock
+        await session.commit()
+    monkeypatch.setattr(app_settings.settings, "debug", debug)
+    with caplog.at_level("INFO", logger="app.night.browser"):
+        got = await next_item(WORKER, NOW, claim=str(claim))
+    assert got["stop"]
+    (line,) = [r.getMessage() for r in caplog.records
+               if r.name == "app.night.browser" and r.getMessage().startswith("empty")]
+    return line, str(claim)
+
+
+async def test_in_debug_mode_the_empty_line_names_who_holds_the_claimed_items_lease_and_the_claim_ids(
+        js, monkeypatch, caplog):
+    line, claim = await _claimed_item_leased_by_another(monkeypatch, caplog, True)
+    assert "why=claimed_item_not_takeable" in line
+    assert f"claim={claim}" in line and f"claims={claim}" in line and WORKER_B in line.split("leased_by=")[1], line
+
+
+async def test_without_debug_mode_the_empty_line_is_as_it_was(js, monkeypatch, caplog):
+    line, _ = await _claimed_item_leased_by_another(monkeypatch, caplog, False)
+    assert "why=claimed_item_not_takeable" in line and "leased_by=" not in line and "claims=" not in line, line

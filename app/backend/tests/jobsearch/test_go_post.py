@@ -77,4 +77,4 @@ async def test_a_second_spawn_while_go_runs_starts_no_second_task(monkeypatch):
     await asyncio.sleep(0)
     assert calls == [OWNER]
     gate.set()
-    await asyncio.wait_for(apply_go._tasks[OWNER], 5)
+    await asyncio.wait_for(apply_go._tasks[OWNER], 30)

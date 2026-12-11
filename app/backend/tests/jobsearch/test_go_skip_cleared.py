@@ -15,7 +15,7 @@ from tests.jobsearch.test_go_checks import _add, _packet, _roles, role
 from tests.support import OWNER
 
 FAILED = "The packet could not be built: the writer did not finish it. Ask for it from its page."
-GAP = "Applied to Firm a 3 days ago."
+GAP = "Two applications to Firm a in the last 14 days; a place is expected on Dec 5."
 NO_LINK = "It has no apply link."
 
 

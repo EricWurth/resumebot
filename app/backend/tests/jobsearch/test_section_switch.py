@@ -24,7 +24,7 @@ from app.jobsearch.profile import schema as p
 from app.jobsearch.profile import scoring as ps
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile import views as pv
-from tests.support import EXAMPLE_SYSTEM, LOCATIONS, OWNER, PROFILE, load_profile
+from tests.support import EXAMPLE_SYSTEM, LOCATIONS, NO_SCREEN, OWNER, PROFILE, load_profile
 
 TODAY = date(2026, 10, 10)
 
@@ -55,7 +55,9 @@ def test_a_new_install_has_every_section_on_and_nothing_set_so_nothing_is_checke
 
 def test_the_sections_are_the_seven_of_the_outline_for_gates_and_for_scoring_alike():
     assert gate_words.SECTION_IDS == pb.SECTION_IDS
-    assert pg.GateSet(sections_off=["preferred", "company", "company"]).sections_off == ["company", "preferred"], (
+    # Edited for PRD 30.4 (2026-11-17/18): a GateSet reads its switches onto its rows and keeps none, so the order is
+    # asked of a role's tab, which keeps its own list; an unknown id is still refused.
+    assert pg.RoleGates(sections_off=["preferred", "company", "company"]).sections_off == ["company", "preferred"], (
         "once each, in the page's order")
     with pytest.raises(ValueError, match="sections_off"):
         pg.GateSet(sections_off=["elsewhere"])
@@ -67,14 +69,16 @@ def test_the_sections_are_the_seven_of_the_outline_for_gates_and_for_scoring_ali
         ps.Scoring(sections_off=["overall"])
 
 
-def test_a_document_in_the_current_shape_has_no_switch_on_a_line():
-    doc = {"sections_off": ["preferred"], "other": [{"id": "x", "kind": "rule", "section": "preferred", "text": "X"}]}
+def test_a_gate_row_has_its_own_tick_and_an_ask_has_none():
+    # Edited for PRD 30.4 (the owner, 2026-11-17): Hard pass rows each carry an `on` tick, where a line, the pay and the
+    # work location had none before. A document stored without it loads ticked. Edited again for PRD 30.6 (the owner,
+    # 2026-11-17/18): an ask in Prioritization has its own tick too (old: `Ask(on=True)` was refused as an extra field;
+    # new: it loads, defaulting to on, and an unticked ask counts for nothing).
+    doc = {"sections_off": [], "other": [{"id": "x", "kind": "rule", "section": "preferred", "text": "X"}]}
     gates = gates_from(doc)
-    assert "on" not in gates.other[0].model_dump() and "on" not in gates.compensation.model_dump()
-    assert "on" not in gates.location.model_dump()
+    assert gates.other[0].on is True and gates.compensation.on is True and gates.location.on is True
     assert pg.GateSet.model_validate(gates.model_dump(mode="json")) == gates
-    with pytest.raises(ValueError):
-        ps.Ask(id="a", says="A", points=1, on=True)  # an ask has no switch of its own either
+    assert ps.Ask(id="a", says="A", points=1).on is True and ps.Ask(id="a", says="A", points=1, on=False).on is False
 
 
 # --- Gates: an off section stops nothing ----------------------------------------------------------------------------
@@ -195,7 +199,7 @@ NOW = datetime(2026, 10, 10, 5, 30, tzinfo=UTC)
 async def sifted(session, *off: str) -> dict[str, str | None]:
     """Filter four made-up postings (a gated employer's, a place no one works from, pay under the amount, one that
     passes) with these sections of Gates switched off; each posting's id and the rule that stopped it."""
-    await load_profile(session, OWNER)
+    await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN})
     profile = await profile_store.current(session, OWNER)
     profile.gates.sections_off = list(off)
     fab = await employers.find_or_make(session, OWNER, "Fabrikam")
@@ -419,7 +423,11 @@ async def test_the_switches_are_saved_and_read_back_and_the_possible_points_foll
                                                              "why": "off"}))
     assert off.status_code == 200 and off.json()["saved"] is True
     after = (await client.get("/api/v1/profile")).json()
-    assert after["scoring"]["sections_off"] == ["qualifications"]
+    # Edited for PRD 30.6 (2026-11-17/18): old, the page read back `sections_off == ["qualifications"]` and a role's tab
+    # `{"analysts": {"sections_off": ["qualifications"]}}`; new, the switches are read onto the rows (the Qualifications
+    # asks are unticked) and every list is empty. What a tab can earn is as before.
+    assert after["scoring"]["sections_off"] == []
+    assert {a["id"]: a["on"] for a in after["scoring"]["asks"]}["degree"] is False
     assert {a["id"] for a in after["scoring"]["asks"]} >= {"degree", "statistics"}, "the asks stay on the page"
     assert after["fit_possible"] == before["fit_possible"] - 2
     assert after["fit_possible_by_role"]["analysts"] == before["fit_possible_by_role"]["analysts"] - 2, (
@@ -428,15 +436,19 @@ async def test_the_switches_are_saved_and_read_back_and_the_possible_points_foll
     assert (await client.put("/api/v1/profile/scoring", json={"data": own, "why": "off for the analysts"})).json()[
         "saved"] is True
     after = (await client.get("/api/v1/profile")).json()
-    assert after["scoring"]["by_role"] == {"analysts": {"sections_off": ["qualifications"]}}
+    assert after["scoring"]["by_role"] == {"analysts": {"sections_off": []}}
     assert after["fit_possible_by_role"]["analysts"] == before["fit_possible_by_role"]["analysts"] - 3
     assert after["fit_possible_by_role"]["builders"] == before["fit_possible_by_role"]["builders"] - 2
     assert (await client.put("/api/v1/profile/gates", json={"data": PROFILE["gates"], "why": "first"})).json()["saved"]
     gates = {**PROFILE["gates"], "sections_off": ["posting", "preferred"]}
     assert (await client.put("/api/v1/profile/gates", json={"data": gates, "why": "off"})).json()["saved"] is True
-    assert (await client.get("/api/v1/profile")).json()["gates"]["sections_off"] == ["posting", "preferred"]
+    # Edited for PRD 30.4 (2026-11-17/18): old, the page read back `sections_off == ["posting", "preferred"]` and the
+    # history said "set sections off"; new, the switches are read onto the rows (the work location is unticked) and
+    # the list is empty.
+    saved = (await client.get("/api/v1/profile")).json()["gates"]
+    assert saved["sections_off"] == [] and saved["location"]["on"] is False
     history = (await client.get("/api/v1/profile/gates/history")).json()["versions"]
-    assert history[0]["changed"] == ["set sections off"]
+    assert history[0]["changed"] == ["changed location"]
     refused = await client.put("/api/v1/profile/gates", json={"data": {"sections_off": ["somewhere"]}})
     assert refused.status_code == 422 and "sections_off" in refused.json()["detail"]
 

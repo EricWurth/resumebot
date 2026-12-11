@@ -21,6 +21,7 @@ from app.jobsearch.postings import text as posting_text
 from app.sites import registry
 from tests.builders import browser_card, browser_world, scan_hand_in
 from tests.jobsearch.made_up_sites_b import made_up_boards  # noqa: F401 (used through pytestmark)
+from tests.jobsearch.text_layers import raw_text_of
 from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS
 
 pytestmark = pytest.mark.usefixtures("made_up_boards")
@@ -134,10 +135,10 @@ def test_a_text_handed_in_whole_is_refused_for_the_first_reason_it_has_and_one_t
 # --- of_posting: the text a posting holds, by where it came from ------------------------------------------------------
 
 
-def _posting(text, system=EXAMPLE_SYSTEM, detail_at=SEEN) -> JobPosting:
+def _posting(system=EXAMPLE_SYSTEM, detail_at=SEEN) -> JobPosting:
     return JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=system, ext_id="1", company="Fabrikam",
                       title="Programs Lead", match_key="fabrikam|programs lead", first_seen=SEEN, last_seen=SEEN,
-                      links=[], text=text, detail_at=detail_at)
+                      links=[], detail_at=detail_at)
 
 
 def test_a_posting_holds_a_text_only_from_a_source_whole_and_from_300_characters():
@@ -145,21 +146,21 @@ def test_a_posting_holds_a_text_only_from_a_source_whole_and_from_300_characters
     answer_300 = ("A job system's own answer, past a snippet, short of what a page must show. "
                   * 5)[:cleansed.MIN_TEXT + 20]
     assert whole.thin(snippet_300) and not whole.thin(answer_300)
-    assert whole.of_posting(_posting("  " + WHOLE + "  ")) == WHOLE, "stripped, verbatim"
-    assert whole.of_posting(_posting(snippet_300)) == "", "a snippet is no text"
-    assert whole.of_posting(_posting(PAGE_DUMP)) == "", "a page read whole is no text"
-    assert whole.of_posting(_posting(None)) == ""
+    assert whole.of_text(_posting(), "  " + WHOLE + "  ") == WHOLE, "stripped, verbatim"
+    assert whole.of_text(_posting(), snippet_300) == "", "a snippet is no text"
+    assert whole.of_text(_posting(), PAGE_DUMP) == "", "a page read whole is no text"
+    assert whole.of_text(_posting(), None) == ""
     for system in (ats.OWN_SITE, OTHER_SYSTEM, EXAMPLE_SYSTEM):
-        assert whole.of_posting(_posting(WHOLE, system)) == WHOLE, system
+        assert whole.of_text(_posting(system), WHOLE) == WHOLE, system
     for system in (ats.BROWSER, ats.SCOUT, ats.IMPORT, ats.OWNER, ats.JOB_SITE, "boardone"):
-        assert whole.of_posting(_posting(WHOLE, system)) == "", f"{system} is no source's own system"
-    assert whole.of_posting(_posting(WHOLE, ats.BROWSER, detail_at=None)) == "", "a browser snippet, never opened"
+        assert whole.of_text(_posting(system), WHOLE) == "", f"{system} is no source's own system"
+    assert whole.of_text(_posting(ats.BROWSER, detail_at=None), WHOLE) == "", "a browser snippet, never opened"
 
 
 def test_the_two_thresholds_stay_two_a_systems_own_answer_is_kept_at_300_and_a_page_is_not():
     answer = ("A job system's own answer, past a snippet, short of what a page must show. " * 5)[:400]
     assert 300 <= len(answer) < 500
-    assert whole.of_posting(_posting(answer)) == answer.strip(), "the system's reader gave it: kept from 300"
+    assert whole.of_text(_posting(), answer) == answer.strip(), "the system's reader gave it: kept from 300"
     assert whole.why_not(answer) is not None, "a page or a capture of that size is a snippet or a cookie notice"
     assert whole.why_not(answer + " " + answer) is None, "from 500 it may be a whole page"
 
@@ -173,7 +174,7 @@ async def _role_with_source(session, **more) -> Opportunity:
                        source_kind="employer", sourced_at=SEEN, **more)
     session.add(role)
     await session.flush()
-    session.add(_posting(None, ats.OWNER))
+    session.add(_posting(ats.OWNER))
     await session.flush()
     return role
 
@@ -201,9 +202,13 @@ async def _accept_employer(text) -> object:
 
 
 async def _name_posting(text) -> object:
-    posting = _posting(None, ats.OWNER)
-    named = add_link.name_posting(posting, {"title": "Programs Lead", "company": "Fabrikam", "text": text}, SEEN)
-    return named, posting.text
+    posting = _posting(ats.OWNER)
+    async with db.session_factory()() as session:
+        session.add(posting)
+        await session.flush()
+        named = await add_link.name_posting(
+            session, posting, {"title": "Programs Lead", "company": "Fabrikam", "text": text}, SEEN)
+        return named, await raw_text_of(session, posting) or None
 
 
 async def _hand_back(text) -> object:
@@ -217,7 +222,7 @@ async def _hand_in(text) -> object:
     await browser_world()
     reply = await scan_hand_in([browser_card(1, description=text)], now=SEEN)
     async with db.session_factory()() as session:
-        return reply["not_kept"], (await session.scalar(select(JobPosting))).text
+        return reply["not_kept"], await raw_text_of(session, await session.scalar(select(JobPosting)))
 
 
 #: Each way a text comes in, run with a text that is not a posting's: what it answers and what it kept.

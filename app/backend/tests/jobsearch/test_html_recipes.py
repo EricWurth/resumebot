@@ -1,6 +1,6 @@
 """HTML recipes (docs/PRD.md path 49): a site whose postings are in the page's own HTML is read by selectors recorded
 from the rendered page and run on a plain fetch, with no browser. Every site, page and word is made up; no test
-reaches the network, a model or a real browser: `FakeFetcher` is the polite fetcher and `FakeChrome` plays the
+reaches the network, a model or a real browser: `FakeFetcher` is the polite fetcher and `FakeBrowser` plays the
 rendered page."""
 
 import json
@@ -25,7 +25,7 @@ from app.sites import html_select as hs
 from app.sites import skills, where_view
 from app.sites.models import Site, SiteRecipe, SiteRecording
 from tests.builders import browser_world
-from tests.support import OWNER
+from tests.support import OWNER, scripted_tab
 
 NOW = datetime(2026, 10, 27, 1, 0, tzinfo=UTC)
 HOST = "careers.example.test"
@@ -79,8 +79,8 @@ class FakeFetcher:
         pass
 
 
-class FakeChrome:
-    """The app's Chrome over DevTools: a page is whatever `pages` holds for the address loaded, as rendered."""
+class FakeBrowser:
+    """The page browser over DevTools: a page is whatever `pages` holds for the address loaded, as rendered."""
 
     def __init__(self, pages: dict[str, str], status: int = 200) -> None:
         self.pages, self.status = pages, status
@@ -201,6 +201,18 @@ async def test_a_page_that_repeats_ends_the_walk_and_says_so():
                          f"https://{HOST}/openings?page=3": listing([1, 2], next_to="/openings?page=4")})
     got = await html_recipe.run(fetch, _parsed())
     assert len(got.postings) == 2 and got.truncated and "repeated" in (got.note or "")
+
+
+async def test_the_walk_stops_at_the_owners_most_pages_and_says_so():
+    """Old: 400 pages, fixed in code. New: the owner's `site_read_pages` (default 400)."""
+    pages = {START: listing([1, 2], next_to="/openings?page=2"),
+             f"https://{HOST}/openings?page=2": listing([3, 4], next_to="/openings?page=3"),
+             f"https://{HOST}/openings?page=3": listing([5])}
+    fetch = FakeFetcher(dict(pages))
+    got = await html_recipe.run(fetch, _parsed(), most_pages=2)
+    assert len(fetch.got) == 2 and len(got.postings) == 4 and got.truncated and "2 pages were read" in (got.note or "")
+    whole = FakeFetcher(dict(pages))
+    assert len((await html_recipe.run(whole, _parsed())).postings) == 5, "unset: no page of three is cut"
 
 
 async def test_a_next_link_off_the_careers_host_is_never_followed():
@@ -341,9 +353,9 @@ def test_the_pattern_of_a_deep_posting_address_with_ids_in_its_path_and_query_is
 # --- recording --------------------------------------------------------------------------------------------------------
 
 
-def chrome(monkeypatch, pages: dict[str, str], status: int = 200) -> FakeChrome:
-    fake = FakeChrome(pages, status)
-    monkeypatch.setattr(page_recipe, "make_tools", lambda: fake)
+def scripted(monkeypatch, pages: dict[str, str], status: int = 200) -> FakeBrowser:
+    fake = FakeBrowser(pages, status)
+    scripted_tab(monkeypatch, fake)
     return fake
 
 
@@ -388,7 +400,7 @@ async def _only(model):
 
 async def test_a_page_the_plain_fetch_gets_the_same_is_recorded_verified_on_it_and_kept_live(js, monkeypatch):
     site = await _asked()
-    fake = chrome(monkeypatch, RENDERED)
+    fake = scripted(monkeypatch, RENDERED)
     fetch = plain(monkeypatch, RENDERED)
     got = await html_record.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == bp.FINISHED and "5 postings" in got["note"]
@@ -399,13 +411,13 @@ async def test_a_page_the_plain_fetch_gets_the_same_is_recorded_verified_on_it_a
     assert (kept["kind"], kept["links"], kept["row"], kept["location"], kept["date"], kept["text"]) == (
         "html", 'a[href*="/job/"]', "li.row", "span.job-location", "time.job-date", '[class*="job-description" i]')
     assert kept["provenance"]["tested_on"] == 5 and kept["provenance"]["model"] is None
-    assert START in fake.navigated and START in fetch.got, "recorded in Chrome and verified by plain fetch"
+    assert START in fake.navigated and START in fetch.got, "recorded in the browser and verified by plain fetch"
     assert not any("click" in e or "type" in e for e in fake.evaluated), "nothing is typed or clicked"
 
 
 async def test_a_page_that_needs_javascript_is_not_kept_and_the_recording_says_so(js, monkeypatch):
     site = await _asked()
-    chrome(monkeypatch, RENDERED)
+    scripted(monkeypatch, RENDERED)
     plain(monkeypatch, {START: shell()})
     got = await html_record.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == bp.FINISHED and got["note"].startswith(html_record.NEEDS_JS)
@@ -417,7 +429,7 @@ async def test_a_page_that_needs_javascript_is_not_kept_and_the_recording_says_s
 async def test_a_page_that_server_draws_only_a_few_rows_of_many_is_a_javascript_page(js, monkeypatch):
     site = await _asked()
     rendered = {**RENDERED, START: listing(range(1, 21))}
-    chrome(monkeypatch, rendered)
+    scripted(monkeypatch, rendered)
     plain(monkeypatch, {START: listing([1, 2, 3, 4])})  # 4 of 20 rows: under half of what the browser showed
     got = await html_record.record_by_code(OWNER, await _rec_id(site))
     assert got["note"].startswith(html_record.NEEDS_JS) and await _only(SiteRecipe) == []
@@ -425,7 +437,7 @@ async def test_a_page_that_server_draws_only_a_few_rows_of_many_is_a_javascript_
 
 async def test_a_list_that_reads_by_plain_fetch_but_whose_text_does_not_is_kept_without_the_text(js, monkeypatch):
     site = await _asked()
-    chrome(monkeypatch, RENDERED)
+    scripted(monkeypatch, RENDERED)
     plain(monkeypatch, {START: RENDERED[START], **{f"https://{HOST}/job/{n}": shell() for n in range(1, 6)}})
     got = await html_record.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == bp.FINISHED and "text is left out" in got["note"]
@@ -434,30 +446,40 @@ async def test_a_list_that_reads_by_plain_fetch_but_whose_text_does_not_is_kept_
 
 
 @pytest.mark.parametrize("status", [401, 403, 429, 202])
-async def test_a_refusal_or_a_bot_check_on_the_plain_fetch_is_a_block_and_the_site_rests(js, monkeypatch, status):
+async def test_a_refusal_or_a_bot_check_on_the_plain_fetch_after_a_good_render_keeps_the_site_on_the_browser(
+        js, monkeypatch, status):
+    """Old: the plain fetch's 401, 403, 429 or 202 was a block and the site rested. New: the browser rendered the page
+    fine, so the host is not stopped; the recording fails as "needs JavaScript" and the site is read in the browser
+    (PRD 28.5c, 28.19; the owner, 2026-11-24: walls that cleared were counted as blocks)."""
     site = await _asked()
-    chrome(monkeypatch, RENDERED)
+    scripted(monkeypatch, RENDERED)
     plain(monkeypatch, {START: (status, "")})
     got = await html_record.record_by_code(OWNER, await _rec_id(site))
-    assert got["result"] == bp.BLOCKED
-    (rec,) = await _only(SiteRecording)
-    assert rec.state == "requested" and await _only(SiteRecipe) == []
+    assert got["result"] != bp.BLOCKED
+    rec = next(r for r in await _only(SiteRecording) if r.state == "failed")
+    assert rec.note.startswith(html_record.NEEDS_JS) and await _only(SiteRecipe) == []
 
 
-async def test_a_refusal_in_chrome_is_a_block_and_a_robots_disallow_is_never_loaded(js, monkeypatch):
+async def test_a_refusal_in_browser_is_a_block(js, monkeypatch):
     site = await _asked()
-    chrome(monkeypatch, RENDERED, status=403)
+    scripted(monkeypatch, RENDERED, status=403)
     plain(monkeypatch, RENDERED)
     assert (await html_record.record_by_code(OWNER, await _rec_id(site)))["result"] == bp.BLOCKED
+
+
+async def test_a_start_robots_txt_disallows_is_opened_by_a_recording_in_the_browser(js, monkeypatch):
+    """Old: a recording of a start robots.txt disallows finished with a "robots.txt" note and opened nothing. New: the
+    browser opens it, robots.txt being for plain reads only (the owner, 2026-11-30; PRD 28.5j)."""
     async with db.session_factory()() as session:
         other = Site(owner=OWNER, url=f"https://{HOST}/disallowed", kind="employer", read_by="app", created_at=NOW)
         session.add(other)
         await session.flush()
         await recipe_record.request(session, OWNER, other, "first", NOW)
         await session.commit()
-    fake = chrome(monkeypatch, RENDERED)
+    fake = scripted(monkeypatch, RENDERED)
+    plain(monkeypatch, RENDERED)
     got = await html_record.record_by_code(OWNER, await _rec_id(other))
-    assert got["result"] == bp.FINISHED and "robots.txt" in got["note"] and fake.navigated == []
+    assert fake.navigated and "robots.txt" not in (got.get("note") or "")
 
 
 async def test_a_new_recording_retires_the_version_before_it(js, monkeypatch):
@@ -465,7 +487,7 @@ async def test_a_new_recording_retires_the_version_before_it(js, monkeypatch):
     async with db.session_factory()() as session:
         session.add(SiteRecipe(owner=OWNER, site_id=site.id, version=1, recipe=_recipe(), state="live", created_at=NOW))
         await session.commit()
-    chrome(monkeypatch, RENDERED)
+    scripted(monkeypatch, RENDERED)
     plain(monkeypatch, RENDERED)
     await html_record.record_by_code(OWNER, await _rec_id(site))
     versions = sorted((r.version, r.state) for r in await _only(SiteRecipe))
@@ -474,7 +496,7 @@ async def test_a_new_recording_retires_the_version_before_it(js, monkeypatch):
 
 async def test_a_host_posting_page_is_recorded_verified_by_plain_fetch_and_kept_as_the_hosts_recipe(js, monkeypatch):
     rec_id = await _host_asked()
-    chrome(monkeypatch, RENDERED)
+    scripted(monkeypatch, RENDERED)
     plain(monkeypatch, RENDERED)
     got = await html_record.record_by_code(OWNER, rec_id)
     assert got["result"] == bp.FINISHED
@@ -486,7 +508,7 @@ async def test_a_host_posting_page_is_recorded_verified_by_plain_fetch_and_kept_
 
 async def test_a_host_posting_page_whose_text_needs_javascript_keeps_no_recipe(js, monkeypatch):
     rec_id = await _host_asked()
-    chrome(monkeypatch, RENDERED)
+    scripted(monkeypatch, RENDERED)
     plain(monkeypatch, {f"https://{HOST}/job/1": shell()})
     got = await html_record.record_by_code(OWNER, rec_id)
     assert got["note"].startswith(html_record.NEEDS_JS) and await _only(SiteRecipe) == []
@@ -569,7 +591,7 @@ async def test_an_html_recording_after_a_none_keeps_both_reasons_when_it_fails(j
         rec = await session.get(SiteRecording, rec_id)
         rec.body, rec.note = b"x", "no data recipe can be made: only analytics"
         await session.commit()
-    chrome(monkeypatch, {START: "<html><body><p>nothing here</p></body></html>"})
+    scripted(monkeypatch, {START: "<html><body><p>nothing here</p></body></html>"})
     plain(monkeypatch, {})
     await html_record.record_by_code(OWNER, rec_id)
     (rec,) = await _only(SiteRecording)

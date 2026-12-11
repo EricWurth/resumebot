@@ -11,11 +11,9 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote
 
-import httpx
-
 from app.jobsearch.adapters._address import Address, System
 from app.jobsearch.adapters._ask import Ask, Asked
-from app.jobsearch.fetch.polite import Fetcher, Refused, timeup
+from app.jobsearch.fetch.polite import Fetcher, timeup
 from app.jobsearch.fetch.polite import (
     RobotsRefused as RobotsRefused,  # the hooks catch it; they import nothing of polite
 )
@@ -66,6 +64,17 @@ class Listing:
     #: it could have returned, and whether it asked only for what is new. None: the whole board, so every posting it
     #: did not return is gone.
     asked: Asked | None = None
+    #: The pages a browser read opened, for the next night's plan of the time (`Night.add`); 0 when not counted.
+    requests: int = 0
+    #: The host answered "not modified" to the validator the last read kept (docs/PRD.md 28.8b): nothing was
+    #: listed because nothing changed, which closes nothing and is no empty board.
+    unchanged: bool = False
+    #: A refusal ended the read after postings were listed (2.58.1, PRD 28.20): what was read is kept, the host stop is
+    #: recorded, and the read is no bad night for the recipe's size.
+    refused: bool = False
+    #: The validator (ETag, Last-Modified) the host sent with this list and the address it was sent for, kept on the
+    #: employer to ask with next night; None when the host sends none.
+    validator: dict | None = None
 
 
 class Pages:
@@ -95,6 +104,15 @@ class Pages:
         if page and not new:
             self.runaway = True
         return new
+
+    def ends(self, read: int, total: int, within: int) -> bool:
+        """Whether a page that repeated postings already read is the board's end, not a runaway: the list shifted while
+        it was read slowly, so its last page holds rows of an earlier one, and the postings read already reach the
+        total the board stated to within `within` (a page). Clears `runaway` when it is, so the listing is not cut."""
+        if self.runaway and total > 0 and read >= total - within:
+            self.runaway = False
+            return True
+        return False
 
     def stop(self) -> bool:
         """Whether to stop here, before the board's last page: the pages are going round in circles, or the night's read
@@ -291,6 +309,10 @@ class Posting(dict):
     alone, so nothing that compares or stores postings sees the difference; `raw_copies.py` keeps the item."""
 
     raw: Any = None
+    #: When the system says the posting last changed (a feed whose runbook names the field: `Read.updated`), as a time
+    #: with its zone; None when it says nothing. `postings.store` reads the text again of a posting that changed after
+    #: the text was read.
+    updated: datetime | None = None
 
 
 class Detailed(dict):
@@ -660,6 +682,11 @@ def _from_jsonld(ld: dict, posting: dict | None = None) -> dict:
     return {k: v for k, v in update.items() if v}
 
 
+def _unescaped(text: str | None) -> str | None:
+    """A stated name with its HTML entities read ("Alpha &amp; Beta" is "Alpha & Beta")."""
+    return html.unescape(text).strip() or None if text else text
+
+
 def page_facts(page: str | None) -> dict:
     """What the schema.org JobPosting a page embeds says of the job: `title`, `company` (its `hiringOrganization`), and
     the fields `_from_jsonld` gives (`text`, `posted`, pay, `work_mode`, `location`). Only what the page states: a page
@@ -669,34 +696,11 @@ def page_facts(page: str | None) -> dict:
         return {}
     org = ld.get("hiringOrganization")
     company = _str(org.get("name")) if isinstance(org, dict) else _str(org)
-    named = {"title": _str(ld.get("title")), "company": company}
+    named = {"title": _unescaped(_str(ld.get("title"))), "company": _unescaped(company)}
     return {k: v for k, v in {**named, **_from_jsonld(ld)}.items() if v}
 
 
 # --- the readers -----------------------------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Probed:
-    """What an open feed said when asked whether a board by a name exists (`Adapter.probe`): that it does, and the name
-    of the employer it gave when its feed gives one."""
-
-    name: str | None = None
-
-
-async def _json_or_none(fetch: Fetcher, url: str) -> Any:
-    """What a feed answers at `url` as JSON, or None for a refusal, a failure, any status but 200 or a reply that is not
-    JSON: a probe asks, and an answer that is no board is no news."""
-    try:
-        reply = await fetch.get(url)
-    except (Refused, httpx.HTTPError):
-        return None
-    if reply.status_code != 200:
-        return None
-    try:
-        return reply.json()
-    except ValueError:
-        return None
 
 
 class Adapter(System):
@@ -711,10 +715,6 @@ class Adapter(System):
     then calls `read_asked`, and `read` stays the whole board (the CLI, a site's adapter recipe)."""
 
     how = "feed"
-    #: What asking the system's open feed whether a board by a name exists tells (`probe`): True when it names the
-    #: employer, so the answer is taken only when the name is the employer's; False when it never does, so the answer
-    #: stands unconfirmed; None when the system has no feed to ask.
-    probe_names: bool | None = None
     places = False
     filters = False
     #: True when the raw copy of a detail read is the list item itself (the system has no answer for one posting), so
@@ -741,11 +741,12 @@ class Adapter(System):
         names a posting: a system with no reader has none."""
         return None
 
+    def link_place(self, url: str | None) -> str | None:
+        """The place the path of a posting's own address names, as a place the work location gate can read ("Oakfield,
+        ST"), or None. A job system whose posting links carry the place (a path segment before the title) says so here;
+        the default assumes no system's shape. Pure: it reads the address and nothing else."""
+        return None
+
     async def detail(self, fetch: Fetcher, board: dict, posting: dict) -> dict:
         return {}
 
-    async def probe(self, fetch: Fetcher, slug: str) -> Probed | None:
-        """Ask the system's open feed whether a board named `slug` has any postings: `Probed` (with the employer's name
-        when the feed gives one) or None when there is no such board, or the feed refused, failed or answered with
-        anything else. Asked only of a system with `probe_names` set."""
-        return None

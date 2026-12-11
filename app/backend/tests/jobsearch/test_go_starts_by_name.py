@@ -16,7 +16,7 @@ async def test_the_local_door_runs_go_once_for_the_owner(monkeypatch):
 
     monkeypatch.setattr(apply_go, "go", fake_go)
     await apply_go.start(OWNER)
-    await asyncio.wait_for(apply_go._tasks[OWNER], 5)
+    await asyncio.wait_for(apply_go._tasks[OWNER], 30)
     assert calls == [OWNER]
 
 

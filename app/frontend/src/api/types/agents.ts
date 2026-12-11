@@ -493,11 +493,17 @@ export interface HarnessTaskSent {
 
 export type MissionSchedule =
   | { kind: "every"; hours: number }
-  | { kind: "daily"; at: string }
+  | { kind: "daily"; at: string | string[] }
   | { kind: "after"; mission: string }
   | { kind: "on_demand" }
   /** Started by the owner's own computer (Read in your browser), not by the app's clock. */
   | { kind: "outside" };
+
+/** Whether the owner paused search activity (docs/PRD.md 25.10) and since when. */
+export interface SchedulePause {
+  paused: boolean;
+  since: string | null;
+}
 
 /** Claude's peak hours, which the owner can ask the missions to avoid (docs/PRD.md 25.8). */
 export interface PeakView {
@@ -514,6 +520,12 @@ export interface PeakView {
   numbers?: MissionNumber[];
 }
 
+/** What a Find Gaps run reads and how many questions the Coach asks (backend missions/numbers.py `GAPS`): settings of
+ * the profile, drawn by the same form as a mission's. */
+export interface GapsView {
+  numbers: MissionNumber[];
+}
+
 /** One profile setting a mission runs with (backend missions/numbers.py): what to draw and its value now. */
 export interface MissionNumber {
   /** The field of the profile's Settings, and the key saved. */
@@ -521,7 +533,7 @@ export interface MissionNumber {
   label: string;
   /** One plain line saying what it does. */
   help: string;
-  kind: "whole" | "fraction" | "flag" | "time" | "zone";
+  kind: "whole" | "fraction" | "flag" | "time" | "zone" | "choice";
   low: number | null;
   high: number | null;
   /** Shown after the value ("%"). */
@@ -530,7 +542,11 @@ export interface MissionNumber {
   optional: boolean;
   /** A count limit: it takes -1 for no limit as well as a number in its range (docs/PRD.md 25.12). */
   unlimited: boolean;
+  /** For a `choice`: what it takes, with the words to show. */
+  choices?: { value: string; label: string }[];
   value: number | boolean | string | null;
+  /** A line of fact beside the setting, when it has one (searches your titles and places make). */
+  note?: string | null;
 }
 
 export interface MissionRun {
@@ -546,13 +562,64 @@ export interface MissionRun {
   /** How far the night got against its done condition ("12 of 20"), and what stopped it. */
   progress: { done: number; target: number; text?: string } | null;
   stopped: string | null;
+  /** What the run did as numbers (`missions/run_counts.py`): how long, items, pages loaded (null when its kind loads none),
+   * dollars (null when it uses no Claude) and whether it sat idle. */
+  counts?: { seconds: number | null; items: number; page_loads: number | null; usd: number | null; idle: boolean } | null;
+}
+
+/** The page browser's use for a mission's callers today, summed (`missions/measures.py`). */
+export interface MissionPageBrowser {
+  looks: number;
+  found: number;
+  would_not_load: number;
+  let_go: number;
+  /** Seconds a look took on average; null when there was no look. */
+  seconds_per_look: number | null;
+  busy_seconds: number;
+  waiting_seconds: number;
+}
+
+/** What waits in the browser queue for a mission's grid, by kind (`missions/measures.py` backlog_of); Read in your browser and Follow up only. */
+export interface MissionBacklog {
+  kinds: {
+    kind: string;
+    /** The kind in words, already plural or singular for the count: "reads". */
+    label: string;
+    waiting: number;
+    oldest_hours: number | null;
+    per_hour: number | null;
+    nights_to_clear: number | null;
+  }[];
+}
+
+/** What the mission's day holds, from `GET /missions` (`missions/measures.py`); null when it has nothing to say. */
+export interface MissionToday {
+  /** Ticked hours the mission was held in, by reason. */
+  held: Record<string, number>;
+  ticked_hours: number;
+  ran_hours: number;
+  did_not_run_hours: number;
+  idle_runs: number;
+  /** What waits in the browser queue (Read in your browser and Follow up only). */
+  backlog?: MissionBacklog;
+  /** The read of the boards only: what the day owed, did and left. */
+  left?: {
+    boards: { owed: number | null; done: number | null; left: number | null };
+    /** `left`, `oldest_owed_hours` and `roles_without_text` are the queues as they are now: null for a past day. */
+    texts: { owed: number | null; filled: number | null; left: number | null; oldest_owed_hours: number | null };
+    roles_without_text: number | null;
+    complete: boolean;
+  };
+  page_browser?: MissionPageBrowser;
+  /** The latest held spells, newest first, at most three, in plain words. */
+  skips: { at: string; why: string }[];
 }
 
 /** The missions every install has, by key (backend missions/record.py `KINDS`). What the screen says of each (who does
  * it, whether Claude holds it, what finishes its night) is sent with it, so none of that is written here. A new mission
  * is its kind file on the server, its key here and, if it has settings of its own, their labels in MissionsScreen. */
 export type MissionKey =
-  | "read_boards" | "read_mail" | "research_employers" | "read_browser" | "scout_boards" | "analyse_finds" | "sweep_stuck" | "open_apply_tabs";
+  | "read_boards" | "read_mail" | "research_employers" | "read_browser" | "followup" | "scout_boards" | "analyse_finds" | "sweep_stuck" | "open_apply_tabs";
 
 export interface Mission {
   id: string;
@@ -578,6 +645,8 @@ export interface Mission {
   checked_at: string | null;
   next_run_at: string | null;
   last_run: MissionRun | null;
+  /** Today's figures for the mission (null when it has none); the Schedule tab reads them. */
+  today?: MissionToday | null;
   /** The profile settings it runs with, each with its value now (none for the sweep). */
   numbers: MissionNumber[];
 }

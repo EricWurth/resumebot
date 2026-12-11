@@ -49,6 +49,88 @@ def test_a_merged_table_cell_is_read_once():
     assert _lines(resume_text.extract("resume.docx", out.getvalue()))[1:] == ["Wide cell | Narrow cell"]
 
 
+def test_a_vertically_merged_cell_is_read_on_its_first_row_only():
+    document = Document()
+    document.add_paragraph(RESUME_LINES[3])
+    grid = document.add_table(rows=3, cols=2)
+    grid.cell(0, 0).merge(grid.cell(2, 0)).text = "Skills"
+    for r in range(3):
+        grid.cell(r, 1).text = f"r{r + 1}"
+    out = io.BytesIO()
+    document.save(out)
+    assert _lines(resume_text.extract("resume.docx", out.getvalue()))[1:] == ["Skills | r1", "r2", "r3"]
+
+
+def test_text_in_content_controls_and_tracked_insertions_is_kept():
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    document = Document()
+    document.add_paragraph(RESUME_LINES[3])
+    body = document.element.body
+    sdt = parse_xml(
+        f"<w:sdt {nsdecls('w')}><w:sdtContent>"
+        "<w:p><w:r><w:t>Inside content control</w:t></w:r></w:p></w:sdtContent></w:sdt>"
+    )
+    body.insert(list(body).index(body.sectPr), sdt)
+    para = document.add_paragraph("Before ")
+    para._p.append(
+        parse_xml(f"<w:ins {nsdecls('w')} w:id='1' w:author='x'><w:r><w:t>tracked insert</w:t></w:r></w:ins>")
+    )
+    para._p.append(
+        parse_xml(f"<w:del {nsdecls('w')} w:id='2' w:author='x'><w:r><w:delText>gone</w:delText></w:r></w:del>")
+    )
+    out = io.BytesIO()
+    document.save(out)
+    assert _lines(resume_text.extract("resume.docx", out.getvalue()))== [
+        RESUME_LINES[3],
+        "Inside content control",
+        "Before tracked insert",
+    ]
+
+
+def test_a_non_breaking_hyphen_keeps_its_hyphen():
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    document = Document()
+    document.add_paragraph(RESUME_LINES[3])
+    para = document.add_paragraph()
+    para._p.append(
+        parse_xml(
+            f"<w:r {nsdecls('w')}><w:t>Cross</w:t><w:noBreakHyphen/><w:t>functional lead</w:t><w:softHyphen/></w:r>"
+        )
+    )
+    out = io.BytesIO()
+    document.save(out)
+    assert _lines(resume_text.extract("resume.docx", out.getvalue())) == [RESUME_LINES[3], "Cross-functional lead"]
+
+
+def test_text_box_text_is_imported_once():
+    from docx.oxml import parse_xml
+
+    ns = (
+        'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:v="urn:schemas-microsoft-com:vml"'
+    )
+    box = "<w:txbxContent><w:p><w:r><w:t>Boxed skills</w:t></w:r></w:p></w:txbxContent>"
+    document = Document()
+    document.add_paragraph(RESUME_LINES[3])
+    para = document.add_paragraph()
+    para._p.append(
+        parse_xml(
+            f"<w:r {ns}><mc:AlternateContent><mc:Choice Requires='wps'>{box}</mc:Choice>"
+            f"<mc:Fallback><w:pict><v:textbox>{box}</v:textbox></w:pict></mc:Fallback>"
+            "</mc:AlternateContent></w:r>"
+        )
+    )
+    out = io.BytesIO()
+    document.save(out)
+    lines = _lines(resume_text.extract("resume.docx", out.getvalue()))
+    assert lines.count("Boxed skills") == 1
+
+
 def test_a_pdf_gives_the_text_of_every_page():
     text = resume_text.extract("resume.pdf", pdf_resume(pages=2))
     for line in RESUME_LINES:

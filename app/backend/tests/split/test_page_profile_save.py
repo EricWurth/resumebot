@@ -148,8 +148,23 @@ async def test_with_the_engine_down_the_version_is_stored_the_answer_has_no_sent
 
 async def test_a_lost_notice_costs_nothing_the_answer_written_is_read_when_the_wait_ends(client, monkeypatch):
     await _profile()
-    monkeypatch.setattr(profile_routes, "ASK_WAIT_S", 1.0)
     started = _an_engine_that_answers(monkeypatch, tell=False)
+    real_wait_for = notice.waiters.wait_for
+
+    class _WaitEndsAfterTheEngine:
+        """The page's wait, ended as its timeout would end it, but only once the stand-in engine has written its
+        answer: a wall-clock timeout raced the engine under a loaded run (found in the 2.55.1 gate)."""
+
+        def __init__(self, kind, ids) -> None:
+            self._real = real_wait_for(kind, ids)
+
+        async def wait(self, _timeout: float) -> None:
+            await asyncio.gather(*started)
+
+        def close(self) -> None:
+            self._real.close()
+
+    monkeypatch.setattr(notice.waiters, "wait_for", _WaitEndsAfterTheEngine)
     saved = await client.put("/api/v1/profile/gates", json={"data": REWORDED})
     await asyncio.gather(*started)
     assert bare(saved.json()) == {"saved": True, "version": 2, "said": NOTHING_TO_CHECK}
@@ -165,6 +180,6 @@ async def test_a_save_that_stores_nothing_or_a_part_nothing_follows_asks_nothing
     same = await client.put("/api/v1/profile/gates", json={"data": PROFILE["gates"]})
     other = await client.put(
         "/api/v1/profile/criteria",
-        json={"data": {**PROFILE["criteria"], "positioning": "A director who builds things."}})
+        json={"data": {**PROFILE["criteria"], "company": "A made-up changed kind of employer."}})
     assert bare(same.json()) == {"saved": False, "version": None}
     assert bare(other.json()) == {"saved": True, "version": 2}

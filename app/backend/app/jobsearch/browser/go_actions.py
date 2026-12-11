@@ -1,5 +1,6 @@
 """The steps of Launch in Browser's playbook (`playbooks/jobsearch/go.bpmn`) as the process engine's actions. Only the
-registrations are here: each action loads `browser/go.py`, which opens Chrome, when it runs and not before, so
+registrations are here: each action loads `browser/go.py`, which opens the owner's browser, when it runs and not
+before, so
 `process.load_actions` (wherever the library is built, the page program too) loads no runner."""
 
 from process_engine.models import ProcInstance
@@ -28,19 +29,27 @@ def _register() -> None:
          "Begins a run of Launch in Browser: its status starts fresh and is kept at once for the page."),
         ("jobs.go_turn", "step_turn", ["owner"], [],
          "Waits for a turn of the pipeline, so Launch sees the day's list rebalanced."),
-        ("jobs.go_check", "step_check", ["owner"], [],
-         "Runs Go's checks (mail for an application already sent, whether each posting is still open) and sorts the "
-         "day's Ready to Launch roles into those whose packet is finished and those that need one."),
-        ("jobs.go_open", "step_open", ["owner"], [],
-         "Opens each role whose packet is finished as a tab in the app's own Chrome, before anything is written."),
-        ("jobs.go_build", "step_build", ["owner", "poll", "wait"], ["fill"],
-         "Asks for the packet of each role that has none, one after another up to the owner's session limit, opens "
-         "each role as its packet is done, and answers whether a role dropped out while the writers worked."),
+        ("jobs.go_check", "step_check", ["owner"], ["left"],
+         "Lists the day's Ready to Launch roles in the order they are taken (the roles Go opened before first, then "
+         "the board's order), after the owner's mail moved any role already applied for; answers how many are "
+         "waiting."),
+        ("jobs.go_examine", "step_examine", ["owner"], ["left"],
+         "Checks the next role: the owner's mail, then whether its posting is still active, in code and, when code "
+         "cannot tell, through the page browser; a role that passes joins the roles to open, and the answer is how "
+         "many roles are still waiting."),
+        ("jobs.go_wait_packets", "step_wait_packets", ["owner", "poll", "wait"], [],
+         "Asks for the packets of the roles checked in the lap, all together, and waits until each is done, failed or "
+         "past the longest wait with no progress."),
+        ("jobs.go_lap", "step_lap", ["owner"], ["fill"],
+         "Answers whether a role dropped out while the run went, so the day's list is refilled."),
         ("jobs.go_refill", "step_refill", ["owner"], ["again", "round"],
-         "Rebalances the day's list, checks and names the roles that moved up into Ready to Launch, and answers "
-         "whether there is something more to open or build and which lap this was."),
+         "Rebalances the day's list and answers whether a role that moved up into Ready to Launch is waiting to be "
+         "taken and which lap this was."),
+        ("jobs.go_open_all", "step_open_all", ["owner"], [],
+         "Reads each prepared role again (still Ready to Launch, packet built, the owner's mail, its posting in code "
+         "alone) and opens the roles in one new window of the browser chosen for Launch, every tab in queue order."),
         ("jobs.go_hand_over", "step_hand_over", ["owner"], [],
-         "Hands the opened tabs to the owner, then waits for a turn of the pipeline."),
+         "Ends the run's checks and hands the opened tabs to the owner, then waits for a turn of the pipeline."),
         ("jobs.go_finish", "step_finish", ["owner"], [],
          "Says so when the run opened nothing and has nothing to say why, and ends the run."),
     ):

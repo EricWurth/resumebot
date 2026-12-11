@@ -107,7 +107,15 @@ async def site_card(session: AsyncSession, project: Project) -> dict | None:
     }
 
 
-async def _create_act_task(session: AsyncSession, project: Project, plan: Plan, report: ReviewReport) -> PlanTask:
+async def _create_act_task(
+    session: AsyncSession, project: Project, plan: Plan, report: ReviewReport, *, oversee: bool = False,
+) -> PlanTask:
+    """The round's Act task. With `oversee` (PR-13R: the same cause failed three counted rounds in a row) the task is
+    the stronger agent's review: it carries `data.oversight` (the shared causes and the model the session runs on; the
+    claim is added when one is made, `oversight.record_claim`) and the project's whole history (`context.history`)."""
+    from app.jobsearch.profile import agent_models  # the profile reads the whole job-search side
+    from app.sites import oversight
+
     guidance = {"plan_act_guidance": one_line(plan.act_guidance, 600)} if plan.act_guidance else {}
     said = (plan.decision_reason or "").strip()  # the owner's words as typed, line breaks kept
     notes = [{"said": said}] if said else []
@@ -122,10 +130,15 @@ async def _create_act_task(session: AsyncSession, project: Project, plan: Plan, 
         closing = {"closing": await resolution.closing_hint(session, project)}
     elif await closable_by_act(session, plan, report):
         closing = {"closing": {**await resolution.closing_hint(session, project), "optional": True}}
+    reviewing = {}
+    if oversee:
+        causes = sorted(await oversight.shared_causes(session, project, plan))
+        reviewing = {"oversight": {"causes": causes, "model": agent_models.OPUS}}
     task = PlanTask(
         owner=project.owner, project_id=project.id, plan_id=plan.id, plan_version=plan.version,
         position=10**9 + 20_000, item_key=f"act-v{plan.version}", title="Learn from the review", group_label="Act",
         action=PlanItemAction.act, mode=PlanTaskMode.plan, status=PlanTaskStatus.todo,
+        data=reviewing or None,
         context={
             # What the round set out to do, so Act judges the round against its intent, not only its item list.
             "plan_summary": one_line(plan.summary, 600),
@@ -138,6 +151,7 @@ async def _create_act_task(session: AsyncSession, project: Project, plan: Plan, 
             **site_part,
             **closing,
             **guidance,
+            **({"history": await oversight.history(session, project)} if oversee else {}),
         },
     )
     session.add(task)
@@ -145,6 +159,12 @@ async def _create_act_task(session: AsyncSession, project: Project, plan: Plan, 
         session, project, "app", "act_started",
         f"The review of plan v{plan.version} is written -- resumebot started Act.",
     )
+    if oversee:
+        _record_activity(
+            session, project, "app", "oversight_review",
+            f"Three rounds failed for the same reason ({'; '.join(reviewing['oversight']['causes'])}); "
+            "a stronger agent reviews the whole history.",
+        )
     await session.flush()
     return task
 
@@ -267,6 +287,12 @@ async def _create_next_plan_task(
         "lessons": lessons,
         **await unresolved_items(session, project, plan),
     }
+    act = await _loop_task(session, project.id, plan.id, PlanItemAction.act)
+    if act is not None and (act.data or {}).get("oversight"):
+        said = act_summary.parts_of(act) or {}  # the stronger agent's review: its fix reaches the next plan
+        review_says = {k: said[k] for k in ("learned", "next") if said.get(k)}
+        if review_says:
+            context["review_says"] = review_says
     task = PlanTask(
         owner=project.owner, project_id=project.id, plan_id=plan.id, plan_version=plan.version,
         position=10**9 + 30_000 + plan_count, item_key=f"plan-v{write_version}",

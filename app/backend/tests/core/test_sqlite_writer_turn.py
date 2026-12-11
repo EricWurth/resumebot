@@ -13,7 +13,7 @@ import statistics
 import time
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -316,13 +316,6 @@ async def test_sqlite_busy_is_busy(quick_engine, outside_writer):
     assert db.is_busy(caught.value)
 
 
-async def test_a_lock_that_is_busy_is_answered_busy(quick_engine, outside_writer):
-    outside_writer()
-    async with db.session_factory()() as session:
-        with pytest.raises(Busy):
-            await db.lock_or_busy(session, select(text("1")), "the row is held")
-
-
 async def test_an_error_that_is_not_a_busy_one_is_not_busy(engine):
     async with db.session_factory()() as session:
         with pytest.raises(OperationalError) as caught:
@@ -585,3 +578,82 @@ async def test_a_statement_that_has_ended_leaves_no_timer_to_fire_on_the_next(en
         assert db._TIMER not in info
         await session.execute(COUNT)
         assert db._TIMER not in info
+
+
+# --- a turn held long names its holder -----------------------------------------------------------------------------
+
+
+async def test_a_turn_held_over_the_limit_is_logged_once_naming_the_holder_and_the_place(engine, monkeypatch, caplog):
+    """Found on the night of 2026-11-25: 142 writers were told the turn did not come in time and nothing said who held
+    it. A turn held over `HOLD_WARN_SECONDS` is one WARNING when it ends: how long, what held it (the request, tool
+    call or pass named by `db.holding`) and the code that took it. The limit is set to 0 so no sleep is needed."""
+    monkeypatch.setattr(db, "HOLD_WARN_SECONDS", 0.0)
+    with caplog.at_level("WARNING", logger="app.db"), db.turn_for("mcp jobs.employer_report"):
+        async with db.session_factory()() as session:
+            await session.execute(ADD, {"body": "slow"})
+            await session.commit()
+    said = [r.getMessage() for r in caplog.records if "write turn" in r.getMessage()]
+    assert len(said) == 1, said
+    assert "mcp jobs.employer_report" in said[0]
+    assert "test_a_turn_held_over_the_limit" in said[0]  # the place that took the turn
+
+
+async def test_a_turn_held_under_the_limit_logs_nothing(engine, caplog):
+    with caplog.at_level("WARNING", logger="app.db"):
+        async with db.session_factory()() as session:
+            await session.execute(ADD, {"body": "quick"})
+            await session.commit()
+    assert not [r for r in caplog.records if "write turn" in r.getMessage()]
+
+
+# --- the wait for the file follows the limit in force (db-turn-02) ---------------------------------------------
+
+
+async def _gave_up_after() -> float:
+    started = time.monotonic()
+    with pytest.raises(OperationalError):
+        async with db.session_factory()() as session:
+            await session.execute(ADD, {"body": "waits for the file"})
+    return time.monotonic() - started
+
+
+async def test_a_background_transaction_waits_for_the_file_its_own_limit_not_the_foreground_one(
+        tmp_path, monkeypatch, outside_writer):
+    monkeypatch.setattr(db, "LOCK_TIMEOUT_MS", 100)
+    monkeypatch.setattr(db, "BACKGROUND_LOCK_TIMEOUT_MS", 700)
+    await made_on(tmp_path / "turn.db")
+    try:
+        outside_writer()
+        with db.background():
+            waited = await _gave_up_after()
+        assert 0.6 <= waited < 2.0, "the 700 ms of the background limit, not the 100 ms of the shared pool"
+    finally:
+        await let_go()
+
+
+async def test_a_brief_transaction_gives_up_on_the_file_at_its_short_limit(tmp_path, monkeypatch, outside_writer):
+    monkeypatch.setattr(db, "LOCK_TIMEOUT_MS", 1_500)
+    monkeypatch.setattr(db, "BACKGROUND_LOCK_TIMEOUT_MS", 1_500)
+    monkeypatch.setattr(db, "NOTE_LOCK_TIMEOUT_MS", 150)
+    await made_on(tmp_path / "turn.db")
+    try:
+        outside_writer()
+        with db.brief_wait():
+            waited = await _gave_up_after()
+        assert waited < 0.9, "the 150 ms of a note, not the 1.5 s of the pool"
+    finally:
+        await let_go()
+
+
+# --- the engines are closed on stop (db-turn-13) -----------------------------------------------------------------
+
+
+async def test_dispose_closes_every_connection_through_the_close_hook(tmp_path, monkeypatch):
+    closed: list[object] = []
+    monkeypatch.setattr(db, "_optimize_at_close", lambda connection, record: closed.append(connection))
+    await made_on(tmp_path / "turn.db")
+    async with db.lifeline_session_factory()() as session:
+        await session.execute(COUNT)
+    await db.dispose()
+    assert len(closed) >= 2, "the shared pool's connection and the lifeline's were closed, not left open"
+    await let_go()

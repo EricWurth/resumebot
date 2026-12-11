@@ -12,8 +12,8 @@ two ways out of a project for a site the server cannot read, and the scout's (or
   the browser reader switches it off (`browser_reader.hand_in`, `where.turn_off_unreadable`).
 - **The site refuses to be read** (`asks_not_to_be_read`, or `task.escalate` with the reason `cannot_be_read`: its
   robots rules or terms say no): `site_cannot_be_read`. The project ends (`resolution.UNREADABLE`), and the site is
-  switched off (`where.turn_off_unreadable`: it records why and that the app did it, and tells the owner once in a
-  notification).
+  switched off (`where.turn_off_unreadable`: it records why and that the app did it, and tells the owner once,
+  in a notification, only when the reason is a sign-in).
 
 Either way every open task of the project is skipped, open plans are set aside, the questions the project had open for
 the owner are closed ("resolved by" what was done), no decision is asked and no task is opened. A plan says it in an
@@ -28,7 +28,7 @@ Services flush; the route commits.
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.work import Notification
-from app.sites import asks, escalation, resolution, where
+from app.sites import asks, escalation, records, resolution, where
 from app.sites.models import Project, Site
 
 #: The reasons of `task.escalate` that say the server cannot read the site: the browser has not been tried, or the site
@@ -55,19 +55,33 @@ async def _end(
             closes_asks=RESOLVED[way].format(why=clause))
     await asks.settle_project_asks(session, project, RESOLVED[way].format(why=clause))
     site = await session.get(Site, project.site_id) if project.site_id is not None else None
+    records.say("project.end", host=records.host_of(site.url if site is not None else None), ending=ending,
+                way=way, reason=records.reason_text(clause))
     return site if site is not None and site.owner == project.owner else None
 
 
 async def site_cannot_be_read(session: AsyncSession, project: Project, reason: str | None) -> Notification | None:
     """The site of `project` refuses to be read, so nothing can read it: the project ends, the questions it had open for
-    the owner are closed, and the site is switched off with the owner told once (`where.turn_off_unreadable`). `reason`
-    is why, in one plain clause (`where.clause_of`). Returns the owner's notification, or None when the site was off
-    already (nothing was switched, so nothing is said). Called from inside the round's own step too (the project's run
-    ends there)."""
+    the owner are closed, and the site is switched off (`where.turn_off_unreadable`), the owner told once only when the
+    reason is a sign-in they could act on. `reason` is why, in one plain clause (`where.clause_of`). Returns the owner's
+    notification, or None when none was sent (the site was off already, or the reason is not one to act on).
+    Called from inside the round's own step too (the project's run ends there)."""
     clause = where.clause_of(reason)
     site = await _end(
         session, project, clause, resolution.UNREADABLE, "site_unreadable", f"This site can't be read: {clause}.", OFF)
     return await where.turn_off_unreadable(session, site, clause) if site is not None else None
+
+
+#: Why a site the app found is switched off when its project needed something only a person could give.
+GAVE_UP = "the scout could not find what it needs to read it"
+
+
+async def site_given_up(session: AsyncSession, project: Project, why: str = GAVE_UP) -> Notification | None:
+    """A project on a site the app found (not one the owner added) needed an answer only a person could give, or could
+    not finish: the owner is not asked (`asks.owner_may_be_asked`). The project ends and the site is switched off with
+    `why` shown on Where to look, as `site_cannot_be_read` does; the switch-off tells the owner nothing unless the
+    reason is one they could act on (a sign-in)."""
+    return await site_cannot_be_read(session, project, why)
 
 
 async def site_needs_browser(session: AsyncSession, project: Project, reason: str | None) -> bool:

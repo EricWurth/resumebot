@@ -15,7 +15,8 @@ from app.jobsearch.gating import sift
 from app.jobsearch.models import JobPosting, Opportunity
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.schema import Settings
-from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, gate_says, load_profile
+from tests.jobsearch.text_layers import enter_texts, holding
+from tests.support import EXAMPLE_SYSTEM, NO_SCREEN, OWNER, PROFILE, gate_says, load_profile
 
 NOW = datetime(2026, 10, 9, 5, 30, tzinfo=UTC)
 
@@ -52,15 +53,17 @@ def _history(liked=LIKED, disliked=DISLIKED, repeat=3):
 
 
 async def _profile(session, criteria=None, **settings):
-    await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **(criteria or {})},
+    await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN, **(criteria or {})},
                        settings={**PROFILE["settings"], **settings})
     return await profile_store.current(session, OWNER)
 
 
 def _posting(employer, ext_id, title, **more):
     more = {"location": "Remote", "work_mode": "remote", **more}
-    return JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id, company=employer.name,
-                      title=title, first_seen=NOW, last_seen=NOW, links=[], **more)
+    text = more.pop("text", None)
+    return holding(JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id,
+                              company=employer.name, title=title, first_seen=NOW, last_seen=NOW, links=[], **more),
+                   text)
 
 
 def test_each_setting_has_its_limits():
@@ -158,7 +161,7 @@ async def test_postings_that_never_became_roles_balance_an_owner_with_few_negati
         session.add_all([_posting(acme, f"b{r}{i}", t, text=BODY) for r in range(10) for i, t in enumerate(unrelated)])
         mine = _posting(acme, "linked", "Night Shift Nurse")
         session.add(mine)
-        await session.flush()
+        await enter_texts(session)
         mine.opportunity_id = (await session.scalars(select(Opportunity.id).limit(1))).first()
         await session.flush()
         learned = await classifier.examples(session, OWNER)
@@ -314,7 +317,7 @@ async def test_a_posting_the_owner_asked_to_read_anyway_counts_as_a_role_they_mo
         asked = _posting(acme, "a", "Treasury Analyst", text=BODY, filtered_at=NOW, filtered_by="the place")
         other = _posting(acme, "b", "Treasury Clerk", text=BODY, filtered_at=NOW, filtered_by="the place")
         session.add_all([asked, other])
-        await session.flush()
+        await enter_texts(session)
         first = await classifier.train(session, OWNER)
         before = first.predict(classifier.text_of("Treasury Analyst", None, BODY))
         assert not [e for e in await classifier.examples(session, OWNER) if "Treasury" in e[0]]

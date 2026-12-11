@@ -135,7 +135,7 @@ export default function FindGaps({ resume, resumeVersion, onSavedResume, ready, 
 
   if (!dash.data) return dash.error ? <MeAlert>{dash.error}</MeAlert> : <MeLoading>Loading Find Gaps&hellip;</MeLoading>;
 
-  const view = run.data;
+  const view = run.data && run.data.id === runId ? run.data : null;
   const changed = () => {
     dash.reload();
     run.reload();

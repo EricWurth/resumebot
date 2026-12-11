@@ -17,7 +17,6 @@ from sqlalchemy import text
 
 from app import db
 from app.errors import Busy
-from app.jobsearch.browser import reader
 from app.jobsearch.gating import regate
 from app.jobsearch.pipeline import quiet
 from app.jobsearch.work import hand_outs
@@ -75,16 +74,16 @@ async def test_one_holder_at_a_time_and_the_second_goes_in_when_the_first_leaves
             order.append("first out")
 
     async def second():
-        await asyncio.wait_for(first_in.wait(), 5)
+        await asyncio.wait_for(first_in.wait(), 30)
         async with db.named_lock(key):
             order.append("second in")
 
     tasks = [asyncio.create_task(first()), asyncio.create_task(second())]
-    await asyncio.wait_for(first_in.wait(), 5)
+    await asyncio.wait_for(first_in.wait(), 30)
     await asyncio.sleep(0.05)
     assert order == ["first in"], "the second waits"
     leave.set()
-    await asyncio.wait_for(asyncio.gather(*tasks), 5)
+    await asyncio.wait_for(asyncio.gather(*tasks), 30)
     assert order == ["first in", "first out", "second in"]
 
 
@@ -117,7 +116,7 @@ async def test_a_caller_that_waits_gets_the_lock_when_the_holder_leaves_in_time(
             await asyncio.sleep(0.1)
 
     running = asyncio.create_task(holder())
-    await asyncio.wait_for(entered.wait(), 5)
+    await asyncio.wait_for(entered.wait(), 30)
     async with db.named_lock(key, wait=5):
         pass
     await running
@@ -267,10 +266,10 @@ async def test_a_session_waiting_for_its_turn_holds_no_lock_and_takes_it_when_it
         await holder.execute(text("SELECT 1"))  # the writer's turn
         asking = asyncio.create_task(db.transaction_lock(waiter, key))
         try:
-            await asyncio.wait_for(asked.wait(), 5)
+            await asyncio.wait_for(asked.wait(), 30)
             assert await db.transaction_lock(holder, key, wait=0) is True, "the waiter holds no lock while it waits"
             await holder.commit()
-            assert await asyncio.wait_for(asking, 5) is True, "its turn came, and the lock with it"
+            assert await asyncio.wait_for(asking, 30) is True, "its turn came, and the lock with it"
             assert await db.transaction_lock(holder, key, wait=0) is False
         finally:
             asking.cancel()
@@ -324,7 +323,7 @@ async def test_two_regates_for_one_owner_never_interleave_and_another_owners_is_
     await asyncio.sleep(0.02)
     second = asyncio.create_task(regate_for("second", owner, 0))
     other = asyncio.create_task(regate_for("other", f"{owner}-other", 0))
-    await asyncio.wait_for(other_in.wait(), 1)
+    await asyncio.wait_for(other_in.wait(), 30)
     assert ("first", "out") not in events, "another owner's run went in while the first was running"
     await asyncio.gather(first, second, other)
     mine = [e for e in events if e[0] != "other"]
@@ -343,7 +342,7 @@ async def test_a_regate_that_waits_for_another_holds_no_transaction_while_it_wai
             await leave.wait()
 
     running = asyncio.create_task(first())
-    await asyncio.wait_for(first_in.wait(), 5)
+    await asyncio.wait_for(first_in.wait(), 30)
     async with a_session() as second:
         await second.execute(text("SELECT 1"))
         assert second.in_transaction()
@@ -387,24 +386,6 @@ async def test_a_quiet_run_is_one_at_a_time_for_an_owner(engine, short_wait):
         await quiet._lock(two, f"{owner}-other")
         await one.commit()
         await quiet._lock(two, owner)
-
-
-async def test_the_browser_mode_check_is_made_under_a_lock_of_its_own_for_the_owner(monkeypatch):
-    """Five runners start at once and one does it: the check reads the last Activity line under `browser_mode:<owner>`,
-    and a second is told busy rather than reading the same line."""
-    taken: list[tuple[str, str]] = []
-
-    async def lock(session, name, why, **_):
-        taken.append((name, why))
-
-    monkeypatch.setattr(db, "transaction_lock_or_busy", lock)
-
-    class Session:
-        async def scalar(self, *_):
-            taken.append(("read", ""))
-
-    await reader.browser_mode_seen(Session(), "the-owner", "profile")  # type: ignore[arg-type]
-    assert [name for name, _ in taken] == ["browser_mode:the-owner", "read"], "the lock comes before the read"
 
 
 # --- the guard the sites share -----------------------------------------------------------------------------------

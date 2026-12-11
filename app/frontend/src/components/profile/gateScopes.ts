@@ -6,6 +6,7 @@
 
 import type { CompMethod, GateSet, GateWay, Profile, RoleGates, SectionId } from "../../api/types/profile";
 import { canon } from "./EditParts";
+import "./gateTicks";
 import { gateSection, inPageOrder, placeGates } from "./profileSpec";
 import { ALL_TAB, tabOf } from "./scope";
 
@@ -15,8 +16,8 @@ function defaultRoleGates(): RoleGates {
   const way = (): GateWay => ({ on: false, locations: [] });
   return {
     sections_off: [],
-    location: { remote: way(), hybrid: way(), in_person: way() },
-    compensation: { amount: null, against: "maximum", wide_band_ratio: 1.5 },
+    location: { on: true, remote: way(), hybrid: way(), in_person: way() },
+    compensation: { on: true, amount: null, against: "maximum", wide_band_ratio: 1.5 },
   };
 }
 
@@ -29,6 +30,8 @@ function roleGatesOf(gates: GateSet, id: string): RoleGates {
     ...own,
     sections_off: inPageOrder(own.sections_off ?? []),
     location: {
+      ...base.location,
+      ...own.location,
       remote: { ...base.location.remote, ...own.location?.remote },
       hybrid: { ...base.location.hybrid, ...own.location?.hybrid },
       in_person: { ...base.location.in_person, ...own.location?.in_person },

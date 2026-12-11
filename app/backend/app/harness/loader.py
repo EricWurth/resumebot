@@ -1,6 +1,5 @@
-"""Load and validate the harness's content files: the vocab, the kinds of work, and the loop.
+"""Load and validate the harness's content files: the kinds of work, and the loop.
 
-- `vocab/<name>.vocab.md`: YAML front matter `vocab`, `terms: [{id, term, means, avoid?, group}]`.
 - `kinds/<domain>/<kind>.kind.md`: YAML front matter `kind`, `domain`, `title`, `data`, `do`,
   `done_means`, `check`, `enabled`, `needs`.
 - `playbooks/project.pdca.process.yaml`: `process`, `steps: [{id, phase, role, ..., next}]`.
@@ -29,35 +28,6 @@ class HarnessError(DomainError):
 
 
 # --- schemas ----------------------------------------------------------------------------------
-
-
-class Term(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(min_length=1)
-    term: str = Field(min_length=1)
-    means: str = Field(min_length=1)
-    avoid: list[str] = Field(default_factory=list)
-    group: Literal["status", "outcome", "cause", "role", "phase", "object", "state"]
-
-
-class Vocab(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    vocab: str = Field(min_length=1)
-    terms: list[Term] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _unique_ids(self) -> Vocab:
-        seen: set[str] = set()
-        for term in self.terms:
-            if term.id in seen:
-                raise ValueError(f"term id {term.id!r} appears twice")
-            seen.add(term.id)
-        return self
-
-    def by_id(self) -> dict[str, Term]:
-        return {t.id: t for t in self.terms}
 
 
 class KindField(BaseModel):
@@ -171,31 +141,10 @@ class Process(BaseModel):
 
 @dataclass(frozen=True)
 class Harness:
-    vocab: dict[str, Vocab] = field(default_factory=dict)
     kinds: dict[str, Kind] = field(default_factory=dict)
     process: Process | None = None
     #: Where each kind's file is, for `kind.read`'s notes.
     kind_files: dict[str, Path] = field(default_factory=dict)
-
-    def vocab_ids(self, name: str) -> set[str]:
-        v = self.vocab.get(name)
-        return set(v.by_id()) if v is not None else set()
-
-    def reference_problems(self) -> list[str]:
-        """Cross-file mistakes: a kind naming a domain with no vocab, or a cause that isn't a term in
-        that domain's vocab or porter.core. Not checked at load (a content edit must not take the
-        doors down); the content test fails on any."""
-        problems = []
-        core = self.vocab_ids("porter.core")
-        for kind in self.kinds.values():
-            domain_ids = self.vocab_ids(kind.domain)
-            if kind.domain not in self.vocab:
-                problems.append(f"kind {kind.kind}: no vocab file for its domain {kind.domain!r}")
-            for cause in kind.check.causes:
-                if cause not in domain_ids and cause not in core:
-                    problems.append(f"kind {kind.kind}: cause {cause!r} isn't a term in {kind.domain} or porter.core")
-        return problems
-
 
 # --- reading files ----------------------------------------------------------------------------
 
@@ -228,27 +177,13 @@ def _stat_key(path: Path) -> tuple[str, int, int]:
     return (str(path), st.st_mtime_ns, st.st_size)
 
 
-def _files(vocab_dir: Path, kinds_dir: Path, process_file: Path) -> list[Path]:
+def _files(kinds_dir: Path, process_file: Path) -> list[Path]:
     found: list[Path] = []
-    if vocab_dir.is_dir():
-        found += sorted(vocab_dir.glob("*.vocab.md"))
     if kinds_dir.is_dir():
         found += sorted(kinds_dir.glob("*/*.kind.md"))
     if process_file.is_file():
         found.append(process_file)
     return found
-
-
-def parse_vocab_text(text: str, name: str, where: str) -> Vocab:
-    """A vocab file's text, checked the way a file on disk is. `name` is the file name's stem."""
-    meta, _ = split_front_matter(text, where)
-    try:
-        vocab = Vocab.model_validate(meta)
-    except ValidationError as exc:
-        raise HarnessError(f"{where}: {_why(exc)}") from exc
-    if vocab.vocab != name:
-        raise HarnessError(f"{where}: `vocab: {vocab.vocab}` must equal the file name ({name})")
-    return vocab
 
 
 def parse_kind_text(text: str, name: str, domain: str, where: str) -> Kind:
@@ -264,10 +199,6 @@ def parse_kind_text(text: str, name: str, domain: str, where: str) -> Kind:
     if kind.domain != domain:
         raise HarnessError(f"{where}: `domain: {kind.domain}` must equal its folder ({domain})")
     return kind
-
-
-def _load_vocab(path: Path) -> Vocab:
-    return parse_vocab_text(path.read_text(encoding="utf-8"), path.name.removesuffix(".vocab.md"), str(path))
 
 
 def _load_kind(path: Path) -> Kind:
@@ -287,21 +218,15 @@ def _load_process(path: Path) -> Process:
         raise HarnessError(f"{path}: {_why(exc)}") from exc
 
 
-def load_harness(vocab_dir: Path, kinds_dir: Path, process_file: Path) -> Harness:
+def load_harness(kinds_dir: Path, process_file: Path) -> Harness:
     """Read and validate everything, no cache. Raises `HarnessError` listing every bad file."""
     problems: list[str] = []
-    vocab: dict[str, Vocab] = {}
     kinds: dict[str, Kind] = {}
     process: Process | None = None
     kind_files: dict[str, Path] = {}
-    for path in _files(vocab_dir, kinds_dir, process_file):
+    for path in _files(kinds_dir, process_file):
         try:
-            if path.name.endswith(".vocab.md"):
-                v = _load_vocab(path)
-                if v.vocab in vocab:
-                    raise HarnessError(f"{path}: vocab {v.vocab!r} is defined twice")
-                vocab[v.vocab] = v
-            elif path.name.endswith(".kind.md"):
+            if path.name.endswith(".kind.md"):
                 k = _load_kind(path)
                 if k.kind in kinds:
                     raise HarnessError(f"{path}: kind {k.kind!r} is defined twice")
@@ -315,32 +240,30 @@ def load_harness(vocab_dir: Path, kinds_dir: Path, process_file: Path) -> Harnes
             problems.append(f"{path}: {exc}")
     if problems:
         raise HarnessError("\n".join(problems))
-    return Harness(vocab=vocab, kinds=kinds, process=process, kind_files=kind_files)
+    return Harness(kinds=kinds, process=process, kind_files=kind_files)
 
 
 # --- the cached entry point -------------------------------------------------------------------
 
 _lock = threading.Lock()
-_cache: dict[tuple[str, str, str], tuple[tuple, Harness]] = {}
+_cache: dict[tuple[str, str], tuple[tuple, Harness]] = {}
 
 
 def harness() -> Harness:
-    """The current content, from the configured paths (`settings.vocab_path`, `kinds_path` and `process_path`).
+    """The current content, from the configured paths (`settings.kinds_path` and `process_path`).
     Cached; reloaded when any file's mtime or size changes, or one is added or removed.
     Raises `HarnessError` if a file is invalid."""
-    vocab_dir, kinds_dir, process_file = Path(settings.vocab_path), Path(settings.kinds_path), Path(
-        settings.process_path
-    )
-    key = (str(vocab_dir), str(kinds_dir), str(process_file))
+    kinds_dir, process_file = Path(settings.kinds_path), Path(settings.process_path)
+    key = (str(kinds_dir), str(process_file))
     try:
-        signature = tuple(_stat_key(p) for p in _files(vocab_dir, kinds_dir, process_file))
+        signature = tuple(_stat_key(p) for p in _files(kinds_dir, process_file))
     except OSError:  # a file vanished between the listing and the stat: just reload
         signature = ()
     with _lock:
         cached = _cache.get(key)
         if cached is not None and signature and cached[0] == signature:
             return cached[1]
-        loaded = load_harness(vocab_dir, kinds_dir, process_file)
+        loaded = load_harness(kinds_dir, process_file)
         _cache[key] = (signature, loaded)
         return loaded
 

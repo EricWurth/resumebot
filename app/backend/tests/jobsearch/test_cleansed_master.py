@@ -279,3 +279,16 @@ async def test_the_second_impression_gets_the_claims_with_ids_and_the_full_text_
         in given.text
     assert given.cited["b1"] == "Led the risk working group across four departments."
     assert "b4" not in given.cited and given.resume is not None and given.resume.roles[0].id == "r1"
+
+
+async def test_claims_of_an_older_master_version_are_not_served_once_the_master_is_edited(js):
+    async with db.session_factory()() as session:
+        await _with_claims(session)
+        assert (await cm.second_impression_input(session, OWNER)) is not None
+    edited = _resume()
+    edited["roles"][0]["bullets"] = [{"id": "b2", "text": "Ran the weekly status review for a team of twelve."}]
+    assert await _save(edited) == 2
+    async with db.session_factory()() as session:
+        assert await cm.newest(session, OWNER) is None, "the claims are of version 1, the master is version 2"
+        assert await cm.second_impression_input(session, OWNER) is None, "the analyst reads the master as before"
+        assert await cm.short_profile_text(session, OWNER) == "", "the ranker gets no stale claims"

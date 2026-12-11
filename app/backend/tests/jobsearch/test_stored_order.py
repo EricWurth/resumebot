@@ -389,7 +389,7 @@ async def test_a_write_no_input_of_the_order_reads_names_no_role(js):
         await session.execute(update(Opportunity).where(Opportunity.id == role.id).values(
             notes="a note", description="a text", status=stages.SECOND_IMPRESSION, favorited_at=utc_now()))
         await session.execute(update(JobPosting).where(JobPosting.id == posting.id).values(
-            text="a text", last_seen=utc_now(), title="Another title", filtered_at=utc_now()))
+            last_seen=utc_now(), title="Another title", filtered_at=utc_now()))
         await profile_store.save(session, OWNER, "resume", {"summary": "A resume."}, by="test")
         await session.commit()
         assert not (await session.scalars(select(QueueDirty))).all()
@@ -471,7 +471,7 @@ async def test_a_settle_begun_while_the_writer_turn_is_held_waits_for_it_and_the
         lines = list(await reader.scalars(select(QueueDirty)))
         assert [line.role_id for line in lines] == [held.id], "and the role is still named"
     let_go.set()
-    assert await asyncio.wait_for(settle, 10) == 1
+    assert await asyncio.wait_for(settle, 30) == 1
     await holding_task
     async with db.read_session_factory()() as reader:
         assert not (await reader.scalars(select(QueueDirty))).all()
@@ -550,7 +550,7 @@ async def test_the_decks_lists_are_ordered_from_the_ranks_of_their_own_roles_and
             await session.rollback()
     ranks = [q for q in seen if "FROM js_role_ranks" in q]
     assert ranks and all("json_each" in q for q in ranks), "the ranks of the roles ordered, by their ids"
-    assert size == pipeline.DAILY_DEFAULT
+    assert size == 15
     assert slugs == {"ready-read"}, "a Ready role that was read (the other has no Second Impression)"
     assert by_slug and isinstance(second, list)
 

@@ -18,7 +18,7 @@ from app.jobsearch.actors import BY_OWNER, actor_name
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import numbers as mission_numbers
 from app.jobsearch.profile import store as profile_store
-from app.jobsearch.work import engine_calls
+from app.jobsearch.work import engine_calls, schedule_gate
 from app.jobsearch.work import hours as night
 from app.settings import settings
 
@@ -58,6 +58,17 @@ def _peak_section(profile_settings) -> dict:
             "numbers": mission_numbers.fields(mission_numbers.PEAK, profile_settings)}
 
 
+def _gaps_section(profile_settings) -> dict:
+    """Find Gaps and the Coach as the Missions screen draws them: the settings that set what a run reads and asks."""
+    return {"numbers": mission_numbers.fields(mission_numbers.GAPS, profile_settings)}
+
+
+async def _schedule_state(session) -> dict:
+    """Whether search activity is paused (docs/PRD.md 25.10, "Pause search activity") and since when."""
+    since = await schedule_gate.since(session, settings.owner)
+    return {"paused": since is not None, "since": since.isoformat() if since is not None else None}
+
+
 async def _detail(mission_id: uuid.UUID) -> dict:
     """The mission as the page reads it, after a write was committed: read on a reader, which takes no turn."""
     async with db.read_session_factory()() as reader:
@@ -70,7 +81,39 @@ async def mission_list(session: ReadSession) -> dict:
     profile settings it runs with. Claude's peak hours come with their own settings."""
     listed = await missions.listing(session, settings.owner)
     profile = await profile_store.current(session, settings.owner)
-    return {"missions": listed, "peak": _peak_section(profile.settings)}
+    return {"missions": listed, "peak": _peak_section(profile.settings), "gaps": _gaps_section(profile.settings),
+            "schedule": await _schedule_state(session)}
+
+
+@router.get("/missions/schedule-pause")
+async def schedule_pause_state(session: ReadSession) -> dict:
+    """Whether the owner paused search activity."""
+    return await _schedule_state(session)
+
+
+@router.post("/missions/schedule-pause")
+async def schedule_pause(session: Session) -> dict:
+    """"Pause search activity" (the owner, 2026-11-28): nothing the schedule runs starts, a scheduled run in flight
+    stops after its current item, the browser stays open and the app keeps running, until it is resumed. What the owner
+    starts himself, Agent Settings' "Pause all" and each mission's own pause are not touched."""
+    await schedule_gate.pause(session, settings.owner)
+    await session.commit()
+    # The engine looks at the clock now, so a scheduled run in flight is stopped at once and not at the next look. With
+    # the engine stopped the ask is kept and the look is made when it next runs: no answer is needed, no error shown.
+    await engine_calls.ask(session, settings.owner, "mission.schedule_pass", {}, WAIT_SECONDS)
+    async with db.read_session_factory()() as reader:
+        return await _schedule_state(reader)
+
+
+@router.post("/missions/schedule-resume")
+async def schedule_resume(session: Session) -> dict:
+    """Resume what "Pause search activity" held: the engine looks at the clock at once, as a pause makes it (the owner,
+    2026-12-07), so what is due starts now, not at the next look, and a resume in a block's last minutes is not lost."""
+    await schedule_gate.resume(session, settings.owner)
+    await session.commit()
+    await engine_calls.ask(session, settings.owner, "mission.schedule_pass", {}, WAIT_SECONDS)
+    async with db.read_session_factory()() as reader:
+        return await _schedule_state(reader)
 
 
 @router.patch("/missions/numbers")
@@ -83,7 +126,7 @@ async def mission_numbers_change(body: NumbersBody, session: Session) -> dict:
     async with db.read_session_factory()() as reader:
         profile = await profile_store.current(reader, settings.owner)
     return {"saved": version is not None, "version": version,
-            "peak": _peak_section(profile.settings)}
+            "peak": _peak_section(profile.settings), "gaps": _gaps_section(profile.settings)}
 
 
 @router.get("/missions/{mission_id}")

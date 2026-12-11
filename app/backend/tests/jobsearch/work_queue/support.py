@@ -11,6 +11,7 @@ from sqlalchemy.pool import NullPool
 
 from app import db
 from app.jobsearch.models import Employer, JobPosting, Opportunity, Todo
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import EXAMPLE_SYSTEM
 
 OWNER = "tester"
@@ -38,11 +39,14 @@ def make_role(**fields) -> Opportunity:
 
 
 def make_posting(**fields) -> JobPosting:
+    """A posting. `text` (a posting has no text column) is the text it is to hold: `saved`, or `enter_texts`, enters it
+    as the posting's raw row and cleansed copy."""
     now = datetime.now(UTC)
+    text = fields.pop("text", None)
     base = {"id": uuid.uuid4(), "owner": OWNER, "employer_id": uuid.uuid4(), "ats": EXAMPLE_SYSTEM,
             "ext_id": uuid.uuid4().hex[:8],
             "match_key": "fabrikam|lead", "company": "Fabrikam", "title": "Lead", "first_seen": now, "last_seen": now}
-    return JobPosting(**{**base, **fields})
+    return holding(JobPosting(**{**base, **fields}), text)
 
 
 def make_employer(**fields) -> Employer:
@@ -54,6 +58,7 @@ def make_employer(**fields) -> Employer:
 async def saved(session, *objects):
     """Add the objects, flush, and clear the to-dos their creation posted, so a test sees only what it changes next."""
     session.add_all(objects)
+    await enter_texts(session, *(o for o in objects if isinstance(o, JobPosting)))
     await session.flush()
     await session.execute(delete(Todo))
     await session.flush()

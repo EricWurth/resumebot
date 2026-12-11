@@ -52,13 +52,25 @@ def iso_or_none(dt: datetime | None) -> str | None:
     return iso_utc(dt) if dt else None
 
 
+#: The zone the owner chose on Agent Settings (`Settings.timezone`), as this process last read it from the profile
+#: (`choose_zone`, called wherever the profile is read: `profile.store.profile_of`). Blank: the install's own zone.
+_chosen_zone = ""
+
+
+def choose_zone(name: str) -> None:
+    """Note the zone the profile's Settings names (blank for none), so `owner_zone` answers with it in this process."""
+    global _chosen_zone
+    _chosen_zone = name or ""
+
+
 def owner_zone() -> ZoneInfo:
-    """The owner's time zone (`JOBSEARCH_TIMEZONE`)."""
-    return ZoneInfo(settings.timezone)
+    """The owner's time zone: the one chosen on Agent Settings, else the one the install was set up with
+    (`JOBSEARCH_TIMEZONE`, UTC when none)."""
+    return ZoneInfo(_chosen_zone or settings.timezone)
 
 
 def owner_today(now: datetime | None = None) -> date:
-    """The owner's local day: the day it is in the owner's time zone (`JOBSEARCH_TIMEZONE`), at `now` or now. The one
+    """The owner's local day: the day it is in the owner's time zone (Agent Settings), at `now` or now. The one
     meaning of "today" the app has. Every "today" the owner sees - what is due, the date on a letter, how old
     a posting is - reads this, never the server's UTC date, which is already tomorrow for an evening in the Americas."""
     return (now or datetime.now(UTC)).astimezone(owner_zone()).date()

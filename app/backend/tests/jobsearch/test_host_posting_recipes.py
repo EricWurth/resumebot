@@ -24,8 +24,8 @@ from app.jobsearch.research import analysis
 from app.sites import recipes, skills
 from app.sites.models import SiteRecipe, SiteRecording
 from tests.builders import browser_world, items
+from tests.support import CHECK_PAGE, POSTING_WORDS
 from tests.support import DEFAULT_OWNER as OWNER
-from tests.support import POSTING_WORDS
 
 pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out")
 
@@ -234,7 +234,7 @@ async def test_a_page_the_recipe_cannot_read_goes_as_it_always_went_and_two_bad_
     for n in (1, 2, 3):  # a read the code could not make goes to a session, so each day has a read of its own
         await _read_item_for(n)
     recipe_id = await _live_recipe()
-    refused = {PAGE.format(n=n): (403, "no") for n in (1, 2, 3)}  # and the page itself is a stop for code
+    refused = {PAGE.format(n=n): (403, CHECK_PAGE) for n in (1, 2, 3)}  # and the page itself is a stop for code
     serve(monkeypatch, {**refused, **{API.format(n=n): (500, "boom") for n in (1, 2, 3)}})
     bp.code_running(OWNER, True)
     for day in range(3):

@@ -16,6 +16,7 @@ from app.jobsearch.browser import reader as br
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import JobPosting, Opportunity
 from app.jobsearch.owner_text import ROOM_CHARS
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import analysis
 from app.jobsearch.writing import seats
@@ -34,6 +35,7 @@ from tests.builders import (
     submit_findings,
     write_packet,
 )
+from tests.jobsearch.text_layers import enter_texts, holding, raw_text_of, role_text
 from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS, load_profile
 
 SEEN = datetime(2026, 10, 8, 5, 0, tzinfo=UTC)
@@ -44,9 +46,9 @@ SOURCE = "https://jobs.example.test/fabrikam"
 
 def _posting(role_id, text, ats=EXAMPLE_SYSTEM, ext="1"):
     """A posting of the role that a job system's own read gave this text."""
-    return JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=ats, ext_id=ext, company="Fabrikam",
-                      title=f"Posting {ext}", match_key=f"fabrikam|posting {ext}", first_seen=SEEN, last_seen=SEEN,
-                      links=[], opportunity_id=role_id, text=text, detail_at=SEEN, url=SOURCE)
+    return holding(JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=ats, ext_id=ext, company="Fabrikam",
+                              title=f"Posting {ext}", match_key=f"fabrikam|posting {ext}", first_seen=SEEN,
+                              last_seen=SEEN, links=[], opportunity_id=role_id, detail_at=SEEN, url=SOURCE), text)
 
 
 async def _role(role_id) -> Opportunity:
@@ -71,6 +73,7 @@ async def test_the_analyst_is_sent_the_text_a_posting_holds_when_the_role_has_no
     feed = made_up_words("feed", 9_000)
     async with db.session_factory()() as session:
         session.add(_posting(ids["Fabrikam"], feed))
+        await enter_texts(session)
         await session.commit()
     await put_in_line(ids["Fabrikam"], description=None)
     async with db.session_factory()() as session:
@@ -95,13 +98,13 @@ async def test_the_analysts_text_does_not_take_the_place_of_the_text_a_posting_h
     feed = made_up_words("feed", 9_000)
     async with db.session_factory()() as session:
         session.add(_posting(ids["Fabrikam"], feed))
+        await enter_texts(session)
         await session.commit()
     await put_in_line(ids["Fabrikam"], description=None)
     assert (await submit_findings(findings(ids["Fabrikam"], posting_text=SUMMARY)))["taken"] is True
-    role = await _role(ids["Fabrikam"])
-    assert role.description == feed, "the app's own text fills the role; the analyst's summary is not kept"
+    assert await role_text(ids["Fabrikam"]) == feed, "the app's own text fills the role; no summary is kept"
     async with db.session_factory()() as session:
-        assert (await session.scalar(select(JobPosting.text))) == feed
+        assert await raw_text_of(session, await session.scalar(select(JobPosting))) == feed
 
 
 async def test_a_role_the_app_cannot_read_is_not_researched_from_the_analysts_summary_and_stays_empty(js):
@@ -142,7 +145,7 @@ async def test_the_postings_a_browser_session_hands_in_keep_their_snippet_and_de
     snippet, description = made_up_words("snippet", 6_000), made_up_words("page", 50_000)  # past 2,500 and 20,000
     await scan_hand_in([browser_card(1, snippet=snippet), browser_card(2, description=description)], now=WORLD_NOW)
     async with db.session_factory()() as session:
-        stored = {p.title: p.text for p in (await session.scalars(select(JobPosting))).all()}
+        stored = {p.title: await raw_text_of(session, p) for p in (await session.scalars(select(JobPosting))).all()}
     assert stored == {"Programs Director 1": snippet, "Programs Director 2": description}
 
 
@@ -167,7 +170,8 @@ async def test_the_text_kept_on_a_role_and_its_posting_is_kept_whole(js):
         role = await session.get(Opportunity, ids["Fabrikam"])
         assert await posting_text.take(session, role, posting_text.Capture(long)) == posting_text.FETCHED
         await session.commit()
-        assert (await session.get(JobPosting, posting.id)).text == long and role.description == long
+        assert (await raw_text_of(session, await session.get(JobPosting, posting.id)), role.description) == (long, None)
+    assert await role_text(ids["Fabrikam"]) == long, "the role names the posting whose copy holds it"
 
 
 async def test_a_role_made_from_a_posting_that_holds_its_text_keeps_that_text_whole_whatever_a_reader_sent(js):
@@ -176,7 +180,7 @@ async def test_a_role_made_from_a_posting_that_holds_its_text_keeps_that_text_wh
         await load_profile(session, OWNER)
         await filtered_postings(session, 1, 0)
         posting = await session.scalar(select(JobPosting))
-        posting.text = long
+        await raw_copies.keep_text(session, posting, long)
         started = await run.start_round(session, OWNER, started_by="manual")
         await session.commit()
         run_id = started.id
@@ -189,7 +193,7 @@ async def test_a_role_made_from_a_posting_that_holds_its_text_keeps_that_text_wh
     await report_to_run(run_id, [], done=True)
     async with db.session_factory()() as session:
         role = await session.scalar(select(Opportunity).where(Opportunity.title == "Reader Role 1"))
-    assert role.description == long, "the posting's own text, whole, not the reader's summary of it"
+    assert await role_text(role.id) == long, "the posting's own text, whole, not the reader's summary of it"
 
 
 SNIPPET_100 = "Programs Lead, Oakfield. We need someone to lead the programs team and keep the books in order. Apply."
@@ -206,7 +210,7 @@ async def test_a_role_a_scout_reports_takes_neither_a_snippet_nor_a_page_dump_fr
         await load_profile(session, OWNER)
         await filtered_postings(session, 1, 0)
         posting = await session.scalar(select(JobPosting))
-        posting.text = text
+        await raw_copies.keep_text(session, posting, text)
         started = await run.start_round(session, OWNER, started_by="manual")
         await session.commit()
         run_id = started.id
@@ -249,9 +253,10 @@ async def test_the_composer_is_handed_the_text_a_posting_holds_whole_when_the_ro
     async with db.session_factory()() as session:
         (await session.get(Opportunity, role_id)).description = None
         session.add(_posting(role_id, feed))
+        await enter_texts(session)
         await session.commit()
     await _ask_for_a_packet(client, role_id)
     async with db.session_factory()() as session:
         taken = (await seats.take(session, OWNER, "s-1"))["seat"]
         await session.commit()
-    assert feed in taken["system"]
+    assert feed in taken["prompt"], "the posting is the role's part of what the composer is handed (2026-12-01)"

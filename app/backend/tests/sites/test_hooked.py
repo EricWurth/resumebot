@@ -34,7 +34,7 @@ def made(**more) -> Runbook:
     return Runbook.model_validate({
         "schema": 1, "key": "example_hook", "name": "Example Hook", "kind": "job_system",
         "hosts": ["hooks.example.test"], "order": 90, "reader": "example_hook",
-        "flags": {"needs": ["host"], "customer_host": True, "drawn": True, "places": True, "probe_names": False},
+        "flags": {"needs": ["host"], "customer_host": True, "drawn": True, "places": True},
         **more})
 
 
@@ -55,9 +55,9 @@ def reader(**more) -> Adapter:
 def test_the_runbooks_facts_are_the_readers_and_what_the_hook_says_of_itself_stays_its_own():
     got = reader()
     assert isinstance(got, Reader) and isinstance(got, Adapter)
-    assert (got.key, got.name, got.domains, got.needs, got.customer_host, got.drawn, got.places, got.probe_names,
+    assert (got.key, got.name, got.domains, got.needs, got.customer_host, got.drawn, got.places,
             got.own_parts, got.why_not) == (
-        "example_hook", "Example Hook", ("hooks.example.test",), ("host",), True, True, True, False, None, None)
+        "example_hook", "Example Hook", ("hooks.example.test",), ("host",), True, True, True, None, None)
     assert (got.how, got.filters) == ("pages", True)
 
 
@@ -91,7 +91,7 @@ def test_a_ctx_is_not_wrapped_again_and_says_when_the_time_has_run_out():
 
 
 def test_a_reader_leaves_alone_what_it_takes_from_the_base_so_the_base_asks_the_readers_own():
-    assert type(reader()).probe is Adapter.probe and type(reader()).read is not Adapter.read
+    assert type(reader()).read is not Adapter.read
 
 
 def test_read_hosts_go_only_with_a_reader():

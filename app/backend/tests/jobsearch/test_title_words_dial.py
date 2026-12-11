@@ -220,3 +220,26 @@ async def test_saving_with_an_exception_keeps_the_excepted_roles_and_stops_the_r
         assert roles["a"].status == stages.SECOND_IMPRESSION
         assert roles["b"].status == stages.GATED_OUT
         assert "vice president" in roles["b"].screened_out_reason
+
+
+def test_a_list_found_in_a_text_by_one_search_gives_the_hits_of_each_word_alone():
+    """`title_hits` settles a text no entry touches by one search of all the entries; the answer for every text is what
+    each entry's own pattern says (the clear and the gates ask a long list of every sentence of a posting)."""
+    from app.jobsearch.measures import dials
+
+    listed = "sales, account manager, entry level, (2027 start), c++, vice president, intern"
+    excepted = "assistant vice president"
+    texts = ["", "Join the Sales team", "no hits here", "Entry-Level Account  Manager", "internal internship",
+             "Assistant Vice President, Sales", "Vice President", "a (2027 start) role", "C++ and c++ and c", "INTERN!"]
+    for text in texts:
+        alone = []
+        spans = [m.span() for p in dials.values_of(excepted) for m in dials._word_regex(p).finditer(text)]
+        for word in dials.values_of(listed):
+            rx = dials._word_regex(word)
+            if rx is not None and any(not any(a <= m.start() and m.end() <= b for a, b in spans)
+                                      for m in rx.finditer(text)):
+                alone.append(word)
+        assert dials.title_hits(text, listed, excepted) == alone, text
+        assert dials.title_hits(text, listed) == [w for w in dials.values_of(listed)
+                                                  if dials._word_regex(w).search(text)], text
+    assert dials.title_hits(None, listed) == [] and dials.title_hits("sales", "") == []

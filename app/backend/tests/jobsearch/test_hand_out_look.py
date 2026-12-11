@@ -5,29 +5,19 @@ work ran under it, and five runners asking with nothing waiting each held the wr
 reader's; the kind's lock, the second read of the items and the claim are the writer's, as they were. Every name here
 is made up, and no test reaches the network."""
 
+# ruff: noqa: F811  (the client fixture is imported)
+
 import contextlib
 from types import SimpleNamespace
 
 import pytest
-from httpx import ASGITransport, AsyncClient
 
 from app import db
 from app.jobsearch import off_turn
-from app.jobsearch.main import app
 from app.jobsearch.work import hand_outs, session_kinds
-from app.settings import settings
 from tests.builders import parse_job
-from tests.support import OWNER, load_profile
-
-
-@pytest.fixture
-async def client(js, monkeypatch, scout_token):
-    monkeypatch.setattr(settings, "owner", OWNER)
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
-        await session.commit()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        yield c
+from tests.jobsearch.agent_client import client  # noqa: F401  (a fixture, used by name)
+from tests.support import OWNER, hand_out_count
 
 
 @pytest.fixture
@@ -95,7 +85,7 @@ async def test_an_ask_that_claims_takes_one_turn_and_walks_on_a_reader(client, s
     assert looked == {"pending": [True], "walk": [True]}, "the claim made already and the walk were read on a reader"
     assert len(writer.asked) == 1 and len(writer.turns) == 1, "one writer's turn: the lock, the items again, the claim"
     async with db.session_factory()() as session:
-        assert await hand_outs.count(session, OWNER, session_kinds.PARSER) == 1
+        assert await hand_out_count(session, OWNER, session_kinds.PARSER) == 1
 
 
 async def test_a_claim_already_made_for_the_runner_is_answered_with_no_writers_turn(client, scout_token, writer):
@@ -127,4 +117,4 @@ async def test_of_two_asks_for_one_item_one_wins_and_the_other_is_told_nothing(c
     assert others[0]["next"] == "parser" and others[0]["item"]["ids"] == [job], "the ask that claimed first has it"
     assert slow == {"next": None}, "the one that looked before the claim reads the items again and finds none"
     async with db.session_factory()() as session:
-        assert await hand_outs.count(session, OWNER, session_kinds.PARSER) == 1
+        assert await hand_out_count(session, OWNER, session_kinds.PARSER) == 1

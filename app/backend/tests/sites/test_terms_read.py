@@ -18,6 +18,7 @@ from app.jobsearch.fetch import host_stops
 from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.jobs import parse as role_parse
 from app.jobsearch.models import ParseJob
+from app.jobsearch.profile.schema import grid_of
 from app.jobsearch.states import ParseKind, ParseState
 from app.sites import added, registry, site_terms, terms_read, where_view
 from app.sites.added import Added
@@ -28,10 +29,10 @@ from tests.support import pin_clock
 
 HOST = "board.example.test"
 NOW = datetime(2026, 11, 6, 3, 0, tzinfo=UTC)
-#: The made-up owner's off hours, 1 to 7 AM: the hours 1 to 6.
+#: The made-up owner's ticked hours for reading, 1 to 7 AM: the hours 1 to 6.
 #: Built at run time, so no line here has a whole key's shape (the public export's secret scan reads this file).
 KEY_START = "sk-" + "ant-"
-NIGHT = terms_read.window_hours("01:00", "07:00")
+NIGHT = terms_read.ticked_window({"read_boards": grid_of(range(1, 7))})
 ANSWER = {"rate_seconds": 30, "avoid_hours": [[1, 3]], "identify": "Name the program and give a contact address.",
           "feed": "https://feeds.example.test/jobs.json"}
 
@@ -60,6 +61,10 @@ class Pages:
         self.seen.append(url)
         status, text = self.table.get(url, (404, ""))
         return _page(url, text, status)
+
+    async def allows(self, url: str) -> bool:
+        self.seen.append(f"robots:{url}")  # the learning read of the host's robots.txt (`Fetcher.allows`)
+        return True
 
     async def close(self) -> None:
         pass
@@ -157,10 +162,20 @@ def test_identify_is_plain_text_with_no_token_and_a_cut_length():
 # --- hostile hours ---------------------------------------------------------------------------------------------------
 
 
-def test_the_owners_off_hours_are_the_whole_hours_inside_their_window():
-    assert terms_read.window_hours("01:00", "07:00") == (1, 2, 3, 4, 5, 6)
-    assert terms_read.window_hours("22:00", "06:00") == (22, 23, 0, 1, 2, 3, 4, 5)
-    assert len(terms_read.window_hours("00:00", "00:00")) == 24, "the same start and end is every hour"
+def test_the_hours_the_app_reads_in_are_the_hours_ticked_for_the_missions_that_read_the_network():
+    """Was: the whole hours inside the off-hours window. Now (PRD 25.10): the union of the hours ticked on the grids of
+    the missions that read the network, on any day, from the start of the block after the longest gap."""
+    assert terms_read.ticked_window({"read_boards": grid_of(range(1, 7))}) == (1, 2, 3, 4, 5, 6)
+    across = {"scout_boards": grid_of([22, 23, 0, 1, 2, 3, 4, 5])}
+    assert terms_read.ticked_window(across) == (22, 23, 0, 1, 2, 3, 4, 5)
+    union = {"read_boards": grid_of([2, 3], days=("mon",)),
+             "read_browser": grid_of([3, 4], days=("tue",))}
+    assert terms_read.ticked_window(union) == (2, 3, 4)
+    assert terms_read.ticked_window({"read_boards": grid_of([5, 18])}) == (18, 5), "the block after the longest gap"
+    assert len(terms_read.ticked_window({"read_boards": grid_of([])})) == 24, "nothing ticked is every hour"
+    assert len(terms_read.ticked_window({"read_boards": grid_of(range(24))})) == 24
+    mail_only = {"read_mail": grid_of([9]), "read_boards": grid_of([])}
+    assert terms_read.ticked_window(mail_only) == tuple(range(24)), "the mail reads no site"
 
 
 @pytest.mark.parametrize(("asked", "kept"), [
@@ -443,3 +458,18 @@ async def test_the_nights_read_waits_for_a_later_hour_where_an_added_site_asked_
     gate = asyncio.Semaphore(1)
     read = await site_reads._read(Pages({}), item, gate)
     assert read[1] is postings.NOT_BEGUN, "not read in the hour it asked to be left alone"
+
+
+async def test_ask_reads_the_sites_robots_txt_first_with_its_terms_before_any_page(js):
+    """New (the owner, 2026-11-29: "Can we do the robots.txt in part 1 or 2 when we first learn a site?"; PRD 28.5): a
+    site being learned has its robots.txt read in the learning step, before its terms page and its recording."""
+    async with db.session_factory()() as session:
+        site = await _site(session)
+        site_id = site.id
+        await session.commit()
+    fetch = Pages({START: (200, HOME), "https://legal.example.test/tos": (200, "<p>Be gentle.</p>")})
+    assert await terms_read.ask(OWNER, site_id, fetch, NOW) == "queued"
+    assert fetch.seen[0] == f"robots:https://{HOST}/"
+    assert fetch.seen.count(f"robots:https://{HOST}/") == 1
+    await terms_read.ask(OWNER, site_id, fetch, NOW)  # a second ask is "read": nothing more is asked
+    assert fetch.seen.count(f"robots:https://{HOST}/") == 1

@@ -1,12 +1,12 @@
-"""At most two open applications per employer (docs/PRD.md 34.2, the owner, 2026-10-26). Roles at an employer that are
-Applied or in Active Discussion count; with two, the other roles there that are in the deck are held out of it, Gated
-out with the reason and kept; an application that ends frees its place; a role the owner placed by hand is never held;
-turning the switch off returns every held role. Everything is made up."""
+"""At most N open applications per employer, N two by default (docs/PRD.md 34.2, the owner, 2026-10-26). Roles at an
+employer that are Applied or in Active Discussion count; with N, the other roles there that are in the deck are held
+out of it, Gated out with the reason and kept; an application that ends frees its place; a role the owner placed by
+hand is never held; turning the switch off returns every held role. Everything is made up."""
 
 import asyncio
 from datetime import date
 
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 
 from app import db
 from app.jobsearch import stages
@@ -64,7 +64,7 @@ async def test_a_third_role_at_an_employer_with_two_open_applications_is_held_ou
     for slug in ("first", "deck", "ready"):
         row = await _row(ids[slug])
         assert (row.status, row.screened_out_by, row.screened_out_gate_id) == (GATED, "limit", "employer_limit")
-        assert row.screened_out_reason == "Two open applications at this employer: Title a and Title b"
+        assert row.screened_out_reason == "2 open applications at this employer: Title a and Title b"
         assert await _lines(ids[slug], "limit_held"), "its history says it was held"
     assert (await _row(ids["a"])).status == APPLIED and (await _row(ids["b"])).status == TALKS
 
@@ -249,4 +249,128 @@ async def test_a_hold_whose_applications_changed_has_its_reason_written_again_un
     done = await _settle()
     assert (done.held, done.returned) == (0, 0), "still full: held stays held"
     assert (await _row(ids["held"])).screened_out_reason == (
-        "Two open applications at this employer: Title a and Title c")
+        "2 open applications at this employer: Title a and Title c")
+
+
+async def test_the_number_is_two_for_an_owner_who_never_set_it(js, client):
+    await _world()
+    assert (await client.get("/api/v1/profile")).json()["gates"]["employer_limit_count"] == 2
+
+
+async def test_with_a_count_of_one_a_single_open_application_holds_the_other_roles_and_the_reason_says_so(js, client):
+    ids = await _world(("a", "Fabrikam", APPLIED), ("x", "Fabrikam", FIRST), ("y", "Fabrikam", SECOND))
+    assert (await _settle()).held == 0, "the default of two is not reached by one application"
+    saved = await client.put(GATES, json={"data": {"employer_limit_count": 1}, "why": "one"})
+    assert saved.status_code == 200, saved.text
+    for slug in ("x", "y"):
+        row = await _row(ids[slug])
+        assert (row.status, row.screened_out_by) == (GATED, "limit")
+        assert row.screened_out_reason == "1 open application at this employer: Title a"
+
+
+async def test_with_a_count_of_three_two_open_applications_hold_nothing_and_three_do(js, client):
+    ids = await _world(("a", "Fabrikam", APPLIED), ("b", "Fabrikam", TALKS), ("x", "Fabrikam", FIRST))
+    await _settle()
+    assert (await _row(ids["x"])).status == GATED
+    saved = await client.put(GATES, json={"data": {"employer_limit_count": 3}, "why": "three"})
+    assert saved.status_code == 200, saved.text
+    assert (await _row(ids["x"])).status == FIRST, "two open applications are below three: the held role returns"
+    async with db.session_factory()() as session:
+        (await session.get(Opportunity, ids["x"])).status = APPLIED
+        session.add(Opportunity(owner=OWNER, slug="z", company="Fabrikam", title="Title z", origin="scout",
+                                status=FIRST, match_key="fabrikam|z", found=date.today(), **counted()))
+        await session.commit()
+    done = await _settle()
+    assert done.held == 1
+    async with db.session_factory()() as session:
+        held = (await session.scalars(select(Opportunity).where(Opportunity.slug == "z"))).one()
+        assert held.screened_out_reason == "3 open applications at this employer: Title a, Title b and Title x"
+
+
+async def test_a_count_below_one_is_refused(js, client):
+    await _world()
+    refused = await client.put(GATES, json={"data": {"employer_limit_count": 0}, "why": "none"})
+    assert refused.status_code == 422, refused.text
+
+
+async def _mixed_world() -> None:
+    """Employers keyed by record and by name, full and not, with holds in force that stay, change and return, and
+    deck roles at employers that are not full."""
+    import uuid
+
+    from app.jobsearch.models import Employer
+
+    rec_full, rec_open = uuid.uuid4(), uuid.uuid4()
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        session.add_all([Employer(owner=OWNER, key=k, name=k) for k in ("recfull", "recopen")])
+        await session.flush()
+        for ident, key in ((rec_full, "recfull"), (rec_open, "recopen")):
+            await session.execute(update(Employer).where(Employer.key == key).values(id=ident))
+        spec = [  # (slug, company, employer record, status)
+            ("rf-a", "Record Full", rec_full, APPLIED), ("rf-b", "Record Full Inc", rec_full, TALKS),
+            ("rf-deck", "Record Full", rec_full, FIRST), ("rf-ready", "Record Full", rec_full, LAUNCH),
+            ("ro-a", "Record Open", rec_open, APPLIED), ("ro-deck", "Record Open", rec_open, SECOND),
+            ("nf-a", "Namefull Inc", None, APPLIED), ("nf-b", "NAMEFULL", None, APPLIED),
+            ("nf-deck", "Namefull, Inc.", None, SECOND),
+            ("no-a", "Nameopen", None, APPLIED), ("no-deck", "Nameopen", None, FIRST),
+            ("no-deck2", "Nameopen", None, SECOND),
+            ("lone", "Lone Deck", None, FIRST),
+        ]
+        rows = [Opportunity(owner=OWNER, slug=slug, company=company, employer_id=record, title=f"Title {slug}",
+                            origin="scout", status=status, match_key=f"{company}|{slug}".lower(), found=date.today(),
+                            **counted()) for slug, company, record, status in spec]
+        session.add_all(rows)
+        await session.commit()
+
+
+def _reference(rows: list[Opportunity], limit: int) -> tuple[set[str], set[str]]:
+    """The rule as the whole-owner read applied it: the roles held and the roles returned, by slug."""
+    from app.jobsearch.employers import core as employers
+    from app.jobsearch.fit import classifier
+
+    def key(r: Opportunity) -> str:
+        return str(r.employer_id) if r.employer_id else "name:" + employers.key_of(r.company)
+
+    reached: dict[str, int] = {}
+    for r in rows:
+        if r.status in classifier.REACHED:
+            reached[key(r)] = reached.get(key(r), 0) + 1
+    full = {k for k, n in reached.items() if n >= limit}
+    held = {r.slug for r in rows if r.status in employer_limit.DECK and key(r) in full}
+    returned = {r.slug for r in rows if employer_limit.is_hold(r) and key(r) not in full}
+    return held, returned
+
+
+async def test_the_limit_holds_and_returns_what_a_read_of_every_role_would_and_loads_only_the_roles_that_matter(js):
+    """2A: the deck is thousands of roles; the limit counts them by employer and loads a role only at an employer whose
+    places are full, and the roles it holds. The roles held and returned must be those the whole read chose."""
+    await _mixed_world()
+    # a hold in force that must now return: its employer has one application only
+    async with db.session_factory()() as session:
+        await session.execute(update(Opportunity).where(Opportunity.slug == "no-deck2").values(
+            status=GATED, screened_out_by="limit", screened_out_reason="stale", screened_out_gate_id="employer_limit"))
+        await session.commit()
+    async with db.session_factory()() as session:
+        everything = list((await session.scalars(select(Opportunity))).all())
+        expected = _reference(everything, 2)
+    loaded: list = []
+
+    def noted(target, _context) -> None:
+        loaded.append(target.id)
+
+    event.listen(Opportunity, "load", noted)
+    try:
+        done = await _settle()
+    finally:
+        event.remove(Opportunity, "load", noted)
+    async with db.session_factory()() as session:
+        after = {r.slug: r for r in (await session.scalars(select(Opportunity))).all()}
+    held = {s for s, r in after.items() if employer_limit.is_hold(r)}
+    assert held == expected[0] and (done.held, done.returned) == (len(expected[0]), len(expected[1]))
+    assert after["no-deck2"].status == FIRST, "the hold at an employer with room returned"
+    for untouched in ("ro-deck", "no-deck", "lone", "nf-a"):
+        assert untouched not in held
+    # the roles at an employer with room, and a lone deck role, are counted and never loaded
+    slugs = {r.id: s for s, r in after.items()}
+    assert not {"ro-deck", "no-deck", "lone", "ro-a", "no-a"} & {slugs[i] for i in loaded}, loaded

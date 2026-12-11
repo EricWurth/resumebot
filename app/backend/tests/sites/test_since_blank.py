@@ -175,10 +175,32 @@ def test_an_html_search_address_holds_a_since_blank_only_with_its_entry():
 
 def test_a_choice_list_is_filled_with_the_smallest_choice_that_covers_the_window():
     spec = _spec(LIST)
-    assert search_fill.since_value(spec, _ago()) == "r86400"  # read just now: the day, less the margin it adds
+    # Edited under PRD 30.5 (2026-11-19). Old: a read just now asked for the day, the time since the read plus a fixed
+    # day. New: it reaches back at least the owner's Posted within (two days unless set), so the day's choice is short.
+    assert search_fill.since_value(spec, _ago()) == "r604800"
     assert search_fill.since_value(spec, _ago(hours=30)) == "r604800"
     assert search_fill.since_value(spec, _ago(days=3)) == "r604800"  # a night missed is not lost
     assert search_fill.since_value(spec, _ago(days=10)) == "r2592000"
+
+
+def test_the_owners_posted_within_is_the_least_a_read_reaches_back_and_a_longer_gap_wins():
+    five = Search(("chef",), since=NOW - timedelta(hours=1), now=NOW, posted_within_days=5)
+    assert search_fill.window_seconds(five) == 5 * DAY
+    assert search_fill.since_value(_spec({"format": "days"}), five) == "5"
+    assert search_fill.since_value(_spec(LIST), five) == "r604800"
+    one = Search(("chef",), since=NOW - timedelta(hours=1), now=NOW, posted_within_days=1)
+    assert search_fill.since_value(_spec(LIST), one) == "r86400", "one day: the day's choice covers it"
+    long_gap = Search(("chef",), since=NOW - timedelta(days=9), now=NOW, posted_within_days=5)
+    assert search_fill.window_seconds(long_gap) == 9 * DAY, "a missed week is not cut to the owner's five days"
+    assert search_fill.window_seconds(Search(("chef",), posted_within_days=5)) is None, "a first read has no window"
+    assert Search(("chef",)).posted_within_days == 2
+
+
+def test_the_search_the_profile_asks_for_carries_its_posted_within_days():
+    from app.jobsearch.profile.schema import Criteria, Profile
+
+    ask = search_fill.of_profile(Profile(criteria=Criteria(posted_within_days=6)))
+    assert ask.posted_within_days == 6 and search_fill.of_profile(Profile()).posted_within_days == 2
 
 
 def test_a_window_no_choice_covers_takes_the_widest_and_any_time_is_the_widest_of_all():
@@ -192,11 +214,12 @@ def test_a_first_read_takes_the_widest_choice():
 
 
 def test_seconds_days_and_a_date_are_filled_from_the_window_and_have_no_value_for_a_first_read():
-    window = 3 * DAY + DAY  # three days since the read, and the margin
-    assert search_fill.since_value(_spec({"format": "seconds"}), _ago(days=3)) == str(window)
-    assert search_fill.since_value(_spec({"format": "days"}), _ago(days=3)) == "4"
-    assert search_fill.since_value(_spec({"format": "days"}), _ago(hours=1)) == "2"  # rounded up, never short
-    assert search_fill.since_value(_spec({"format": "date"}), _ago(days=3)) == "2026-11-13"
+    # Old: the time since the read plus a fixed day (3 days ago: 4 days). New: the time since the read, or the owner's
+    # Posted within when that is further (3 days ago: 3 days).
+    assert search_fill.since_value(_spec({"format": "seconds"}), _ago(days=3)) == str(3 * DAY)
+    assert search_fill.since_value(_spec({"format": "days"}), _ago(days=3)) == "3"
+    assert search_fill.since_value(_spec({"format": "days"}), _ago(hours=1)) == "2"  # at least the two days
+    assert search_fill.since_value(_spec({"format": "date"}), _ago(days=3)) == "2026-11-14"
     for fmt in ("seconds", "days", "date"):
         assert search_fill.since_value(_spec({"format": fmt}), Search(("chef",))) is None
 
@@ -255,7 +278,7 @@ async def test_a_number_of_days_is_a_number_in_a_json_body_when_the_page_sent_on
 
     fetch = Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(route)), per_host_seconds=0)
     await run_recipe(fetch, recipe, search=_ago(days=3))
-    assert sent[0]["filters"]["age"] == 4
+    assert sent[0]["filters"]["age"] == 3  # old: 4, with the fixed day of margin
     sent.clear()
     await run_recipe(fetch, recipe, search=Search(("chef",)))
     assert sent[0] == {"q": "chef", "filters": {}}  # no first-read value: the entry's value is left out
@@ -264,7 +287,7 @@ async def test_a_number_of_days_is_a_number_in_a_json_body_when_the_page_sent_on
 async def test_a_date_is_written_as_the_site_wants_it_in_the_address():
     seen: list[httpx.Request] = []
     await run_recipe(_fetcher(seen), _recipe(since={"format": "date"}), search=_ago(days=3))
-    assert seen[0].url.params["tpr"] == "2026-11-13"
+    assert seen[0].url.params["tpr"] == "2026-11-14"  # old: 11-13, with the fixed day of margin
 
 
 def test_an_html_search_address_is_filled_and_leaves_the_entry_out_when_there_is_no_value():

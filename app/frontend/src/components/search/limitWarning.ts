@@ -1,4 +1,4 @@
-// The warning shown before the limit of two open applications per employer is turned off (docs/PRD.md 34.2): the owner's
+// The warning shown before the limit of open applications per employer (2 by default) is turned off (docs/PRD.md 34.2): the owner's
 // words, kept here once. It names two employers as examples, at the owner's direction, so the check of 2.8 allows this
 // one text.
 

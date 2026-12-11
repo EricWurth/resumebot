@@ -66,6 +66,17 @@ class Posted:
     structured: bool = False
 
 
+def iso_day(value: Any) -> date | None:
+    """The day an ISO date or datetime text starts with (its first ten characters), None for a falsy value or text that
+    is not one. No zone is applied: for an instant moved into the owner's day use `instant_day`."""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
 def _squash(text: Any) -> str:
     return " ".join(str(text or "").split())
 
@@ -103,6 +114,7 @@ def parse(phrase: str | None, when: date | datetime) -> Posted | None:
     if m := _US.search(t):
         return _day(int(m[3]), int(m[1]), int(m[2]))
     cleaned = _ORDINAL.sub("", t).replace(".", "").replace(",", ", ").replace(",  ", ", ")
+    cleaned = re.sub(r"\bsept\b", "sep", cleaned)
     for fmt in ("%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y", "%d %b %Y", "%d %B %Y", "%d %b, %Y", "%d %B, %Y"):
         try:
             return Posted(datetime.strptime(cleaned.title(), fmt).date())

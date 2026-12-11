@@ -16,6 +16,8 @@ import LaunchButton, { launchWords } from "./LaunchButton";
 import { closedStatusFor, fromCard, fromSearch, RAIL_ENTRIES, railLabel, searchCounts } from "./model";
 import RoleList from "./RoleList";
 import RolePane from "./RolePane";
+import LaunchMeasure from "./LaunchMeasure";
+import StageMeasure from "./StageMeasure";
 import StageRail from "./StageRail";
 
 const SEARCH_WAIT_MS = 200;
@@ -183,11 +185,13 @@ export default function FocusInbox() {
             <h1>{heading}</h1>
             {!searching && stage === "ready_to_launch" && <LaunchButton went={went} onLaunch={() => void store.launch()} />}
           </div>
+          {!searching && <StageMeasure stage={stage} />}
           {!searching && stage === "ready_to_launch" && said && (
             <p className="fi-launch-said" role="status" title={said} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {said}
             </p>
           )}
+          {!searching && stage === "ready_to_launch" && <LaunchMeasure key={went?.done ? "done" : "going"} />}
           {searching && search.error && <p className="fi-alert" role="alert">{search.error}</p>}
           {notice && (
             <p className="fi-alert" role="alert">
@@ -204,6 +208,11 @@ export default function FocusInbox() {
           <p className="fi-empty">This list could not be read.</p>
         ) : (
           <RoleList rows={rows} listKey={listKey} currentId={openId} busy={busy} mark={searching ? search.q : ""} empty={empty} onOpen={pin} onStar={(id) => void store.toggleFavorite(id)} />
+        )}
+        {searching && search.result && search.result.items.length < search.result.total && (
+          <button type="button" className="fi-btn fi-more" disabled={!!search.loadingMore} onClick={() => void store.searchMore()}>
+            {search.loadingMore ? "Loading…" : `Show more (${search.result.total - search.result.items.length} more)`}
+          </button>
         )}
         {!searching && lane && lane.cards.length < lane.count && (
           <button type="button" className="fi-btn fi-more" disabled={lane.loadingMore} onClick={() => void store.loadMore(stage)}>
@@ -236,6 +245,7 @@ export default function FocusInbox() {
           }}
           onMoveBack={() => openId && void store.moveBack(openId)}
           onCorrect={(index, cls, why) => store.correctRequirement(openId!, index, cls, why)}
+          onPostingAskYes={(ask, yes) => store.setPostingAskYes(openId!, ask, yes)}
           onAskPacket={(feedback) => openId && void store.askPacket(openId, feedback)}
           onSavePacketFiles={(packetId) => openId && void store.savePacketFiles(openId, packetId)}
           onAddInterview={(body) => store.addInterview(openId!, body)}

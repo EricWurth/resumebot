@@ -24,6 +24,7 @@ from app.models.work import TrailEvent
 from app.trail import service as trail
 from tests.builders import browser_world, in_session, items
 from tests.jobsearch.made_up_sites_b import made_up_boards  # noqa: F401 (used through pytestmark)
+from tests.support import CHECK_PAGE
 from tests.support import DEFAULT_OWNER as OWNER
 
 pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "made_up_boards")
@@ -104,11 +105,24 @@ async def _queued() -> None:
     await in_session(CODE, lambda s: bq.refresh(s, OWNER, NOW))
 
 
-async def test_a_role_on_a_board_code_has_no_route_to_is_closed_as_noise_at_once(js):
-    """Old: the item went to a session. New: it is the code's alone and the answer is certain (no way to read the
-    board's listing), so it is stuck at once and the role is closed as noise, with its reason and a history line."""
+async def test_a_role_on_a_board_whose_listing_has_no_apply_to_press_is_closed_as_noise_at_once(
+        js, monkeypatch, no_browser):
+    """Old: the item went to a session, then (2.30) it was the code's alone with no route to a board it did not read:
+    stuck at once. New (2026-11-25, PRD 32.3a): code opens any board's listing and presses its Apply; a listing that
+    has none, with no session to take it, is the same certain answer: stuck at once, the role closed as noise, with its
+    reason and a history line."""
+    from app.jobsearch.browser import apply_click
+
     await browser_world(extra_sites=False)
-    role_id = await _role(1, url=BOARDTWO.format(n=1))
+    link = BOARDTWO.format(n=1)
+    short = "<html><body><h1>Programs Director 1</h1><p>Short.</p></body></html>"
+    no_browser[link] = browser_code.Page(link, 200, short)
+
+    async def nothing_to_press(_url):
+        return apply_click.Landing(False, why=apply_click.NO_CONTROL)
+
+    monkeypatch.setattr(apply_click, "click_apply", nothing_to_press)
+    role_id = await _role(1, url=link)
     await _queued()
     assert await browser_code.code_once(OWNER, CODE, NOW) is True
     [item] = await items(kind="source")
@@ -126,7 +140,7 @@ async def test_a_page_that_is_no_whole_posting_is_tried_three_days_and_then_the_
     link = CAREERS.format(n=2)
     page = "<html><body><p>Careers at Northwind. Browse our openings.</p></body></html>"
     serve(monkeypatch, {link: (200, page)})
-    no_browser[link] = browser_code.Page(link, 200, page)  # what the app's Chrome shows, if the fetch shows no text
+    no_browser[link] = browser_code.Page(link, 200, page)  # what the page browser shows, if the fetch shows no text
     role_id = await _role(2)
     await _queued()
     for day in range(3):
@@ -139,7 +153,7 @@ async def test_a_page_that_is_no_whole_posting_is_tried_three_days_and_then_the_
 
 
 async def test_a_try_the_code_could_not_make_uses_no_try_and_closes_nothing(js):
-    """Chrome would not open (no browser in the tests): the item rests as a listing's does; the role stays."""
+    """browser would not open (no browser in the tests): the item rests as a listing's does; the role stays."""
     await browser_world(extra_sites=False)
     role_id = await _role(3, url=BOARDTHREE.format(n=3))
     await _queued()
@@ -149,13 +163,14 @@ async def test_a_try_the_code_could_not_make_uses_no_try_and_closes_nothing(js):
     assert (await _get(role_id)).status == "followup_needed"
 
 
-@pytest.mark.parametrize("status, stuck", [(429, False), (403, True)])
-async def test_a_rest_or_a_stop_of_the_host_never_closes_the_role(js, no_browser, status, stuck):
+@pytest.mark.parametrize("status, stuck", [(429, False), (403, False)])
+async def test_a_rest_or_a_pause_of_the_host_never_closes_the_role(js, no_browser, status, stuck):
     await browser_world(extra_sites=False)
     link = BOARDTHREE.format(n=4)
     role_id = await _role(4, url=link)
     await _queued()
-    no_browser[link] = browser_code.Page(link, status, "<html><body>Request denied</body></html>")
+    page = CHECK_PAGE if status == 403 else "<html><body>Request denied</body></html>"
+    no_browser[link] = browser_code.Page(link, status, page)
     assert await browser_code.code_once(OWNER, CODE, NOW) is True
     [item] = await items(kind="source")
     assert item.last_result == "blocked" and item.state == ("stuck" if stuck else "waiting")
@@ -178,6 +193,12 @@ async def test_a_role_in_followup_needed_is_closed_and_kept_with_its_reason(js):
     role = await _get(role_id)
     assert (role.status, role.ended_reason) == ("gone_quiet", "noise")
     assert [line.event for line in await _lines(role_id)] == ["noise_closed"]
+
+
+async def test_a_launch_note_does_not_hold_a_role_from_noise(js):
+    await browser_world(extra_sites=False)
+    role_id = await _role(30, go_skip="Launch passed it over at 1 AM: re-checking.")
+    assert await _close(role_id) is True
 
 
 async def test_the_owners_own_roles_are_never_closed_as_noise(js):

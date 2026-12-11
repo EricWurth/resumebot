@@ -79,8 +79,8 @@ def knocks(monkeypatch):
 
 
 async def another_project(session, url: str):
-    """A project for a site of its own (a site has one open project)."""
-    site = await new_site(session, url)
+    """A project for a site of its own (a site has one open project), one the owner added (so it may ask)."""
+    site = await new_site(session, url, owner_added=True)
     return await projects.create_project(session, OWNER, site.id, "Learn the site", "Its listings can be read",
                                          created_by="you")
 
@@ -108,7 +108,7 @@ async def stuck_planner(session, conn, planning):
 
 async def test_a_scout_that_cannot_finish_a_plan_asks_in_the_inbox_and_try_again_hands_it_back(js, inbox, check_says):
     async with db.session_factory()() as session:
-        project = await new_project(session)
+        project = await new_project(session, owner_added=True)
         conn = await roster.ensure_roster(session, OWNER)
         planning = await take(session, project, conn)
         await stuck_planner(session, conn, planning)
@@ -127,7 +127,7 @@ async def test_a_scout_that_cannot_finish_a_plan_asks_in_the_inbox_and_try_again
 
 async def test_pausing_a_stuck_planner_holds_the_project_and_stopping_it_ends_it(js, inbox, check_says):
     async with db.session_factory()() as session:
-        project = await new_project(session)
+        project = await new_project(session, owner_added=True)
         conn = await roster.ensure_roster(session, OWNER)
         planning = await take(session, project, conn)
         await stuck_planner(session, conn, planning)
@@ -145,7 +145,7 @@ async def test_pausing_a_stuck_planner_holds_the_project_and_stopping_it_ends_it
 
 async def test_a_plan_that_comes_in_after_all_closes_the_stuck_question(js, inbox, check_says):
     async with db.session_factory()() as session:
-        project = await new_project(session)
+        project = await new_project(session, owner_added=True)
         conn = await roster.ensure_roster(session, OWNER)
         planning = await take(session, project, conn)
         await stuck_planner(session, conn, planning)
@@ -198,6 +198,22 @@ async def test_a_held_failure_closes_by_itself_when_a_later_attempt_works(js, in
         assert task.state == "open"
         await round_process.retry(session, OWNER, round_process.subject_of(OWNER, project.id))
         assert (task.state, task.answer, task.note) == ("done", "worked", "It worked on a later try.")
+
+
+async def test_a_busy_database_is_no_failure_to_ask_about_and_the_project_stays_waiting(js, inbox):
+    from sqlalchemy.exc import OperationalError
+
+    from app.errors import Busy
+    from app.sites import tools as site_tools
+
+    async with db.session_factory()() as session:
+        project = await new_project(session)
+        subject = round_process.subject_of(OWNER, project.id)
+        for exc in (Busy("the database was busy"), OperationalError("select 1", {}, Exception("locked"))):
+            await failures.held(session, OWNER, round_process.KEY, "take a plan", exc, subject)
+        assert await service.get_task_by_key(session, OWNER, f"site-failed:{project.id}") is None
+        assert await failures.held_projects(session, OWNER, [project.id]) == set()
+        assert project.id in [w["project"].id for w in await site_tools.waiting_projects(session, OWNER)]
 
 
 async def test_leave_it_is_remembered_for_the_same_failure_but_a_different_one_is_a_new_question(js, inbox):

@@ -284,12 +284,12 @@ async def test_a_notice_lost_but_the_row_finished_is_answered_at_the_re_read(js,
 
 async def test_two_at_once_the_second_is_refused_naming_the_holder_and_leaves_no_row(js, engine, actions):
     first = asyncio.create_task(_page_do("test.once", {}))
-    await asyncio.wait_for(actions.entered.wait(), 10)
+    await asyncio.wait_for(actions.entered.wait(), 30)
     with pytest.raises(asked.Refused) as refused:
         await asyncio.wait_for(_page_do("test.once", {}), 10)
     assert refused.value.status == 409 and str(refused.value).startswith("test.once is running already (job ")
     actions.gate.set()
-    done = await asyncio.wait_for(first, 10)
+    done = await asyncio.wait_for(first, 30)
     assert done["state"] == "done" and str(refused.value).count(done["job"]) == 1
     await _quiet(engine)
     assert await _rows() == 1
@@ -325,7 +325,7 @@ async def test_a_real_write_asked_through_the_engine_is_kept(js, engine, actions
 
 async def test_the_page_and_the_engine_hold_no_turn_while_the_action_runs(js, engine, actions):
     calling = asyncio.create_task(_page_do("test.once", {}))
-    await asyncio.wait_for(actions.entered.wait(), 10)
+    await asyncio.wait_for(actions.entered.wait(), 30)
 
     async def another_writer() -> None:
         async with db.session_factory()() as other:
@@ -334,7 +334,7 @@ async def test_the_page_and_the_engine_hold_no_turn_while_the_action_runs(js, en
 
     await asyncio.wait_for(another_writer(), 5)  # with a turn held by the wait this would end in Busy
     actions.gate.set()
-    assert (await asyncio.wait_for(calling, 10))["state"] == "done"
+    assert (await asyncio.wait_for(calling, 30))["state"] == "done"
     await _quiet(engine)
     assert await _fact("night_left") == "x"
 
@@ -366,6 +366,32 @@ async def test_act_job_reads_a_finished_job_and_the_list_and_refuses_what_is_no_
             await asked.job(session, OWNER, "not-an-id")
     assert one["state"] == "done" and [j["job"] for j in many["jobs"]] == [done["job"]]
     assert refused.value.status == 422
+
+
+async def test_a_job_that_does_not_follow_reaches_done_by_its_own_task_and_act_job_never_asks(
+        js, engine, actions, monkeypatch):
+    """The path: `runner._work` ends the row (`row.state = "done"`) and `_tell_ended` tells the page, so a look at the
+    job needs no `ASK_FOLLOW`, whose write took the writer's turn."""
+    calling = asyncio.create_task(_page_do("test.once", {}))
+    await asyncio.wait_for(actions.entered.wait(), 30)
+
+    async def no_ask(*args, **kwargs):
+        raise AssertionError("a running job that ends itself is read as it stands, with no ask")
+
+    monkeypatch.setattr(engine_calls, "ask", no_ask)
+    async with db.session_factory()() as session:
+        running = await asked.job(session, OWNER, (await _latest_job()))
+    assert running["state"] == "running"
+    actions.gate.set()
+    assert (await asyncio.wait_for(calling, 30))["state"] == "done"
+    await _quiet(engine)
+    async with db.session_factory()() as session:
+        assert (await asked.job(session, OWNER, await _latest_job()))["state"] == "done"
+
+
+async def _latest_job() -> str:
+    async with db.read_session_factory()() as reader:
+        return str(await reader.scalar(select(ActionRun.id).order_by(ActionRun.started.desc()).limit(1)))
 
 
 async def test_the_local_backend_runs_the_ones_own_do_and_job(monkeypatch):

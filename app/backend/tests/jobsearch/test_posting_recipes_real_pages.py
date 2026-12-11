@@ -17,7 +17,7 @@ from app.sites import html_select as hs
 from app.sites import skills
 from app.sites.models import SiteRecipe, SiteRecording
 from tests.jobsearch import posting_pages as pages
-from tests.jobsearch.test_html_recipes import HOST, FakeFetcher, _host_asked, _only, chrome, plain, quick  # noqa: F401
+from tests.jobsearch.test_html_recipes import HOST, FakeFetcher, _host_asked, _only, plain, quick, scripted  # noqa: F401
 from tests.support import OWNER, pin_clock
 
 LINK = f"https://{HOST}/job/1"
@@ -73,7 +73,7 @@ def test_a_host_recipe_reads_either_a_text_element_or_the_embedded_jobposting_an
 
 
 def _rendered_script_drawn() -> str:
-    """What Chrome shows of the script-driven page: the text is there, in an element the plain fetch lacks."""
+    """What browser shows of the script-driven page: the text is there, in an element the plain fetch lacks."""
     body = "".join(f"<p>{p}</p>" for p in pages.PARAS + pages.QUALIFIED + pages.PREFERRED)
     return ("<html><body><main><h1>Communications Director</h1>"
             f"<div class='job-description'>{body}</div></main></body></html>")
@@ -87,7 +87,7 @@ def _rendered_script_drawn() -> str:
 async def test_a_host_posting_page_is_recorded_from_its_plain_fetch_and_the_recipe_reads_the_whole_posting(
         js, monkeypatch, plain_page, rendered_page, how):
     rec_id = await _host_asked()
-    chrome(monkeypatch, {LINK: rendered_page})
+    scripted(monkeypatch, {LINK: rendered_page})
     fetch = plain(monkeypatch, {LINK: plain_page})
     got = await html_record.record_by_code(OWNER, rec_id)
     assert got["result"] == bp.FINISHED and "an HTML recipe was recorded" in got["note"], got
@@ -107,7 +107,7 @@ async def test_a_host_posting_page_is_recorded_from_its_plain_fetch_and_the_reci
 async def test_an_embedded_jobposting_that_is_not_a_whole_posting_is_not_a_recipe(js, monkeypatch):
     short = pages.script_drawn_page(paragraphs=["Join us."])
     rec_id = await _host_asked()
-    chrome(monkeypatch, {LINK: _rendered_script_drawn()})
+    scripted(monkeypatch, {LINK: _rendered_script_drawn()})
     plain(monkeypatch, {LINK: short})
     got = await html_record.record_by_code(OWNER, rec_id)
     assert got["note"].startswith(html_record.NEEDS_JS) and await _only(SiteRecipe) == []
@@ -203,7 +203,7 @@ async def test_a_recording_on_a_page_that_is_closed_still_keeps_the_recipe_the_s
         js, monkeypatch):
     rec_id = await _host_asked()
     closed = pages.script_drawn_page(closed=CLOSED_NOTICES[0])
-    chrome(monkeypatch, {LINK: closed})
+    scripted(monkeypatch, {LINK: closed})
     plain(monkeypatch, {LINK: closed})
     got = await html_record.record_by_code(OWNER, rec_id)
     assert "an HTML recipe was recorded" in got["note"]

@@ -50,8 +50,8 @@ async def test_a_site_that_asks_for_a_sign_in_is_switched_off_and_the_owner_is_t
         assert (site.on, site.off_by, site.off_note) == (False, "app", "it asks for a sign-in")
         assert site.off_at is not None
         assert note is not None and note.title == (
-            "board.example.test needs a sign-in to be read, so resumebot turned it off. Sign in to it in the app's "
-            "Chrome, then turn it back on under Where to look.")
+            "board.example.test needs a sign-in to be read, so resumebot turned it off. Turn it back on under Where "
+            "to look when it no longer needs one.")
         assert (note.kind, note.level, note.link_kind, note.link_id) == (
             "site_turned_off", "attention", "site", site.id)
         assert await open_tasks(session) == [], "a notification, not a decision"
@@ -62,6 +62,15 @@ async def test_a_site_that_asks_for_a_sign_in_is_switched_off_and_the_owner_is_t
         await where.switch(session, OWNER, site.id, True)
         assert await where.turn_off_unreadable(session, site, "asked me to sign in") is None
         assert len(await told(session)) == 1
+
+
+async def test_a_site_the_app_found_that_asks_for_a_sign_in_is_switched_off_with_no_notification(js):
+    """The owner can do nothing with a site he did not add (PRD 29.2, 2026-11-26)."""
+    async with db.session_factory()() as session:
+        site = await site_for(session, "https://found.example.test/jobs", added_by=where.APP_ADDED)
+        assert await where.turn_off_unreadable(session, site, "it asks for a sign-in") is None
+        assert (site.on, site.off_by, site.off_note) == (False, "app", "it asks for a sign-in")
+        assert await told(session) == [] and await open_tasks(session) == []
 
 
 @pytest.mark.parametrize("why", [

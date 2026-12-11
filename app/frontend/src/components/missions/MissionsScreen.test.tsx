@@ -25,16 +25,8 @@ const SITES = num("site_projects_per_night", "Sites to learn a night",
 // A number that can be left blank: a blank one is sent as none.
 const DAYS_BETWEEN = num("days_between_employer_applications", "Days between applications to the same employer",
   "Launch in Browser skips a role at an employer you applied to within this many days.", { low: 1, high: 3650, unit: " days", optional: true, value: 14 });
-// The queue's five numbers (backend missions/numbers.py): none can be left blank, each already holds its default.
+// The queue's number that stays on Go (backend missions/numbers.py); the four numbers of the order moved to Prioritization (docs/PRD.md 30.6, 2026-11-18).
 const QUEUE = [
-  num("stale_days", "A posting is stale after", "How many days old a posting can be before it is stale.",
-    { low: 1, high: 3650, unit: " days", value: 30 }),
-  num("stale_penalty", "A stale posting loses", "The points a stale posting loses from its score in the order.",
-    { low: 0, high: 100, unit: " points", value: 21 }),
-  num("golden_hours", "A posting found in the last", "How many hours a posting counts as new.",
-    { low: 0, high: 8760, unit: " hours", value: 72 }),
-  num("golden_bonus", "A recent posting gains", "The points a new posting gains in the order.",
-    { low: 0, high: 100, unit: " points", value: 20 }),
   num("research_start_multiple", "Start new research when First Impression holds", "New reads wait until it holds this many times the Second Impression size.",
     { low: 0, high: 100, unit: " × the Second Impression size", value: 3 }),
 ];
@@ -54,6 +46,13 @@ const PEAK_NUMBERS: MissionNumber[] = [
 
 const PEAK = { avoid: true, window: "8:00 AM to 2:00 PM", start: "05:00", end: "11:00", zone: "America/Los_Angeles",
   now: false, resumes_words: null, numbers: PEAK_NUMBERS };
+
+const GAPS_NUMBERS: MissionNumber[] = [
+  num("gap_postings_most", "Postings a Find Gaps run reads, at most", "The most postings one run reads for a role.", { low: 1, high: null, unit: " postings", value: 10 }),
+  num("gap_postings_fewest", "Postings a Find Gaps run needs, at least", "A run with fewer is not started.", { low: 1, high: null, unit: " postings", value: 5 }),
+  num("coach_questions_per_theme", "Questions the Coach asks for one gap theme, at most", "The most questions for one theme.", { low: 1, high: null, unit: " questions", value: 2 }),
+];
+const GAPS = { numbers: GAPS_NUMBERS };
 
 const LIST: Mission[] = [
   { id: "s", key: "scout_boards", name: "Scout the boards", purpose: "Search the boards.", playbook: "jobsearch_round",
@@ -96,7 +95,8 @@ describe("MissionsScreen", () => {
     const [scout, forge] = within(screen.getByRole("list", { name: "Missions" })).getAllByRole("listitem");
     expect(screen.queryByRole("region", { name: "The mission" })).toBeNull();
     expect(scout).toHaveTextContent("Scout the boards");
-    expect(scout).toHaveTextContent("every day");
+    // The hours a mission runs in are its grid on the Schedule tab: the list links to it (PRD 25.10).
+    expect(within(scout).getByRole("link", { name: "Its hours" })).toHaveAttribute("href", "#/profile/schedule");
     expect(scout).toHaveTextContent("never ran");
     expect(within(scout).getByText("On")).toBeInTheDocument();
     expect(within(forge).getByText("Paused")).toBeInTheDocument();
@@ -113,7 +113,7 @@ describe("MissionsScreen", () => {
     // The numbers each runs with, in one line, on the mission they govern.
     expect(scout).toHaveTextContent("Runs withSites to learn a night 5");
     expect(forge).toHaveTextContent(
-      "Runs withDays between applications to the same employer 14 days · A posting is stale after 30 days · A stale posting loses 21 points");
+      "Runs withDays between applications to the same employer 14 days · Start new research when First Impression holds 3 × the Second Impression size");
   });
 
   it("tells a pause that runs until a time as a sentence with its ink's dot, not as a badge", async () => {
@@ -148,7 +148,7 @@ describe("MissionsScreen", () => {
     expect(scout).toHaveTextContent("NextOctober 9, 2:00 am");
   });
 
-  it("reads the time typed to pause until as the owner's, and names the zone beside the box", async () => {
+  it("pauses a mission until it is resumed: no time is asked, since its hours are its grid", async () => {
     const calls: { url: string; body: unknown }[] = [];
     stubFetch((input: string, init?: RequestInit) => {
       calls.push({ url: input, body: init?.body ? JSON.parse(String(init.body)) : undefined });
@@ -158,11 +158,11 @@ describe("MissionsScreen", () => {
     });
     render(<MissionsScreen />, { hash: "#/missions/s" });
     const panel = await screen.findByRole("region", { name: "The mission" });
-    const box = await within(panel).findByLabelText(/^Pause until, .+ \(blank: until you resume it\)$/);
-    fireEvent.change(box, { target: { value: "2099-01-15T10:30" } });
-    fireEvent.click(within(panel).getByRole("button", { name: "Pause until then" }));
+    await within(panel).findByRole("button", { name: "Pause" });
+    expect(within(panel).queryByLabelText(/Pause until/)).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Pause" }));
     await waitFor(() => expect(calls.some((c) => c.url.endsWith("/pause"))).toBe(true));
-    expect(calls.find((c) => c.url.endsWith("/pause"))!.body).toMatchObject({ until: "2099-01-14T20:30:00.000Z" });
+    expect(calls.find((c) => c.url.endsWith("/pause"))!.body).toMatchObject({ until: null });
   });
 
   it("shows no numbers on a mission that has none", async () => {
@@ -177,12 +177,10 @@ describe("MissionsScreen", () => {
     expect(sweep).not.toHaveAttribute("data-agent");
   });
 
-  it("keeps Run now on in the blackout for Read the mail, whose reading and moving use no Claude, and shows its days of mail", async () => {
-    const days = num("email_lookback_days", "Days of mail to look at", "How many days back each read of your mail looks.",
-      { kind: "whole", low: 1, high: 60, value: 3 });
+  it("keeps Run now on in the blackout for Read the mail, whose reading and moving use no Claude, and shows no days of mail (they are on Notifications)", async () => {
     const mail = { ...LIST[1], id: "m", key: "read_mail", name: "Read the mail", playbook: "jobsearch_read_mail",
       agent: "analyst" as const, done_when: "your mailbox, read-only · the mail since the last read",
-      settings: {}, state: "on" as const, numbers: [days] };
+      settings: {}, state: "on" as const, numbers: [] };
     stubFetch((input: string) => {
       const inPeak = { ...PEAK, now: true, resumes_words: "2:00 PM" };
       if (input.endsWith("/api/v1/missions")) return json({ missions: [mail, ...LIST], peak: inPeak });
@@ -193,7 +191,7 @@ describe("MissionsScreen", () => {
     const panel = await screen.findByRole("region", { name: "The mission" });
     expect(await within(panel).findByRole("button", { name: "Run now" })).toBeEnabled();
     expect(screen.getByText(/your mailbox, read-only/)).toBeInTheDocument();
-    expect(within(panel).getByLabelText("Days of mail to look at")).toHaveValue(3);
+    expect(within(panel).queryByLabelText(/days of mail/i)).not.toBeInTheDocument();
     expect(within(panel).queryByRole("button", { name: "Save done conditions" })).not.toBeInTheDocument();
   });
 
@@ -207,8 +205,8 @@ describe("MissionsScreen", () => {
     render(<MissionsScreen />, { hash: "#/missions/s" });
     const panel = await screen.findByRole("region", { name: "The mission" });
     expect(await within(panel).findByRole("button", { name: "Run now" })).toBeDisabled();
-    expect(panel).toHaveTextContent("Run now is off until 2:00 PM. To run it now, edit Claude’s peak hours above and uncheck “Avoid Claude’s peak hours”.");
-    expect(screen.getByText("Peak hours now: no Claude work until 2:00 PM.")).toBeInTheDocument();
+    expect(panel).toHaveTextContent("Run now is off until 2:00 PM. To run it now, uncheck “Avoid Claude’s peak hours” on the Schedule tab.");
+    expect(panel.querySelector('a[href="#/profile/schedule"]')).not.toBeNull();
   });
 
   it("keeps Run now on in the blackout for the read, which uses no Claude, and says what it does", async () => {
@@ -252,6 +250,24 @@ describe("MissionsScreen", () => {
     expect(field).toHaveAttribute("max", "1");
   });
 
+  it("draws Most searches a night with no most, and the line saying how many searches the titles and places make", async () => {
+    const searches = num("board_searches_a_night", "Most searches a night", "The most searches the night's read of a job board makes.",
+      { low: 1, high: null, value: 60, note: "Your titles and places make 12 searches." });
+    const read = { ...LIST[0], numbers: [searches] };
+    stubFetch((input: string) => {
+      if (input.endsWith("/api/v1/missions")) return json({ missions: [read, LIST[1]], peak: PEAK });
+      if (input.includes("/api/v1/missions/s")) return json({ ...read, runs: [], changes: [] });
+      return json({}, 404);
+    });
+    render(<MissionsScreen />, { hash: "#/missions/s" });
+    const panel = await screen.findByRole("region", { name: "The mission" });
+    const field = await within(panel).findByLabelText("Most searches a night");
+    expect(field).toHaveValue(60);
+    expect(field).toHaveAttribute("min", "1");
+    expect(field).not.toHaveAttribute("max");
+    expect(within(panel).getByText("Your titles and places make 12 searches.")).toBeInTheDocument();
+  });
+
   it("names a run Claude started through the action door as Claude's, not as on schedule", async () => {
     const claude = { ...RUN, id: "k1", started_by: "claude", outcome: "done" as const, progress: null, instances: [],
       summary: "Swept up 2 stuck runs." };
@@ -289,7 +305,7 @@ describe("MissionsScreen", () => {
     const panel = await screen.findByRole("region", { name: "The mission" });
     const setup = await within(panel).findByRole("region", { name: "Set up on your computer" });
     const item = panel.closest("li")!;
-    expect(item).toHaveTextContent("when your computer's scheduled session calls in");
+    expect(within(item).getByRole("link", { name: "Its hours" })).toHaveAttribute("href", "#/profile/schedule");
     expect(item).toHaveTextContent("every posting handed in · every new one opened for its description");
     expect(item).toHaveTextContent("Handed in 87 postings, 41 new. Couldn't read Example Jobs: it asked to sign in.");
     expect(within(item).queryByText("Next")).toBeNull();
@@ -300,7 +316,7 @@ describe("MissionsScreen", () => {
     expect(setup.textContent).not.toMatch(/browser-token|browser-reader|mcp-browser/);
     expect(setup).toHaveTextContent("Resume this mission here");
     // The server sends it no settings and its time is set on the owner's computer: nothing here to change.
-    expect(within(panel).queryByRole("button", { name: "Change schedule or done conditions" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Change done conditions" })).toBeNull();
     expect(within(panel).queryByLabelText("Postings to hand in a run")).toBeNull();
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
   });
@@ -327,32 +343,38 @@ describe("MissionsScreen", () => {
     expect(panel.closest("li")).toHaveTextContent("12 of 148");
   });
 
-  it("has Claude's peak hours at the top as one section, with the window in the owner's time", async () => {
-    const calls = serve();
+  it("has Find Gaps and the Coach as a section whose numbers are editable fields that save with why", async () => {
+    const calls: { url: string; method: string; body: unknown }[] = [];
+    stubFetch((input: string, init?: RequestInit) => {
+      calls.push({ url: input, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (input.endsWith("/api/v1/missions/numbers")) return json({ saved: true, version: 2, peak: PEAK, gaps: GAPS });
+      if (input.endsWith("/api/v1/missions")) return json({ missions: LIST, peak: PEAK, gaps: GAPS });
+      return json({}, 404);
+    });
     render(<MissionsScreen />, { hash: "#/missions" });
-    const section = (await screen.findByRole("heading", { name: "Claude’s peak hours" })).closest("section") as HTMLElement;
-    expect(section).toHaveTextContent("Applies to every mission that uses Claude. The window, in your time: 8:00 AM to 2:00 PM.");
-    expect(within(section).queryByLabelText("Avoid Claude's peak hours")).toBeNull();  // folded until Edit
+    const section = (await screen.findByRole("heading", { name: "Find Gaps and the Coach" })).closest("section") as HTMLElement;
+    expect(within(section).queryByLabelText("Postings a Find Gaps run reads, at most")).toBeNull();  // folded until Edit
     fireEvent.click(within(section).getByRole("button", { name: "Edit" }));
-    const box = within(section).getByLabelText("Avoid Claude's peak hours");
-    expect(box).toBeChecked();
-    expect(within(section).getByLabelText("Peak hours start")).toHaveValue("05:00");
-    expect(within(section).getByLabelText("Peak hours end")).toHaveValue("11:00");
-    expect(within(section).getByLabelText("Time zone")).toHaveValue("America/Los_Angeles");
-    expect(within(section).getByText("When this is checked, no Claude work happens in the window.")).toBeInTheDocument();
-    fireEvent.click(box);
-    fireEvent.change(within(section).getByLabelText("Peak hours end"), { target: { value: "12:30" } });
-    fireEvent.change(within(section).getByLabelText("Time zone"), { target: { value: "Europe/Paris" } });
-    fireEvent.change(within(section).getByLabelText(/^Why/), { target: { value: "working a late shift" } });
-    fireEvent.click(within(section).getByRole("button", { name: "Save peak hours" }));
+    expect(within(section).getByLabelText("Postings a Find Gaps run reads, at most")).toHaveValue(10);
+    expect(within(section).getByLabelText("Postings a Find Gaps run needs, at least")).toHaveValue(5);
+    expect(within(section).getByLabelText("Questions the Coach asks for one gap theme, at most")).toHaveValue(2);
+    expect(within(section).getByText("The most postings one run reads for a role.")).toBeInTheDocument();
+    fireEvent.change(within(section).getByLabelText("Postings a Find Gaps run reads, at most"), { target: { value: "12" } });
+    fireEvent.change(within(section).getByLabelText(/^Why/), { target: { value: "a truer picture" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Save Find Gaps settings" }));
     await waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toBeDefined());
     expect(calls.find((c) => c.method === "PATCH")).toMatchObject({
       url: expect.stringMatching(/\/api\/v1\/missions\/numbers$/),
-      body: {
-        values: { avoid_peak: false, peak_start: "05:00", peak_end: "12:30", peak_zone: "Europe/Paris" },
-        why: "working a late shift",
-      },
+      body: { values: { gap_postings_most: 12, gap_postings_fewest: 5, coach_questions_per_theme: 2 }, why: "a truer picture" },
     });
+  });
+
+  it("has no peak-hours section: it moved beside the grids on the Schedule tab (PRD 25.10)", async () => {
+    serve();
+    render(<MissionsScreen />, { hash: "#/missions" });
+    await screen.findByRole("list", { name: "Missions" });
+    expect(screen.queryByRole("heading", { name: "Claude’s peak hours" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Schedule" })).toHaveAttribute("href", "#/profile/schedule");
   });
 
   it("each mission's numbers are on its open panel, one plain line each, and save together with why", async () => {
@@ -361,29 +383,48 @@ describe("MissionsScreen", () => {
     const panel = await screen.findByRole("region", { name: "The mission" });
     const form = await within(panel).findByRole("form", { name: "Open my apply tabs settings" });
     expect(within(form).getByLabelText("Days between applications to the same employer")).toHaveValue(14);
-    expect(within(form).getAllByText("days")).toHaveLength(2); // "Days between applications" and "A posting is stale after"
+    expect(within(form).getAllByText("days")).toHaveLength(1);
     expect(within(form).getByText("Launch in Browser skips a role at an employer you applied to within this many days.")).toBeInTheDocument();
-    // The queue's numbers read as the owner's sentences: "A posting is stale after [30] days", and so on.
-    expect(within(form).getByLabelText("A posting is stale after")).toHaveValue(30);
-    expect(within(form).getByLabelText("A stale posting loses")).toHaveValue(21);
-    expect(within(form).getByLabelText("A posting found in the last")).toHaveValue(72);
-    expect(within(form).getByLabelText("A recent posting gains")).toHaveValue(20);
+    expect(within(form).queryByLabelText("A posting is stale after")).not.toBeInTheDocument();
     expect(within(form).getByLabelText("Start new research when First Impression holds")).toHaveValue(3);
     expect(within(form).getByText("× the Second Impression size")).toBeInTheDocument();
-    expect(within(form).getByText("hours")).toBeInTheDocument();
-    expect(within(form).getAllByText("points")).toHaveLength(2);
     expect(within(form).queryByLabelText("Apply queue at a time")).not.toBeInTheDocument();
     fireEvent.change(within(form).getByLabelText("Days between applications to the same employer"), { target: { value: "21" } });
-    fireEvent.change(within(form).getByLabelText("A posting is stale after"), { target: { value: "45" } });
     fireEvent.change(within(form).getByLabelText("Start new research when First Impression holds"), { target: { value: "2" } });
     fireEvent.change(within(form).getByLabelText(/^Why/), { target: { value: "fewer, better" } });
     fireEvent.click(within(form).getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toBeDefined());
     expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({
-      values: { days_between_employer_applications: 21, stale_days: 45, stale_penalty: 21, golden_hours: 72, golden_bonus: 20,
-        research_start_multiple: 2 }, why: "fewer, better" });
+      values: { days_between_employer_applications: 21, research_start_multiple: 2 }, why: "fewer, better" });
   });
 
+
+  it("draws the browser Launch opens its tabs in as a choice that starts on Chrome and saves Firefox", async () => {
+    const launch = num("launch_browser", "Browser Launch opens its tabs in", "Chrome opens them in a new window of your own Chrome.",
+      { kind: "choice", low: null, high: null, value: "chrome",
+        choices: [{ value: "chrome", label: "Chrome" }, { value: "firefox", label: "Firefox" }] });
+    const mission = { ...LIST[1], numbers: [launch] };
+    const calls: { body: unknown }[] = [];
+    stubFetch((input: string, init?: RequestInit) => {
+      if (input.endsWith("/api/v1/missions/numbers")) {
+        calls.push({ body: JSON.parse(String(init?.body)) });
+        return json({ saved: true, version: 2, peak: PEAK });
+      }
+      if (input.endsWith("/api/v1/missions")) return json({ missions: [LIST[0], mission], peak: PEAK });
+      if (input.includes("/api/v1/missions/f")) return json({ ...FORGE, numbers: [launch] });
+      return json({}, 404);
+    });
+    render(<MissionsScreen />, { hash: "#/missions/f" });
+    const panel = await screen.findByRole("region", { name: "The mission" });
+    const form = await within(panel).findByRole("form", { name: "Open my apply tabs settings" });
+    const pick = within(form).getByLabelText("Browser Launch opens its tabs in");
+    expect(pick).toHaveValue("chrome");
+    expect(within(form).getAllByRole("option").map((o) => o.textContent)).toEqual(["Chrome", "Firefox"]);
+    fireEvent.change(pick, { target: { value: "firefox" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({ values: { launch_browser: "firefox" }, why: "" });
+  });
 
   it("sends a blank number as none, and shows what the server refuses", async () => {
     const calls: { body: unknown }[] = [];
@@ -401,11 +442,11 @@ describe("MissionsScreen", () => {
     fireEvent.change(within(form).getByLabelText("Days between applications to the same employer"), { target: { value: "" } });
     fireEvent.click(within(form).getByRole("button", { name: "Save settings" }));
     expect(await screen.findByText("Days between applications to the same employer: 1 to 3650 days")).toBeInTheDocument();
-    expect(calls[0].body).toEqual({ values: { days_between_employer_applications: null, stale_days: 30, stale_penalty: 21, golden_hours: 72, golden_bonus: 20,
+    expect(calls[0].body).toEqual({ values: { days_between_employer_applications: null,
       research_start_multiple: 3 }, why: "" });
   });
 
-  it("opens one below its line: run now, resume, change the schedule with why, its runs, playbook and history", async () => {
+  it("opens one below its line: run now, resume, its runs, playbook and history, with no schedule to change", async () => {
     const calls = serve();
     render(<MissionsScreen />, { hash: "#/missions/f" });
     const panel = await screen.findByRole("region", { name: "The mission" });
@@ -419,25 +460,20 @@ describe("MissionsScreen", () => {
     await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/missions/f/run"))).toBe(true));
     fireEvent.click(within(panel).getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(calls.some((c) => c.url.endsWith("/missions/f/resume"))).toBe(true));
-    fireEvent.click(within(panel).getByRole("button", { name: "Change schedule or done conditions" }));
-    fireEvent.change(within(panel).getByLabelText("Time of day"), { target: { value: "03:30" } });
-    fireEvent.change(within(panel).getAllByLabelText(/Why/)[0], { target: { value: "later" } });
-    fireEvent.click(within(panel).getByRole("button", { name: "Save schedule" }));
-    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
-    expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({ schedule: { kind: "daily", at: "03:30" }, why: "later" });
+    // Its time of day is gone: the hours it runs in are its grid on the Schedule tab, and Go has no done conditions to change.
+    expect(within(panel).queryByRole("button", { name: "Change done conditions" })).toBeNull();
+    expect(within(panel).queryByLabelText("Time of day")).toBeNull();
     fireEvent.click(within(panel).getByRole("button", { name: "Fold up" }));
     expect(window.location.hash).toBe("#/missions");
   });
 
-  it("shows the morning apply tabs as on, with an editable time and no done conditions", async () => {
+  it("shows the apply tabs as on with its hours on the Schedule tab: no time of day to edit and no done conditions", async () => {
     const tabs: MissionDetail = {
       ...LIST[1], id: "t", key: "open_apply_tabs", name: "Open my apply tabs", purpose: "Open the batch.", playbook: null,
       schedule: { kind: "daily", at: "06:30" }, schedule_words: "every day at 06:30", settings: {}, state: "on",
       next_run_at: "2026-10-09T13:30:00+00:00", last_run: null, numbers: [], runs: [], changes: [],
     };
-    const calls: { url: string; method: string; body: unknown }[] = [];
-    stubFetch((input: string, init?: RequestInit) => {
-      calls.push({ url: input, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    stubFetch((input: string) => {
       if (input.endsWith("/api/v1/missions")) return json({ missions: [tabs], peak: PEAK });
       if (input.includes("/api/v1/missions/t")) return json(tabs);
       return json({}, 404);
@@ -445,15 +481,10 @@ describe("MissionsScreen", () => {
     render(<MissionsScreen />, { hash: "#/missions/t" });
     const panel = await screen.findByRole("region", { name: "The mission" });
     expect(panel.closest("li")).toHaveTextContent("Open my apply tabs");
-    expect(panel.closest("li")).toHaveTextContent("every day at 06:30");
+    expect(within(panel.closest("li")!).getByRole("link", { name: "Its hours" })).toHaveAttribute("href", "#/profile/schedule");
     expect(await within(panel).findByRole("button", { name: "Pause" })).toBeInTheDocument();
-    fireEvent.click(within(panel).getByRole("button", { name: "Change schedule or done conditions" }));
-    expect(within(panel).queryByRole("button", { name: "Save done conditions" })).toBeNull();
-    expect(within(panel).getByLabelText("Time of day")).toHaveValue("06:30");
-    fireEvent.change(within(panel).getByLabelText("Time of day"), { target: { value: "07:00" } });
-    fireEvent.click(within(panel).getByRole("button", { name: "Save schedule" }));
-    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
-    expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({ schedule: { kind: "daily", at: "07:00" }, why: "" });
+    expect(within(panel).queryByRole("button", { name: "Change done conditions" })).toBeNull();
+    expect(within(panel).queryByLabelText("Time of day")).toBeNull();
   });
 
   it("calls the scout's target the number of matches and says what counts", async () => {
@@ -464,7 +495,7 @@ describe("MissionsScreen", () => {
     });
     render(<MissionsScreen />, { hash: "#/missions/s" });
     const panel = await screen.findByRole("region", { name: "The mission" });
-    fireEvent.click(await within(panel).findByRole("button", { name: "Change schedule or done conditions" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Change done conditions" }));
     expect(within(panel).getByLabelText("Number of matches")).toHaveValue(20);
     expect(within(panel).queryByLabelText("New roles to keep")).toBeNull();
     expect(within(panel).getByText(/roles that pass your gates and reach Ready to Launch/)).toBeInTheDocument();
@@ -517,7 +548,7 @@ describe("MissionsScreen", () => {
     render(<MissionsScreen />, { hash: "#/missions/b" });
     const panel = await screen.findByRole("region", { name: "The mission" });
     await within(panel).findByRole("region", { name: "Set up on your computer" });
-    expect(within(panel).queryByRole("button", { name: "Change schedule or done conditions" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Change done conditions" })).toBeNull();
     expect(within(panel).queryByRole("button", { name: "Save done conditions" })).toBeNull();
     expect(within(panel).queryByRole("button", { name: "Run now" })).toBeNull();
   });
@@ -534,8 +565,8 @@ describe("MissionsScreen", () => {
     });
     render(<MissionsScreen />, { hash: "#/missions/r" });
     const panel = await screen.findByRole("region", { name: "The mission" });
-    fireEvent.click(await within(panel).findByRole("button", { name: "Change schedule or done conditions" }));
-    expect(within(panel).getByLabelText("Descriptions to read a night")).toHaveValue(150);
+    fireEvent.click(await within(panel).findByRole("button", { name: "Change done conditions" }));
+    expect(within(panel).getByLabelText("Descriptions to read a day")).toHaveValue(150);
     expect(within(panel).queryByLabelText("Finish by (blank: no limit)")).toBeNull();
   });
 
@@ -581,7 +612,7 @@ describe("MissionsScreen", () => {
     expect(analyse).toHaveTextContent("1 of 2");
   });
 
-  it("says the employer researcher's night in words, takes -1 for its employers a night but not for its days, and runs after the read", async () => {
+  it("says the employer researcher's day in words, takes -1 for its employers a day but not for its days, and follows the read", async () => {
     const research: Mission = {
       ...LIST[1], id: "e", key: "research_employers", name: "Research employers", purpose: "Research the employers.",
       playbook: "jobsearch_research_employer", schedule: { kind: "after", mission: "read_boards" },
@@ -599,15 +630,15 @@ describe("MissionsScreen", () => {
     render(<MissionsScreen />, { hash: "#/missions/e" });
     const panel = await screen.findByRole("region", { name: "The mission" });
     const [card] = within(screen.getByRole("list", { name: "Missions" })).getAllByRole("listitem");
-    expect(card).toHaveTextContent("when Read the employers' boards finishes");
+    expect(within(card).getByRole("link", { name: "Its hours" })).toHaveAttribute("href", "#/profile/schedule");
     expect(card).toHaveTextContent("Done when25 employers researched · none again within 90 days · by 06:00");
     expect(card).toHaveAttribute("data-agent", "analyst");
-    fireEvent.click(await within(panel).findByRole("button", { name: "Change schedule or done conditions" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Change done conditions" }));
     const form = within(panel).getByRole("button", { name: "Save done conditions" }).closest("form") as HTMLElement;
-    expect(within(form).getByLabelText("Employers to research a night")).toHaveAttribute("min", "-1");
+    expect(within(form).getByLabelText("Employers to research a day")).toHaveAttribute("min", "-1");
     expect(within(form).getByLabelText("Research again after (days)")).toHaveAttribute("min", "1");
     expect(within(form).getByText(/-1 for no limit/)).toBeInTheDocument();
-    fireEvent.change(within(form).getByLabelText("Employers to research a night"), { target: { value: "-1" } });
+    fireEvent.change(within(form).getByLabelText("Employers to research a day"), { target: { value: "-1" } });
     fireEvent.change(within(form).getByLabelText("Research again after (days)"), { target: { value: "30" } });
     fireEvent.click(within(form).getByRole("button", { name: "Save done conditions" }));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
@@ -615,30 +646,23 @@ describe("MissionsScreen", () => {
       settings: { target: -1, again_after_days: 30, finish_by: "06:00" }, why: "" });
   });
 
-  it("keeps the mission it follows when its schedule is saved again, and says the night with no limit and no days in words", async () => {
+  it("says the day with no limit and no days in words", async () => {
     const research: Mission = {
       ...LIST[1], id: "e", key: "research_employers", name: "Research employers", playbook: "jobsearch_research_employer",
       schedule: { kind: "after", mission: "read_boards" }, schedule_words: "when Read the employers' boards finishes",
       needs_claude: true, agent: "analyst", done_when: "every employer not researched lately · none again within 1 day",
       settings: { target: -1, again_after_days: 1, finish_by: "" }, state: "on", last_run: null, numbers: [],
     };
-    const calls: { method: string; body: unknown }[] = [];
-    stubFetch((input: string, init?: RequestInit) => {
-      calls.push({ method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    stubFetch((input: string) => {
       if (input.endsWith("/api/v1/missions")) return json({ missions: [research], peak: PEAK });
       if (input.includes("/api/v1/missions/e")) return json({ ...research, runs: [], changes: [] });
       return json({}, 404);
     });
     render(<MissionsScreen />, { hash: "#/missions/e" });
-    const panel = await screen.findByRole("region", { name: "The mission" });
+    await screen.findByRole("region", { name: "The mission" });
     const [card] = within(screen.getByRole("list", { name: "Missions" })).getAllByRole("listitem");
     expect(card).toHaveTextContent("Done whenevery employer not researched lately · none again within 1 day");
     expect(card).not.toHaveTextContent("-1");
-    fireEvent.click(await within(panel).findByRole("button", { name: "Change schedule or done conditions" }));
-    fireEvent.click(within(panel).getByRole("button", { name: "Save schedule" }));
-    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
-    expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({
-      schedule: { kind: "after", mission: "read_boards" }, why: "" });
   });
 
   it("takes -1 for no limit on every count limit in the done conditions, each with its line saying so, and sends it as it is", async () => {
@@ -651,18 +675,36 @@ describe("MissionsScreen", () => {
     });
     render(<MissionsScreen />, { hash: "#/missions/s" });
     const panel = await screen.findByRole("region", { name: "The mission" });
-    fireEvent.click(await within(panel).findByRole("button", { name: "Change schedule or done conditions" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Change done conditions" }));
     const form = within(panel).getByRole("button", { name: "Save done conditions" }).closest("form") as HTMLElement;
-    for (const label of ["Number of matches", "Most searches a night"]) {
+    for (const label of ["Number of matches", "Most searches a day"]) {
       expect(within(form).getByLabelText(label)).toHaveAttribute("min", "-1");
     }
     expect(within(form).getAllByText(/-1 for no limit/)).toHaveLength(2);
     fireEvent.change(within(form).getByLabelText("Number of matches"), { target: { value: "-1" } });
-    fireEvent.change(within(form).getByLabelText("Most searches a night"), { target: { value: "-1" } });
+    fireEvent.change(within(form).getByLabelText("Most searches a day"), { target: { value: "-1" } });
     fireEvent.click(within(form).getByRole("button", { name: "Save done conditions" }));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
     expect(calls.find((c) => c.method === "PATCH")!.body).toEqual({
       settings: { focus: "", keep_target: -1, max_sessions: -1, finish_by: "06:00" }, why: "" });
+  });
+
+  it("sends a cleared count box as null, never 0, so the server answers in words", async () => {
+    const calls: { method: string; body: unknown }[] = [];
+    stubFetch((input: string, init?: RequestInit) => {
+      calls.push({ method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (input.endsWith("/api/v1/missions")) return json({ missions: LIST, peak: PEAK });
+      if (input.includes("/api/v1/missions/s")) return json({ ...LIST[0], runs: [], changes: [] });
+      return json({}, 404);
+    });
+    render(<MissionsScreen />, { hash: "#/missions/s" });
+    const panel = await screen.findByRole("region", { name: "The mission" });
+    fireEvent.click(await within(panel).findByRole("button", { name: "Change done conditions" }));
+    const form = within(panel).getByRole("button", { name: "Save done conditions" }).closest("form") as HTMLElement;
+    fireEvent.change(within(form).getByLabelText("Number of matches"), { target: { value: "" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Save done conditions" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+    expect((calls.find((c) => c.method === "PATCH")!.body as { settings: Record<string, unknown> }).settings.keep_target).toBeNull();
   });
 
   it("lets the sites to learn a night be -1 too: the number takes it, and its own line says so", async () => {
@@ -678,8 +720,8 @@ describe("MissionsScreen", () => {
     expect(within(form).getByText(/-1 for no limit/)).toBeInTheDocument();
   });
 
-  it("keeps the lines of a run's account: the boards read, what passed, and what was stopped with its count first", async () => {
-    const account = "Read 29 employer boards: 615 new postings.\n2,330 passed the filter.\nStopped:\n2,901 the place";
+  it("keeps the lines of a run's account: the boards read, what was kept, and what was stopped with its count first", async () => {
+    const account = "Read 29 employer boards: 615 new postings.\n2,330 kept.\nStopped:\n2,901 the place";
     const run = { ...RUN, outcome: "done" as const, ended_at: "2026-10-07T03:00:00+00:00", summary: account, progress: null, instances: [] };
     stubFetch((input: string) => {
       if (input.endsWith("/api/v1/missions")) return json({ missions: LIST, peak: PEAK });
@@ -703,7 +745,7 @@ describe("MissionsScreen: no limit on what is typed", () => {
     return out.slice(0, n - 1) + "!";
   };
 
-  it("takes any length in the Why beside the numbers and beside the schedule and the done conditions, and sends it whole", async () => {
+  it("takes any length in the Why beside the numbers, and sends it whole", async () => {
     const calls = serve();
     render(<MissionsScreen />, { hash: "#/missions/f" });
     const panel = await screen.findByRole("region", { name: "The mission" });
@@ -718,15 +760,6 @@ describe("MissionsScreen: no limit on what is typed", () => {
     await waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toBeDefined());
     expect((calls.find((c) => c.method === "PATCH")!.body as { why: string }).why).toBe(long);
 
-    calls.length = 0;
-    fireEvent.click(within(panel).getByRole("button", { name: "Change schedule or done conditions" }));
-    const whys = within(panel).getAllByLabelText(/Why/); // the schedule's and the numbers' (Go has no done conditions)
-    expect(whys).toHaveLength(2);
-    for (const box of whys) expect(box).not.toHaveAttribute("maxlength");
-    fireEvent.change(whys[0], { target: { value: long } });
-    fireEvent.click(within(panel).getByRole("button", { name: "Save schedule" }));
-    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
-    expect((calls.find((c) => c.method === "PATCH")!.body as { why: string }).why).toBe(long);
   });
 
   it("takes any length in the scout's Focus and sends it whole", async () => {
@@ -739,7 +772,7 @@ describe("MissionsScreen: no limit on what is typed", () => {
     });
     render(<MissionsScreen />, { hash: "#/missions/s" });
     const panel = await screen.findByRole("region", { name: "The mission" });
-    fireEvent.click(await within(panel).findByRole("button", { name: "Change schedule or done conditions" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Change done conditions" }));
     const focus = within(panel).getByLabelText(/^Focus/);
     expect(focus).not.toHaveAttribute("maxlength");
     const long = words(5000);

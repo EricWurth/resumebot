@@ -78,11 +78,11 @@ export interface Route {
 const AGENT_TABS: AgentTabKey[] = ["activity", "settings"];
 const STAGE_KEYS: StageKey[] = STAGES.map((s) => s.key);
 const INBOX_SECTIONS: InboxSection[] = ["needs", "notifications", "activity", "decisions"];
-/** The Profile's tabs, in order: Where to look (the sites the search reads), What to look for, Hard pass (`gates`),
- * Prioritization (`scoring`), Also sent to agents (`also`) and About. The route ids are the documents' names and stay as they were. The Settings document
+/** The Profile's tabs, in order: Where to look (the sites the search reads), Schedule (the hours each mission runs in), What to look for, Hard pass (`gates`),
+ * Prioritization (`scoring`) and About. The route ids are the documents' names and stay as they were. The Settings document
  * is stored as before but has no tab: its numbers moved to the Missions tab (docs/PRD.md 30.7). */
-export type ProfileTab = Exclude<ProfilePart, "settings"> | "where" | "also" | "about";
-export const PROFILE_TABS: ProfileTab[] = ["where", "criteria", "gates", "scoring", "also", "about"];
+export type ProfileTab = Exclude<ProfilePart, "settings"> | "where" | "schedule" | "about";
+export const PROFILE_TABS: ProfileTab[] = ["where", "schedule", "criteria", "gates", "scoring", "about"];
 /** My Resume's pages, in order: the master resume (with the facts forms ask for), Find Gaps, then the writing rules in three: Resume
  * Rules, Cover Letter Rules and Document Creation Rules. These are pages of the screen, not the stored documents
  * (`DocumentPart`): the three rules pages are all the one writing document. */

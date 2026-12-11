@@ -28,6 +28,7 @@ from app.agents.security import cap_length
 from app.errors import DomainError
 from app.inbox import events
 from app.jobsearch import off_turn, process
+from app.jobsearch.fetch import fault
 from app.jobsearch.fit import scoring
 from app.jobsearch.gating import sentence_gates
 from app.jobsearch.measures.pay_place import WORK_MODES, as_date
@@ -37,14 +38,11 @@ from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.scoring import ANSWERS, GIVEN_ANSWERS
 from app.jobsearch.states import StartedBy
 from app.jobsearch.work import hand_outs, stuck
-from app.settings import settings
 from app.web_address import http_url
 
 log = logging.getLogger(__name__)
 
 MAX_BATCH = 50
-#: The most roles one search holds: what the scout reports is staged on the run until it ends.
-MAX_ROLES_PER_RUN = 400
 MAX_FIT = 15
 #: The most characters of a work location a report keeps. A posting can name dozens of places and the work location gate
 #: reads all of them, so a cut must not drop the one the owner works from.
@@ -61,6 +59,10 @@ class RunError(DomainError):
     """The search can't start or take that report; plain words (a route turns it into a 4xx, a tool into a refusal)."""
 
 
+class SearchRunning(RunError):
+    """A search is already running. A scheduled Scout start that meets it is not the day's run."""
+
+
 class RoundFailed(RunError):
     """The rest of the round failed after the scout said it was done; the run is closed as failed (the caller
     commits that record, then tells the scout)."""
@@ -72,11 +74,12 @@ async def start_round(
     """Start a search: one at a time, and only once the profile says what to look for. Runs the process to the scout's
     step."""
     if await open_run(session, owner) is not None:
-        raise RunError("a search is already running")
+        raise SearchRunning("a search is already running")
     scout = await roster.connection_by_slug(session, owner, roster.SCOUT)
     if scout is not None and scout.paused:
         raise RunError("the scout is paused: resume it on Agent Settings to search")
-    if not (await profile_store.current(session, owner)).is_set():
+    profile = await profile_store.current(session, owner)
+    if not profile.is_set():
         raise RunError(
             "set what to look for first (the kind of employer or a target role, in your profile), so a posting can be "
             "judged")
@@ -89,10 +92,10 @@ async def start_round(
         try:
             await session.flush()
         except IntegrityError:  # another start got in between the check above and this insert (one open run each)
-            raise RunError("a search is already running") from None
+            raise SearchRunning("a search is already running") from None
         instance = await process.engine().start(
             session, process.ROUND,
-            {"owner": owner, "run": str(run.id), "focus": run.focus or settings.default_focus},
+            {"owner": owner, "run": str(run.id), "focus": run.focus or profile.criteria.default_focus},
             subject=f"jobsearch:{run.id}",
         )
         run.instance_id = instance.id
@@ -261,24 +264,32 @@ async def stage_report(
             problems += [f"role {index + 1}: {p}" for p in sentence_gates.problems(role.get("gate_answers"), profile)]
     if problems:
         raise RunError("nothing was saved; fix these and send the batch again: " + "; ".join(problems[:10]))
-    if len(run.reported) + len(roles) > MAX_ROLES_PER_RUN:
-        raise RunError(f"a search holds at most {MAX_ROLES_PER_RUN} roles; call jobs.report with done=true to finish")
+    # The owner's "Most roles one search run keeps" (What to look for): roles past it are left out, and the run's
+    # report says how many (`finish_round`).
+    room = max(0, profile.criteria.max_roles_per_run - len(run.reported))
+    left_out = max(0, len(roles) - room)
+    roles = roles[:room]
+    if left_out:
+        run.counts = {**(run.counts or {}), "dropped": int((run.counts or {}).get("dropped") or 0) + left_out}
     run.reported = [*run.reported, *roles]
     await session.flush()
     await events.scout_reported(session, run.owner, run, len(roles), done)
+    told = {"staged": len(roles), "total": len(run.reported), "dropped": left_out} if left_out else {
+        "staged": len(roles), "total": len(run.reported)}
     if not done:
-        return {"staged": len(roles), "total": len(run.reported), "done": False}
+        return {**told, "done": False}
     # Save what was staged before the round is finished, where the transaction is this call's own to end: the turn the
     # staging took is let go, so `finish_round`'s warm-up reads on a reader. A failed finish kept the staging anyway.
     await db.release_if_free(session)
-    return {"staged": len(roles), "total": len(run.reported), "done": True, **await finish_round(session, run)}
+    return {**told, "done": True, **await finish_round(session, run)}
 
 
 async def scout_at_work(session: AsyncSession, owner: str) -> bool:
     """Whether a runner is in a search session now (its last word is recent): a second is not started beside it."""
     now = datetime.now(UTC)
     rows = await roster.runner_rows(session, owner)
-    return any(r.state == "working" and r.kind == roster.SCOUT and now - r.seen_at <= roster.LIVE_FOR for r in rows)
+    live = await roster.live_for(session, owner)
+    return any(r.state == "working" and r.kind == roster.SCOUT and now - r.seen_at <= live for r in rows)
 
 
 async def free(session: AsyncSession, owner: str, now: datetime | None = None, *, mine: Collection[uuid.UUID] = (),
@@ -311,6 +322,7 @@ async def finish_round(session: AsyncSession, run: SearchRun) -> dict:
     # Read what the failure path needs now: a rolled-back savepoint expires what it touched, and an async session
     # can't load it again on the way out.
     run_id, instance_id, count, owner = run.id, run.instance_id, len(run.reported), run.owner
+    dropped = int((run.counts or {}).get("dropped") or 0)  # roles past "Most roles one search run keeps"
     # The report steps ask for the owner's roles index, and making it is seconds of the loop: warm the shared cache
     # here in a reader's session (no writer turn) so the engine's call finds it kept. Only warms; nothing is used.
     try:
@@ -324,19 +336,45 @@ async def finish_round(session: AsyncSession, run: SearchRun) -> dict:
     await session.refresh(run)
     if run.status != "open":
         return {"summary": run.summary, "counts": run.counts}
+    # Where this call's transaction can be let go (no engine call or savepoint around it), the round stops at the follow
+    # step: what came before it is committed and the step runs outside the engine's call, in short turns (found
+    # 2026-12-01: inside the call it held the writer's turn for 9 to 20 minutes). Otherwise it runs inside, as before.
+    deferring = db.can_release(session)
     try:
-        async with session.begin_nested():
-            instance = await engine.complete(session, instance_id, process.SCOUT_STEP, {"count": count})
-            if instance.status == WAITING and process.ROUND_ANALYST_STEP in await waiting_steps(session, run):
-                pass  # with the analyst: `analysis.settle_rounds` ends the step once the finds are researched
-            elif instance.status != COMPLETED:
-                raise RunError(instance.error or f"the process {instance.status}")
+        if deferring:
+            moving = process.round_engine()
+            async with session.begin_nested():
+                instance = await moving.complete(session, instance_id, process.SCOUT_STEP, {"count": count})
+            if await _waits_at_deferred(moving, session, instance_id):
+                await db.release(session)  # the staging and the stored roles are whole; the step follows them
+                instance = await process.run_deferred(session, moving, instance_id)
+        else:
+            async with session.begin_nested():
+                instance = await engine.complete(session, instance_id, process.SCOUT_STEP, {"count": count})
+        if instance.status == WAITING and process.ROUND_ANALYST_STEP in await waiting_steps(session, run):
+            pass  # with the analyst: `analysis.settle_rounds` ends the step once the finds are researched
+        elif instance.status != COMPLETED:
+            raise RunError(instance.error or f"the process {instance.status}")
     except Exception as exc:  # whatever stopped it, the run is closed as failed, nothing half-done
+        if fault.own_trouble(exc):  # busy or a lock wait changed nothing: the next look tries again
+            log.warning("search %s couldn't be finished for now: %s", run_id, exc)
+            raise
         log.exception("search %s couldn't be finished", run_id)
         await fail_run(session, run, f"The search couldn't be finished: {exc}", instance_id, owner=owner)
         raise RoundFailed(f"the search couldn't be finished: {exc}") from exc
     await session.refresh(run)
+    if dropped:  # the process wrote the run's counts and summary afresh: the roles left out are added to both
+        run.counts = {**(run.counts or {}), "dropped": dropped}
+        run.summary = (f"{run.summary or ''} {dropped:,} {'role' if dropped == 1 else 'roles'} came in past the most "
+                       f"one search run keeps (set on What to look for) and {'was' if dropped == 1 else 'were'} "
+                       f"left out.").strip()[:1000]
+        await session.flush()
     return {"summary": run.summary, "counts": run.counts}
+
+
+async def _waits_at_deferred(moving, session: AsyncSession, instance_id) -> bool:
+    where = await moving.where_is(session, instance_id)
+    return any(w["kind"] == "deferred" for w in where["waiting_for"])
 
 
 async def fail_run(
@@ -395,7 +433,8 @@ async def wind_down(session: AsyncSession, run: SearchRun, stop: str, words: str
 async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None = None,
                        since: datetime | None = None) -> int:
     """A search whose scout never finished is closed (`close_unfinished`). It is stuck when nothing has been heard of
-    it for `stuck_minutes`: the last time a session of the round said it was alive, else when it started (counted from
+    it for the owner's `silent_run_minutes`: the last time a session of the round said it was alive, else when it
+    started (counted from
     `since` when that is later: the end of peak hours, when work was held). Returns how many."""
 
     async def find(cutoff: datetime) -> list[SearchRun]:
@@ -406,7 +445,7 @@ async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None =
     async def close(run: SearchRun) -> None:
         await close_unfinished(session, run, "The scout didn't finish this search")
 
-    return await stuck.settle_stuck(session, now=now, since=since, what="search", find=find, close=close)
+    return await stuck.settle_stuck(session, owner, now=now, since=since, what="search", find=find, close=close)
 
 
 async def where_is(session: AsyncSession, run: SearchRun) -> dict | None:

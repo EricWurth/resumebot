@@ -8,51 +8,27 @@ import { day, hex, night, ratio, tokens, type Theme } from "./contrast";
 
 const THEMES: [string, Theme][] = [["daylight", day], ["night", night]];
 
+// Every colour pair the app's screens rely on, once: foregrounds on backgrounds, with the least ratio each must hold. The
+// per-screen style tests (focus/*.test.ts) keep their class and token-name checks and leave the contrast to this table.
+const TEXT_INKS = ["teal", "red", "blue", "sun"];
+const PAIRS: { what: string; fgs: string[]; bgs: string[]; min: number }[] = [
+  { what: "reading ink on the ground, the sheet and the rail, the quietest (faint) included", fgs: ["fi-ink", "fi-text", "fi-soft", "fi-faint"], bgs: ["fi-ground", "fi-surface", "fi-rail"], min: 4.5 },
+  { what: "reading ink on the hover, selected and chip fills a row or a badge can take", fgs: ["fi-ink", "fi-text", "fi-soft"], bgs: ["fi-hover", "fi-selected", "fi-chip"], min: 4.5 },
+  { what: "each state ink, as words, on the sheet, the ground and its own wash", fgs: TEXT_INKS.map((i) => `fi-${i}-text`), bgs: ["fi-surface", "fi-ground"], min: 4.5 },
+  ...TEXT_INKS.map((i) => ({ what: `the ${i} ink's words on its own wash`, fgs: [`fi-${i}-text`], bgs: [`fi-${i}-wash`], min: 4.5 })),
+  { what: "ink and soft words on every state wash", fgs: ["fi-ink", "fi-soft"], bgs: TEXT_INKS.map((i) => `fi-${i}-wash`), min: 4.5 },
+  { what: "the words on the sun button", fgs: ["fi-on-sun"], bgs: ["fi-sun"], min: 4.5 },
+  { what: "the words on a teal, blue, red or slate fill or step", fgs: ["fi-on-dot"], bgs: ["fi-teal", "fi-blue", "fi-red", "fi-soft"], min: 4.5 },
+  { what: "a field's edge, and a diagram's line, against the sheet", fgs: ["fi-field"], bgs: ["fi-surface"], min: 3 },
+  { what: "the focus ring against the ground and the sheet", fgs: ["fi-focus"], bgs: ["fi-ground", "fi-surface"], min: 3 },
+  { what: "the run's place (blue) and a step passed (teal) in the process diagram, and the cost bars, against the sheet", fgs: ["fi-blue", "fi-teal"], bgs: ["fi-surface"], min: 3 },
+  { what: "a hairline is a visible step off the sheet", fgs: ["fi-line"], bgs: ["fi-surface"], min: 1.1 },
+  { what: "the caption of a step in the diagram (the sheet's colour on ink)", fgs: ["fi-surface"], bgs: ["fi-ink"], min: 4.5 },
+];
+
 describe.each(THEMES)("the Focus Inbox palette, %s", (_name, theme) => {
-  const GROUNDS = ["fi-ground", "fi-surface", "fi-rail"];
-
-  it("reading ink is at least 4.5:1 on the ground, the sheet and the rail, the quietest (faint) included", () => {
-    for (const ink of ["fi-ink", "fi-text", "fi-soft", "fi-faint"]) {
-      for (const ground of GROUNDS) expect(ratio(theme, ink, ground), `--${ink} on --${ground}`).toBeGreaterThanOrEqual(4.5);
-    }
-  });
-
-  it("reading ink is at least 4.5:1 on the hover, selected and chip fills a row or a badge can take", () => {
-    for (const fill of ["fi-hover", "fi-selected", "fi-chip"]) {
-      for (const ink of ["fi-ink", "fi-text", "fi-soft"]) expect(ratio(theme, ink, fill), `--${ink} on --${fill}`).toBeGreaterThanOrEqual(4.5);
-    }
-  });
-
-  it("each state ink, as words, is at least 4.5:1 on the sheet, the ground and its own wash", () => {
-    for (const ink of ["teal", "red", "blue", "sun"]) {
-      for (const ground of ["fi-surface", "fi-ground", `fi-${ink}-wash`]) {
-        expect(ratio(theme, `fi-${ink}-text`, ground), `--fi-${ink}-text on --${ground}`).toBeGreaterThanOrEqual(4.5);
-      }
-    }
-  });
-
-  it("ink and soft words are at least 4.5:1 on every state wash", () => {
-    for (const ink of ["teal", "red", "blue", "sun"]) {
-      for (const word of ["fi-ink", "fi-soft"]) expect(ratio(theme, word, `fi-${ink}-wash`), `--${word} on --fi-${ink}-wash`).toBeGreaterThanOrEqual(4.5);
-    }
-  });
-
-  it("the words on a filled control or step are at least 4.5:1: the sun button, and a teal, blue, red or slate fill", () => {
-    expect(ratio(theme, "fi-on-sun", "fi-sun")).toBeGreaterThanOrEqual(4.5);
-    for (const fill of ["fi-teal", "fi-blue", "fi-red", "fi-soft"]) expect(ratio(theme, "fi-on-dot", fill), `--fi-on-dot on --${fill}`).toBeGreaterThanOrEqual(4.5);
-  });
-
-  it("a field's edge is at least 3:1 against the sheet it is drawn on, and the focus ring against the ground and the sheet", () => {
-    expect(ratio(theme, "fi-field", "fi-surface")).toBeGreaterThanOrEqual(3);
-    for (const around of ["fi-ground", "fi-surface"]) expect(ratio(theme, "fi-focus", around), `--fi-focus on --${around}`).toBeGreaterThanOrEqual(3);
-  });
-
-  it("a hairline is a visible step off the sheet", () => {
-    expect(ratio(theme, "fi-line", "fi-surface")).toBeGreaterThanOrEqual(1.1);
-  });
-
-  it("the caption of a step in the diagram (the sheet's colour on ink) is at least 4.5:1", () => {
-    expect(ratio(theme, "fi-surface", "fi-ink")).toBeGreaterThanOrEqual(4.5);
+  it.each(PAIRS)("$what is at least $min:1", ({ fgs, bgs, min }) => {
+    for (const fg of fgs) for (const bg of bgs) expect(ratio(theme, fg, bg), `--${fg} on --${bg}`).toBeGreaterThanOrEqual(min);
   });
 });
 

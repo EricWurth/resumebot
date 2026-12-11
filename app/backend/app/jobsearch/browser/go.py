@@ -1,46 +1,56 @@
-"""The Go button on Ready to Launch: check the day's roles, build their packets, and open each role in a window of the
-app's own Chrome as its packet is done.
+"""The Go button on Ready to Launch: the day's roles are prepared first, then opened in one window. Pass 1 takes every
+role of the day's list, top of the queue first, and checks it (its mail and its posting); when every role is checked,
+the packets of the active roles are asked for together and waited for. Pass 2 then re-reads each prepared role and hands
+the owner's browser one launch with every tab, in queue order. No tab of the owner's own browser opens before the last
+packet is ready (the owner, 2026-12-01: "yes, go with prepare then open"; "No need to build a packet if it closed. I'd
+check first, then use all 5 sessions for launch."; it replaces the one-role-at-a-time order of 2026-11-24, which opened
+a window, checked the page and built the packet before it took the next role).
 
 Ready to Launch holds the best N roles. Pressing Go starts a Launch run of its own at once (the owner, 2026-10-22),
-outside the pool's queue and any day rule
-or peak hours, since it is the owner's action. The page shows a progress bar and asks `progress`:
+outside the pool's queue and any day rule or peak hours, since it is the owner's action. The page shows a progress bar
+and asks `progress`. The run's order of work is the process `playbooks/jobsearch/go.bpmn`: its steps are here. For each
+role of the day's list, in order (the roles Go opened before come first, then the board's order, `board.ready_line`):
 
-1. **Check.** Before anything is built, Go's checks run (`go_checks.py`, the owner 2026-10-16): the owner's mail for an
-   application already sent (moved to Applied), and the posting for whether it is still open (closed: Gone Quiet).
-2. **Open what is built.** A role whose packet already passed its checks opens at once, before anything is written.
-3. **Build the rest, one after another.** A packet is asked for the first role that has none (`packets.start`, marked
-   Launch's), the dedicated Launch session (`session_kinds.hand_out`: the Launch rung) writes it and the reviewer reads
-   it, and only then is the next asked. `progress` says which role is being written and what it waits for (`current`); a
-   writer that is not picked up, or a session that died, is said in `stalled` and `notes`, never left silent. Each role
-   opens as a tab in a normal, visible window of its own in the app's Chrome (`browser_code.GoWindow`: never minimized,
-   never raised), straight at its address. As the tab loads, the app reads it (`go_checks.page_verdict`: a 404 or 410,
-   a board's removed-posting redirect, a `validThrough` that has passed, a closed or missing phrase, or a redirect to a
-   page without the posting's id). A changed posting is flagged on its history and stays open; a closed posting's role
-   ends (Gone Quiet, "the posting went") and its tab is closed. A role whose packet the checks held, or the writer never
-   sent, is skipped with the reason on its card.
-4. **Hand over.** A role whose tab the app's Chrome confirmed open (the Target was created) stays in Ready to Launch,
+1. **Check** (`step_examine`, `go_checks.Examiner`). The owner's mail for an application already sent (the role moves to
+   Applied), then whether the posting is still active: in code first (`go_checks.open_state`), and, when code cannot
+   tell, through the page browser, one page load under its job system's turn (`go_checks.browser_verdict`). A posting
+   found closed ends its role as Gone Quiet with its reason and leaves Ready to Launch: nothing is built for it and no
+   tab is opened for it. A role that fails the checks for another reason (an employer applied to lately, no web
+   address) is skipped with the reason on its card. A role that passes joins the run's list of roles to open.
+2. **Wait** (`step_wait_packets`). Once the lap's roles are all checked, a role with no finished packet has one asked
+   for (`packets.start`, marked Launch's), all of them together, and the run waits until each is done: the Launch rung
+   (`session_kinds.hand_out`) hands them to any free session, up to the pool's five, whatever the owner's limit on
+   active sessions, while the run prepares. A packet's clock is no-progress: it restarts whenever the packet's step or
+   seat changes and does not run while the packet only waits for a free session. `progress` says which roles are being
+   written and what each waits for (`building`); a writer that is not picked up, or a session that died, is said in
+   `stalled` and `notes`, never left silent. A role whose packet the checks held, or the writer never sent, is left out
+   with the reason on its card; the first packet not done in time stops the asking of the roles after it. A role whose
+   packet is finished builds nothing.
+3. **Open** (`step_open_all`), once, after the last lap. Each prepared role is read again (still Ready to Launch, its
+   packet built, the owner's mail again, its posting in code alone: no page browser), a role found applied or closed
+   gets no tab, and the rest are handed to the browser the owner chose for Launch (`open_links`: Chrome or Firefox,
+   their own, never a window of the app's) in one launch: a new window with every role as a tab in queue order. The app
+   cannot close a tab in the owner's browser, so the check comes first. Each opened role stays in Ready to Launch,
    marked opened with the time (`go_opened_at`), and keeps its place in the day's list: it becomes Applied when the
-   owner's mail confirms the application (`go_checks.applied_by_mail`, the matching Go's checks already use) or when the
-   owner marks it. A later Go opens it again (the owner, 2026-10-22: a tab opened earlier may be gone; the mark said
-   "opened" when no tab ever was, and Launch then opened nothing, silently): every Ready role that is not Applied or
-   closed gets a tab on every Go. Every tab is handed to the owner: the app never navigates, closes or minimizes them
-   again. The tabs open together in one new window of the app's Chrome (`resumebotWindow`: `newWindow`, the first tab,
-   the rest beside it); no window or tab of the owner's is touched.
+   owner's mail confirms the application (`go_checks.applied_by_mail`) or when the owner marks it.
 
-If the app's Chrome cannot be started, the pages open once every packet is done, in a new window of the owner's everyday
-Chrome (`--new-window`, no `--user-data-dir`), or the default browser without Chrome, and the reply says why and what
-to do about it; those roles are not marked opened, since nothing confirmed a tab. A Go that opens nothing says why,
-never a silent "done". Each role
-opens at the employer's own posting when sourcing found it, else its `apply_url`, else its `url` (`go_checks.link_of`);
-a role with neither, or one whose link is not a web address, is skipped and said so. Nothing is clicked or filled in.
-Only a request from this machine is served (`go_status.from_this_machine`). The run keeps its own sessions and
-commits as it goes.
+A later Go takes every Ready role that is not Applied or closed again, and opens it again (the owner, 2026-10-22: a tab
+opened earlier may be gone). When a role drops out while the run goes (closed, applied, a packet that could not be
+built), the day's list is rebalanced and the roles that moved up are taken by the same run, up to 20 laps, and opened
+in the same final launch.
+
+When the chosen browser is not found, the pages open in the default browser and the reply says so; a browser that
+cannot be started is said, and those roles are not marked opened (they stay Ready with their packets built, so the next
+Go opens them without building again). A run that fails after roles were prepared opens those roles once; a run that is
+cancelled or stopped opens nothing. A Go that opens nothing says why, never a silent "done". Each role opens at the
+employer's own posting when sourcing found it, else its `apply_url`, else its `url` (`go_checks.link_of`); a role with
+neither, or one whose link is not a web address, is skipped and said so. Nothing is clicked or filled in. Only a request
+from this machine is served (`go_status.from_this_machine`). The run keeps its own sessions and commits as it goes.
 
 The page reads the run's row (`GoRun`, `go_status.stored`), never this module's memory, so the page program answers
 while the engine works. The engine writes the row whenever what the owner sees changes (`save`): when the button is
-pressed, when the run begins, after the checks, as each tab opens, when the role being built, its step or its stall
-changes, after the hand-over and at the end; nothing is written while nothing changes. The check counts (`checked`,
-`check_total`) move inside the checks' own transaction and are written with the end of the checks. If the engine stops
+pressed, when the run begins, as each role is checked or built, when the roles being built, their steps or their
+stalls change, when the tabs open, and at the end; nothing is written while nothing changes. If the engine stops
 in the middle of a run, the page shows the run as it was left until the engine starts again and closes it as stopped
 (`settle_runs`, a step of every start)."""
 
@@ -58,28 +68,25 @@ from pathlib import Path
 
 from process_engine.engine import Engine
 from process_engine.errors import ActionError
-from process_engine.models import COMPLETED, RUNNING, WAITING, ProcInstance
+from process_engine.models import COMPLETED, OPEN, RUNNING, WAITING, ProcInstance, ProcWait
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
-from app.jobsearch import process, stages
+from app.jobsearch import go_notes, process, stages
 from app.jobsearch.actors import BY_APP
-from app.jobsearch.browser import code as browser_code
-from app.jobsearch.browser import go_checks, go_status
+from app.jobsearch.browser import go_checks, go_status, launch_link
+from app.jobsearch.missions import busy
 from app.jobsearch.models import GoRun, Opportunity, Packet
-from app.jobsearch.pipeline import quiet
+from app.jobsearch.pipeline import board
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.states import PacketState
-from app.jobsearch.work import engine_calls, stuck
+from app.jobsearch.work import engine_calls, hours, stuck
 from app.jobsearch.writing import packets, seats
-from app.timeutil import owner_today
+from app.settings import settings
 from app.trail import service as trail
 
 log = logging.getLogger(__name__)
-
-#: Go's window in the app's Chrome (tests replace it).
-go_window = browser_code.GoWindow
 
 #: Seconds between one tab and the next.
 PAUSE = 1.0
@@ -122,34 +129,89 @@ def find_chrome() -> str | None:
     return None
 
 
-def chrome_command(chrome: str, links: list[str]) -> list[str]:
-    """One new window, the batch's links as its tabs in order; no `--user-data-dir`, so the everyday profile."""
-    return [chrome, "--new-window", *links]
+#: The two browsers Launch can open its tabs in (`Settings.launch_browser`; Chrome is the default).
+CHROME, FIREFOX = launch_link.CHROME, launch_link.FIREFOX
+
+#: Said in Go's reply when Firefox is chosen and not found.
+NO_FIREFOX = "Firefox wasn't found, so the pages opened in your default browser."
 
 
-async def open_links(links: list[str], pause: float | None = None) -> str | None:
-    """Open the links in a new Chrome window; without Chrome, in the default browser. Returns a note, or None."""
+def find_firefox() -> str | None:
+    """Firefox's executable, found as `find_chrome` finds Chrome's. On Windows: the standard folders, else the
+    registry's App Paths entry. On macOS: the Applications folder, the machine's then the user's own. None elsewhere,
+    and when it is not found."""
+    if sys.platform == "darwin":
+        inside = Path("Firefox.app") / "Contents" / "MacOS" / "firefox"
+        for root in (Path("/Applications"), Path.home() / "Applications"):
+            if (root / inside).is_file():
+                return str(root / inside)
+        return None
+    if sys.platform != "win32":
+        return None
+    for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        root = os.environ.get(var)
+        if root:
+            exe = Path(root) / "Mozilla Firefox" / "firefox.exe"
+            if exe.is_file():
+                return str(exe)
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe") as key:
+                    exe = winreg.QueryValue(key, None)
+            except OSError:
+                continue
+            if exe and Path(exe).is_file():
+                return str(exe)
+    except ImportError:
+        pass
+    return None
+
+
+def firefox_command(firefox: str, links: list[str], new_window: bool = True) -> list[str]:
+    """The first link in a new window (`-new-window`, when `new_window`) and every other as a new tab (`-new-tab`) of
+    the window Firefox last used, in order."""
+    return [firefox, *(arg for n, link in enumerate(links)
+                       for arg in (("-new-window" if new_window and n == 0 else "-new-tab"), link))]
+
+
+def chrome_command(chrome: str, links: list[str], new_window: bool = True) -> list[str]:
+    """With `new_window`, one new window and the links as its tabs in order; without it, the links as new tabs of the
+    window Chrome last used. No `--user-data-dir`, so the everyday profile."""
+    return [chrome, *(["--new-window"] if new_window else []), *links]
+
+
+async def open_links(links: list[str], pause: float | None = None, browser: str = CHROME,
+                     new_window: bool = True) -> str | None:
+    """Open the links in Chrome, or in Firefox when `browser` says so: with `new_window` the first in a new window, and
+    every other link (or every link, without it) as a new tab of the browser's last window. When the chosen browser is
+    not found, in the default browser, and the note says so, never silently. Returns a note, or None."""
     if not links:
         return None
-    chrome = await asyncio.to_thread(find_chrome)
-    if chrome is not None:
-        await asyncio.to_thread(subprocess.Popen, chrome_command(chrome, links))
+    firefox = browser == FIREFOX
+    exe = await asyncio.to_thread(find_firefox if firefox else find_chrome)
+    if exe is not None:
+        await asyncio.to_thread(subprocess.Popen, (firefox_command if firefox else chrome_command)(exe, links,
+                                                                                                      new_window))
         return None
     gap = PAUSE if pause is None else pause
     for n, link in enumerate(links):
         if n:
             await asyncio.sleep(gap)
-        await asyncio.to_thread(webbrowser.open_new if n == 0 else webbrowser.open_new_tab, link)
-    return NO_CHROME
+        await asyncio.to_thread(webbrowser.open_new if new_window and n == 0 else webbrowser.open_new_tab, link)
+    return NO_FIREFOX if firefox else NO_CHROME
 
 
-def fix_for(why: str) -> str:
-    """What the owner does about a browser that could not open tabs."""
-    if "remote debugging" in why:
-        return ""
-    return ("To have Launch open them in the app's Chrome: turn on remote debugging in Chrome at "
-            "chrome://inspect/#remote-debugging if it is off, close the app's Chrome window, and press Launch in "
-            "Browser again.")
+#: What Go calls to open the links (tests replace it so no browser starts).
+go_launch = open_links
+
+
+async def _launch_browser(owner: str) -> str:
+    """The browser the owner chose for Launch (`Settings.launch_browser`)."""
+    async with db.session_factory()() as session:
+        return (await profile_store.current(session, owner)).settings.launch_browser
 
 
 def _entry(role: Opportunity) -> dict:
@@ -160,10 +222,44 @@ def _line(why: str) -> str:
     return why[:1].upper() + why[1:]
 
 
+def _set_note(role: Opportunity, kind: str, why: str, now: datetime) -> bool:
+    """Say on the role why Launch passed it over or did not reach it (`go_notes`), with the time, in `go_skip`. A real
+    skip reason stands (it is the more exact word), and a note already saying the same keeps its first time. True when
+    the role was changed."""
+    if role.go_skip and not go_notes.is_note(role.go_skip):
+        return False
+    if role.go_skip and role.go_skip.startswith(kind) and why in role.go_skip:
+        return False
+    role.go_skip = go_notes.words(kind, why, hours.when_words(now, now))
+    return True
+
+
+async def _clear_notes(session: AsyncSession, owner: str) -> None:
+    """A new run clears the notes the one before left: each is true of that run only."""
+    for role in (await session.scalars(select(Opportunity).where(
+            Opportunity.owner == owner, Opportunity.status == stages.READY_TO_LAUNCH,
+            Opportunity.go_skip.is_not(None)))).all():
+        if go_notes.is_note(role.go_skip):
+            role.go_skip = None
+
+
+def _note_left_out(rechecking: list[Opportunity], ungraded: list[Opportunity], now: datetime) -> int:
+    """Record why the day's list leaves each of these Ready to Launch roles out (`board.ready_split`)."""
+    changed = sum(_set_note(r, go_notes.PASSED, go_notes.RECHECKING, now) for r in rechecking)
+    return changed + sum(_set_note(r, go_notes.PASSED, go_notes.UNGRADED, now) for r in ungraded)
+
+
+def _said(role: Opportunity, why: str) -> bool:
+    """Whether the role already says why the day's list leaves it out: a note of that reason, or a real skip."""
+    return bool(role.go_skip) and (not go_notes.is_note(role.go_skip) or why in role.go_skip)
+
+
 #: How often the run looks at the packets it waits for, and the longest it waits (a packet not done by then is skipped,
 #: and that is said).
 POLL_SECONDS = 3.0
-#: The longest Go waits for one packet (written and read); then it stops, and the roles after it are not built.
+#: The longest Go waits for one packet with no progress (written and read): its clock restarts whenever the packet's
+#: step or seat changes and does not run while it only waits for a free session; then it stops, and the roles after it
+#: are not built.
 MAX_WAIT_SECONDS = 20 * 60.0
 #: How long a packet may wait with no session holding it before the page is told the Launch writer is not picking it up.
 STALL_SECONDS = 90.0
@@ -203,7 +299,7 @@ def _spawn(owner: str) -> None:
             await go(owner)
         except Exception as exc:  # the page is told, and the run ends
             log.warning("Go failed", exc_info=True)
-            _runs[owner] = {**_runs[owner], "phase": "done", "done": True,
+            _runs[owner] = {**_runs[owner], "phase": "stopped", "done": True,
                             "notes": [*_runs[owner]["notes"], f"Launch in Browser stopped: {type(exc).__name__}."]}
             await save(owner)
 
@@ -250,101 +346,19 @@ async def _ask(session: AsyncSession, owner: str, role: Opportunity) -> str | No
     return None
 
 
-class _Opener:
-    """Opens each role as a tab in Go's window as its packet is done, reads the tab and counts what opened."""
+#: The longest command line the browser is handed: Windows' own limit is 32,767 characters. Links past it stay Ready.
+MAX_COMMAND = 30_000
 
-    def __init__(self, owner: str, state: dict) -> None:
-        self.owner, self.state = owner, state
-        self.window = None
-        self.chrome_why: str | None = None  # None: not asked for yet; "": up; else why it could not start
-        self.fallback: list[tuple] = []  # (role id, link) to open in the owner's own Chrome once the packets are done
 
-    async def _start(self) -> None:
-        self.chrome_why = await go_checks.start_browser()
-        if not self.chrome_why:
-            try:
-                self.window = go_window()
-                await self.window.open()
-            except browser_code.BrowserUnavailable as exc:
-                self.window, self.chrome_why = None, str(exc) or "the window did not open"
-        if self.chrome_why:
-            self.state["notes"].append(
-                f"The app's Chrome couldn't open the tabs ({self.chrome_why}), so the pages open in your own Chrome "
-                f"once every packet is done, without the in-tab check. {fix_for(self.chrome_why)}".strip())
-
-    async def open(self, session: AsyncSession, role: Opportunity, link: str) -> None:
-        now = datetime.now(UTC)
-        # No transaction is held while Chrome is waited on (a held writer's turn refused the owner's saves as busy for
-        # most of every cycle): what is written below begins a transaction of its own after the wait.
-        await db.release(session)
-        if self.chrome_why is None:
-            await self._start()
-        if self.window is None:
-            self.fallback.append((role.id, link))
-            return
-        try:
-            at = await self.window.tab(link, role.id)
-        except browser_code.BrowserUnavailable:
-            self.state["notes"].append(
-                "The app's Chrome stopped opening tabs part way; the rest open in your own Chrome. "
-                + fix_for("the tab did not open"))
-            await self._let_go()
-            self.fallback.append((role.id, link))
-            return
-        try:
-            page = await self.window.read(at, link)
-            verdict, said = go_checks.page_verdict(page, link, owner_today(now), role)
-        except browser_code.BrowserUnavailable:
-            verdict, said = go_checks.UNKNOWN, ""
-        shown = verdict if verdict in (go_checks.OPEN, go_checks.CLOSED, go_checks.CHANGED) else "unknown"
-        await trail.record(session, self.owner, event=go_checks.BROWSER_EVENT, link=("opportunity", role.id),
-                           sentence=f"Checked in the launched tab: {shown}.", detail=said or None)
-        if verdict == go_checks.CHANGED:
-            await go_checks.note_changed(session, role, link, said)
-        if verdict == go_checks.CLOSED and await quiet.end_gone(session, role, link, said):
-            await db.release(session)  # closing the tab waits on Chrome: the role's move is committed first
-            await self.window.close_tab(at)
-            self.state["skipped"].append({**_entry(role), "why": "Its tab said the posting is closed: the tab was "
-                                          "closed and the role moved to Gone Quiet."})
-            return
-        await self._opened(session, role, link, now, "opened in the app's Chrome")
-
-    async def _opened(self, session: AsyncSession, role: Opportunity, link: str, now: datetime, why: str,
-                      confirmed: bool = True) -> None:
-        """Say the role opened; `go_opened_at` is set only when the tab was confirmed (`confirmed`)."""
-        role.go_check, role.go_checked_at, role.go_skip = go_checks.OPEN, now, None
-        if confirmed:
-            role.go_opened_at = now
-        await trail.record(session, self.owner, event="go_opened", actor="app", who=trail.APP_WHO,
-                           link=("opportunity", role.id),
-                           sentence=f"{role.title} at {role.company} was opened in the browser, packet ready. It "
-                                    "stays in Ready to Launch until your mail confirms the application or you mark it "
-                                    "Applied.")
-        self.state["opened"].append({**_entry(role), "url": link, "why": why[:1].upper() + why[1:] + "."})
-
-    async def _let_go(self) -> None:
-        """Hand the tabs opened so far to the owner and close the window's connection to the bridge: a connection left
-        open keeps the app's Chrome from closing when the work is done (the owner, 2026-11-12)."""
-        window, self.window = self.window, None
-        if window is not None:
-            try:
-                await window.keep()
-            except Exception:  # the window is gone already; its connection is closed either way
-                pass
-
-    async def finish(self) -> None:
-        await self._let_go()
-        if self.fallback:
-            note = await open_links([link for _id, link in self.fallback])
-            if note:
-                self.state["notes"].append(note)
-            async with db.session_factory()() as session:
-                for role_id, link in self.fallback:
-                    if (held := await session.get(Opportunity, role_id)) is not None:
-                        await self._opened(session, held, link, datetime.now(UTC),
-                                           "sent to your own Chrome; not marked opened, since the app's Chrome never "
-                                           "confirmed a tab", confirmed=False)
-                await session.commit()
+def _opened(session: AsyncSession, owner: str, state: dict, role: Opportunity, link: str, now: datetime,
+            why: str) -> None:
+    """Say the role opened: `go_opened_at` is set, on its history and in the run's status."""
+    role.go_check, role.go_checked_at, role.go_skip = go_checks.OPEN, now, None
+    role.go_opened_at = now
+    trail.add(session, owner, event="go_opened", actor="app", who=trail.APP_WHO, link=("opportunity", role.id),
+              sentence=f"{role.title} at {role.company} was opened in the browser. It stays in Ready to Launch until "
+                       "your mail confirms the application or you mark it Applied.")
+    state["opened"].append({**_entry(role), "url": link, "why": why[:1].upper() + why[1:] + "."})
 
 
 #: What a packet being built waits for, as the page says it (by `seats.claim_state`).
@@ -360,7 +374,64 @@ def _note(state: dict, text: str) -> None:
 
 def _skip(state: dict, role: Opportunity, why: str) -> None:
     role.go_skip = why
+    if packets.is_packet_failure_skip(why):  # the day it failed: the next press that day does not ask again
+        role.go_checked_at = datetime.now(UTC)
     state["skipped"].append({**_entry(role), "why": why})
+
+
+#: Every run's record is kept, compact (the owner, 2026-12-01: "yes, add the KPIs"; `owner_actions/launch_kpis.py`;
+#: docs/PRD.md path 50.5, G14): no run is trimmed off the row, and a record holds counts, times and a few short reasons.
+#: The longest a reason is kept.
+REASON_CHARS = 80
+
+
+def _stamp() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def new_kpi(pressed_at: str | None = None) -> dict:
+    """A run's record of times and counts: when it was pressed, when its checks, its packets and its window were done,
+    how many roles it took, found closed at the check, and how its packets ended."""
+    return {"pressed_at": pressed_at or _stamp(), "begun_at": None, "checks_done_at": None, "packets_done_at": None,
+            "window_opened_at": None, "ended_at": None, "outcome": None, "roles_taken": 0, "closed_at_check": 0,
+            "packets_asked": 0, "packets_built": 0, "packets_failed": 0, "packets_timed_out": 0, "roles_opened": 0,
+            "closed_reasons": {}}
+
+
+def _kpi(state: dict) -> dict:
+    """The record of the run going (the last of `_kpi`, which holds the runs kept before it)."""
+    return state["_kpi"][-1] if state.get("_kpi") else {}
+
+
+def _count(state: dict, key: str, n: int = 1) -> None:
+    if state.get("_kpi"):
+        _kpi(state)[key] = _kpi(state).get(key, 0) + n
+
+
+def _count_closed(state: dict, why: str) -> None:
+    """A role found closed at the check: counted, and counted under its reason."""
+    _count(state, "closed_at_check")
+    if state.get("_kpi"):
+        reasons = _kpi(state).setdefault("closed_reasons", {})
+        key = why[:REASON_CHARS] or "no reason said"
+        reasons[key] = reasons.get(key, 0) + 1
+
+
+def _mark(state: dict, **fields) -> None:
+    if state.get("_kpi"):
+        _kpi(state).update(fields)
+
+
+def _end_kpi(state: dict, outcome: str) -> None:
+    """The run ended: said once, with how."""
+    if state.get("_kpi") and not _kpi(state).get("ended_at"):
+        _mark(state, ended_at=_stamp(), outcome=outcome)
+
+
+def kept_kpis(kpi: dict | None) -> list[dict]:
+    """The runs' records a row holds (`GoRun.kpi`), as a list."""
+    runs = (kpi or {}).get("runs")
+    return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
 
 
 async def save(owner: str) -> None:
@@ -371,22 +442,28 @@ async def save(owner: str) -> None:
     if run is None:
         return
     shown = {k: v for k, v in run.items() if not k.startswith("_")}
-    if run.get("_kept") == shown:
+    if run.get("_waiting"):  # the roles not yet taken are kept with the status, never shown (`settle_runs`)
+        shown["waiting"] = run["_waiting"]
+    records = {"runs": run["_kpi"]} if run.get("_kpi") else None  # kept beside the status, never shown with it
+    if run.get("_kept") == shown and run.get("_kept_kpi") == records:
         return
     kept = copy.deepcopy(shown)  # the run goes on changing its lists in place: what was kept must not change with them
+    kept_records = copy.deepcopy(records)
     async with db.session_factory()() as session:
         row = await session.get(GoRun, owner)
         if row is None:
-            session.add(GoRun(owner=owner, state=kept))
+            session.add(GoRun(owner=owner, state=kept, kpi=kept_records))
         else:
             row.state, row.updated_at = kept, datetime.now(UTC)
+            if kept_records is not None:
+                row.kpi = kept_records
         await session.commit()
-    run["_kept"] = kept
+    run["_kept"], run["_kept_kpi"] = kept, kept_records
 
 
 #: What the page is told of a run that was going when the app stopped.
-STOPPED = ("The app stopped while Launch in Browser was running. Press it again: what is built opens, and "
-           "what is not goes on.")
+STOPPED = ("The app stopped while Launch in Browser was running, so nothing was opened. Press it again: what is "
+           "checked and built is kept, and what is not goes on.")
 
 
 async def settle_runs(session: AsyncSession, owner: str) -> None:
@@ -418,9 +495,30 @@ async def settle_runs(session: AsyncSession, owner: str) -> None:
         await session.flush()
         engine_calls.start("go", owner)
         return
+    await _note_unreached(session, owner, state)
+    state.pop("waiting", None)
+    runs = copy.deepcopy(kept_kpis(row.kpi))
+    if runs and not runs[-1].get("ended_at"):
+        runs[-1].update(ended_at=_stamp(), outcome="stopped")
+        row.kpi = {"runs": runs}
     state.update(phase="stopped", done=True, current=None, building=[], stalled=None)
     _note(state, STOPPED)
     row.state, row.updated_at = state, datetime.now(UTC)
+    await session.flush()
+
+
+async def _note_unreached(session: AsyncSession, owner: str, state: dict) -> None:
+    """A run cut short by the app stopping: the roles it had not taken (`waiting`, and the one being checked) are said
+    not to have been reached, with why, in the caller's session."""
+    ids = {i for i in [*state.get("waiting", []), (state.get("current") or {}).get("id")] if i}
+    if not ids:
+        return
+    now = datetime.now(UTC)
+    for role in (await session.scalars(select(Opportunity).where(
+            Opportunity.owner == owner, Opportunity.status == stages.READY_TO_LAUNCH,
+            Opportunity.go_opened_at.is_(None)))).all():
+        if str(role.id) in ids:
+            _set_note(role, go_notes.NOT_REACHED, go_notes.APP_STOPPED, now)
     await session.flush()
 
 
@@ -436,6 +534,8 @@ async def supervise(session: AsyncSession, owner: str, role: Opportunity, proble
     reason for the owner (returns the reason). It asks again once; a second trouble for the same role is final."""
     packet = await _newest_packet(session, role)
     if packet is not None and packet.status == PacketState.WRITING:  # its session is gone: let it go, ask again
+        # its process too: a session handed the old seat would draft the failed packet beside the new one
+        await stuck.cancel_instance(session, packet.instance_id, "its writer's session is gone", "Launch in Browser")
         packet.status = PacketState.FAILED
         await session.flush()
     if packet is not None and packet.feedback.startswith(RETRY_WORDS):
@@ -464,7 +564,8 @@ class _Build:
 
     def __init__(self, role_id) -> None:
         self.role_id = role_id
-        self.began = time.monotonic()
+        self.began = time.monotonic()  # the no-progress clock: restarted by any change (`_moved`)
+        self.mark: tuple | None = None  # what the packet was at the last look: a change is progress
         self.unheld_since: float | None = None
         self.was_writing = False
         self.said_stall = False
@@ -474,7 +575,9 @@ class _Build:
         self.step = STEPS["unclaimed"]
 
     async def look(self, state: dict, owner: str, longest: float) -> str | None:
-        """One look: None while it waits, else `opened`, `skipped` or `timeout`."""
+        """One look: None while it waits, else `built`, `skipped` or `timeout`."""
+        if await self._only_waiting(state, longest):  # the look every few seconds takes no writer's turn
+            return None
         async with db.session_factory()() as session:
             role = await session.get(Opportunity, self.role_id)
             if role is None:
@@ -484,15 +587,8 @@ class _Build:
             status = packet.status if packet is not None else None
             if _built(status, role):
                 state["built"] += 1
-                state["phase"] = "opening"
-                # Nothing is written in this session yet: its turn is let go so the row can say the tab is opening
-                # (`save` takes a turn of its own), and `open` begins a transaction of its own for what it writes.
-                await db.release(session)
-                await save(owner)
-                await state["_opener"].open(session, role, go_checks.link_of(role) or "")
                 await session.commit()
-                state["phase"] = "building"
-                return "opened"
+                return "built"
             trouble = None
             if status == PacketState.FAILED:
                 self.failures += 1
@@ -526,8 +622,13 @@ class _Build:
                 await session.commit()
                 return "skipped"
             if packet is not None and status == PacketState.WRITING:
-                self._watch(state, role, await seats.claim_state(session, packet.instance_id),
-                            await seats.writer_busy(session, owner))
+                claim = await seats.claim_state(session, packet.instance_id)
+                busy = await seats.writer_busy(session, owner)
+                self._watch(state, role, claim, busy)
+                self._moved((status, claim, await _open_seats(session, packet.instance_id)),
+                            waiting=claim == "unclaimed" and busy)
+            else:
+                self._moved((status,), waiting=False)
             await session.commit()
         if time.monotonic() - self.began >= longest:
             async with db.session_factory()() as session:
@@ -536,6 +637,32 @@ class _Build:
                 await session.commit()
             return "timeout"
         return None
+
+    async def _only_waiting(self, state: dict, longest: float) -> bool:
+        """Whether this look only watches a packet still being written (nothing finished, failed or held, no session
+        dead twice, the no-progress wait not up), read on a reader: True when it did, with the progress marks kept. A
+        look that has anything to write is made on the writer's session."""
+        if self.deaths >= 2:
+            return False
+        async with db.read_session_factory()() as reader:
+            role = await reader.get(Opportunity, self.role_id)
+            packet = await _newest_packet(reader, role) if role is not None else None
+            if role is None or packet is None or packet.status != PacketState.WRITING or _built(packet.status, role):
+                return False
+            entry = _entry(role)
+            claim = await seats.claim_state(reader, packet.instance_id)
+            busy = await seats.writer_busy(reader, role.owner)
+            mark = (packet.status, claim, await _open_seats(reader, packet.instance_id))
+        self.entry = entry
+        self._watch(state, role, claim, busy)
+        self._moved(mark, waiting=claim == "unclaimed" and busy)
+        return time.monotonic() - self.began < longest  # the wait is up: the writer's session says so
+
+    def _moved(self, mark: tuple, *, waiting: bool) -> None:
+        """The no-progress clock: it restarts when the packet's status, its claim or its open seat changed since the
+        last look, and does not run while the packet only waits its turn for a free session."""
+        if waiting or mark != self.mark:
+            self.mark, self.began = mark, time.monotonic()
 
     def _watch(self, state: dict, role: Opportunity, claim: str, busy: bool = False) -> None:
         """Say what the packet waits for; a packet no session holds long enough, or one whose drafting session died, is
@@ -568,6 +695,14 @@ class _Build:
             _note(state, why)
 
 
+async def _open_seats(session: AsyncSession, instance_id) -> tuple:
+    """The seats of a packet's process that wait for a session now (a step taken or answered changes them)."""
+    if instance_id is None:
+        return ()
+    return tuple(sorted(str(i) for i in (await session.scalars(select(ProcWait.id).where(
+        ProcWait.instance_id == instance_id, ProcWait.status == OPEN, ProcWait.kind == "agent"))).all()))
+
+
 async def _ask_next(state: dict, owner: str, role_id) -> _Build | None:
     """This role's turn: its packet is asked for (marked Launch's), or an unfinished one is joined and reclaimed from a
     dead session. None when it cannot be asked for (the role is skipped with the reason)."""
@@ -579,25 +714,21 @@ async def _ask_next(state: dict, owner: str, role_id) -> _Build | None:
         if packet is not None and packet.status == PacketState.WRITING:
             packets.mark_launched(packet)  # a mission's, an earlier Go's or a dead session's: a free session takes it
         elif _built(packet.status if packet is not None else None, role):
-            pass  # finished while it waited its turn: the next look opens it
+            pass  # finished meanwhile: the next look counts it
         elif packet is not None and packet.status == PacketState.HELD:
             pass  # refused by the checks: the supervisor is told (`_Build.look`), the packet is not replaced here
         elif (why := await _ask(session, owner, role)) is not None:
             _skip(state, role, _line(why))
-            state["total"] -= 1
             await session.commit()
             return None
         await session.commit()
     return _Build(role_id)
 
 
-async def _owner_limit(owner: str) -> int:
-    async with db.session_factory()() as session:
-        return max(1, (await profile_store.current(session, owner)).settings.active_sessions)
 
 
-#: The most rounds of pulling roles forward one run makes (each round is a rebalance after something was skipped or
-#: closed); the run also stops when a round finds nothing new.
+#: The most laps one run makes (each lap after the first is a rebalance after a role dropped out); the run also stops
+#: when a lap finds nothing new.
 MAX_ROUNDS = 20
 
 
@@ -608,33 +739,6 @@ def _add_skips(state: dict, entries: list[dict]) -> None:
         if entry["id"] not in have:
             state["skipped"].append(entry)
             have.add(entry["id"])
-
-
-async def _sort(state: dict, checked, handled: set) -> tuple[list, list]:
-    """The checked roles not handled yet, sorted: built ones open at once, the rest are built. A role with no web
-    address is skipped and said."""
-    open_now: list = []  # ids of the roles with a finished packet, in the board's order
-    to_build: list = []  # ids of the roles that need one, in the board's order
-    async with db.session_factory()() as session:
-        for ready in checked.ready:
-            if ready.id in handled:
-                continue
-            role = await session.get(Opportunity, ready.id)
-            if role is None:
-                continue
-            handled.add(role.id)
-            if go_checks.link_of(role) is None:
-                if not any(x["id"] == str(role.id) for x in state["skipped"]):
-                    _skip(state, role, "It has no web address to open.")
-                continue
-            packet = await _newest_packet(session, role)
-            status = packet.status if packet is not None else None
-            if _built(status, role):
-                open_now.append(role.id)
-            else:
-                to_build.append(role.id)
-        await session.commit()
-    return open_now, to_build
 
 
 async def _say_pulled(state: dict, ids: list, paired: int) -> int:
@@ -654,9 +758,23 @@ async def _say_pulled(state: dict, ids: list, paired: int) -> int:
     return paired
 
 
+def _held() -> bool:
+    """Whether the app was started held (`stack.py start --hold`): the engine's schedule is off (the one place it
+    knows, `settings.run_schedule`), so no dispatcher takes a turn and no writer lane runs."""
+    return not settings.run_schedule
+
+
+HELD_NOTE = "The app was started held, so no turn of the pipeline is waited for and no writer runs."
+HELD_WHY = ("The app was started held, so no writer runs and this packet was not built: start the app normally and "
+            "press Launch in Browser again.")
+
+
 async def _turn(owner: str) -> None:
     """A turn of the pipeline, run by its loop and waited for (`schedule.pipeline_turn`), so Launch sees the day's list
-    rebalanced. Launch never runs the turn itself: two turns at once fought over the same rows."""
+    rebalanced. Launch never runs the turn itself: two turns at once fought over the same rows. A held app has no loop
+    to run it: none is asked for or waited on."""
+    if _held():
+        return
     from app.jobsearch.loops import schedule  # the schedule reads the Go checks, which read this module
 
     await schedule.pipeline_turn(owner)
@@ -692,16 +810,19 @@ async def _run_step(engine: Engine, instance_id: uuid.UUID) -> bool:
             if action is None or instance is None:
                 raise RuntimeError(f"the run's step '{step}' has no action to run")
             data = copy.deepcopy(instance.data or {})
-        async with db.session_factory()() as session:  # the step opens sessions of its own
-            try:
-                result = await action.fn(session, instance, data)
-            except ActionError as error:
-                await session.rollback()
-                await engine.complete(session, instance_id, step, error=error.code, error_message=error.message)
-            else:
-                await engine.complete(session, instance_id, step, result)
-            await session.commit()
-            return True
+        async def attempt() -> bool:
+            async with db.session_factory()() as session:  # the step opens sessions of its own
+                try:
+                    result = await action.fn(session, instance, copy.deepcopy(data))
+                except ActionError as error:
+                    await session.rollback()
+                    await engine.complete(session, instance_id, step, error=error.code, error_message=error.message)
+                else:
+                    await engine.complete(session, instance_id, step, result)
+                await session.commit()
+                return True
+
+        return await busy.retrying(f"the run's step '{step}'", attempt)  # a busy database is waited out (PRD 28.17)
     except Exception as exc:
         if step is not None:
             try:
@@ -714,17 +835,43 @@ async def _run_step(engine: Engine, instance_id: uuid.UUID) -> bool:
         raise
 
 
+#: What the page is told a role is waiting for while its posting is looked at.
+CHECKING = "checking whether the posting is still open"
+
+#: The run's private working state, in `_runs[owner]`: never shown or kept.
+_PRIVATE = ("_kpi", "_examiner", "_handing_over", "_opening", "_queue", "_target", "_passed", "_lost", "_failed",
+            "_handled", "_paired", "_pulled", "_laps", "_skipped_before", "_ready", "_pending", "_stopped", "_ended",
+            "_launched", "_open_began",
+            "_waiting")
+
+
+def _left(state: dict) -> int:
+    """How many roles of the day's list are still to be taken: none once the day's places are filled."""
+    return len(state["_queue"]) if state["_passed"] < state["_target"] else 0
+
+
+def _recount(state: dict) -> None:
+    """`total`: the roles that passed the checks and were not lost to a skip, and the roles the walk may still reach."""
+    ahead = min(max(state["_target"] - state["_passed"], 0), len(state["_queue"]))
+    state["total"] = state["_passed"] - state["_lost"] + ahead
+    state["_waiting"] = [str(i) for i in state["_queue"]]  # kept with the status: what a stop leaves unreached
+
+
 async def step_begin(owner: str, data: dict) -> dict:
     """Begin: the run's status starts fresh and is kept at once. The run's private working state (`_`-keys, never
-    shown or kept) is `_runs[owner]`: the steps of `playbooks/jobsearch/go.bpmn` read and write it, as the loop's
-    locals did."""
+    shown or kept) is `_runs[owner]`: the steps of `playbooks/jobsearch/go.bpmn` read and write it."""
     state = _runs.get(owner) if running(owner) else None
     state = _runs[owner] = state if state is not None else go_status.fresh()
     state.update(go_status.fresh())
-    for key in ("_opener", "_handing_over", "_open_now", "_to_build", "_handled", "_paired", "_laps",
-                "_skipped_before"):
+    for key in _PRIVATE:
         state.pop(key, None)
-    state["_laps"] = 0
+    async with db.read_session_factory()() as reader:
+        row = await reader.get(GoRun, owner)
+    kept = copy.deepcopy(kept_kpis(row.kpi if row is not None else None))
+    if not kept or kept[-1].get("begun_at"):  # a run not pressed on the page (a door run): pressed now
+        kept.append(new_kpi())
+    kept[-1] = {**new_kpi(kept[-1].get("pressed_at")), **kept[-1], "begun_at": _stamp()}
+    state["_kpi"] = kept
     await save(owner)
     return {}
 
@@ -736,117 +883,363 @@ async def step_turn(owner: str, data: dict) -> dict:
 
 
 async def step_check(owner: str, data: dict) -> dict:
-    """Check_roles: Go's checks, then the roles sorted into those to open now and those to build."""
+    """Check_roles: the day's list, in the order the roles are taken: the roles Go opened before first, then the board's
+    order (`board.ready_line`). The owner's mail for an application already sent moves its role to Applied first. No
+    role is checked here: each is checked at its own turn (`step_examine`). `left`: the roles waiting."""
     state = _runs[owner]
     async with db.session_factory()() as session:
         await go_checks.applied_by_mail(session, owner)
-        checked = await go_checks.prepare(session, owner, progress=state)
+        line, target, rechecking, ungraded = await board.ready_split(session, owner)
+        await _clear_notes(session, owner)
+        _note_left_out(rechecking, ungraded, datetime.now(UTC))
+        examiner = go_checks.Examiner(owner)
+        await examiner.open(session)
         await session.commit()
-    _add_skips(state, checked.skipped)
-    state["notes"].extend(checked.notes)
-    handled: set = set()
-    open_now, to_build = await _sort(state, checked, handled)
-    state["total"] = len(open_now) + len(to_build)
-    if not state["total"] and not state["skipped"] and not checked.ready:
+    state["_examiner"] = examiner  # from here a failed step still closes it
+    line = sorted(line, key=lambda r: r.go_opened_at is None)  # roles opened before keep coming first (stable)
+    state.update(_queue=[r.id for r in line], _target=target, _passed=0, _lost=0, _failed=set(), _handled=set(),
+                 _paired=0, _pulled=set(), _laps=1, _skipped_before=0, _ready=[], _pending=[], _stopped=False)
+    state.update(check_total=min(target, len(line)), checked=0)
+    if not line:
         _note(state, "Nothing in Ready to Launch to open: no role is waiting there that is not Applied or closed.")
-    state["phase"] = "opening" if open_now else "building"
+    _recount(state)
     await save(owner)
-    state["_handled"], state["_open_now"], state["_to_build"] = handled, open_now, to_build
-    state["_paired"] = 0  # how many of the skipped roles a pulled-forward role has been named in place of
-    state["_opener"] = _Opener(owner, state)  # from here a failed step still hands over what is open
-    return {}
+    return {"left": _left(state)}
 
 
-async def step_open(owner: str, data: dict) -> dict:
-    """Open_built: a lap's first part. Lap 1 counts the checks' skips (`_skipped_before` 0); a later lap counts the
-    skips so far."""
+#: What one examine changes in the run's working state: put back when the step raises, so its retry repeats nothing.
+_EXAMINED = ("checked", "skipped", "notes", "_kpi", "built", "_passed", "_lost", "_paired", "_ready", "_pending",
+             "phase", "current")
+
+
+async def step_examine(owner: str, data: dict) -> dict:
+    """Examine: the next role of the day's list is checked: the owner's mail, then whether its posting is still active
+    (`go_checks.Examiner`: in code, and through the page browser when code cannot tell). A role that passes joins the
+    list to open (`_ready`) and, when it has no finished packet, the list of packets to ask for (`_pending`: they are
+    asked together once the lap's roles are all checked, `step_wait_packets`, so a role that is closed has none). A role
+    that is closed, applied, or fails another check is skipped with its reason and the next is taken; a role that needs
+    a packet when the app is held is skipped here (no writer runs)."""
     state = _runs[owner]
-    state["_laps"] += 1
-    state["_skipped_before"] = 0 if state["_laps"] == 1 else len(state["skipped"])
-    opener = state["_opener"]
-    for role_id in state["_open_now"]:  # the tabs that need nothing written open right away
-        async with db.session_factory()() as session:
-            if (role := await session.get(Opportunity, role_id)) is not None:
-                state["built"] += 1
-                await opener.open(session, role, go_checks.link_of(role) or "")
-            await session.commit()
+    if not _left(state):
+        return {"left": 0}
+    role_id = state["_queue"].pop(0)
+    state["_handled"].add(role_id)
+    before = copy.deepcopy({k: state.get(k) for k in _EXAMINED})
+    try:
+        return await _examine_one(owner, state, role_id)
+    except BaseException:  # a busy database retries the step: the role is still the next one, nothing counted twice
+        state["_queue"].insert(0, role_id)
+        state["_handled"].discard(role_id)
+        state["_failed"].discard(role_id)
+        state.update(before)
+        raise
+
+
+async def _examine_one(owner: str, state: dict, role_id: uuid.UUID) -> dict:
+    async with db.session_factory()() as session:
+        role = await session.get(Opportunity, role_id)
+        if role is None or role.status != stages.READY_TO_LAUNCH:
+            state["_failed"].add(role_id)
+            return {"left": _left(state)}
+        state["phase"], state["current"] = "checking", {**_entry(role), "step": CHECKING}
+        await db.release(session)
         await save(owner)
-    state["phase"] = "building"
-    return {}
+        found = await state["_examiner"].examine(session, role)
+        state["checked"] = min(state["checked"] + 1, state["check_total"])
+        _count(state, "roles_taken")
+        if not found.active:
+            _count_closed(state, (found.skipped[-1].get("why") or "") if found.skipped else "")
+        built, lost = False, None
+        if found.active:
+            packet = await _newest_packet(session, role)
+            built = _built(packet.status if packet is not None else None, role)
+            if not built and _held():
+                lost = HELD_WHY
+                _note(state, HELD_NOTE)
+                _skip(state, role, lost)
+        await session.commit()
+    _add_skips(state, found.skipped)
+    for note in found.notes:
+        _note(state, note)
+    state["current"] = None
+    if not found.active:
+        state["_failed"].add(role_id)
+    else:
+        state["_passed"] += 1  # a role the run skips from here on keeps its seat, as a skipped role always has
+        state["_lost"] += 1 if lost else 0
+    if found.active and not lost:
+        if role_id in state["_pulled"]:
+            state["_paired"] = await _say_pulled(state, [role_id], state["_paired"])
+        state["_ready"].append(role_id)
+        if built:
+            state["built"] += 1
+        else:
+            state["_pending"].append(role_id)
+    _recount(state)
+    await save(owner)
+    return {"left": _left(state)}
 
 
-async def step_build(owner: str, data: dict) -> dict:
-    """Build_rest: the packets of the roles that have none, one after another (side by side up to the owner's limit).
-    `fill`: the writers did not stop and a role dropped out (was skipped or closed) while they worked."""
+#: What the wait for packets changes in the run's working state: put back when the step raises, so its retry waits for
+#: the same roles (`step_examine` does the same for its own).
+_WAITED = (*_EXAMINED, "_stopped", "building", "stalled")
+
+
+async def step_wait_packets(owner: str, data: dict) -> dict:
+    """Wait_packets: every role checked in the lap that has no finished packet has one asked for, all together, and the
+    run waits for all of them. A packet that is finished, skipped or not done in the longest wait with no progress
+    (`_Build.look`) is settled alone: the others go on. A role whose packet could not be asked for or built is left
+    out (said, and it counts as dropped out, so the day's list is refilled); the first packet not done in time stops
+    the asking of the roles after it (`_stopped`), and the run opens what is ready."""
     state = _runs[owner]
+    examiner = state.get("_examiner")
+    if examiner is not None:
+        await examiner.idle()  # the checks of the lap are done: nothing of them is held while the packets are written
+    _mark(state, checks_done_at=_stamp())
     gap, longest = data["poll"], data["wait"]
-    limit = await _owner_limit(owner)
-    queue, active, stopped = list(state["_to_build"]), [], False
-    while queue or active:
-        while queue and len(active) < limit and not stopped:  # a session for each, side by side up to the limit
-            if (build := await _ask_next(state, owner, queue.pop(0))) is not None:
-                active.append(build)
-        for build in list(active):
+    before = copy.deepcopy({k: state.get(k) for k in _WAITED})
+    try:
+        return await _wait_for_packets(owner, state, gap, longest)
+    except BaseException:  # a busy database retries the step: its roles are still to wait for, nothing counted twice
+        state.update(before)
+        raise
+
+
+async def _wait_for_packets(owner: str, state: dict, gap: float, longest: float) -> dict:
+    pending, state["_pending"] = list(state["_pending"]), []
+    builds: dict = {}
+    for role_id in pending:
+        if (build := await _ask_next(state, owner, role_id)) is None:  # said: its packet could not be asked for
+            _count(state, "packets_failed")
+            state["_lost"] += 1
+            state["_ready"].remove(role_id)
+        else:
+            builds[role_id] = build
+    if builds:
+        state["phase"] = "building"
+    while builds:
+        for role_id, build in list(builds.items()):
             result = await build.look(state, owner, longest)
-            if result is not None:
-                active.remove(build)
-                stopped = stopped or result == "timeout"
-        if stopped and queue:  # the writers are not working: the roles not reached are said, not built
-            async with db.session_factory()() as session:
-                for role_id in queue:
-                    if (role := await session.get(Opportunity, role_id)) is not None:
-                        _skip(state, role, "Launch stopped waiting for the writer before this one's turn: "
-                              "press Launch in Browser again.")
-                await session.commit()
-            queue = []
-        state["building"] = [{**b.entry, "step": b.step} for b in active if b.entry]
+            if result is None:
+                continue
+            del builds[role_id]
+            _count(state, "packets_asked")
+            if result == "built":
+                _count(state, "packets_built")
+            else:
+                _count(state, "packets_failed")
+                state["_lost"] += 1
+                state["_ready"].remove(role_id)
+            if result == "timeout":
+                _count(state, "packets_timed_out")
+                state["_stopped"] = True
+        state["building"] = [{**b.entry, "step": b.step} for b in builds.values() if b.entry]
         state["current"] = state["building"][0] if state["building"] else None
-        if not any(b.entry for b in active) and active:
-            state["current"] = None
-        if not state["building"]:
-            state["stalled"] = state["stalled"] if active else None
+        _recount(state)
         await save(owner)
-        if active or queue:
+        if builds:
             await asyncio.sleep(gap)
-    return {"fill": not stopped and len(state["skipped"]) != state["_skipped_before"]}
+    state["current"], state["building"], state["stalled"] = None, [], None
+    _mark(state, packets_done_at=_stamp())
+    _recount(state)
+    await save(owner)
+    return {}
+
+
+async def step_lap(owner: str, data: dict) -> dict:
+    """Lap_end: the day's list was taken once. `fill`: the writers were not given up on and a role dropped out (was
+    skipped or closed) while the run went, so the day's list is rebalanced."""
+    state = _runs[owner]
+    return {"fill": not state["_stopped"] and len(state["skipped"]) != state["_skipped_before"]}
 
 
 async def step_refill(owner: str, data: dict) -> dict:
     """Refill: something dropped out, so the day's list is rebalanced at once and the roles that moved up into Ready to
-    Launch are taken by the same run. `again`: there is something to open or build; `round`: the lap just made, counting
-    from 1."""
+    Launch are taken by the same run (each is checked at its turn, and named when it passes). `again`: there is a role
+    not taken yet and a place for it; `round`: the lap just made, counting from 1."""
     state = _runs[owner]
     await _turn(owner)
-    async with db.session_factory()() as session:
-        checked = await go_checks.prepare(session, owner, progress=state)
-        for entry in state["skipped"]:  # walking the line again clears a reason: this run's stay on their cards
-            held = await session.get(Opportunity, uuid.UUID(entry["id"]))
-            if held is not None and held.status == stages.READY_TO_LAUNCH and not held.go_skip:
-                held.go_skip = entry["why"][:300]
-        await session.commit()
-    _add_skips(state, checked.skipped)
-    for note in checked.notes:
-        _note(state, note)
-    open_now, to_build = await _sort(state, checked, state["_handled"])
-    state["_open_now"], state["_to_build"] = open_now, to_build
-    again = bool(open_now or to_build)
+    async with db.read_session_factory()() as reader:
+        line, target, rechecking, ungraded = await board.ready_split(reader, owner)
+    if (any(not _said(r, go_notes.RECHECKING) for r in rechecking)
+            or any(not _said(r, go_notes.UNGRADED) for r in ungraded)):
+        async with db.session_factory()() as session:  # a role newly left out is said; the look above took no turn
+            held = {r.id: r for r in (await session.scalars(select(Opportunity).where(
+                Opportunity.id.in_([r.id for r in (*rechecking, *ungraded)])))).all()}
+            _note_left_out([held[r.id] for r in rechecking if r.id in held],
+                           [held[r.id] for r in ungraded if r.id in held], datetime.now(UTC))
+            await session.commit()
+    line = sorted(line, key=lambda r: r.go_opened_at is None)
+    handled, failed = state["_handled"], state["_failed"]
+    queue = [r.id for r in line if r.id not in handled]
+    state.update(_queue=queue, _target=target, _pulled=set(queue),
+                 _passed=sum(1 for r in line if r.id in handled and r.id not in failed))
+    again = bool(queue) and state["_passed"] < target
+    made = state["_laps"]
     if again:
-        state["_paired"] = await _say_pulled(state, [*open_now, *to_build], state["_paired"])
-        state["total"] += len(open_now) + len(to_build)
+        state["_laps"] += 1
+        state["_skipped_before"] = len(state["skipped"])
+        state["check_total"] += min(len(queue), target - state["_passed"])
+        _recount(state)
         await save(owner)
-    return {"again": again, "round": state["_laps"]}
+    return {"again": again, "round": made}
+
+
+def _why_ended(state: dict) -> str:
+    """Why the run ended with roles still waiting, in a clause for a role's note (`go_notes`)."""
+    if state.get("_ended"):
+        return go_notes.FAILED_RUN.format(what=state["_ended"])
+    if state.get("_passed", 0) >= state.get("_target", 0):
+        return go_notes.PLACES_FILLED
+    return go_notes.RAN_OUT
+
+
+async def _note_not_reached(state: dict) -> None:
+    """The roles the run never took (the queue's rest) are told why: the day's places were filled, the run failed,
+    or its laps ran out. Said on each role (`go_skip`, with the time)."""
+    ids = [i for i in state.get("_queue", []) if i not in state.get("_handled", set())]
+    if not ids:
+        return
+    why, now = _why_ended(state), datetime.now(UTC)
+    async with db.session_factory()() as session:
+        for role in (await session.scalars(select(Opportunity).where(
+                Opportunity.id.in_(ids), Opportunity.status == stages.READY_TO_LAUNCH,
+                Opportunity.go_opened_at.is_(None)))).all():
+            _set_note(role, go_notes.NOT_REACHED, why, now)
+        await session.commit()
+
+
+async def _passed_for_browser(owner: str, ids: list[uuid.UUID]) -> None:
+    """Say on each role that its page was not opened because the browser could not be started."""
+    async with db.session_factory()() as session:
+        now = datetime.now(UTC)
+        for role in (await session.scalars(select(Opportunity).where(Opportunity.id.in_(ids)))).all():
+            if role.go_opened_at is None:
+                _set_note(role, go_notes.PASSED, go_notes.NO_BROWSER, now)
+        await session.commit()
+
+
+def _drop(state: dict, owner: str, role: Opportunity, why: str, *, said: bool = True) -> None:
+    """A prepared role that is not to open: said on the status (and on its card, unless it already says why)."""
+    if said and not role.go_skip:
+        role.go_skip = why
+    state["skipped"].append({**_entry(role), "why": why})
+
+
+async def step_open_all(owner: str, data: dict) -> dict:
+    """Open_all: the roles that passed the run are opened in one window of the owner's browser, in queue order. Each
+    is read again first (a long run goes by since it was checked): still Ready to Launch, its packet built, the owner's
+    mail read again (an application sent meanwhile moves the role to Applied), its posting looked at in code alone, no
+    page browser (closed: Gone Quiet with its reason). A role not to open is said and gets no tab. The browser is then
+    given every link in one launch, in a new window; when it cannot be started the roles stay Ready, marked nothing,
+    their packets built for the next Go. Links past `MAX_COMMAND` characters stay Ready and a note says so. Nothing is
+    held in a transaction while the browser is started. A run with nothing prepared opens nothing."""
+    state = _runs[owner]
+    if state.get("_launched") is None:  # a retry after the window was opened goes straight to marking the roles
+        if (links := await _open_prepare(owner, state)) is None:
+            return {}
+        if not links:
+            state["_ready"] = []
+            return {}
+        browser = await _launch_browser(owner)
+        state["_opening"] = True  # a failure from here on never opens a second window (`_hand_over_if_failed`)
+        try:
+            note = await go_launch([link for _, link in links], browser=browser, new_window=True)
+        except OSError as exc:
+            _note(state, f"The browser could not be started ({type(exc).__name__}), so nothing was opened.")
+            await _passed_for_browser(owner, [r.id for r, _ in links])
+            state["_ready"] = []
+            await save(owner)
+            return {}
+        if note:
+            _note(state, note)
+        _mark(state, window_opened_at=_stamp(), roles_opened=len(links))
+        # remembered: a busy retry of the marking repeats no launch, and its list starts from what it was
+        state["_launched"] = {"links": [(r.id, link) for r, link in links], "browser": browser,
+                              "opened": copy.deepcopy(state["opened"])}
+    launched = state["_launched"]
+    state["opened"] = copy.deepcopy(launched["opened"])
+    async with db.session_factory()() as session:
+        stamp = datetime.now(UTC)
+        for role_id, link in launched["links"]:
+            if (found := await session.get(Opportunity, role_id)) is not None:
+                _opened(session, owner, state, found, link, stamp,
+                        "opened in Firefox" if launched["browser"] == FIREFOX else "opened in the browser")
+        await session.commit()
+    state["_ready"] = []  # only now: until the marking is kept, a retry still has the roles
+    state["_launched"] = None
+    await save(owner)
+    return {}
+
+
+async def _open_prepare(owner: str, state: dict) -> list[tuple[Opportunity, str]] | None:
+    """Open_all's first part: each ready role is read again and the links to open are returned; None when nothing is
+    prepared (and `_ready` is cleared). `_ready` stays until the roles are marked, so a busy retry finds them, and the
+    run's lists start from what they were when the step began, so a retry says nothing twice."""
+    ready = list(state.get("_ready", []))
+    state.setdefault("_open_began", {"skipped": copy.deepcopy(state["skipped"])})
+    state["skipped"] = copy.deepcopy(state["_open_began"]["skipped"])
+    state["current"], state["building"], state["stalled"] = None, [], None
+    if not ready:
+        state.pop("_open_began", None)
+        await save(owner)
+        return None
+    state["phase"], state["total"] = "opening", len(ready)
+    await save(owner)
+    now = datetime.now(UTC)
+    async with db.session_factory()() as session:
+        await go_checks.applied_by_mail(session, owner)
+        held = {r.id: r for r in (await session.scalars(select(Opportunity).where(Opportunity.id.in_(ready)))).all()}
+        roles: list[Opportunity] = []
+        for role_id in ready:
+            role = held.get(role_id)
+            if role is None or role.status != stages.READY_TO_LAUNCH:
+                if role is not None:
+                    state["skipped"].append({**_entry(role), "why": "It is no longer in Ready to Launch."})
+                continue
+            packet = await _newest_packet(session, role)
+            if not _built(packet.status if packet is not None else None, role):
+                _drop(state, owner, role, "Its packet isn't finished.")
+                continue
+            roles.append(role)
+        left = await go_checks.recheck(session, owner, roles, now)
+        links: list[tuple[Opportunity, str]] = []
+        size = 0
+        for role in roles:
+            if role.id in left:
+                state["skipped"].append({**_entry(role), "why": left[role.id]})
+                continue
+            link = go_checks.link_of(role) or ""
+            if size + len(link) + 1 > MAX_COMMAND:
+                _note(state, "Too many tabs for one browser launch: the roles past the limit stay in Ready to Launch "
+                      "for the next one.")
+                _drop(state, owner, role, "Too many tabs for one launch.", said=False)
+                continue
+            size += len(link) + 1
+            links.append((role, link))
+        await session.commit()
+    state.pop("_open_began", None)
+    state["total"] = len(links)
+    if not links:
+        await save(owner)
+    return links
 
 
 async def step_hand_over(owner: str, data: dict) -> dict:
-    """Hand_over: the tabs are the owner's, then a turn of the pipeline. Said to be begun first, so a failure inside it
-    does not run it twice (`go`'s safety net)."""
+    """Hand_over: the run's checks end, the tabs are the owner's (the app never navigates, closes or minimizes them),
+    then a turn of the pipeline. Said to be begun first, so a failure inside it does not run it twice (`go`'s safety
+    net)."""
     state = _runs[owner]
     state["_handing_over"] = True
-    opener = state.pop("_opener", None)
+    examiner = state.pop("_examiner", None)
     state["current"], state["building"] = None, []
-    if opener is not None:
-        await opener.finish()
-    await save(owner)  # what the hand-over opened is on the row before the turn below, which can take a while
+    if examiner is not None:
+        await examiner.close()
+    try:
+        await _note_not_reached(state)
+    except Exception:  # a note is never worth failing the hand-over for
+        log.warning("Launch could not note the roles it did not reach", exc_info=True)
+    await save(owner)
     await _turn(owner)
     return {}
 
@@ -857,26 +1250,35 @@ async def step_finish(owner: str, data: dict) -> dict:
     if not state["opened"] and not state["skipped"] and not state["notes"]:
         _note(state, "Launch opened nothing and found nothing to say why. Press it again, or check Agents.")
     state["phase"], state["done"] = "done", True
+    _end_kpi(state, "done")
     await save(owner)
     return {}
 
 
-async def _hand_over_if_failed(owner: str) -> None:
-    """The safety net of `go`: a step failed after the checks made the opener, so what is open is handed over (and the
-    error that follows is the step's own). Before the opener exists, as today, nothing is handed over; once the
-    hand-over has begun, it is not run again."""
+async def _hand_over_if_failed(owner: str, error: BaseException) -> None:
+    """The safety net of `go`: a step failed after the checks began. A run that failed with an error opens the roles it
+    had prepared, once (never one that was cancelled or stopped, and never again after a failure inside the open call
+    itself), then the checks are closed and the closing turn is made (the error that follows is the step's own). Before
+    the checks began, as today, nothing is done; once the hand-over has begun, it is not run again."""
     state = _runs.get(owner)
-    if state is not None and state.get("_opener") is not None and not state.get("_handing_over"):
+    if state is not None:
+        _end_kpi(state, "failed" if isinstance(error, Exception) else "stopped")
+    if state is not None and state.get("_examiner") is not None and not state.get("_handing_over"):
+        if isinstance(error, Exception) and not state.get("_opening"):
+            try:
+                await step_open_all(owner, {})
+            except Exception:  # the open is a courtesy of the net: the hand-over still follows
+                log.warning("Launch could not open the roles it had prepared", exc_info=True)
         await step_hand_over(owner, {})
 
 
 async def go(owner: str, *, poll: float | None = None, wait: float | None = None) -> dict:
     """Run Go (the module's words) and return what it did, as `progress` says: `opened`, `skipped` and `notes`. `poll`
-    and `wait` are the seconds between looks at the packets and the longest wait for one. When a role is skipped or
-    closed, the day's list is rebalanced at once and the roles that move up into Ready to Launch are taken by the same
-    run, until the day's places are filled or Second Impression has nothing left. The order of the steps is the process
-    `playbooks/jobsearch/go.bpmn`, run by the engine, one step at a time, each in a session of its own. A step that
-    fails ends the run by raising, after what is open has been handed over."""
+    and `wait` are the seconds between looks at the packet being built and the longest wait for one. When a role is
+    skipped or closed, the day's list is rebalanced at once and the roles that move up into Ready to Launch are taken by
+    the same run, until the day's places are filled or Second Impression has nothing left. The order of the steps is
+    the process `playbooks/jobsearch/go.bpmn`, run by the engine, one step at a time, each in a session of its own. A
+    step that fails ends the run by raising, after the checks were closed."""
     data = {"owner": owner, "poll": POLL_SECONDS if poll is None else poll,
             "wait": MAX_WAIT_SECONDS if wait is None else wait}
     try:
@@ -893,7 +1295,9 @@ async def go(owner: str, *, poll: float | None = None, wait: float | None = None
             ended = await reader.get(ProcInstance, instance_id)
         if ended is None or ended.status != COMPLETED:
             raise RuntimeError("the run's process did not finish")
-    except BaseException:
-        await _hand_over_if_failed(owner)
+    except BaseException as exc:
+        if (state := _runs.get(owner)) is not None:
+            state["_ended"] = type(exc).__name__ if isinstance(exc, Exception) else "the run was stopped"
+        await _hand_over_if_failed(owner, exc)
         raise
     return progress(owner)

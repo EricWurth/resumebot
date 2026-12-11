@@ -29,6 +29,7 @@ from process_engine.models import COMPLETED
 from process_engine.registry import actions as registry
 from sqlalchemy import and_, case, delete, func, literal_column, or_, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app import errors, jsonsql
 from app.errors import DomainError
@@ -142,6 +143,22 @@ async def late(session: AsyncSession, owner: str, run: GapRun, now: datetime) ->
     return None
 
 
+def _old(owner: str, now: datetime):
+    """What makes a run one kept long enough: `expire` drops it, `owed_old` asks whether there is one."""
+    return (GapRun.owner == owner, GapRun.created_at < now - KEEP_FOR,
+            or_(GapRun.state == FAILED, and_(GapRun.kind == NEW, GapRun.opportunity_id.is_(None))))
+
+
+async def owed_late(session: AsyncSession, owner: str) -> bool:
+    """Whether a run is open, the only kind `expire` can fail as late (a read)."""
+    return await job_queue.has_open(session, GapRun, owner, working=WORKING, waiting=WAITING)
+
+
+async def owed_old(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire` has a run to drop (a read)."""
+    return await session.scalar(select(GapRun.id).where(*_old(owner, now or datetime.now(UTC))).limit(1)) is not None
+
+
 async def expire(session: AsyncSession, owner: str, now: datetime | None = None, *, fail_late: bool = True,
                  drop_old: bool = True) -> None:
     """Fail the runs that took too long and drop the ones kept long enough. Run before any read of the runs. The halves
@@ -149,9 +166,7 @@ async def expire(session: AsyncSession, owner: str, now: datetime | None = None,
     now = now or datetime.now(UTC)
     if drop_old:
         with queue.exempt("runs kept long enough are only tidied: no loop reads them, the screen does"):
-            await session.execute(delete(GapRun).where(
-                GapRun.owner == owner, GapRun.created_at < now - KEEP_FOR,
-                or_(GapRun.state == FAILED, and_(GapRun.kind == NEW, GapRun.opportunity_id.is_(None)))))
+            await session.execute(delete(GapRun).where(*_old(owner, now)))
     if not fail_late:
         return
     open_runs = (await session.scalars(
@@ -192,10 +207,10 @@ def _snapshot(chosen: list[gap_sample.Stored]) -> list[dict]:
              "source": s.source, "source_id": s.source_id} for i, s in enumerate(chosen, start=1)]
 
 
-def too_few(name: str, employers_with_one: int) -> str:
+def too_few(name: str, employers_with_one: int, fewest: int) -> str:
     who = "employer has" if employers_with_one == 1 else "employers have"
     return (f"Only {employers_with_one} {who} a posting stored for {name}; Find Gaps needs at least "
-            f"{gap_sample.MIN_POSTINGS}, each from a different employer.")
+            f"{fewest}, each from a different employer.")
 
 
 async def _launch(session: AsyncSession, owner: str, run: GapRun) -> GapRun:
@@ -210,9 +225,10 @@ async def _launch(session: AsyncSession, owner: str, run: GapRun) -> GapRun:
 
 async def start_role(session: AsyncSession, owner: str, role_id: str, *, avoid: set[str] | None = None,
                      again: GapRun | None = None, now: datetime | None = None, rng=None) -> GapRun:
-    """A run for a target role (the route wakes the runner after the commit): up to 10 stored postings for it, one from
-    each employer, drawn now; or, with `again`, the postings of that run read again against the master as it is now.
-    Raises `GapError` when the role is not one or has fewer than 5 employers with a stored posting, `Busy` while a
+    """A run for a target role (the route wakes the runner after the commit): up to the owner's most stored postings
+    for it, one from each employer, drawn now; or, with `again`, the postings of that run read again against the master
+    as it is now. Raises `GapError` when the role is not one or has fewer than the owner's fewest employers with a
+    stored posting, `Busy` while a
     run is going, and `NotReady` with the reason when no agent can take it now."""
     now = now or datetime.now(UTC)
     role = await _target_role(session, owner, role_id)
@@ -220,10 +236,11 @@ async def start_role(session: AsyncSession, owner: str, role_id: str, *, avoid: 
     if again is not None:
         postings, available = [dict(p) for p in again.postings], again.available
     else:
+        fewest, most = await gap_sample.reads(session, owner)
         found = await gap_sample.stored(session, owner, role_id)
-        chosen, available = gap_sample.draw(found, avoid, rng)
-        if available < gap_sample.MIN_POSTINGS:
-            raise GapError(too_few(role.name or "this role", available))
+        chosen, available = gap_sample.draw(found, avoid, rng, most=most)
+        if available < fewest:
+            raise GapError(too_few(role.name or "this role", available, fewest))
         postings = _snapshot(chosen)
     run = GapRun(owner=owner, role_id=role_id, title=role.name, kind=ROLE, again=again is not None, state=WAITING,
                  created_at=now, postings=postings, available=available, total=len(postings))
@@ -231,7 +248,8 @@ async def start_role(session: AsyncSession, owner: str, role_id: str, *, avoid: 
 
 
 async def start_title(session: AsyncSession, owner: str, title: str, now: datetime | None = None) -> GapRun:
-    """A run for a role title that is not a target role: an agent looks for about 10 postings on the public web. A title
+    """A run for a role title that is not a target role: an agent looks for about the owner's most postings on the
+    public web. A title
     that is one of the owner's target roles is that role's run instead."""
     now = now or datetime.now(UTC)
     title = " ".join((title or "").split())
@@ -242,17 +260,19 @@ async def start_title(session: AsyncSession, owner: str, title: str, now: dateti
         if role.name.casefold() == title.casefold():
             return await start_role(session, owner, role.id, now=now)
     await _begin(session, owner, now)
-    run = GapRun(owner=owner, title=title, kind=NEW, state=WAITING, created_at=now, total=gap_sample.MAX_POSTINGS)
+    run = GapRun(owner=owner, title=title, kind=NEW, state=WAITING, created_at=now,
+                 total=(await gap_sample.reads(session, owner))[1])
     return await _launch(session, owner, run)
 
 
 async def start_job(session: AsyncSession, owner: str, opportunity_id: str, now: datetime | None = None,
                     rng=None) -> GapRun:
-    """A run started from one role in the app (docs/PRD.md 38.11, 38.12): that role's own posting first and up to 9
-    similar ones, one from each employer: the stored postings of its target role, none from its own employer. With fewer
-    than 5 postings in all, the agent tops them up from the public web, read-only (a run of kind `new` that already
-    holds the ones read). It is kept as the job's latest run and leaves the target role's run on the dashboard as it
-    was. Raises `GapError` when the role is not there or holds no posting text, `Busy` while a run is going, and
+    """A run started from one role in the app (docs/PRD.md 38.11, 38.12): that role's own posting first and up to the
+    owner's most, less one, similar ones, one from each employer: the stored postings of its target role, none from its
+    own employer. With fewer than the owner's fewest postings in all, the agent tops them up from the public web,
+    read-only (a run of kind `new` that already holds the ones read). It is kept as the job's latest run and leaves the
+    target role's run on the dashboard as it was. Raises `GapError` when the role is not there or holds no posting
+    text, `Busy` while a run is going, and
     `NotReady` with the reason when no agent can take it now."""
     now = now or datetime.now(UTC)
     try:
@@ -273,17 +293,18 @@ async def start_job(session: AsyncSession, owner: str, opportunity_id: str, now:
     if role.target_role:
         similar = [s for s in await gap_sample.stored(session, owner, role.target_role)
                    if s.source_id != own.source_id and s.key != own.key]
-    chosen, available = gap_sample.draw(similar, None, rng)
-    chosen = chosen[:gap_sample.MAX_POSTINGS - 1]
+    fewest, most = await gap_sample.reads(session, owner)
+    chosen, available = gap_sample.draw(similar, None, rng, most=most)
+    chosen = chosen[:most - 1]
     postings = _snapshot([own, *chosen])
-    if len(postings) >= gap_sample.MIN_POSTINGS:
+    if len(postings) >= fewest:
         run = GapRun(owner=owner, role_id=role.target_role, opportunity_id=role.id, title=role.title, kind=ROLE,
                      state=WAITING, created_at=now, postings=postings, available=available + 1, total=len(postings))
     else:
         for p in postings:
             p["seed"] = True
         run = GapRun(owner=owner, role_id=role.target_role, opportunity_id=role.id, title=role.title, kind=NEW,
-                     state=WAITING, created_at=now, postings=postings, total=gap_sample.MAX_POSTINGS)
+                     state=WAITING, created_at=now, postings=postings, total=most)
     return await _launch(session, owner, run)
 
 
@@ -436,11 +457,12 @@ async def dashboard(session: AsyncSession, owner: str, now: datetime | None = No
 async def picker(session: AsyncSession, owner: str) -> list[dict]:
     """The roles the owner can start a run from (docs/PRD.md 38.11): every role in the app that holds the text of its
     posting, by company and title."""
-    rows = (await session.execute(select(Opportunity.id, Opportunity.company, Opportunity.title).where(
-        Opportunity.owner == owner, Opportunity.description.is_not(None),
-        func.length(func.trim(Opportunity.description)) > 0,
+    rows = (await session.scalars(select(Opportunity).options(load_only(
+        Opportunity.id, Opportunity.owner, Opportunity.company, Opportunity.title, Opportunity.description,
+        Opportunity.text_posting_id)).where(Opportunity.owner == owner, posting_text.role_has_text_sql(),
     ).order_by(func.lower(Opportunity.company), func.lower(Opportunity.title), Opportunity.id))).all()
-    return [{"id": str(r.id), "company": r.company, "title": r.title} for r in rows]
+    held = await posting_text.role_texts(session, rows)  # a text of spaces alone is none
+    return [{"id": str(r.id), "company": r.company, "title": r.title} for r in rows if (held[r.id] or "").strip()]
 
 
 async def _job_runs(session: AsyncSession, owner: str) -> list[dict]:
@@ -458,9 +480,9 @@ async def answers_in(session: AsyncSession, owner: str, scope: str) -> list[GapA
         GapAnswerRow.owner == owner, GapAnswerRow.scope == scope).order_by(GapAnswerRow.name))).all())
 
 
-def _note(run: GapRun) -> str | None:
-    """Said when fewer than 10 employers had a stored posting: how many this run read."""
-    if run.kind != ROLE or run.available is None or run.available >= gap_sample.MAX_POSTINGS:
+def _note(run: GapRun, most: int) -> str | None:
+    """Said when fewer employers than the owner's most had a stored posting: how many this run read."""
+    if run.kind != ROLE or run.available is None or run.available >= most:
         return None
     return f"Only {run.available} employers have a posting for this role; this reads {len(run.postings)}."
 
@@ -477,7 +499,8 @@ async def view(session: AsyncSession, owner: str, run: GapRun, why: str | None =
     and what the owner said of it; and whether the master resume has changed since it was graded. A run waiting behind a
     session at work says it is queued, as the other requests do. With `why` (`late`) it is told as failed with it."""
     out = await job_queue.say_queued(session, owner, brief(run, why))
-    out.update({"note": _note(run), "checked_at": iso_or_none(run.finished_at) if run.state == DONE else None,
+    most = (await gap_sample.reads(session, owner))[1]
+    out.update({"note": _note(run, most), "checked_at": iso_or_none(run.finished_at) if run.state == DONE else None,
                 "instructions_version": run.instructions_version,
                 "can_repeat": run.kind == ROLE and run.opportunity_id is None,
                 "job": await _job_of(session, run), "clarify": None,
@@ -586,19 +609,20 @@ async def held(session: AsyncSession, owner: str, run_id: str) -> GapRun:
     return run
 
 
-def check_found(raw, seeded: list[dict] | None = None) -> tuple[list[dict], list[str]]:
+def check_found(raw, seeded: list[dict] | None, fewest: int, most: int) -> tuple[list[dict], list[str]]:
     """The postings an agent found on the public web for a title that is not a target role: each its employer, title and
-    public link, one from each employer, 5 to 10 of them, given refs p1... in the order sent. A run started from a job
-    already holds some (`seeded`: the role's own and the stored ones, read before the agent starts): the finds come
-    after them, with the next refs, none from an employer already there, and the seeded and the found are 5 to 10 in
-    all. Returns all of them, the seeded first."""
+    public link, one from each employer, the owner's fewest to most of them, given refs p1... in the order sent. A run
+    started from a job already holds some (`seeded`: the role's own and the stored ones, read before the agent starts):
+    the finds come after them, with the next refs, none from an employer already there, and the seeded and the found
+    are the fewest to
+    the most in all. Returns all of them, the seeded first."""
     seeded = list(seeded or [])
     if not isinstance(raw, list) or not all(isinstance(p, dict) for p in raw):
         return [], ["postings must be a list of {employer, title, url}, one for each employer"]
     problems: list[str] = []
     out: list[dict] = list(seeded)
     seen: set[str] = {employers.key_of(p["employer"]) or p["employer"].lower() for p in seeded}
-    for i, p in enumerate(raw[:gap_sample.MAX_POSTINGS * 2]):
+    for i, p in enumerate(raw[:most * 2]):
         employer = " ".join(str(p.get("employer") or "").split())[:MAX_EMPLOYER]
         title = " ".join(str(p.get("title") or "").split())[:MAX_POSTING_TITLE]
         url = http_url(p.get("url"))
@@ -612,10 +636,10 @@ def check_found(raw, seeded: list[dict] | None = None) -> tuple[list[dict], list
         seen.add(key)
         out.append({"ref": f"p{len(out) + 1}", "employer": employer, "title": title, "url": url, "text": "",
                     "source": "web", "source_id": ""})
-    if len(out) > gap_sample.MAX_POSTINGS:
-        problems.append(f"send at most {gap_sample.MAX_POSTINGS} postings")
-    if not problems and len(out) < gap_sample.MIN_POSTINGS:
-        problems.append(f"send at least {gap_sample.MIN_POSTINGS} postings, each from a different employer; keep "
+    if len(out) > most:
+        problems.append(f"send at most {most} postings")
+    if not problems and len(out) < fewest:
+        problems.append(f"send at least {fewest} postings, each from a different employer; keep "
                         "looking")
     return out, problems
 
@@ -696,7 +720,8 @@ async def report(session: AsyncSession, owner: str, run_id: str, themes, posting
     run = await held(session, owner, run_id)
     problems: list[str] = []
     if run.kind == NEW:
-        found, problems = check_found(postings, [p for p in run.postings or [] if p.get("seed")])
+        fewest, most = await gap_sample.reads(session, owner)
+        found, problems = check_found(postings, [p for p in run.postings or [] if p.get("seed")], fewest, most)
         refs = {p["ref"] for p in found}
     else:
         found, refs = run.postings, {p["ref"] for p in run.postings}

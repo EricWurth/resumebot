@@ -67,7 +67,7 @@ Rules:
 3. For a title that is not a target role it first looks on the public web, read-only (WebSearch and WebFetch), for about 10 postings, one from each employer, and reports their links.
 4. It says how many postings it has read as it goes, so the page can show the count rising.
 5. Where a theme is the same ask as one the owner already answered (hidden as not relevant, or marked a real gap), it uses that theme's wording so the answer carries over.
-6. It never applies, fills a form, solves a CAPTCHA, gets around a block or sends anything, and it changes nothing in the owner's documents.
+6. It never applies, fills a form, solves a CAPTCHA or sends anything, and it changes nothing in the owner's documents.
 Outputs: `found.submitted`.
 What the owner sees: the count on the page while it works.</bpmn:documentation>
       <bpmn:outgoing>S_Analyst_finds__Gw_Analyst_finds_answered</bpmn:outgoing>

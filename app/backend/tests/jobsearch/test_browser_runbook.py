@@ -69,7 +69,7 @@ def test_the_template_has_the_eight_sections_and_the_instructions_name_it():
     order = [template.index(h) for h in ("## 5. Reading results", "## 6. Finding the original posting",
                                          "## 7. Fallbacks")]
     assert order == sorted(order)
-    learner = hi.read("instructions", "browser.learner")
+    learner = hi.read("instructions", "browser.learner.page")
     assert "at least one listing" in learner and "original posting" in learner
     assert "runbook_template" in learner
 
@@ -125,7 +125,7 @@ async def test_a_scan_gets_the_runbook_and_its_bookmarks_and_an_old_recipe_as_it
     assert "search" not in full, "a runbook goes without its empty old parts"
     old = (await offered("scan", TWO, "browser_reader-other"))["item"]["runbook"]
     assert old["search"]["how"] == "boxes" and not old.get("runbook")
-    text = hi.read("instructions", "browser.reader")
+    text = hi.read("instructions", "browser.reader.page")
     for word in ("runbook", "bookmarks", "new_since", "section 7"):
         assert word in text
 
@@ -162,34 +162,3 @@ async def test_relearn_browser_sites_puts_every_browser_site_back_in_the_queue(j
         for key in (ONE, TWO):
             assert await skills.current_skill(session, ids[key]) is not None, "still reads until the new one is kept"
     assert await to_map() == sorted([ONE, TWO])
-
-
-async def _mode(mode: str) -> int:
-    async with db.session_factory()() as session:
-        n = await br.browser_mode_seen(session, OWNER, mode)
-        await session.commit()
-        return n
-
-
-async def test_the_first_start_in_the_owners_own_chrome_sends_every_browser_site_back_to_be_learned_again(js):
-    from sqlalchemy import select
-
-    from app.models.work import TrailEvent
-
-    ids = await browser_world()
-    assert await _mode("profile") == 0, "the separate profile relearns nothing"
-    async with db.session_factory()() as session:
-        assert all(not s.relearn for s in await br._search_sites(session, OWNER))
-    n = await _mode("own")
-    assert n >= 2
-    async with db.session_factory()() as session:
-        for key in (ONE, TWO):
-            assert await skills.current_skill(session, ids[key]) is not None, "reads until the new one is kept"
-        assert sorted(await br.to_learn(session, OWNER)) == sorted([ONE, TWO])
-        lines = (await session.scalars(select(TrailEvent.sentence).where(TrailEvent.event == br.BROWSER_OWN))).all()
-        assert lines == [f"The browser jobs now use your own Chrome: {n} sites go back to the Pathfinder "
-                         "to be learned again."]
-    assert await _mode("own") == 0, "once: the next starts in the owner's Chrome change nothing"
-    assert await _mode("profile") == 0
-    assert await _mode("own") == n, "a change from the separate profile back to the owner's Chrome learns them again"
-    assert await _mode("mine") == 0

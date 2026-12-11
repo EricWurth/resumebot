@@ -192,3 +192,29 @@ async def test_an_unknown_view_is_refused(js):
     async with db.session_factory()() as session:
         with pytest.raises(employers.EmployerError):
             await employers.listing(session, OWNER, view="bogus")
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_an_employers_page_builds_its_own_site_alone_and_says_what_the_whole_list_says(js, waiting):
+    """Found 2026-12-10 (page SQL speed): `detail` built every site the owner has to show one employer's (740 to 860 ms
+    on 2,716 sites). The site is the same one, waiting or not (a waiting site's words come from the whole queue)."""
+    async with db.session_factory()() as session:
+        world = await _world(session, waiting=waiting)
+        whole = await employers._sites_by_employer(session, OWNER)
+        for employer in world:
+            page = await employers.detail(session, OWNER, employer.id)
+            want = whole.get(employer.id)
+            assert (page["site"] and {k: v for k, v in page["site"].items() if k != "watched_for"}) == want
+        await session.rollback()
+
+
+async def test_an_employers_page_reads_the_sites_of_that_employer_alone(js):
+    async with db.session_factory()() as session:
+        world = await _world(session, waiting=False)
+        for i in range(10):
+            session.add(make_site(world[3], f"https://more{i}.umbrella.test", on=False))
+        await session.commit()
+        seen = await _statements(session, lambda: employers.detail(session, OWNER, world[0].id))
+    assert any("FROM js_sites" in s and "js_sites.employer_id IN" in s for s in seen), "sites by employer id"
+    assert not any("FROM js_sites" in s and "employer_id IN" not in s and "js_sites.owner" in s for s in seen
+                   if "js_sites.list_name" not in s), "no read of every site"

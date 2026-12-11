@@ -28,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.work import TASK_DONE, TASK_OPEN, Task, TrailEvent
-from app.sites.models import PlanTask, Project
+from app.sites.models import PlanTask, Project, Site
 from app.sites.records import NEEDS_YOU, PROJECT_LINK
 
 #: The card the stuck-planner ask uses (the scout's own question is `tools.ESCALATION_CARD`).
@@ -77,6 +77,15 @@ async def ask_owner(
         session, project, card=card, key=key, title=title, detail=detail, options=options, recommended=recommended,
         task=task, **more,
     )
+
+
+async def owner_may_be_asked(session: AsyncSession, project: Project) -> bool:
+    """Whether a site project may put a question to the owner (PRD 29.2, the owner, 2026-11-26: "judge if its really
+    worth having that notification at all"). Only a project on a site the owner added may: the owner knows why they
+    added it. On a site the app found or made, the owner knows no more than the app, so the project takes its own
+    recommended option, or ends and switches the site off (`unreadable.site_given_up`)."""
+    site = await session.get(Site, project.site_id) if project.site_id is not None else None
+    return site is not None and site.added_by == "owner" and site.owner == project.owner
 
 
 async def settle_ask(session: AsyncSession, owner: str, key: str, why: str = "It was decided elsewhere.") -> bool:

@@ -115,7 +115,9 @@ async def test_the_roles_that_graded_nothing_wait_for_their_text_and_leave_ready
         assert role.analysis_state == world[name].analysis_state and role.description == world[name].description, name
         assert role.fit == world[name].fit, name
     await pipeline_turn()
-    assert (await _fresh(world["ready"])).status == stages.FIRST_IMPRESSION, "it is ranked: it goes back to the deck"
+    # Was First Impression ("it is ranked: it goes back to the deck"). New (PRD 24.24, the owner, 2026-11-30): it has no
+    # text of its posting now, so its rank counts for nothing and it waits for the text in Followup needed.
+    assert (await _fresh(world["ready"])).status == stages.FOLLOWUP_NEEDED, "no text: its rank counts for nothing"
     assert (await _fresh(world["followup"])).status == stages.FOLLOWUP_NEEDED, "it has no rank: it stays"
     assert (await _fresh(world["applied"])).status == stages.APPLIED
 

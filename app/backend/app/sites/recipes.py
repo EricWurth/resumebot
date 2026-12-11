@@ -1,5 +1,5 @@
 """Recording a site's job listings and checking a recipe against the recording. Pure of the network: a recording is data
-the app's own Chrome made (`jobsearch/browser/recipes/record.py`), and everything here works on it.
+the page browser made (`jobsearch/browser/recipes/record.py`), and everything here works on it.
 
 **Capture.** What one load of a site's listing page asked for and was answered: for each response the method, address,
 body sent, status, content type and body. `sanitize` keeps only what a recipe could replay: GET and POST answered 200

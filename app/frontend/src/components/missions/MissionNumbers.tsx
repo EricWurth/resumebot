@@ -7,12 +7,13 @@ export type NumberValue = number | boolean | string | null;
 /** A count limit's value for no limit (backend limits.py `NO_LIMIT`). */
 export const NO_LIMIT = -1;
 
-/** One line of a mission's numbers for its card: "A posting is stale after 30 days", "Days of mail to look at not set",
- * "Sites to learn a night: no limit". */
+/** One line of a mission's numbers for its card: "A posting is stale after 30 days", "Sites to learn a night: no limit",
+ * "A number left blank is not set". */
 export function numbersWords(numbers: MissionNumber[]): string {
   return numbers
     .map((n) => {
       if (n.kind === "flag") return `${n.label}: ${n.value ? "yes" : "no"}`;
+      if (n.kind === "choice") return `${n.label}: ${n.choices?.find((c) => c.value === n.value)?.label ?? n.value}`;
       if (n.value === null || n.value === "") return `${n.label} not set`;
       if (n.unlimited && n.value === NO_LIMIT) return `${n.label}: no limit`;
       return `${n.label} ${n.value}${n.unit}`;
@@ -50,7 +51,13 @@ function Field({ n, value, onChange }: { n: MissionNumber; value: string | boole
     <div className="mission-number">
       <label htmlFor={id}>{n.label}</label>
       <span className="mission-number-input">
-        {n.kind === "time" ? (
+        {n.kind === "choice" ? (
+          <select id={id} className="fi-input" value={text} onChange={(e) => onChange(e.target.value)}>
+            {(n.choices ?? []).map((c) => (
+              <option key={c.value} value={c.value}>{c.label}</option>
+            ))}
+          </select>
+        ) : n.kind === "time" ? (
           <input id={id} className="fi-input" type="time" value={text} onChange={(e) => onChange(e.target.value)} />
         ) : n.kind === "zone" ? (
           <input id={id} className="fi-input" type="text" value={text} onChange={(e) => onChange(e.target.value)} />
@@ -70,6 +77,7 @@ function Field({ n, value, onChange }: { n: MissionNumber; value: string | boole
         {n.unit && <span className="fi-note">{n.unit}</span>}
       </span>
       <p className="fi-note">{n.help}</p>
+      {n.note && <p className="fi-note">{n.note}</p>}
     </div>
   );
 }

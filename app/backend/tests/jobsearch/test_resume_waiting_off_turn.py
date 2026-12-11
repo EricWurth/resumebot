@@ -34,7 +34,7 @@ async def test_the_look_at_waiting_roles_is_a_readers_and_a_second_writer_gets_t
     real = posting_text.holds_without_read
     seen: list[tuple[bool, bool]] = []  # (read in a reader's session, a second writer got through)
 
-    async def holds_without_read(session, role):
+    async def holds_without_read(session, role, *hosts):
         got = False
         if db.is_reader(session):
             async with db.session_factory()() as other:
@@ -46,7 +46,7 @@ async def test_the_look_at_waiting_roles_is_a_readers_and_a_second_writer_gets_t
                     pass
                 await other.rollback()
         seen.append((db.is_reader(session), got))
-        return await real(session, role)
+        return await real(session, role, *hosts)
 
     monkeypatch.setattr(posting_text, "holds_without_read", holds_without_read)
     async with db.session_factory()() as session:
@@ -61,9 +61,9 @@ async def test_a_session_with_a_transaction_open_looks_in_itself_and_starts_the_
     real = posting_text.holds_without_read
     seen: list[bool] = []
 
-    async def holds_without_read(session, role):
+    async def holds_without_read(session, role, *hosts):
         seen.append(db.is_reader(session))
-        return await real(session, role)
+        return await real(session, role, *hosts)
 
     monkeypatch.setattr(posting_text, "holds_without_read", holds_without_read)
     async with db.session_factory()() as session:

@@ -1,12 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { JobSystem } from "../../api/types/where";
-import { site } from "../../state/searchFixtures";
-import { createSearchStore, SearchStoreProvider, type SearchApi } from "../../state/searchStore";
-import { render } from "../../test-utils";
-import { ToastProvider } from "../toast/ToastProvider";
-import SearchScreen from "./SearchScreen";
+import { renderSearchScreen, site } from "../../state/searchFixtures";
 import { TERMS_WARNING } from "./termsNote";
 
 // The known site terms on Where to look (docs/PRD.md 55.10): one warning line, with the terms link, on a site or job
@@ -26,19 +21,8 @@ function setup(sites: ReturnType<typeof site>[], job_systems: JobSystem[] = []) 
     setJobSystem: vi.fn(),
     siteRoles: vi.fn(async () => ({ total: 0, items: [] })),
     jobSystemRoles: vi.fn(async () => ({ total: 0, items: [] })),
-  } as unknown as SearchApi;
-  const store = createSearchStore({ api, openLive: (_e, onState) => (onState("open"), { close: () => {} }), resiteMs: 0 });
-  function Screen() {
-    const [s] = useState(store);
-    return (
-      <ToastProvider>
-        <SearchStoreProvider store={s}>
-          <SearchScreen />
-        </SearchStoreProvider>
-      </ToastProvider>
-    );
-  }
-  return { api, Screen };
+  };
+  return { api, render: () => renderSearchScreen(api) };
 }
 
 async function list() {
@@ -49,8 +33,8 @@ async function list() {
 
 describe("the site terms warning", () => {
   it("shows on a site to search whose terms forbid, with the terms link, and on none that does not match", async () => {
-    const { Screen } = setup([site("a", { url: "https://jobs.denies.example.test", label: "Denies" }), site("b", { url: "https://quiet.example.test", label: "Quiet" })]);
-    render(<Screen />, { hash: "#/profile/where" });
+    const { render } = setup([site("a", { url: "https://jobs.denies.example.test", label: "Denies" }), site("b", { url: "https://quiet.example.test", label: "Quiet" })]);
+    render();
     const region = await list();
     expect(within(region).getAllByText(WARNING)).toHaveLength(1);
     const link = within(region).getByRole("link", { name: "Terms of service" });
@@ -59,11 +43,11 @@ describe("the site terms warning", () => {
   });
 
   it("shows on a site to search and not on a site to avoid on the same host", async () => {
-    const { Screen } = setup([
+    const { render } = setup([
       site("a", { url: "https://denies.example.test", label: "Searching" }),
       site("b", { url: "https://denies.example.test/x", label: "Avoided", list: "avoid", on: false }),
     ]);
-    render(<Screen />, { hash: "#/profile/where" });
+    render();
     const region = await list();
     expect(within(region).getAllByText(WARNING)).toHaveLength(1);
     const avoidedRow = within(region).getByRole("button", { name: "denies.example.test" }).closest("li")!;
@@ -71,8 +55,8 @@ describe("the site terms warning", () => {
   });
 
   it("shows on a job systems row and in its open pane, and the link does not open the pane", async () => {
-    const { Screen } = setup([site("a", { url: "https://quiet.example.test" })], [system()]);
-    render(<Screen />, { hash: "#/profile/where" });
+    const { render } = setup([site("a", { url: "https://quiet.example.test" })], [system()]);
+    render();
     const region = await list();
     expect(within(region).getByText(WARNING)).toBeInTheDocument();
     fireEvent.click(within(region).getByRole("link", { name: "Terms of service" }));
@@ -84,15 +68,15 @@ describe("the site terms warning", () => {
   });
 
   it("shows nothing on a job system that does not match", async () => {
-    const { Screen } = setup([], [system({ domains: ["quiet.example.test"] })]);
-    render(<Screen />, { hash: "#/profile/where" });
+    const { render } = setup([], [system({ domains: ["quiet.example.test"] })]);
+    render();
     const region = await list();
     expect(within(region).queryByText(WARNING)).toBeNull();
   });
 
   it("shows under the address as it is typed, clears for a quiet one, and never stops Add", async () => {
-    const { Screen, api } = setup([site("a", { url: "https://quiet.example.test" })]);
-    render(<Screen />, { hash: "#/profile/where" });
+    const { render, api } = setup([site("a", { url: "https://quiet.example.test" })]);
+    render();
     await list();
     fireEvent.click(screen.getByRole("button", { name: "Add a site" }));
     const input = await screen.findByLabelText("Site address");

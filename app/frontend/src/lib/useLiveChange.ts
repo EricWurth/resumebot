@@ -1,6 +1,7 @@
 import { createContext, createElement, useContext, useEffect, useRef, type ReactNode } from "react";
 import type { LiveArea, LiveEvents } from "../api/types/pipeline";
 import { liveHub, type LiveHub } from "../state/live";
+import { coalesced } from "../state/store";
 
 // The hub the hooks listen on: the page's one stream by default, a test's own through the provider.
 const HubContext = createContext<LiveHub>(liveHub);
@@ -15,6 +16,10 @@ interface LiveChangeOptions {
   id?: string;
   /** `false` (or no area) leaves the hook idle. */
   enabled?: boolean;
+  /** Wait this long (a trailing coalesce, not a poll) and call `onChange` once for all the messages that came meanwhile:
+   * for a screen the engine's work changes many times a minute, where one read answers them all. Left out, every message
+   * calls at once. */
+  coalesceMs?: number;
 }
 
 /** Calls `onChange` when the server says rows behind `area` changed, when the stream opens again after it dropped (the
@@ -30,14 +35,17 @@ export function useLiveChange(area: LiveArea | undefined, onChange: () => void, 
     idRef.current = options.id;
   });
   const enabled = options.enabled !== false && area !== undefined;
+  const coalesceMs = options.coalesceMs;
   useEffect(() => {
     if (!enabled) return undefined;
     let subscribing = true;
+    const wait = coalesceMs === undefined ? null : coalesced(() => changeRef.current(), coalesceMs);
+    const call = () => (wait ? wait.ask() : changeRef.current());
     const connection = hub.subscribe(
       ["changed"],
       (event, data) => {
         if (event === "resync") {
-          changeRef.current();
+          call();
           return;
         }
         if (event !== "changed") return;
@@ -45,14 +53,17 @@ export function useLiveChange(area: LiveArea | undefined, onChange: () => void, 
         if (said.area !== area) return;
         const id = idRef.current;
         if (id !== undefined && said.ids && said.ids.length > 0 && !said.ids.includes(id)) return;
-        changeRef.current();
+        call();
       },
       (state) => {
         // The hub tells a new listener the state it is in at once (while `subscribing`): that is not an edge.
-        if (state === "open" && !subscribing) changeRef.current();
+        if (state === "open" && !subscribing) call();
       },
     );
     subscribing = false;
-    return () => connection.close();
-  }, [hub, area, enabled]);
+    return () => {
+      wait?.cancel();
+      connection.close();
+    };
+  }, [hub, area, enabled, coalesceMs]);
 }

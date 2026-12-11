@@ -8,7 +8,7 @@
 The reply gives `{id, kind, text, how}`. Call `jobs.parse_report` with the `id` exactly as given and `fields`: an object with exactly these four fields and no others (a field you add is refused, and you send the report again).
 
 - `rate_seconds`: the seconds the page asks a program to wait between two requests, a number; derive it from a stated rate ("30 requests a minute" is 2). `null` when the page states none. Never invent one, and never write a number to be fast: the app only ever uses it to go slower.
-- `avoid_hours`: up to four `[start, end]` pairs of whole hours of the day, 0 to 24, that the page asks a program not to read in, on the owner's clock (the zone and the owner's off hours are in `how`). `null` when the page names none.
+- `avoid_hours`: up to four `[start, end]` pairs of whole hours of the day, 0 to 24, that the page asks a program not to read in, on the owner's clock (the zone and the hours the app reads in are in `how`). `null` when the page names none.
 - `identify`: what the page asks a program to say about itself (a contact address, a name in its user agent), in one plain sentence. `null` when it asks nothing.
 - `feed`: the public https address of a feed or API the page asks programs to use instead of its pages. `null` when it names none; never an address with a key or token in it.
 

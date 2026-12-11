@@ -167,7 +167,7 @@ class Site(UUIDPk, Base):
     #: (`read_probe.recheck_unreadable`: about monthly). Set with `off_by`.
     off_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     #: How many times learning how to read this site in the owner's browser has failed (docs/PRD.md 37.5). At
-    #: `browser_reader.LEARN_TRIES` the app switches the site off. Cleared by a recipe that is kept and when the owner
+    #: the owner's `learn_tries` the app switches the site off. Cleared by a recipe that is kept and when the owner
     #: switches the site on.
     learn_tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     #: True while the site waits to be learned again though it still has a recipe (`browser_reader.relearn`): the
@@ -228,7 +228,7 @@ class SiteSkill(UUIDPk, Base):
 class SiteRecording(UUIDPk, Base):
     """The traffic one load of a site's job listings made, cookies and tokens stripped before it was kept
     (`sites/recipes.py`). A row with no body is the request for a recording
-    (`requested`); the app's own Chrome fills it in. `body` is the deflated JSON capture and `sha256` its hash, which a
+    (`requested`); the page browser fills it in. `body` is the deflated JSON capture and `sha256` its hash, which a
     recipe's provenance names."""
 
     __tablename__ = "js_site_recordings"

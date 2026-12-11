@@ -10,48 +10,22 @@ import pytest
 from app import db
 from app.jobsearch import stages
 from app.jobsearch.models import Employer, Opportunity, Packet, ProfileVersion
-from app.jobsearch.pipeline import live, live_read, live_sink
+from app.jobsearch.pipeline import live, live_read
 from app.jobsearch.research import role_summary
 from app.models.work import Notification
 from app.sites.models import Site
+from tests.jobsearch import live_support
+from tests.jobsearch.live_support import add as _add
+from tests.jobsearch.live_support import drain as _sent
+from tests.jobsearch.live_support import role as _role
 from tests.support import OWNER, pin_clock
 
-DAY = date(2030, 1, 1)
-
-
-def _role(slug, status=stages.FIRST_IMPRESSION, **extra):
-    return Opportunity(owner=OWNER, slug=slug, company=f"Co {slug}", title=f"Role {slug}", status=status,
-                       origin="scout", match_key=f"co {slug}|role {slug}", found=DAY, **extra)
-
-
-async def _add(*rows) -> list[uuid.UUID]:
-    async with db.session_factory()() as session:
-        session.add_all(rows)
-        await session.commit()
-        return [r.id for r in rows]
-
-
-async def _sent(sub: live.Subscriber, kind: str) -> list[dict]:
-    """What is queued now, of one kind (the queue is emptied)."""
-    await live_sink.settle()
-    out = []
-    while not sub.queue.empty():
-        _, got, data = sub.queue.get_nowait()
-        if got == kind:
-            out.append(data)
-    return out
+listening = live_support.listening  # the shared fixture, found by name
 
 
 async def _built(kind: str, ids: list, tags: list) -> list[dict]:
     async with db.read_session_factory()() as session:
         return await live_read.build(session, OWNER, kind, [str(i) for i in ids], tags)
-
-
-@pytest.fixture
-def listening(js):
-    sub = live.broker.subscribe(OWNER)
-    yield sub
-    live.broker.unsubscribe(sub)
 
 
 def test_the_kinds_built_are_the_topics_a_stream_can_ask_for():
@@ -172,7 +146,14 @@ async def test_a_task_raised_answered_and_removed_built_from_its_row_are_the_mes
         await session.commit()
         task_id = task.id
     (raised,) = await _sent(listening, "task")
+    assert raised["id"] == str(task_id) and raised["state"] == "open"
+    assert raised["title"] == "Merge A into B?" and raised["recommended"] == "merge" and raised["created_at"]
     assert await _built("task", [task_id], [("new",)]) == [raised]
+    async with db.session_factory()() as session:
+        await inbox.snooze(session, OWNER, task_id, date(2030, 1, 2))
+        await session.commit()
+    (put_off,) = await _sent(listening, "task")
+    assert put_off["snoozed_until"] == "2030-01-02"
     async with db.session_factory()() as session:
         await inbox.answer(session, OWNER, task_id, "keep")
         await session.commit()
@@ -197,13 +178,18 @@ async def test_a_notification_raised_read_and_removed_built_from_its_row_are_the
         await session.commit()
         note_id = note.id
     (raised,) = await _sent(listening, "notification")
+    assert raised["id"] == str(note_id) and raised["read_at"] is None
     assert raised["was_read"] is None and await _built("notification", [note_id], [("new",)]) == [raised]
     async with db.session_factory()() as session:
         await inbox.mark_read(session, OWNER, None)
         await session.commit()
     (read,) = await _sent(listening, "notification")
-    assert read["was_read"] is False
+    assert read["was_read"] is False and read["read_at"]
     assert await _built("notification", [note_id], [("was_read:no",)]) == [read]
+    async with db.session_factory()() as session:
+        assert await inbox.mark_read(session, OWNER, note_id) == 0
+        await session.commit()
+    assert await _sent(listening, "notification") == [], "reading a read one again says nothing"
     async with db.session_factory()() as session:
         await session.delete(await session.get(Notification, note_id))
         await session.commit()
@@ -290,3 +276,27 @@ async def test_several_ids_build_their_messages_in_the_order_given_and_skip_a_ro
 def test_every_kind_has_a_builder():
     assert set(live_read.SHAPES) | {"counts", "summary", "changed"} == live_read.KINDS
     assert live_read.DELETABLE == {"task", "notification", "employer", "site"}
+
+
+def test_the_areas_are_these_eight_in_this_order():
+    assert live_read.AREAS == ("jobs", "gaps", "agents", "missions", "harness", "prep", "go", "ready")
+
+
+def test_the_ids_are_grouped_by_area_once_each_in_the_order_of_the_areas():
+    got = live_read.changed_messages(["b", "a", "c", "b"], [("gaps",), ("jobs",), ("jobs",), ("gaps",)])
+    assert got == [{"area": "jobs", "ids": ["a", "c"]}, {"area": "gaps", "ids": ["b"]}]
+
+
+def test_a_tag_that_is_no_area_makes_no_message():
+    assert live_read.changed_messages(["a"], [("nonsense",)]) == []
+    assert live_read.changed_messages([], []) == []
+
+
+async def test_build_gives_the_changed_messages_without_reading_a_row(js):
+    async with db.read_session_factory()() as session:
+        got = await live_read.build(session, OWNER, "changed", ["x", "y"], [("agents",), ("ready",)])
+    assert got == [{"area": "agents", "ids": ["x"]}, {"area": "ready", "ids": ["y"]}]
+
+
+def test_changed_is_a_topic_a_stream_can_ask_for():
+    assert live.parse_topics("changed, task") == frozenset({"changed", "task"})

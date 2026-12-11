@@ -8,7 +8,7 @@ from app import db
 from app.jobsearch.fit import scoring
 from app.jobsearch.profile import schema as p
 from app.jobsearch.profile import store as profile_store
-from tests.support import OWNER, PROFILE, load_profile
+from tests.support import GRADED_ON, OWNER, PROFILE, load_profile
 
 SCORING = "/api/v1/profile/scoring"
 
@@ -87,3 +87,11 @@ def test_a_met_negative_ask_or_statement_earns_nothing_and_takes_nothing_off():
     earned = {r["id"]: r["earned"] for r in done["asks"]}
     assert earned["plus"] == 3 and earned["minus"] == 0 and earned["row"] == 0
     assert done["earned"] == 3 and done["possible"] == 3 and done["percent"] == 100
+
+
+async def test_the_api_refuses_a_new_negative_graded_weight_naming_it(js, client):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+    bad = {"asks": [], "grade_requirements": {**GRADED_ON, "preferred_unproven": -1}}
+    refused = await client.put("/api/v1/profile/scoring", json={"data": bad, "why": "made up"})
+    assert refused.status_code == 422 and "preferred_unproven" in refused.json()["detail"]

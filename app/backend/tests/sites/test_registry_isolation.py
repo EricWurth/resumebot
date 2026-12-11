@@ -17,8 +17,13 @@ SITES = BACKEND / "app" / "sites"
 HOST = "careers.undecided.example.test"
 
 
-def _imports(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _imports(path: Path, *, mentioning: str = "") -> set[str]:
+    """The modules a file imports; with `mentioning`, a file whose text lacks that word imports none of it, so it is
+    not parsed (the walk over the whole tests folder is most of this file's time)."""
+    source = path.read_text(encoding="utf-8")
+    if mentioning not in source:
+        return set()
+    tree = ast.parse(source)
     out: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -39,14 +44,16 @@ def test_no_shipped_test_imports_the_restricted_folder():
     """The folder is absent from an exported tree: a test that imported it would fail to collect there."""
     named = []
     for path in (BACKEND / "tests").rglob("*.py"):
-        if any(m == "restricted_runbooks" or m.startswith("restricted_runbooks.") for m in _imports(path)):
+        if any(m == "restricted_runbooks" or m.startswith("restricted_runbooks.")
+               for m in _imports(path, mentioning="restricted_runbooks")):
             named.append(path.name)
     assert named == []
 
 
 def test_no_module_of_the_app_imports_the_restricted_folder_by_name():
     named = [p.name for p in (BACKEND / "app").rglob("*.py")
-             if any(m == "restricted_runbooks" or m.startswith("restricted_runbooks.") for m in _imports(p))]
+             if any(m == "restricted_runbooks" or m.startswith("restricted_runbooks.")
+                    for m in _imports(p, mentioning="restricted_runbooks"))]
     assert named == [], "hooks are loaded by the bare name of a runbook's reader, never imported"
 
 

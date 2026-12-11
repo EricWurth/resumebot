@@ -3,7 +3,7 @@
 // and postings that fit none of them; Add a role is its action. The pane edits the open one, each field saving itself,
 // with Paste a job posting and Check my roles as its actions. Everything comes from the search store.
 
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { errorMessage } from "../../api/client";
 import type { Criteria, FitsNone, FitsNoneItem, ParsedRole, TargetRole } from "../../api/types/profile";
 import { shortDateInWords } from "../../lib/dates";
@@ -13,24 +13,44 @@ import { useSearch, useSearchStore } from "../../state/searchStore";
 import { Field, ListHead, Pane, PaneHead, Row, Sheet } from "../focus/parts";
 import CheckRolesPanel from "../profile/CheckRolesPanel";
 import ExamplePanel from "../profile/ExamplePanel";
-import { blankRole, MAX_TARGET_ROLES, MAX_TITLES, mergeParsed, newRoleId, normalizeRole, titlesTyped } from "../profile/targetRoles";
+import { blankRole, mergeParsed, newRoleId, normalizeRole, titlesTyped } from "../profile/targetRoles";
 import { HistorySheet, SaveHead } from "./common";
+import { NumberSetting, TextSetting } from "./SettingFields";
 import type { PartProps } from "./SearchScreen";
 
 /** How many of a fits-none list show at first, and how many more each Show more adds. */
 export const FITS_PAGE = 10;
 
+/** What the two buttons of a Fits no role row say they do (docs/PRD.md 31.3). */
+export const ADD_TITLE = "Makes a new role from this title, with its own tab: its titles are searched and roles like it are matched to it.";
+export const GATE_TITLE = "Adds this title to your Hard pass title rule: this role and every future role with this title are gated out. You can remove it on Hard pass.";
 const found = (n: number | undefined) => (n == null ? null : n === 1 ? "1 found this week" : `${n} found this week`);
 
-const ROLES_FULL = `You have ${MAX_TARGET_ROLES} target roles, the most there is room for. Delete one to add another.`;
+/** How a field is used, at the end of its label in a quieter style (inside the label, so the field's name holds it). */
+const used = (label: string, how: string) => (
+  <>
+    {label} <span className="fi-ss-used">[{how}]</span>
+  </>
+);
+
+/** What Gate this role says when the Title words line is switched off: the title is on the line, and nothing was gated. */
+export const GATED_OFF = "Added to Title words on Hard pass, but that rule is switched off, so nothing was gated.";
+const GATED_OFF_HELD = "That title is already in Title words on Hard pass, but that rule is switched off, so nothing was gated.";
+
+/** A number typed into one of the two search numbers: a whole number of 1 or more, else null (the box goes back to what it
+ * held). There is no most. */
+export function wholeFrom(text: string): number | null {
+  const n = Number(text.trim());
+  return text.trim() !== "" && Number.isInteger(n) && n >= 1 ? n : null;
+}
 
 /** A role's text parts, in the order a posting reads, each with its name on the page. */
-const PARTS: { key: "description" | "responsibilities" | "qualifications" | "preferred" | "compensation"; label: string }[] = [
-  { key: "description", label: "Description" },
-  { key: "responsibilities", label: "Responsibilities" },
-  { key: "qualifications", label: "Qualifications" },
-  { key: "preferred", label: "Preferred" },
-  { key: "compensation", label: "Benefits / Compensation" },
+const PARTS: { key: "description" | "responsibilities" | "qualifications" | "preferred" | "compensation"; label: ReactNode }[] = [
+  { key: "description", label: used("Description", "used to match new titles to this role") },
+  { key: "responsibilities", label: used("Responsibilities", "read at Second Impression; turns on the duties-match score question") },
+  { key: "qualifications", label: used("Qualifications", "read at Second Impression") },
+  { key: "preferred", label: used("Preferred", "read at Second Impression") },
+  { key: "compensation", label: used("Benefits / Compensation", "read at Second Impression; scores nothing, the pay floor is on Hard pass") },
 ];
 
 export default function LookForPart({ open, onOpen, narrow }: PartProps) {
@@ -41,7 +61,6 @@ export default function LookForPart({ open, onOpen, narrow }: PartProps) {
   const [limit, setLimit] = useState(FITS_PAGE);
   const [seen, setSeen] = useState(0);
   const roles = (criteria.target_roles ?? []).map(normalizeRole);
-  const full = roles.length >= MAX_TARGET_ROLES;
 
   useEffect(() => {
     let live = true;
@@ -74,7 +93,7 @@ export default function LookForPart({ open, onOpen, narrow }: PartProps) {
         <ListHead
           title="What to look for"
           action={
-            <button type="button" className="fi-btn" aria-pressed={openKey === "add"} disabled={full} title={full ? ROLES_FULL : undefined} onClick={() => onOpen("add")}>
+            <button type="button" className="fi-btn" aria-pressed={openKey === "add"} onClick={() => onOpen("add")}>
               Add a role
             </button>
           }
@@ -88,7 +107,7 @@ export default function LookForPart({ open, onOpen, narrow }: PartProps) {
             onOpen={() => onOpen("company")}
           />
           <li className="fi-ss-group">
-            <span>Target roles (up to {MAX_TARGET_ROLES})</span>
+            <span>Target roles</span>
             <span>{roles.length}</span>
           </li>
           {roles.length === 0 && <li className="fi-ss-none">No roles yet. Add one to say what kind of job you want.</li>}
@@ -111,6 +130,9 @@ export default function LookForPart({ open, onOpen, narrow }: PartProps) {
               onOpen={() => onOpen("fits")}
             />
           )}
+          <li className="fi-ss-foot">
+            <HistorySheet part="criteria" />
+          </li>
         </ul>
       </section>
       {(!narrow || (open && !gone)) && (
@@ -127,25 +149,57 @@ export default function LookForPart({ open, onOpen, narrow }: PartProps) {
               <PaneHead title="Company" meta={["For every role"]} aside={<SaveHead parts={["criteria"]} />} />
               <Sheet>
                 <Field
-                  label="The kind of employer you want"
+                  label={used("The kind of employer you want", "read with every title and posting Claude judges")}
                   long
                   value={criteria.company ?? ""}
                   onSave={(company) => void store.edit("criteria", { ...criteria, company }, company)}
                 />
+                <Field
+                  label={used("Locations to search", "used as search places")}
+                  value={(criteria.search_locations ?? []).join("; ")}
+                  onSave={(text) => void store.edit("criteria", { ...criteria, search_locations: titlesTyped(text) }, text)}
+                />
+                <p className="fi-ss-quiet">
+                  Each title is searched in each place. Remote searches remote-only roles; a town is searched with the job board&rsquo;s own radius, so nearby towns come with it. Empty: titles are searched with no place.
+                </p>
+                <Field
+                  label={used("Posted within, in days", "how far back every search looks, on every job board and site")}
+                  type="number"
+                  value={String(criteria.posted_within_days ?? 2)}
+                  onSave={(text) => {
+                    const days = wholeFrom(text);
+                    if (days !== null) void store.edit("criteria", { ...criteria, posted_within_days: days }, text);
+                  }}
+                />
+                <p className="fi-ss-quiet">Two days by default, so a day that was missed is not lost. 1 or more.</p>
+                <Field
+                  label={used("Most roles one search run keeps", "roles past it are left out, and the run's report says how many")}
+                  type="number"
+                  value={String(criteria.max_roles_per_run ?? 400)}
+                  onSave={(text) => {
+                    const most = wholeFrom(text);
+                    if (most !== null) void store.edit("criteria", { ...criteria, max_roles_per_run: most }, text);
+                  }}
+                />
+                <p className="fi-ss-quiet">The roles the scout reports in one search run. 1 or more.</p>
+                <NumberSetting
+                  label="Results per search"
+                  hint="Results. Each search of the job board's public search reads this many results, in pages of ten, rounded up. 1 or more."
+                  value={criteria.results_per_search}
+                  onSave={(n) => void store.edit("criteria", { ...criteria, results_per_search: n }, String(n))}
+                />
+                <TextSetting
+                  label="Search focus"
+                  hint="What a search is aimed at when Search now is given no focus of its own. Blank: the default."
+                  value={criteria.default_focus}
+                  onSave={(text) => void store.edit("criteria", { ...criteria, default_focus: text.trim() }, text)}
+                />
               </Sheet>
-              <HistorySheet part="criteria" />
             </>
           ) : openKey === "fits" && fits ? (
-            <FitsPane fits={fits} full={full} more={() => setLimit((n) => n + FITS_PAGE)} onMade={addRole} onFine={() => setSeen((n) => n + 1)} />
+            <FitsPane fits={fits} more={() => setLimit((n) => n + FITS_PAGE)} onMade={addRole} onGated={() => setSeen((n) => n + 1)} />
           ) : openKey === "add" ? (
-            full ? (
-              <>
-                <PaneHead title="Add a role" />
-                <p className="fi-ss-quiet">{ROLES_FULL}</p>
-              </>
-            ) : (
             <AddRole onAdd={(name) => void addRole(blankRole("", name))} onCancel={() => onOpen(null)} />
-            )
           ) : (
             <p className="fi-pane-note">Pick a role to see it here.</p>
           )}
@@ -163,7 +217,6 @@ function RolePane({ role, criteria, found: week, onGone }: { role: TargetRole; c
   const [checking, setChecking] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [tooMany, setTooMany] = useState<number | null>(null);
   const roles = (criteria.target_roles ?? []).map(normalizeRole);
   const name = role.name.trim() || "Unnamed role";
   const noAgent = ready !== null && !ready.ready;
@@ -224,31 +277,17 @@ function RolePane({ role, criteria, found: week, onGone }: { role: TargetRole; c
       )}
       <Sheet>
         <div className="fi-ss-fields">
-          <Field label="Role name" value={role.name} onSave={(text) => void save({ ...role, name: text.trim() }, text)} />
+          <Field label={used("Role name", "names this role's tab; searched only when there are no example titles")} value={role.name} onSave={(text) => void save({ ...role, name: text.trim() }, text)} />
           <Field
-            label="Example titles, separated by semicolons"
+            label={used("Example titles, separated by semicolons", "used as search terms; a title that holds one word for word is matched to this role")}
             value={role.titles.join("; ")}
-            onSave={(text) => {
-              const titles = titlesTyped(text);
-              if (titles.length > MAX_TITLES) {
-                setTooMany(titles.length);
-                return;
-              }
-              setTooMany(null);
-              void save({ ...role, titles }, text);
-            }}
+            onSave={(text) => void save({ ...role, titles: titlesTyped(text) }, text)}
           />
-          <p className={tooMany ? "fi-alert" : "fi-ss-quiet"} role={tooMany ? "alert" : undefined}>
-            {tooMany
-              ? `A role holds up to ${MAX_TITLES} example titles, and you wrote ${tooMany}. Remove some, then leave the box again.`
-              : `Up to ${MAX_TITLES} example titles (${role.titles.length} now).`}
-          </p>
           {PARTS.map((p) => (
             <Field key={p.key} label={p.label} long value={role[p.key]} onSave={(text) => void save({ ...role, [p.key]: text }, text)} />
           ))}
         </div>
       </Sheet>
-      <HistorySheet part="criteria" />
       {pasting && <ExamplePanel roleId={role.id} onFilled={fill} onClose={() => setPasting(false)} start={start} load={store.parseJob} />}
       {checking && <CheckRolesPanel ready={ready} onClose={() => setChecking(false)} begin={store.checkRoles} load={store.checkJob} />}
     </>
@@ -256,22 +295,25 @@ function RolePane({ role, criteria, found: week, onGone }: { role: TargetRole; c
 }
 
 /** The roles the owner pursued, and the postings found this week, that none of their roles claims: each can become a
- * role, or be called fine as it is. */
-function FitsPane({ fits, full, more, onMade, onFine }: { fits: FitsNone; full: boolean; more: () => void; onMade: (draft: TargetRole) => Promise<void>; onFine: () => void }) {
+ * role to search, or have its title gated. */
+function FitsPane({ fits, more, onMade, onGated }: { fits: FitsNone; more: () => void; onMade: (draft: TargetRole) => Promise<void>; onGated: () => void }) {
   const store = useSearchStore();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const act = async (item: FitsNoneItem, make: boolean) => {
     setBusy(item.id);
     setError(null);
+    setNote(null);
     try {
       if (make) await onMade(await store.roleFromRole(item.id));
       else {
-        await store.dismissFitsNone(item.id);
-        onFine();
+        const done = await store.gateFitsNone(item.id);
+        if (!done.gated) setNote(done.added ? GATED_OFF : GATED_OFF_HELD);
+        onGated();
       }
     } catch (err) {
-      setError(errorMessage(err, make ? "Couldn't make a role from that." : "Couldn't mark that as fine."));
+      setError(errorMessage(err, make ? "Couldn't make a role from that." : "Couldn't gate that role."));
     } finally {
       setBusy(null);
     }
@@ -296,11 +338,11 @@ function FitsPane({ fits, full, more, onMade, onFine }: { fits: FitsNone; full: 
                   <div className="fi-ss-quiet">{bits.join(" · ")}</div>
                 </div>
                 <span className="fi-ss-row-actions">
-                  <button type="button" className="fi-btn" disabled={busy !== null || full} title={full ? ROLES_FULL : undefined} onClick={() => void act(item, true)}>
-                    Make this a role
+                  <button type="button" className="fi-btn" disabled={busy !== null} title={ADD_TITLE} onClick={() => void act(item, true)}>
+                    Add this role to search
                   </button>
-                  <button type="button" className="fi-btn fi-btn-quiet" disabled={busy !== null} onClick={() => void act(item, false)}>
-                    Fine
+                  <button type="button" className="fi-btn fi-btn-quiet" disabled={busy !== null} title={GATE_TITLE} onClick={() => void act(item, false)}>
+                    Gate this role
                   </button>
                 </span>
               </li>
@@ -320,6 +362,11 @@ function FitsPane({ fits, full, more, onMade, onFine }: { fits: FitsNone; full: 
       {error && (
         <p className="fi-alert" role="alert">
           {error}
+        </p>
+      )}
+      {note && (
+        <p className="fi-ss-quiet" role="status">
+          {note}
         </p>
       )}
       {list("Roles you pursued", fits.pursued.items, fits.pursued.count)}

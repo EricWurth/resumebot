@@ -29,10 +29,10 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import DomainError
-from app.jobsearch import process, stages
+from app.jobsearch import off_turn, process, stages
 from app.jobsearch.mail import kinds as mail_kinds
 from app.jobsearch.models import MailMessage, Opportunity
-from app.jobsearch.work import hand_outs, instruction_files, queue
+from app.jobsearch.work import checkpoint, hand_outs, instruction_files, queue
 from app.mailmine.message import scrub_quote
 from app.textutil import squash
 from app.timeutil import owner_zone, utc_now
@@ -65,6 +65,12 @@ def _waiting(owner: str):
 async def waiting_count(session: AsyncSession, owner: str) -> int:
     """How many messages wait for the mail reader (a session has them or not)."""
     return int(await session.scalar(select(func.count(MailMessage.id)).where(*_waiting(owner))) or 0)
+
+
+async def answering(session: AsyncSession, owner: str, now: datetime) -> bool:
+    """A reader holds a batch it took within `CLAIM_LEASE` and has not answered: its answer may still land."""
+    return bool(await session.scalar(select(func.count(MailMessage.id)).where(
+        *_waiting(owner), MailMessage.claimed_at.is_not(None), MailMessage.claimed_at >= now - CLAIM_LEASE)))
 
 
 async def free(session: AsyncSession, owner: str, now: datetime | None = None, *, mine: Collection[uuid.UUID] = (),
@@ -118,7 +124,7 @@ def _message(row: MailMessage) -> dict:
     if invite is not None:
         out["calendar_invite"] = {
             "summary": invite.summary, "start": invite.start.isoformat() if invite.start else None,
-            "place": invite.place, "people": list(invite.people)}
+            "place": invite.place, "people": list(invite.people), "cancelled": invite.cancelled}
     return out
 
 
@@ -166,42 +172,59 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
     answers = body.get("answers") if isinstance(body, dict) else None
     if not isinstance(answers, list):
         raise MailReaderError("the report is {answers: [{id, kind, employer, title, why}]}")
-    taken, refused = 0, []
-    for answer in answers:
-        if not isinstance(answer, dict):
-            refused.append({"id": None, "reason": "an answer is an object"})
+    refused: list[dict] = []
+    accepted: list[tuple[uuid.UUID, dict[str, Any]]] = []
+    asked: set[uuid.UUID] = set()
+    async with off_turn.reading(session) as reader:  # each answer is checked on a reader: no turn for the looking
+        for answer in answers:
+            if not isinstance(answer, dict):
+                refused.append({"id": None, "reason": "an answer is an object"})
+                continue
+            try:
+                found = uuid.UUID(str(answer.get("id")))
+            except ValueError:
+                found = None
+            row = None if found is None or found in asked else await reader.get(MailMessage, found)
+            if row is None or row.owner != owner or row.state != "waiting":
+                refused.append({"id": str(answer.get("id")),
+                                "reason": "no such message is waiting: use an id jobs.mail gave"})
+                continue
+            kind = str(answer.get("kind") or "").strip().lower()
+            if kind not in mail_kinds.MODEL_KINDS:
+                refused.append({"id": str(row.id), "reason": f"kind is one of {', '.join(mail_kinds.MODEL_KINDS)}"})
+                continue
+            said = str(answer.get("why") or "")
+            sentence = scrub_quote(said, mail_kinds.LINE_CHARS)
+            invite = mail_kinds.invite_of(row.details)
+            if not sentence or not mail_kinds.quoted_from(said, row.subject, row.opening or "",
+                                                          invite.summary if invite is not None else ""):
+                refused.append({"id": str(row.id), "reason": "why is one sentence of the message you decided from (at "
+                                                             "least four words and 20 characters), copied word for "
+                                                             "word from its subject or the start of its text"})
+                continue
+            round_kind = _text(answer.get("round"), 40)
+            asked.add(row.id)
+            accepted.append((row.id, {
+                "kind": kind, "line": sentence, "employer": _text(answer.get("employer")),
+                "title": _text(answer.get("title")), "link": _text(answer.get("link"), 500),
+                "when": _when(answer.get("when")),
+                "round": (round_kind if round_kind in ROUNDS else "other") if round_kind else None}))
+    taken = 0
+    for row_id, got in accepted:  # the turn, for the writes alone
+        row = await session.get(MailMessage, row_id)
+        if row is None or row.state != "waiting":  # answered by another call meanwhile
+            refused.append({"id": str(row_id), "reason": "no such message is waiting: use an id jobs.mail gave"})
             continue
-        try:
-            row = await session.get(MailMessage, uuid.UUID(str(answer.get("id"))))
-        except ValueError:
-            row = None
-        if row is None or row.owner != owner or row.state != "waiting":
-            refused.append({"id": str(answer.get("id")),
-                            "reason": "no such message is waiting: use an id jobs.mail gave"})
-            continue
-        kind = str(answer.get("kind") or "").strip().lower()
-        if kind not in mail_kinds.MODEL_KINDS:
-            refused.append({"id": str(row.id), "reason": f"kind is one of {', '.join(mail_kinds.MODEL_KINDS)}"})
-            continue
-        said = str(answer.get("why") or "")
-        sentence = scrub_quote(said, mail_kinds.LINE_CHARS)
-        invite = mail_kinds.invite_of(row.details)
-        if not sentence or not mail_kinds.quoted_from(said, row.subject, row.opening or "",
-                                                      invite.summary if invite is not None else ""):
-            refused.append({"id": str(row.id), "reason": "why is one sentence of the message you decided from (at "
-                                                         "least four words and 20 characters), copied word for word "
-                                                         "from its subject or the start of its text"})
-            continue
-        row.kind, row.decided_by, row.state, row.claimed_at = kind, "model", "classed", None
-        row.line = sentence
-        row.employer_said, row.title_said = _text(answer.get("employer")), _text(answer.get("title"))
+        row.kind, row.decided_by, row.state, row.claimed_at = got["kind"], "model", "classed", None
+        row.line = got["line"]
+        row.employer_said, row.title_said = got["employer"], got["title"]
         extra: dict = dict(row.details or {})
-        if link := _text(answer.get("link"), 500):
-            extra["link"] = link
-        if (when := _when(answer.get("when"))) and not extra.get("start"):
-            extra["start"] = when
-        if round_kind := _text(answer.get("round"), 40):
-            extra["round"] = round_kind if round_kind in ROUNDS else "other"
+        if got["link"]:
+            extra["link"] = got["link"]
+        if got["when"] and not extra.get("start"):
+            extra["start"] = got["when"]
+        if got["round"]:
+            extra["round"] = got["round"]
         row.details = extra or None
         taken += 1
     await session.flush()
@@ -230,7 +253,8 @@ async def end_step(session: AsyncSession, owner: str, submitted: bool) -> bool:
     if where.get("step") != process.MAIL_STEP:
         return False
     instance = await moving.complete(session, instance_id, process.MAIL_STEP, {"submitted": submitted})
-    instance = await process.run_deferred(session, moving, instance.id)
+    async with checkpoint.saving_as_it_goes(session):  # each message is carried out in a turn of its own
+        instance = await process.run_deferred(session, moving, instance.id)
     if instance.status != COMPLETED:
         raise MailReaderError(instance.error or f"the mail process {instance.status}")
     return True

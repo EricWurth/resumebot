@@ -8,19 +8,21 @@ Nothing here names a site. The board's own parts (`{slug}`, `{host}`, the parts 
 address only after they are checked: a slug is quoted, a host is a plain host name under one of the runbook's hosts, any
 other part matches the pattern the runbook gives. The posting's id is quoted where an address holds it."""
 
+import contextvars
 import json
 import re
 from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, unquote
 
+from app.jobsearch.adapters._ask import Ask, Asked
 from app.jobsearch.adapters._common import (
     AdapterError,
     Detailed,
     Listing,
     Pages,
     Posting,
-    Probed,
     _answer,
     _changed,
     _comp,
@@ -29,7 +31,6 @@ from app.jobsearch.adapters._common import (
     _from_jsonld,
     _int,
     _join,
-    _json_or_none,
     _jsonld,
     _kept,
     _loose_date,
@@ -41,11 +42,12 @@ from app.jobsearch.adapters._common import (
     html_to_text,
     parse_comp,
 )
-from app.jobsearch.fetch.polite import Fetcher
+from app.jobsearch.fetch import groups, refusal_log
+from app.jobsearch.fetch.polite import Fetcher, TurnLate
 from app.jobsearch.measures.pay_place import is_part_time
 from app.jobsearch.postings.coop import Cooperate
 from app.sites import embedded, feed_schema
-from app.sites.schema import Probe, Runbook
+from app.sites.schema import Runbook
 from app.web_address import http_url
 
 _PART = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -315,12 +317,31 @@ def parse_item(read: feed_schema.Read, row: Any, board: dict, hosts: tuple[str, 
     ctx.ext_id = _field(read.fields, "ext_id", row, ctx)
     place = _field(read.fields, "location", row, ctx)
     text, low, high = comp(read.comp, row, ctx)
-    return _posting(
+    made = _posting(
         raw=row, ext_id=ctx.ext_id, title=_field(read.fields, "title", row, ctx), location=place,
         work_mode=work_mode(read.work_mode, row, ctx, place), comp=text, comp_min=low, comp_max=high,
         posted=_field(read.fields, "posted", row, ctx), url=_field(read.fields, "url", row, ctx),
         apply_url=_field(read.fields, "apply_url", row, ctx), text=_field(read.fields, "text", row, ctx),
         department=_field(read.fields, "department", row, ctx))
+    if read.updated:
+        made.updated = _stamp(_dig(row, read.updated))
+    return made
+
+
+def _stamp(value: Any) -> datetime | None:
+    """The time a feed says a posting changed, with its zone (UTC when it gives none), or None when it is not one."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:  # an epoch in milliseconds or in seconds
+            return datetime.fromtimestamp(value / 1000 if value > 1e11 else value, UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if not isinstance(value, str):
+        return None
+    try:
+        got = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return got if got.tzinfo else got.replace(tzinfo=UTC)
 
 
 def _rows(answer: Any, items: str, who: str) -> list[dict]:
@@ -342,9 +363,32 @@ def _answer_of(read: feed_schema.Read, reply: Any, who: str) -> Any:
     return answer
 
 
-async def _get(fetch: Fetcher, read: feed_schema.Read, url: str) -> Any:
+#: What the last full read of this board's list was answered with (`{url, etag, modified}`), set by the night's read for
+#: the board it is reading and used only for an unpaged list asked by GET at that address: it is sent back as
+#: If-None-Match and If-Modified-Since, and a 304 is "nothing new" (docs/PRD.md 28.8b). Never set for a full read.
+VALIDATOR: contextvars.ContextVar[dict | None] = contextvars.ContextVar("feed_validator", default=None)
+
+
+def _validator_headers(held: dict | None) -> dict[str, str]:
+    """The request headers that ask whether the list changed since the validator was sent."""
+    out: dict[str, str] = {}
+    if held and held.get("etag"):
+        out["If-None-Match"] = str(held["etag"])
+    if held and held.get("modified"):
+        out["If-Modified-Since"] = str(held["modified"])
+    return out
+
+
+def _validator_of(url: str, reply: Any) -> dict | None:
+    """The validator a 200 answer to the list at `url` carries, None when the host sends none."""
+    etag, modified = reply.headers.get("ETag"), reply.headers.get("Last-Modified")
+    return {"url": url, "etag": etag, "modified": modified} if etag or modified else None
+
+
+async def _get(fetch: Fetcher, read: feed_schema.Read, url: str, extra: dict[str, str] | None = None) -> Any:
     """One request of the read: the headers it says for all of them go with it."""
-    return await fetch.get(url, headers=dict(read.headers)) if read.headers else await fetch.get(url)
+    headers = {**read.headers, **(extra or {})}
+    return await fetch.get(url, headers=headers) if headers else await fetch.get(url)
 
 
 async def _steps(fetch: Fetcher, read: feed_schema.Read, parts: dict[str, str], who: str,
@@ -354,7 +398,8 @@ async def _steps(fetch: Fetcher, read: feed_schema.Read, parts: dict[str, str], 
     is a changed shape."""
     got: dict[str, str] = {}
     for step in read.steps:
-        reply = await _get(fetch, read, _address(step.get, {**parts, **got}))
+        with refusal_log.reading(refusal_log.BOARD_SESSION):
+            reply = await _get(fetch, read, _address(step.get, {**parts, **got}))
         host = (reply.url.host or "").lower()
         if not any(host.endswith("." + h) for h in hosts):
             raise AdapterError(f"{who} answered 404", 404)
@@ -367,28 +412,61 @@ async def _steps(fetch: Fetcher, read: feed_schema.Read, parts: dict[str, str], 
     return got
 
 
-async def _ask(fetch: Fetcher, read: feed_schema.Read, url: str, numbers: dict[str, Any] | None) -> Any:
+async def _ask(fetch: Fetcher, read: feed_schema.Read, url: str, numbers: dict[str, Any] | None,
+               extra: dict[str, str] | None = None) -> Any:
     """The list's request: a GET, or a POST of the read's JSON body with the paging's numbers in it."""
-    if read.post is None:
-        return await _get(fetch, read, url)
-    body = {**read.post.body, **{key: (numbers or {})[name] for key, name in read.post.numbers.items()}}
-    return await fetch.post(url, json=body, headers={**read.post.headers, **read.headers})
+    with refusal_log.reading(refusal_log.FEED):
+        if read.post is None:
+            return await _get(fetch, read, url, extra)
+        body = {**read.post.body, **{key: (numbers or {})[name] for key, name in read.post.numbers.items()}}
+        return await fetch.post(url, json=body, headers={**read.post.headers, **read.headers})
+
+
+def _all_older(page: list[dict], cutoff: date) -> bool:
+    """Whether every posting of the page has a posted day before `cutoff` (a page with none, or a posting that gives
+    no day, is not older: nothing is concluded from it)."""
+    days = [p.get("posted") for p in page]
+    return bool(days) and all(isinstance(d, str) and d < cutoff.isoformat() for d in days)
 
 
 async def read_board(fetch: Fetcher, read: feed_schema.Read, board: dict, *, who: str,
-                     hosts: tuple[str, ...]) -> Listing:
+                     hosts: tuple[str, ...], ask: Ask | None = None, now: datetime | None = None) -> Listing:
     """Every posting of the board: one answer, or page by page to the board's last (a page with no row, the total the
-    first answer states, or, as every paged read, a page that repeats one read and the night's time running out)."""
+    first answer states, or, as every paged read, a page that repeats one read and the night's time running out).
+
+    A list that is newest first (`paging.newest_first`) asked for what is new (`ask.new_days`) stops after the first
+    page whose postings are all older than those days, and says it asked only for what is new (`Listing.asked`), so
+    nothing it did not list is closed. A repeated page that comes when the postings read reach the stated total to
+    within a page is the end of a list that shifted, not a runaway. A read whose time ends between two pages keeps the
+    pages it has read, as a listing that closes nothing (docs/PRD.md 39.5, 28.17)."""
     parts = parts_of(read, board, hosts)
     if read.steps:
         parts = {**parts, **await _steps(fetch, read, parts, who, hosts)}
     paging = read.paging
+    days = ask.new_days if ask is not None and paging is not None and paging.newest_first else None
+    cutoff = (now or datetime.now(UTC)).date() - timedelta(days=days) if days is not None else None
+    asked = Asked(new_only=True) if days is not None else None
     pages = Pages(fetch)
     out: list[dict] = []
     seen = total = index = 0
+    held = VALIDATOR.get()
     while True:
         numbers = {"offset": index * paging.size, "page": index + 1, "size": paging.size} if paging else None
-        answer = _answer_of(read, await _ask(fetch, read, _address(read.url, parts, numbers), numbers), who)
+        url = _address(read.url, parts, numbers)
+        # Only a list that is one GET answer can be "not modified": a paged list or a POST has no one answer to ask.
+        asks = paging is None and read.post is None
+        sending = held if asks and held and held.get("url") == url else None
+        try:
+            reply = await _ask(fetch, read, url, numbers, _validator_headers(sending) if sending else None)
+        except TurnLate:  # the read's time ran out between two pages: the pages already read are kept
+            if not out:
+                raise
+            pages.timeup = True
+            return Listing(_kept(out, seen, who), pages.cut, pages.note(len(out), total), asked=asked)
+        if sending and reply.status_code == 304:
+            return Listing([], unchanged=True)  # nothing changed: nothing parsed, stored or closed
+        answer = _answer_of(read, reply, who)
+        kept = _validator_of(url, reply) if asks else None
         if read.unavailable is not None and _dig(answer, read.unavailable.path) is True:
             raise AdapterError(read.unavailable.says.replace("{who}", who))
         rows = _rows(answer, read.items, who)
@@ -399,17 +477,23 @@ async def read_board(fetch: Fetcher, read: feed_schema.Read, board: dict, *, who
             if (post := parse_item(read, row, board, hosts)) is not None:
                 page.append(post)
         if paging is None:
-            return Listing(_kept(page, len(rows), who))
+            return Listing(_kept(page, len(rows), who), validator=kept)
         if index == 0 and paging.total:
             found = _int(_dig(answer, paging.total))
             if found is None and paging.total_required:
                 raise _changed(who)
             total = found or 0
+            if asked is None and total > paging.size:  # the plan holds the list's own pages, not a cut read's count
+                groups.size_plan(reply.url.host, -(-total // paging.size) - 1)
         seen += len(rows)
         out.extend(pages.fresh(page))
         index += 1
-        if not rows or (len(out) if paging.counts == "kept" else index * paging.size) >= total or pages.stop():
-            return Listing(_kept(out, seen, who), pages.cut, pages.note(len(out), total))
+        ended = pages.ends(len(out), total, paging.size)
+        if cutoff is not None and _all_older(page, cutoff):  # newest first: every page after this one is older still
+            return Listing(_kept(out, seen, who), pages.cut, pages.note(len(out), total), asked=asked)
+        if (not rows or ended or (len(out) if paging.counts == "kept" else index * paging.size) >= total
+                or pages.stop()):
+            return Listing(_kept(out, seen, who), pages.cut, pages.note(len(out), total), asked=asked)
 
 
 # --- one posting ----------------------------------------------------------------------------------------------------
@@ -435,7 +519,8 @@ async def read_detail(fetch: Fetcher, read: feed_schema.Read, board: dict, posti
         return picked
     assert detail.url is not None
     parts = parts_of(read, board, hosts, "detail")
-    reply = await _get(fetch, read, _address(detail.url, parts, None, ext_id))
+    with refusal_log.reading(refusal_log.DESCRIPTION):
+        reply = await _get(fetch, read, _address(detail.url, parts, None, ext_id))
     if detail.answer == "page_encoded_list":
         return _from_encoded_list(detail, _page(reply, who), who)
     if detail.answer == "page_job_posting":
@@ -447,6 +532,8 @@ async def read_detail(fetch: Fetcher, read: feed_schema.Read, board: dict, posti
     obj = _dig(answer, detail.at) if detail.at else answer
     if not isinstance(obj, dict):
         raise _changed(who)
+    if detail.live and not _dig(obj, detail.live):  # the system answers for a posting it no longer has: gone
+        raise AdapterError(f"{who} holds no such posting", 404)
     for path in detail.objects:
         held = _dig(obj, path)
         if held and not isinstance(held, dict):
@@ -478,19 +565,3 @@ def _from_encoded_list(detail: feed_schema.Detail, page: str, who: str) -> dict:
     return {"text": text}
 
 
-# --- is there a board by this name ----------------------------------------------------------------------------------
-
-
-async def probe(fetch: Fetcher, spec: Probe, slug: str) -> Probed | None:
-    """Ask the feed whether a board named `slug` has postings (`Probe.url`): `Probed`, with the employer's name when the
-    feed gives one, or None when there is no such board or the feed refused, failed or answered with anything else."""
-    if spec.url is None:
-        return None
-    data = await _json_or_none(fetch, spec.url.replace("{slug}", slug))
-    if not isinstance(data, dict):
-        return None
-    if spec.present is not None:
-        held = _dig(data, spec.present)
-        if not isinstance(held, list) or not held:
-            return None
-    return Probed(_str(_dig(data, spec.name)) if spec.name else None)

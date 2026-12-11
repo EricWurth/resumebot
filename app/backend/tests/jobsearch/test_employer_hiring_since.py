@@ -1,8 +1,8 @@
-"""The employer's "counting since" day: the owner's calendar day of the first posting seen,
+"""The employer's "newest" day: the owner's calendar day of the newest posting first seen,
 not its UTC date. Adapters are stand-ins; no network. Synthetic data only."""
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -47,14 +47,16 @@ async def _since(monkeypatch, zone: str, read_at: datetime) -> str | None:
         acme.ats, acme.board = EXAMPLE_SYSTEM, {"slug": "acme"}
         await session.flush()
         await postings.refresh(session, OWNER, fetch, now=read_at)
-        return (await employers.hiring(session, acme))["since"]
+        return (await employers.hiring(session, acme))["newest"]
 
 
-async def test_counting_since_is_the_owners_day_of_the_first_posting_west_of_utc(js, monkeypatch):
-    # 05:00 UTC on 3 October is still 2 October for an owner 11 hours behind.
-    assert await _since(monkeypatch, "Pacific/Pago_Pago", datetime(2026, 10, 3, 5, 0, tzinfo=UTC)) == "2026-10-02"
+async def test_newest_is_the_owners_day_of_the_posting_west_of_utc(js, monkeypatch):
+    # 05:00 UTC two days ago is still the day before that for an owner 11 hours behind.
+    read = (datetime.now(UTC) - timedelta(days=2)).replace(hour=5, minute=0, second=0, microsecond=0)
+    assert await _since(monkeypatch, "Pacific/Pago_Pago", read) == (read.date() - timedelta(days=1)).isoformat()
 
 
-async def test_counting_since_is_the_owners_day_of_the_first_posting_east_of_utc(js, monkeypatch):
-    # 15:00 UTC on 3 October is already 4 October for an owner 14 hours ahead.
-    assert await _since(monkeypatch, "Pacific/Kiritimati", datetime(2026, 10, 3, 15, 0, tzinfo=UTC)) == "2026-10-04"
+async def test_newest_is_the_owners_day_of_the_posting_east_of_utc(js, monkeypatch):
+    # 15:00 UTC two days ago is already the next day for an owner 14 hours ahead.
+    read = (datetime.now(UTC) - timedelta(days=2)).replace(hour=15, minute=0, second=0, microsecond=0)
+    assert await _since(monkeypatch, "Pacific/Kiritimati", read) == (read.date() + timedelta(days=1)).isoformat()

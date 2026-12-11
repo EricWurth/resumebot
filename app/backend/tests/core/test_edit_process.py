@@ -266,3 +266,8 @@ async def test_a_changed_shipped_file_replaces_the_owners_version_on_its_own_and
     again = renamed(release.read_text(encoding="utf-8"), was="Read the gates, newest release", now="My step again")
     assert (await save(seeded, again, why="Mine again")).status_code == 200
     assert (await current(seeded))["xml"] == again
+
+
+async def test_a_process_version_number_past_the_database_integer_is_no_such_version(seeded):
+    got = await seeded.get(process_url(ROUND, "versions/99999999999999999999"))
+    assert got.status_code == 404

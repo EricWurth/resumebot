@@ -258,6 +258,7 @@ class Known[T]:
         """What a writing is known by, in the order it is asked: its exact keys, its folded ones, then its marks. A
         mark is the employer's as well: a tracker row can carry another employer's posting link, and a link is the same
         posting only for the same employer (a company with no name has no marks)."""
+        # A new kind of key (a tag besides `_KEY_TAGS`) must also be given a rule in `known_roles_for`'s candidates.
         exact = match_key(company, title)
         keys = [f"x:{exact}"] if exact != "|" else []
         if key:
@@ -535,3 +536,81 @@ async def _compare(session: AsyncSession, owner: str, entry: _Entry) -> str:
     if older != entry.roles or await _employers_seen(session, owner) != entry.employers:
         return _CHANGED
     return _GREW if later else _SAME
+
+
+#: The tags of the keys `Known._keys` makes (`x:` exact, `s:` and `l:` writings, `m:` marks); `_unnamed_keys` makes
+#: `u:`. `known_roles_for` has a rule for the roles that could hold each; a test fails on a tag not listed here.
+_KEY_TAGS = ("x:", "s:", "l:", "m:")
+#: How many values one statement of `known_roles_for` asks for (a statement has a parameter for each).
+AT_ONCE = 500
+
+
+def _slices(values: list, width: int = 1) -> Iterable[list]:
+    """`values` in parts that ask for `AT_ONCE` parameters at most, `width` of them for each value."""
+    step = max(AT_ONCE // width, 1)
+    for at in range(0, len(values), step):
+        yield values[at:at + step]
+
+
+async def known_roles_for(session: AsyncSession, owner: str,
+                          asked: Iterable[tuple[str | None, str | None, str | None, Iterable[object]]]
+                          ) -> Known[uuid.UUID]:
+    """The index `known_roles` makes, built only from the roles that could hold a key a writing in `asked` is looked up
+    by: each `(company, title, stored key, links)` is what `Known.find` is later given. Nothing is kept between calls:
+    it reads the roles as they are and returns an index of its own, so there is nothing to go stale.
+
+    **The answers are the whole index's.** `find` is equality of a derived key, and the answer is the first role to
+    hold the first key asked, the roles added oldest first. An index of every role that could hold a key that is asked
+    for gives the same first holder of each, and a role that is no holder of one asked for is never missed: extra roles
+    change nothing. A role could hold a key asked for when
+
+    1. its stored key is one a writing asks for (`x:`: the unique index on the owner's keys);
+    2. its company, folded as its keys fold it, is the company part of a key asked for: every part up to a `|` of every
+       key, because a name or an id can hold one, and the stored key of either side can be stale (`x:`, the writings
+       `s:` and `l:` and the marks `m:` all begin with the role's own company);
+    3. its employer goes by a name that folds so (the other names: `add_by_other_name`); or
+    4. it is a job the owner added by its link, which no company holds (`u:`): its company is `ADDED_LINK`, and every
+       role of it is read (`_put_in` says which are unnamed), a handful.
+
+    A role's company is looked for as the text of the column, never matched by a part of it (the folds drop words)."""
+    keys: set[str] = set()
+    for company, title, key, links in asked:
+        keys.update(Known._keys(company, title, list(links), key))
+    assert all(key[:2] in _KEY_TAGS for key in keys), "a kind of key `known_roles_for` has no rule for"
+    stored = sorted({key[2:] for key in keys if key.startswith("x:")})
+    # Every company part a role's key could begin with: the body of each key and each piece of it up to a `|`.
+    parts = {""}
+    for key in keys:
+        body = key[2:]
+        parts.add(body)
+        parts.update(body[:at] for at, char in enumerate(body) if char == "|")
+
+    def held(name: str | None) -> bool:
+        return (_company_key(name) in parts or _squash(name) in parts
+                or " ".join((name or "").split()).lower() in parts)
+
+    found: dict[uuid.UUID, Any] = {}
+
+    async def read(*where: Any) -> None:
+        for row in (await session.execute(select(*_ROLE_COLUMNS).where(Opportunity.owner == owner, *where))).all():
+            found[row.id] = row
+
+    for some in _slices(stored):
+        await read(Opportunity.match_key.in_(some))
+    # The companies a role is filed under, with its employer: a role is read by both, which the index on the owner's
+    # employer and company serves (a scan of every role's row for a company was most of the cost).
+    pairs = [(employer, name) for employer, name in (await session.execute(
+        select(Opportunity.employer_id, Opportunity.company).where(Opportunity.owner == owner).distinct())).all()
+        if held(name) or name == ADDED_LINK]
+    for some in _slices([name for employer, name in pairs if employer is None]):
+        await read(Opportunity.employer_id.is_(None), Opportunity.company.in_(some))
+    for some in _slices([pair for pair in pairs if pair[0] is not None], 2):
+        await read(tuple_(Opportunity.employer_id, Opportunity.company).in_(some))
+    named = (await session.execute(select(Employer.id, Employer.name, Employer.aliases).where(
+        Employer.owner == owner))).all()
+    called = {row.id: [str(name) for name in (row.name, *(row.aliases or [])) if name] for row in named}
+    for some in _slices([employer for employer, names in called.items() if any(held(name) for name in names)]):
+        await read(Opportunity.employer_id.in_(some))
+    known: Known[uuid.UUID] = Known()
+    await _put_in(known, sorted(found.values(), key=lambda row: (row.created_at, row.id)), called)
+    return known

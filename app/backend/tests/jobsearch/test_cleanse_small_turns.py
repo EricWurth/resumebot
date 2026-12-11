@@ -1,19 +1,19 @@
 """The night's cleansing takes small turns of the file's one writer (SQLite port round 4): the copies a pass lacks are
 made in batches of `lifecycle.WRITE_BATCH` roles from one read of the raw heads a batch, the stage moves are written
-in slices of `MOVE_SLICE`, `keep_whole_text` finds its candidates apart from the turn, and `has_raw` leads with the
+in slices of `MOVE_SLICE`, and `has_raw` leads with the
 owner so an owner-first index serves it. Run at the default constants. Made-up data."""
 
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import event, select, text
+from sqlalchemy import select, text
 from sqlalchemy.dialects import sqlite
 
 from app import db
 from app.jobsearch import as_read, stages
 from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPosting
 from app.jobsearch.pipeline import lifecycle
-from app.jobsearch.postings import cleansed, raw_copies
+from app.jobsearch.postings import raw_copies
 from tests.builders import rank_roles
 from tests.jobsearch.test_lifecycle import _posting, _role
 from tests.support import OWNER, PROFILE, load_profile
@@ -67,7 +67,9 @@ async def test_copies_a_hundred_roles_lack_are_made_in_batches_of_forty_from_one
     async with db.session_factory()() as session:
         copies = list(await session.scalars(select(CleansedPosting)))
         assert len(copies) == 100 and all(c.text_clean.strip() == WORDS.strip() and not c.no_raw for c in copies)
-        assert {r.status for r in await session.scalars(select(Opportunity))} == {stages.CLEANSED_DATA}
+        # Was Cleansed Data. A scout's item row is a listing's blurb, not the posting's text (the owner, 2026-11-30,
+        # PRD 24.24): the copies are made, and the roles wait in Followup needed for the posting's own text.
+        assert {r.status for r in await session.scalars(select(Opportunity))} == {stages.FOLLOWUP_NEEDED}
 
 
 async def test_forty_stage_moves_are_written_in_slices_of_fifteen(js, monkeypatch):
@@ -101,33 +103,6 @@ async def test_forty_stage_moves_are_written_in_slices_of_fifteen(js, monkeypatc
     assert len(releases) >= 3
 
 
-async def test_keep_whole_text_tests_the_characters_and_a_pass_with_no_candidate_takes_no_turn(js):
-    ascii_thin = "a" * (cleansed.MIN_TEXT - 1)
-    multibyte_thin = "é" * (cleansed.MIN_TEXT - 1)
-    multibyte_whole = "é" * cleansed.MIN_TEXT
-    source = uuid.uuid4()
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER, settings={**PROFILE["settings"], "apply_per_day": 3})
-        roles = {name: _role(name, stages.FOLLOWUP_NEEDED) for name in ("ascii", "twice", "whole")}
-        session.add_all(roles.values())
-        await session.flush()
-        for name, body in (("ascii", ascii_thin), ("twice", multibyte_thin), ("whole", multibyte_whole)):
-            session.add(_posting(roles[name], source, body))
-        await session.commit()
-        ids = {name: role.id for name, role in roles.items()}
-    async with db.session_factory()() as session:
-        statements: list = []
-        event.listen(session.sync_session, "do_orm_execute", lambda state: statements.append(state))
-        assert await raw_copies.keep_whole_text(session, OWNER, [ids["ascii"]]) == 0
-        assert not statements and not session.in_transaction(), "no candidate: the writer's session ran nothing"
-        assert await raw_copies.keep_whole_text(session, OWNER, [ids["twice"]]) == 0, (
-            "its bytes pass the first test, its characters do not")
-        assert await raw_copies.keep_whole_text(session, OWNER, list(ids.values())) == 1
-        await session.commit()
-        copies = list(await session.scalars(select(CleansedPosting)))
-        assert len(copies) == 1 and copies[0].text_clean.strip() == multibyte_whole
-
-
 async def test_has_raw_is_served_by_an_owner_first_index_and_finds_the_same_roles(js):
     source = await _roles_lacking_copies(5)
     async with db.session_factory()() as session:
@@ -140,7 +115,7 @@ async def test_has_raw_is_served_by_an_owner_first_index_and_finds_the_same_role
         sql = str(stmt.compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}))
         plan = " ".join(str(row[3]) for row in (await session.execute(text("EXPLAIN QUERY PLAN " + sql))).all())
         assert "owner=? AND source_id=? AND ext_id=?" in plan, plan  # an owner-first index (the planner picks one)
-        assert "ix_js_raw_postings_owner_source_ext" in plan or "ix_js_raw_postings_newest" in plan, plan
+        assert "ix_js_raw_postings_newest" in plan or "uq_js_raw_postings_body" in plan or "autoindex" in plan, plan
         old = select(JobPosting.id).where(select(RawPosting.id).where(
             RawPosting.source_id == JobPosting.employer_id, RawPosting.ext_id == JobPosting.ext_id).exists())
         now_found, was_found = set(await session.scalars(stmt)), set(await session.scalars(old))

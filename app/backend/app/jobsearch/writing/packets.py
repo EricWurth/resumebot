@@ -12,18 +12,19 @@ owns the request commits.
 import re
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from process_engine.registry import actions as registry
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import DomainError
 from app.inbox import service as inbox
-from app.jobsearch import process, stages
+from app.jobsearch import go_notes, process, stages
 from app.jobsearch.actors import BY_FAVORITE, BY_OWNER, actor_name
 from app.jobsearch.fit import comp
 from app.jobsearch.measures import pay_place as gates
@@ -38,7 +39,8 @@ from app.jobsearch.research import staleness
 from app.jobsearch.work import stuck
 from app.jobsearch.writing import claim_scope
 from app.jobsearch.writing import library as story_library
-from app.models.work import TrailEvent
+from app.jobsearch.writing.docs_render import _letter_parts
+from app.models.work import TASK_OPEN, TASK_SKIPPED, TrailEvent
 from app.trail import service as trail
 
 #: The checks that raise a question about the truth of what the packet claims against the master resume: the owner
@@ -47,9 +49,6 @@ OWNER_CHECKS = frozenset({
     "Every claim cites the master", "Roles and education are the master's",
     integrity.CERTIFICATIONS_CHECK, integrity.UNSHIPPED_CHECK,
 })
-#: A bullet longer than this many words is noted (not refused): the owner's format usually wants two lines at most.
-LONG_BULLET_WORDS = 45
-
 #: How a Launch skip reason that names a packet failure starts. A packet turning ready makes such a reason untrue; an
 #: employer-gap or no-apply-link reason is untouched by it (`browser/go.py` writes the reasons).
 PACKET_FAILURE_SKIPS = ("The packet could not be built", "Its packet wasn't finished in time.")
@@ -81,7 +80,8 @@ async def stale_go_skips(session: AsyncSession, owner: str) -> tuple[list[Opport
 
     fixed = [r for r in held if r.status == stages.READY_TO_LAUNCH and (
         (is_packet_failure_skip(r.go_skip) and r.id in ready_ids)
-        or (is_sent_back_skip(r.go_skip) and r.analysis_state == analysis.DONE and not analysis.is_stale(r)))]
+        or (is_sent_back_skip(r.go_skip) and r.analysis_state == analysis.DONE and not analysis.is_stale(r))
+        or (go_notes.is_recheck(r.go_skip) and r.analysis_state != analysis.WAITING))]
     return left, fixed
 
 
@@ -138,6 +138,9 @@ class Letter(BaseModel):
     model_config = ConfigDict(extra="forbid")
     paragraphs: list[str] = []
     from_: list[str] = Field(default=[], alias="from")
+    #: The standard lines for the sentences planted in the posting (docs/PRD.md 43.11): made by code after every check,
+    #: never a paragraph, so no model writes them and no check reads them.
+    footer: list[str] = []
 
 
 
@@ -275,6 +278,19 @@ async def owner_asked(session: AsyncSession, owner: str, packet: Packet) -> bool
     ).limit(1)) is not None
 
 
+async def owner_was_writing(session: AsyncSession, owner: str, at: datetime) -> bool:
+    """Whether a packet the owner asked for himself was being written at `at` (made by then, not finished before it):
+    the writer sessions then are his, not the pool's pull (2.58.2). It is per packet and writes no group-wide fact,
+    so the app's own packets keep to their grid and the budget. A failed packet keeps no written time, so only one
+    still writing counts: an old failure never makes a later writer his."""
+    for packet in (await session.scalars(select(Packet).where(
+            Packet.owner == owner, Packet.created_at <= at,
+            or_(Packet.status == "writing", Packet.written_at >= at)))).all():
+        if await owner_asked(session, owner, packet):
+            return True
+    return False
+
+
 # --- where a packet is on its way -----------------------------------------------------------------------------------
 
 #: The key of a packet's brief that says which step of build_packet.bpmn it is at (`packet_writer` sets it).
@@ -312,7 +328,8 @@ def progress(packet: Packet) -> dict:
 
 async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None = None,
                        since: datetime | None = None) -> int:
-    """A packet that never finished (in `stuck_minutes`, counted from `since` when that is later: the end of peak
+    """A packet that never finished (in the owner's `silent_run_minutes`, counted from `since` when that is later: the
+    end of peak
     hours, when work was held) is closed as failed, so it can be asked for again. No notification is raised: the role's
     packet says it failed and offers Build again (the owner, 2026-10-24, docs/PRD.md 45)."""
 
@@ -325,7 +342,7 @@ async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None =
                                     f"packet {packet.id}")
         packet.status = "failed"
 
-    return await stuck.settle_stuck(session, now=now, since=since, what="packet", find=find, close=close)
+    return await stuck.settle_stuck(session, owner, now=now, since=since, what="packet", find=find, close=close)
 
 
 def printed(value):
@@ -425,8 +442,8 @@ def text_checks(cut: ResumeCut, paragraphs: list[str], letter_from: list[str], d
     style = [f"{m.rule}: {m.where}: {m.snippet!r}" for m in style_rules.find_matches(writing, texts, exempt)]
     return [
         row(never_write.PACKET_CHECK, never_write.find_hits(writing, texts),
-            passed=f"checked against {yours} of your phrases and patterns and {len(never_write.BUILT_IN)} built-in "
-                   f"checks"),
+            passed=f"checked against {yours} of your phrases and patterns and "
+                   f"{len(never_write.built_in_on(writing))} built-in checks"),
         row(integrity.CERTIFICATIONS_CHECK, integrity.certification_hits(writing, resume, texts),
             passed="no certification or licence is named that the master doesn't hold"),
         row(integrity.UNSHIPPED_CHECK, integrity.unshipped_hits(texts),
@@ -490,9 +507,10 @@ def packet_checks(cut: ResumeCut, paragraphs: list[str], letter_from: list[str],
                                                                  f"${worked['range'][0]:,} to ${worked['range'][1]:,}"))
         except (ValueError, ZeroDivisionError) as exc:
             checks.append(row("The pay ask works out", [str(exc)], blocking=False))
-    low, high = letter_word_limits(docs.writing, target_role)
+    low, high = letter_word_limits(docs.writing)
     if low is not None or high is not None:
-        count = sum(len(x.split()) for x in paragraphs)
+        # The owner's limit is on the letter's body: what prints between the greeting and the closing (`_letter_parts`).
+        count = sum(len(x.split()) for x in _letter_parts({"paragraphs": paragraphs}, docs.about.name)[1])
         said = f"{low} to {high}" if None not in (low, high) else (
             f"at least {low}" if low is not None else f"at most {high}")
         off = bool(paragraphs) and ((low is not None and count < low) or (high is not None and count > high))
@@ -505,9 +523,10 @@ def packet_checks(cut: ResumeCut, paragraphs: list[str], letter_from: list[str],
                 for found in claim_scope.inflation(text, " ".join(words.get(i, "") for i in cites))]
     checks.append(row(claim_scope.INFLATION_CHECK, inflated, blocking=False,
                       passed="no line claims more than the master lines it cites"))
+    longest = docs.writing.line_lengths.packet_bullet_note  # the owner's, on Resume Rules
     long = [f"{_bullet(n, _under(r.role, places))} is {len(b.text.split())} words" for r in cut.roles
-            for n, b in enumerate(r.bullets, 1) if len(b.text.split()) > LONG_BULLET_WORDS]
-    checks.append(row("Bullets are short", long, blocking=False, passed=f"no bullet over {LONG_BULLET_WORDS} words"))
+            for n, b in enumerate(r.bullets, 1) if len(b.text.split()) > longest]
+    checks.append(row("Bullets are short", long, blocking=False, passed=f"no bullet over {longest} words"))
     return checks
 
 
@@ -537,28 +556,11 @@ def _repeated_descriptors(cut: ResumeCut, docs: Documents, places: dict[str, str
     return out
 
 
-_LETTER_RANGE = re.compile(r"\b(\d{2,4})\s*(?:to|-|–|and)\s*(\d{2,4})\s+words\b", re.I)
-_LETTER_MAX = re.compile(r"\b(?:no more than|never (?:over|more than|passes?)|at most|up to|not (?:over|more than))"
-                         r"\s+(\d{2,4})\s+words\b", re.I)
-_LETTER_MIN = re.compile(r"\b(?:at least|no fewer than|no less than)\s+(\d{2,4})\s+words\b", re.I)
-
-
-def letter_word_limits(writing, target_role: str | None = None) -> tuple[int | None, int | None]:
-    """The letter's length the owner's own cover letter rules ask for (Global, and the target role's), as (least, most)
-    words, read from their wording ("about 250 to 400 words", "never more than 400 words"). A figure the rules do not
-    give is None; with none at all there is no check. The app holds no figure of its own."""
-    rules = [*writing.letter_global, *(writing.letter_role_rules.get(target_role or "") or [])]
-    lows: list[int] = []
-    highs: list[int] = []
-    for rule in rules:
-        text = rule.says.split("Verify:")[0]
-        for a, b in _LETTER_RANGE.findall(text):
-            lows.append(min(int(a), int(b)))
-            highs.append(max(int(a), int(b)))
-        highs += [int(x) for x in _LETTER_MAX.findall(text)]
-        lows += [int(x) for x in _LETTER_MIN.findall(text)]
-    return (max(lows) if lows else None), (min(highs) if highs else None)
-
+def letter_word_limits(writing) -> tuple[int | None, int | None]:
+    """The letter's length the owner set (Cover Letter Rules), as (least, most) words. A figure they have not set is
+    None;
+    with none at all there is no check. The app reads no figure out of their sentences and holds none of its own."""
+    return writing.limits.letter_words_fewest, writing.limits.letter_words_most
 
 
 def header_location(role: Opportunity | None, about: About, profile: Profile) -> str:
@@ -591,11 +593,12 @@ def master_education(docs: Documents) -> list[str]:
 
 
 
-def render_resume(cut: ResumeCut, docs: Documents, location: str = "") -> dict:
+def render_resume(cut: ResumeCut, docs: Documents, location: str = "", footer: Sequence[str] = ()) -> dict:
     """The resume as it will print: the packet's choices (headline, summary, competencies, achievements, and for each
     role its scope line and bullets) with every fixed part from code: the owner's name and contact line (the place is
     `location`, `header_location`), each role's employer, title, place, dates and descriptor from the master, and the
-    master's education."""
+    master's education. `footer` is the standard lines for the sentences planted in the posting (docs/PRD.md 43.11),
+    kept on the printed dict beside the cut, never in it, so the page count sees them and no check reads them."""
     by_id = {r.id: r for r in docs.resume.roles}
     edu = {e.id: e for e in docs.resume.education}
     out = cut.model_dump(mode="json", by_alias=True)
@@ -609,6 +612,7 @@ def render_resume(cut: ResumeCut, docs: Documents, location: str = "") -> dict:
     out["header_location"] = out.get("header_location") or location or docs.about.location
     out["name"] = docs.about.name
     out["contact"] = [x for x in (out["header_location"], docs.about.phone, docs.about.email, *docs.about.links) if x]
+    out["footer"] = list(footer)
     return out
 
 
@@ -825,7 +829,7 @@ async def _save_files(session: AsyncSession, packet: Packet, role: Opportunity |
         await trail.record(session, packet.owner, event=FILES_NOT_SAVED, actor="app",
                            sentence=_files_sentence(packet.version, False),
                            link=("opportunity", packet.role_id), detail=problem[:500])
-    elif packet_files.enabled() and await files_problem(session, packet) is not None:
+    elif await packet_files.enabled(session, packet.owner) and await files_problem(session, packet) is not None:
         await trail.record(session, packet.owner, event=FILES_SAVED, actor="app",
                            sentence=_files_sentence(packet.version, True), link=("opportunity", packet.role_id))
     return problem
@@ -841,8 +845,8 @@ async def save_files_again(session: AsyncSession, owner: str, packet_id: uuid.UU
         raise NoSuchRole("no such packet")
     if packet.status != "ready":
         raise PacketError("only a ready packet's files are saved")
-    if not packet_files.enabled():
-        raise PacketError("no packet folder is set, so there is nowhere to save the files")
+    if not await packet_files.enabled(session, owner):
+        raise PacketError("no packet folder is set (Document Creation Rules), so there is nowhere to save the files")
     await _save_files(session, packet, await session.get(Opportunity, packet.role_id))
     await session.flush()
     return {**view(packet), "files_problem": await files_problem(session, packet)}
@@ -875,6 +879,21 @@ async def _packet(session: AsyncSession, data: dict) -> Packet:
     return packet
 
 
+async def _writer_stamp(session: AsyncSession, owner: str) -> dict:
+    """What writes this packet: the instruction file and template of every step of the packet process (the ones its
+    seats are sent, so a seat added later is stamped with no change here), as in force now, and the app's version."""
+    from app.agents.process_steps import bpmn_steps  # imported here: it reads the process library
+    from app.jobsearch.work import instruction_files
+    from app.settings import VERSION
+
+    pairs: list[tuple[str, str]] = []
+    for step in bpmn_steps("build_packet.bpmn"):
+        for kind, key in (("instructions", "instructions"), ("templates", "template")):
+            if step.get(key) and (kind, step[key]) not in pairs:
+                pairs.append((kind, step[key]))
+    return {"files": await instruction_files.stamp_files(session, owner, pairs), "app": VERSION}
+
+
 async def action_gather(session, instance, data):
     """Whether there is a master to write from; a story library is built first when the newest is not from the master
     and rules in force (the compose seat waits for it)."""
@@ -883,8 +902,17 @@ async def action_gather(session, instance, data):
     started = await story_library.ensure_current(session, owner) if docs.resume.roles else None
     packet = await _packet(session, data)
     packet.brief = {**(packet.brief or {}), STEP_KEY: "asked"}
+    packet.writer = await _writer_stamp(session, owner)
     await session.flush()
     return {"ready": bool(docs.resume.roles), "library_started": started is not None}
+
+
+async def _close_held_task(session: AsyncSession, old: Packet) -> None:
+    """A packet a newer version replaced no longer needs the owner: its 'A packet needs you' task is set aside by the
+    app (no trail line of the owner's), unless it is already finished."""
+    task = await inbox.get_task_by_key(session, old.owner, f"packet-held-{old.id}")
+    if task is not None and task.state == TASK_OPEN:
+        task.state, task.done_at, task.note = TASK_SKIPPED, datetime.now(UTC), "a newer version replaced it"
 
 
 async def _file(session: AsyncSession, packet: Packet, status: str) -> Opportunity | None:
@@ -892,6 +920,8 @@ async def _file(session: AsyncSession, packet: Packet, status: str) -> Opportuni
         Packet.role_id == packet.role_id, Packet.id != packet.id, Packet.status.in_(("ready", "held"))))).all()
     for old in earlier:
         old.status = "replaced"
+        if status in ("ready", "held"):
+            await _close_held_task(session, old)
     packet.status = status
     return await session.get(Opportunity, packet.role_id)
 

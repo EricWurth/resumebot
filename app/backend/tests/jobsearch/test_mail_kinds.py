@@ -920,3 +920,11 @@ def test_an_invite_survives_the_value_it_is_kept_as():
     invite = k.parse_invite(ICS)
     back = k.invite_of(k.invite_view(invite))
     assert back is not None and back.start == invite.start and back.people == invite.people and back.link == invite.link
+
+
+def test_a_calendar_invite_is_worth_reading_whatever_its_subject():
+    """PRD 14.3 (owner Q2): a mail the server found by its invite attachment is read with no job word, job system or
+    employer key; the same mail without that is not."""
+    plain = seen("Thursday 3pm", sender="agency.example")
+    assert not k.worth_reading(plain, ["acmeexample"])
+    assert k.worth_reading(plain, ["acmeexample"], invite=True)

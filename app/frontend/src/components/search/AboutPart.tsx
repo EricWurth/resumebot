@@ -44,14 +44,14 @@ export default function AboutPart() {
 
         <Step n={1} title="Where roles come from" reads={<>Set on {part("where", "Where to look")}: the sites, the job systems, and watching every employer with a role in play.</>}>
           <p>
-            Every night the app reads, in its own code, not by an agent, the public job listings of the employers you
+            Every day, in the hours you tick on the Schedule tab, the app reads, in its own code, not by an agent, the public job listings of the employers you
             watch, through the job systems they post on (an applicant tracking system and the like), and the job boards and sites
             you switched on. It reads politely: it honours each site&rsquo;s rules for robots, asks about once a second, and
             stops when it is refused. A site a server cannot read can be read in your own browser instead.
           </p>
           <p>
             A link you paste on the Pipeline joins the same way: it waits in Added links until its page is read. Every
-            posting goes into one log with the day it was first and last seen, and one its board no longer lists is closed.
+            posting goes into one log with the day it was first seen. It is not checked again until its role goes to apply.
             A site you avoid is never read, and a posting that links to one is stopped.
           </p>
         </Step>
@@ -96,33 +96,32 @@ export default function AboutPart() {
           <p>
             A larger agent then reads the best-ranked roles in full, line by line, from the top of First
             Impression. It rates each required and preferred item Proven, Transferable or Unproven against your master
-            resume, answers each ask on Prioritization and each class rule, works out the pay, fills in what it
+            resume, answers each row on Prioritization and each class rule, works out the pay, fills in what it
             learns about the employer, and says which of your target roles the role fits, so that role&rsquo;s own hard
-            passes and asks apply.
+            passes and rows apply.
           </p>
           <p>
-            Code then adds up the fit: the points the role earned as a percent of the most it could earn. There is no partial
-            credit. A met ask earns all its points; one that is not met, or that cannot be told, earns nothing. With
+            Code then adds up the fit: the weight the role earned as a percent of the most it could earn. There is no partial
+            credit. A met row earns all its weight; one that is not met, or that cannot be told, earns nothing. With
             &ldquo;Let the app grade the requirements&rdquo; on, the app scores each rated item by your numbers itself. The
             hard passes that needed this research are checked again, and a role that fails one is closed.
           </p>
         </Step>
 
-        <Step n={6} title="The queue and Ready to Launch" reads={<>The match weight is the first item of {part("scoring", "Prioritization")}. How many roles each stage holds: {missions("Roles in Second Impression")} and {missions("Roles in Ready to Launch")}, on Agent Settings (blank: 15 each).</>}>
+        <Step n={6} title="The queue and Ready to Launch" reads={<>The match weight is the first item of {part("scoring", "Prioritization")}. How many roles each stage holds: {missions("Roles in Second Impression")} and {missions("Roles in Ready to Launch")}, on Agent Settings (15 each until changed).</>}>
           <p>
             First Impression, Second Impression and Ready to Launch are one list, and every role in it has one number. A role
             not ranked yet is 0. Once the first look has ranked it, its number is that rank as written. Once the line-by-line read has
-            read it, its number is that read&rsquo;s score, which weighs &ldquo;Can I do it&rdquo; (the share of its graded
-            requirements that are Proven) against &ldquo;Does it fit&rdquo; (the share of your other asks&rsquo; points it
-            earned), by the match weight; a newer read replaces the rank even when it is lower. A role in its first hours
-            gains points and a posting that is old loses some: the number on a card already has both in it, and the list is
+            read it, its number is that read&rsquo;s score, which weighs the requirements match (the share of its graded
+            requirements that are Proven) against the weight your other rows earned, by the match weight; a newer read replaces the rank even when it is lower. A role in its first hours
+            gains a bonus and a posting that is old loses some: the number on a card already has both in it, and the list is
             sorted by that number.
           </p>
           <p>
             Ready to Launch is the top read roles in that list, as many as you set. Second Impression is the next read
             roles, as many as you set: they are on deck. First Impression is every other role in the list, the roles not
             read yet and the read roles below the rest. A role near the top that is not read yet waits for its read, and
-            the line-by-line read takes the best ranked first. A role at an employer you applied to within the days you set takes no place.
+            the line-by-line read takes the best ranked first. A role at an employer you applied to twice within the days you set takes no place.
             Roles you moved there yourself, starred or opened with Launch stay where they are.
           </p>
           <p>
@@ -161,7 +160,7 @@ export default function AboutPart() {
           <dl className="fi-ss-where">
             <div>
               <dt>{part("where", "Where to look")}</dt>
-              <dd>What the nightly read covers, from the next read. Adding or removing a site to avoid checks every posting again at once.</dd>
+              <dd>What the daily read covers, from the next read. Adding or removing a site to avoid checks every posting again at once.</dd>
             </div>
             <div>
               <dt>{part("criteria", "What to look for")}</dt>

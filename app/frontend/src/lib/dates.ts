@@ -47,6 +47,14 @@ function partsOf(d: Date): Parts {
   };
 }
 
+/** The owner's weekday ("mon" to "sun") and hour (0 to 23) at an instant: which cell of a "When it runs" grid it is. */
+export function ownerWeekdayHour(at: Date = new Date()): { day: string; hour: number } {
+  const fmt = new Intl.DateTimeFormat("en-US", { timeZone: ownerZone, hourCycle: "h23", weekday: "short", hour: "numeric" });
+  const get: Record<string, string> = {};
+  for (const p of fmt.formatToParts(at)) get[p.type] = p.value;
+  return { day: (get.weekday ?? "Mon").slice(0, 3).toLowerCase(), hour: Number(get.hour) % 24 };
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }

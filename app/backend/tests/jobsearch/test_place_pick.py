@@ -3,7 +3,7 @@ owner, 2026-11-17: "Yes"). The recording types each of the owner's places in the
 own list of suggestions, picks the entry that is the place (exactly, else starting with it) and no other click; code
 finds the field of the request that changes with the place and keeps a place-to-value map on the recipe; a run fills
 `{place}` from the map and names the places it has no value for; a page recipe picks the entry at run time. The browser
-is scripted and every site is made up (`*.example.test`): no network, no Chrome."""
+is scripted and every site is made up (`*.example.test`): no network, no browser."""
 
 import json
 
@@ -15,7 +15,7 @@ from app.jobsearch.browser.recipes import page_run as page_recipe
 from app.jobsearch.browser.recipes import record as recipe_record
 from app.sites import learned_line, recipes, search_fill, skills
 from app.sites.search_fill import Search
-from tests.jobsearch.test_board_chain import WHERE, PlaceChrome, _page, _rows
+from tests.jobsearch.test_board_chain import WHERE, PlaceBrowser, _page, _rows
 from tests.jobsearch.test_board_chain import quick as chain_quick  # noqa: F401
 from tests.jobsearch.test_page_recipes import RECIPE as PAGE_RECIPE
 from tests.jobsearch.test_recipe_interact import API, PAGE, _jobs, quick  # noqa: F401
@@ -332,8 +332,8 @@ async def test_an_html_recipe_fills_its_search_address_from_the_map_and_names_th
 # --- a page recipe picks at run time ----------------------------------------------------------------------------
 
 
-class PickChrome(PlaceChrome):
-    """`PlaceChrome` whose place box shows the site's own list of suggestions once a place is typed in it."""
+class Pickbrowser(PlaceBrowser):
+    """`PlaceBrowser` whose place box shows the site's own list of suggestions once a place is typed in it."""
 
     def __init__(self, *a, options=("Northtown, ST", "Southtown"), **kw) -> None:
         super().__init__(*a, **kw)
@@ -374,7 +374,7 @@ def test_the_script_that_types_in_a_place_box_lets_a_list_of_suggestions_through
 
 
 async def test_a_run_types_each_place_and_picks_its_entry_and_a_place_with_no_entry_is_named(monkeypatch):
-    fake = _page(monkeypatch, PickChrome({"a": [_rows()]}, options=("Northtown, ST", "Southtown")))
+    fake = _page(monkeypatch, Pickbrowser({"a": [_rows()]}, options=("Northtown, ST", "Southtown")))
     recipe = skills.parse_recipe({**PAGE_RECIPE, "place": WHERE, "place_pick": True})
     got = await page_recipe.run(recipe, ["a"], places=["Northtown", "Nowhere"])  # type: ignore[arg-type]
     assert fake.picked == ["Northtown, ST"] and fake.suggest_flags == [True, True]
@@ -382,7 +382,7 @@ async def test_a_run_types_each_place_and_picks_its_entry_and_a_place_with_no_en
 
 
 async def test_a_recipe_that_does_not_pick_never_reads_the_list_or_clicks_an_entry(monkeypatch):
-    fake = _page(monkeypatch, PickChrome({"a": [_rows()]}))
+    fake = _page(monkeypatch, Pickbrowser({"a": [_rows()]}))
     await page_recipe.run(skills.parse_recipe({**PAGE_RECIPE, "place": WHERE}), ["a"],  # type: ignore[arg-type]
                           places=["Northtown"])
     assert fake.picked == [] and fake.suggest_flags == [False]
@@ -402,7 +402,7 @@ async def test_a_recording_picks_the_place_from_the_list_and_keeps_the_place_box
 
     monkeypatch.setattr(page_recipe, "_mark", mark)
     monkeypatch.setattr(page_recipe, "_selector", selector)
-    fake = _page(monkeypatch, PickChrome({"Chef": [_rows()], "": [_rows()]}, options=("Northtown, ST",)))
+    fake = _page(monkeypatch, Pickbrowser({"Chef": [_rows()], "": [_rows()]}, options=("Northtown, ST",)))
     recipe, why, status = await page_recipe.propose(str(PAGE_RECIPE["url"]), "Chef", "Northtown")
     assert (why, status) == (None, None) and recipe is not None
     assert recipe["place"] == WHERE and recipe["place_pick"] is True and fake.picked == ["Northtown, ST"]
@@ -422,6 +422,6 @@ async def test_a_recording_leaves_the_place_box_out_when_its_list_has_no_entry_f
 
     monkeypatch.setattr(page_recipe, "_mark", mark)
     monkeypatch.setattr(page_recipe, "_selector", selector)
-    fake = _page(monkeypatch, PickChrome({"Chef": [_rows()], "": [_rows()]}, options=("Eastport",)))
+    fake = _page(monkeypatch, Pickbrowser({"Chef": [_rows()], "": [_rows()]}, options=("Eastport",)))
     recipe, _why, _status = await page_recipe.propose(str(PAGE_RECIPE["url"]), "Chef", "Northtown")
     assert recipe is not None and "place" not in recipe and "place_pick" not in recipe and fake.picked == []

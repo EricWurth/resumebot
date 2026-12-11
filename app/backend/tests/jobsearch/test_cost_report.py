@@ -13,9 +13,11 @@ from app.jobsearch import stages
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import BrowserAttempt, BrowserItem, CostNight, Opportunity, Packet, StageMove
 from app.jobsearch.pool import cost_report
+from app.jobsearch.profile.schema import NETWORK_MISSIONS, Settings, grid_of
 from app.models.work import TrailEvent
 from app.settings import settings
-from tests.support import OWNER
+from tests.builders import rank_roles
+from tests.support import OWNER, save_settings
 
 NIGHT = date(2026, 10, 18)
 #: 01:00 to 07:00 in New York on that date.
@@ -67,6 +69,8 @@ def _tool_result(text: str, at=INSIDE) -> str:
 SONNET, HAIKU = "claude-sonnet-5-5", "claude-haiku-5-5"
 ANALYST_PROMPT = "This run was started by: more work: analysis. Call jobs.analysis for the role waiting."
 
+PRICED = Settings()  # the owner's prices at their defaults (Agent Settings)
+
 
 # --- prices and sessions ----------------------------------------------------------------------------------------------
 
@@ -75,11 +79,11 @@ def test_a_message_is_priced_by_its_model_and_its_cache_write_by_its_lifetime():
     usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000,
              "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 1_000_000},
              "cache_creation_input_tokens": 2_000_000}
-    assert cost_report.message_usd(SONNET, usage) == pytest.approx(2 + 0.2 + 2.5 + 4 + 10)
-    assert cost_report.message_usd(HAIKU, usage) == pytest.approx(0.1 + 0.01 + 0.125 + 0.2 + 0.5)
+    assert cost_report.message_usd(SONNET, usage, PRICED) == pytest.approx(2 + 0.2 + 2.5 + 4 + 10)
+    assert cost_report.message_usd(HAIKU, usage, PRICED) == pytest.approx(0.1 + 0.01 + 0.125 + 0.2 + 0.5)
     # No split given: the whole write is a 5-minute one. A web search is a cent.
     plain = {"cache_creation_input_tokens": 1_000_000, "server_tool_use": {"web_search_requests": 2}}
-    assert cost_report.message_usd(SONNET, plain) == pytest.approx(2.5 + 0.02)
+    assert cost_report.message_usd(SONNET, plain, PRICED) == pytest.approx(2.5 + 0.02)
 
 
 def test_a_session_counts_each_message_once_and_prices_what_it_has(tmp_path):
@@ -89,7 +93,7 @@ def test_a_session_counts_each_message_once_and_prices_what_it_has(tmp_path):
         _assistant("m1", SONNET, inp=10, out=300, read=1000, w1h=5000),  # the same message again: the last copy counts
         _assistant("m2", HAIKU, out=1000, read=10_000),
     ])
-    s = cost_report.read_session(path)
+    s = cost_report.read_session(path, PRICED)
     assert (s["kind"], s["turns"], s["models"]) == ("analyst", 2, {"sonnet": 1, "haiku": 1})
     assert s["tokens"] == {"input": 10, "cache_read": 11_000, "output": 1300, "write_5m": 0, "write_1h": 5000}
     expected = (10 * 2 + 300 * 10 + 1000 * 0.2 + 5000 * 4) / 1e6 + (1000 * 0.5 + 10_000 * 0.01) / 1e6
@@ -99,7 +103,7 @@ def test_a_session_counts_each_message_once_and_prices_what_it_has(tmp_path):
 def test_claude_codes_own_figure_wins_when_the_transcript_has_one(tmp_path):
     path = _session(tmp_path, "analysis-1", "s1", [
         _prompt(ANALYST_PROMPT), _assistant("m1", SONNET, out=1000), _line("cost-state", totalCostUSD=0.5)])
-    s = cost_report.read_session(path)
+    s = cost_report.read_session(path, PRICED)
     assert s["usd"] == 0.5 and s["computed_usd"] == pytest.approx(0.01)
 
 
@@ -114,6 +118,8 @@ def test_claude_codes_own_figure_wins_when_the_transcript_has_one(tmp_path):
     ("anything", {"resumebot-browser__browser_next_item"}, "browser_reader"),
     ("Map the owner's site", set(), "pathfinder"),
     ("anything", {"jobsearch__task_next"}, "site"),
+    ("This run was started by: a claim. Review one site project: call work.next", {"jobsearch__task_next"},
+     "site_review"),
     ("This run was started by: scheduled check-in. Call jobs.parse_next for the posting or resume the owner gave, "
      "split it into its fields", {"jobsearch__jobs_parse_next"}, "parser"),
     ("hello", set(), "other"),
@@ -122,21 +128,62 @@ def test_the_kind_of_a_session_comes_from_what_it_was_told(prompt, tools, kind):
     assert cost_report.kind_of(prompt, tools) == kind
 
 
-def test_the_window_is_the_off_hours_in_the_owners_zone():
-    assert cost_report.window(NIGHT, "01:00", "07:00") == (START, START + timedelta(hours=6))
-    # Past midnight: ends the next day.
-    start, end = cost_report.window(NIGHT, "22:00", "02:00")
-    assert end - start == timedelta(hours=4)
-    # The newest finished night: at 06:00 New York time on the 19th the night of the 19th is still running.
-    assert cost_report.last_finished_night("01:00", "07:00", datetime(2026, 10, 19, 10, 0, tzinfo=UTC)) == NIGHT
+def test_the_night_is_one_calendar_day_in_the_owners_zone():
+    """Was the off-hours window (01:00 to 07:00, or past midnight); now a night is one calendar day, midnight to
+    midnight in the owner's zone (the owner, 2026-11-28; PRD 25.10)."""
+    midnight = START - timedelta(hours=1)  # 00:00 in New York (EDT)
+    assert cost_report.window(NIGHT) == (midnight, midnight + timedelta(hours=24))
+    # The newest finished night is the newest day whose last ticked block has ended: the grids tick 1 to 7 AM, so at
+    # 06:00 New York time on the 19th the 19th's block is still running and the 18th is the one.
+    s = Settings(run_hours={m: grid_of(range(1, 7)) for m in NETWORK_MISSIONS})
+    assert cost_report.last_finished_night(s, datetime(2026, 10, 19, 10, 0, tzinfo=UTC)) == NIGHT
     noon = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
-    assert cost_report.last_finished_night("01:00", "07:00", noon) == date(2026, 10, 19)
+    assert cost_report.last_finished_night(s, noon) == date(2026, 10, 19)
+
+
+async def test_only_sessions_that_started_in_a_ticked_hour_are_the_days(js, tmp_path):
+    """Was: the sessions that started in the off-hours window. A session of the day counts when it began in a ticked
+    hour of the grids of the missions that read the network (`report_night`); the owner's own at another hour is not
+    the night's."""
+    await save_settings(OWNER, run_hours={m: grid_of(range(1, 7)) for m in NETWORK_MISSIONS})
+    for name, at in (("in", INSIDE), ("early", START - timedelta(minutes=30)), ("late", START + timedelta(hours=7))):
+        _session(tmp_path, "analysis-1", name, [_prompt(ANALYST_PROMPT, at), _assistant("m", SONNET, out=1, at=at)])
+    async with db.session_factory()() as session:
+        report = await cost_report.report_night(session, OWNER, NIGHT, tmp_path, store=False)
+    assert report is not None and report["total"]["sessions"] == 1
+
+
+async def test_a_session_outside_the_ticked_hours_shows_its_cost_in_the_outside_figure(js, tmp_path):
+    """2.58.5 (the owner, 2026-12-08): the headline holds the ticked hours' sessions only, and what ran at another
+    hour is booked to `outside_ticked` with its dollars (it was always 0)."""
+    from app.jobsearch.owner_actions.reads import _outside_usd
+    await save_settings(OWNER, run_hours={m: grid_of(range(1, 7)) for m in NETWORK_MISSIONS})
+    early = START - timedelta(minutes=30)
+    _session(tmp_path, "analysis-1", "in", [_prompt(ANALYST_PROMPT, INSIDE), _assistant("m", SONNET, out=1, at=INSIDE)])
+    _session(tmp_path, "analysis-1", "early",
+             [_prompt(ANALYST_PROMPT, early), _assistant("m", SONNET, out=1_000_000, at=early)])
+    async with db.session_factory()() as session:
+        report = await cost_report.report_night(session, OWNER, NIGHT, tmp_path, store=False)
+    assert report is not None and report["total"]["sessions"] == 1
+    outside = sum(b["usd"] for b in report["outside_ticked"].values())
+    assert outside > 1.0 and _outside_usd(report) == pytest.approx(outside, abs=1e-3)
+
+
+async def test_a_night_with_only_sessions_outside_the_ticked_hours_is_still_reported(js, tmp_path):
+    await save_settings(OWNER, run_hours={m: grid_of(range(1, 7)) for m in NETWORK_MISSIONS})
+    early = START - timedelta(minutes=30)
+    _session(tmp_path, "analysis-1", "early",
+             [_prompt(ANALYST_PROMPT, early), _assistant("m", SONNET, out=1_000_000, at=early)])
+    async with db.session_factory()() as session:
+        report = await cost_report.report_night(session, OWNER, NIGHT, tmp_path, store=False)
+    assert report is not None and report["total"]["sessions"] == 0
+    assert sum(b["usd"] for b in report["outside_ticked"].values()) > 1.0
 
 
 def test_only_sessions_that_started_in_the_window_are_the_nights(tmp_path):
     for name, at in (("in", INSIDE), ("early", START - timedelta(hours=2)), ("late", START + timedelta(hours=7))):
         _session(tmp_path, "analysis-1", name, [_prompt(ANALYST_PROMPT, at), _assistant("m", SONNET, out=1, at=at)])
-    got = cost_report.read_night(tmp_path, START, START + timedelta(hours=6))
+    got = cost_report.read_night(tmp_path, START, START + timedelta(hours=6), PRICED)
     assert [s["id"] for s in got] == ["in"]
 
 
@@ -160,7 +207,7 @@ async def _world(tmp_path):
     async with db.session_factory()() as session:
         ready = _role("ready", stages.READY_TO_LAUNCH, gate_facts=_read_at(INSIDE))
         gated = _role("gated", stages.GATED_OUT, screened_out_step="gate", screened_out_by="location",
-                      gate_facts=_read_at(START - timedelta(hours=1)))  # read before the night: not counted
+                      gate_facts=_read_at(START - timedelta(hours=6)))  # read the day before: not counted
         found = _role("found", stages.SECOND_IMPRESSION, gate_facts=_read_at(INSIDE))
         session.add_all([ready, gated, found])
         await session.flush()
@@ -278,6 +325,28 @@ async def test_the_newest_finished_night_is_worked_out_once_and_only_with_transc
         assert await cost_report.note_night(session, OWNER, tmp_path) is None
 
 
+async def test_the_night_report_waits_until_no_session_is_working(js, tmp_path, monkeypatch):
+    """PRD 17.11: the day's cost report is built once no Claude session is writing (its own clock, not the backup's)."""
+    from app.models.agent import AgentRunner
+
+    monkeypatch.setattr(cost_report, "utc_now", lambda: datetime(2026, 10, 19, 10, 0, tzinfo=UTC))
+    await _world(tmp_path)
+    async with db.session_factory()() as session:
+        going = AgentRunner(owner=OWNER, name="session-1", state="working", kind="scout",
+                            since=datetime(2026, 10, 19, 9, 30, tzinfo=UTC),
+                            seen_at=datetime(2026, 10, 19, 9, 59, tzinfo=UTC))
+        session.add(going)
+        await session.commit()
+        assert await cost_report.note_night(session, OWNER, tmp_path) is None
+        assert (await session.execute(select(CostNight))).first() is None
+        assert OWNER not in cost_report._EXAMINED
+        going.state = "idle"
+        await session.commit()
+        built = await cost_report.note_night(session, OWNER, tmp_path)
+        await session.commit()
+        assert built and built["night"] == "2026-10-18"
+
+
 async def test_only_the_last_seven_nights_are_listed_newest_first(js):
     async with db.session_factory()() as session:
         for n in range(9):
@@ -323,11 +392,11 @@ def _answer(name: str, ok: bool) -> list:
 def test_a_session_that_handed_nothing_back_found_nothing_and_a_refused_answer_is_counted(tmp_path):
     empty = cost_report.read_session(_session(tmp_path, "analysis-1", "e", [
         _prompt("Call jobs.titles_next for ten"),
-        _assistant("m0", SONNET, out=1, content=_tool_use("jobsearch__jobs_titles_next"))]))
+        _assistant("m0", SONNET, out=1, content=_tool_use("jobsearch__jobs_titles_next"))]), PRICED)
     worked = cost_report.read_session(_session(tmp_path, "analysis-1", "w", [
-        _prompt("Call jobs.titles_next for ten"), *_answer("jobsearch__jobs_titles_report", True)]))
+        _prompt("Call jobs.titles_next for ten"), *_answer("jobsearch__jobs_titles_report", True)]), PRICED)
     refused = cost_report.read_session(_session(tmp_path, "analysis-1", "r", [
-        _prompt("Call jobs.titles_next for ten"), *_answer("jobsearch__jobs_titles_report", False)]))
+        _prompt("Call jobs.titles_next for ten"), *_answer("jobsearch__jobs_titles_report", False)]), PRICED)
     assert (empty["found_nothing"], empty["refused"]) == (True, 0)
     assert (worked["found_nothing"], worked["refused"]) == (False, 0)
     assert (refused["found_nothing"], refused["refused"]) == (False, 1)  # it did try to answer
@@ -335,7 +404,7 @@ def test_a_session_that_handed_nothing_back_found_nothing_and_a_refused_answer_i
 
 def test_a_refusal_of_a_call_that_is_not_an_answer_is_not_counted(tmp_path):
     s = cost_report.read_session(_session(tmp_path, "analysis-1", "x", [
-        _prompt("hello"), *_answer("jobsearch__jobs_profile", False)]))
+        _prompt("hello"), *_answer("jobsearch__jobs_profile", False)]), PRICED)
     assert s["refused"] == 0
 
 
@@ -393,3 +462,169 @@ async def test_a_stored_night_from_before_47_6_still_prints():
            "roles": {"analysed": 0, "ready": 0, "usd_per_ready": None, "gated_usd": 0.0, "gated_roles": 0,
                      "gated_by_stage": []}}
     assert "titles: $1.00, 1 sessions" in cost_report.summary(old)
+
+
+async def test_a_stronger_agents_review_is_its_own_kind_beside_site_and_the_total_is_the_sum_of_the_kinds(js, tmp_path):
+    """The review of a site project (`oversight`) costs more than a site session: it shows as `site_review` beside
+    `site`, never inside it, and the night's total is still the sum of every kind (the owner, 2026-12-01)."""
+    _session(tmp_path, "scout", "s1", [
+        _prompt("Work one site project: call work.next"),
+        _assistant("m1", SONNET, content=_tool_use("jobsearch__task_next"), out=100_000)])  # $1.00
+    _session(tmp_path, "scout", "s2", [
+        _prompt("This run was started by: a claim. Review one site project: call work.next"),
+        _assistant("m1", SONNET, content=_tool_use("jobsearch__task_next"), out=200_000)])  # $2.00
+    async with db.session_factory()() as session:
+        report = await cost_report.report_night(session, OWNER, NIGHT, tmp_path, store=False)
+    kinds = report["kinds"]
+    assert list(kinds) == ["site", "site_review"]
+    assert (kinds["site"]["sessions"], kinds["site"]["usd"]) == (1, pytest.approx(1.0))
+    assert (kinds["site_review"]["sessions"], kinds["site_review"]["usd"]) == (1, pytest.approx(2.0))
+    assert report["total"]["usd"] == pytest.approx(sum(k["usd"] for k in kinds.values()))
+    assert "  site_review: $2.00, 1 sessions" in cost_report.summary(report)
+
+
+async def test_working_a_night_out_again_keeps_the_tunnel_figures_the_engine_counted(js, tmp_path):
+    await _world(tmp_path)
+    tunnel = {"rx_bytes": 5, "tx_bytes": 2, "total_bytes": 7, "total_gb": 0.0, "shares": None, "measured_from": "x"}
+    async with db.session_factory()() as session:
+        session.add(CostNight(owner=OWNER, night=NIGHT, total_usd=0.0, sessions=0, data={"tunnel": tunnel}))
+        await session.commit()
+    async with db.session_factory()() as session:
+        await cost_report.report_night(session, OWNER, NIGHT, tmp_path)
+        await session.commit()
+    async with db.session_factory()() as session:
+        row = (await session.execute(select(CostNight))).scalar_one()
+        assert row.data["tunnel"] == tunnel and row.sessions == 5 and "total" in row.data
+
+
+async def test_the_day_is_worked_out_again_once_at_its_end_and_marked_final(js, tmp_path, monkeypatch):
+    """A row built early is replaced once by the day's last word (`note_final`), then left alone (found 2026-12-03)."""
+    monkeypatch.setattr(cost_report, "utc_now", lambda: datetime(2026, 10, 19, 10, 0, tzinfo=UTC))
+    monkeypatch.setattr(cost_report, "_FINALISED", set())
+    await _world(tmp_path)
+    async with db.session_factory()() as session:
+        assert await cost_report.note_night(session, OWNER, tmp_path)
+        await session.commit()
+        early = (await session.execute(select(CostNight))).scalar_one()
+        assert "final" not in early.data
+    _session(tmp_path, "writer", "late", [
+        _prompt("Call jobs.packet for the packet waiting"), _assistant("m9", SONNET, w1h=250_000)])  # $1.00 more
+    async with db.session_factory()() as session:
+        again = await cost_report.note_final(session, OWNER, NIGHT, tmp_path, datetime(2026, 10, 19, 10, 0, tzinfo=UTC))
+        await session.commit()
+        assert again and again["final"] is True and again["total"]["usd"] == pytest.approx(5.7)
+        row = (await session.execute(select(CostNight))).scalar_one()
+        assert row.data["final"] is True and row.total_usd == pytest.approx(5.7)
+        assert await cost_report.note_final(
+            session, OWNER, NIGHT, tmp_path, datetime(2026, 10, 19, 10, 5, tzinfo=UTC)) is None, "once"
+
+
+# --- 50.5 G3: dollars per site learned ----------------------------------------------------------------------------
+
+
+async def test_site_sessions_are_priced_per_site_learned_and_the_review_shares_the_unit(js):
+    from app.sites.models import Project, Site
+
+    async with db.session_factory()() as session:
+        sites = [Site(owner=OWNER, url=f"https://s{i}.example.test/", kind="employer", created_at=INSIDE)
+                 for i in range(3)]
+        session.add_all(sites)
+        await session.flush()
+        projects = [Project(owner=OWNER, site_id=s.id, title="t", outcome="o", finished_at=INSIDE) for s in sites]
+        session.add_all(projects)
+        await session.flush()
+        for p in projects[:2]:  # two accepted, one given up
+            session.add(TrailEvent(owner=OWNER, at=INSIDE, actor="app", who="resumebot", event="project_finished",
+                                   sentence="done", link_kind="project", link_id=p.id))
+        await session.commit()
+        one = {"kind": "site", "turns": 1, "tokens": {}, "models": {}, "usd": 3.0, "seconds": 0.0, "id": "a",
+               "packet_id": None, "role_id": None}
+        two = {**one, "kind": "site_review", "usd": 1.0, "id": "b"}
+        report = await cost_report.build(session, OWNER, NIGHT, [one, two], START, START + timedelta(hours=6))
+    assert report["kinds"]["site"]["unit"] == "site learned" and report["kinds"]["site"]["units"] == 2
+    assert report["kinds"]["site"]["per_unit_usd"] == 1.5
+    assert report["kinds"]["site_review"]["unit"] == "site learned"
+    assert report["kinds"]["site_review"]["per_unit_usd"] == 0.5
+
+
+# --- the kinds that were `parser` or `other` (docs/PRD.md path 50.5, G12) ---------------------------------------------
+
+
+@pytest.mark.parametrize("prompt,tools,kind", [
+    ("Call jobs.match_next for the check the owner asked for, judge each item", set(), "checker"),
+    ("This run was started by: a check. Call jobs.gaps for what is waiting: a line to draft", set(), "gaps"),
+    ("This run was started by: mail. Call jobs.mail for the messages waiting to be classed", set(), "mail"),
+    ("This run was started by: a prep. Call jobs.coach for the job waiting for you", set(), "coach"),
+    ("Call jobs.parse_next for the posting or resume the owner gave", {"jobsearch__jobs_parse_next"}, "parser"),
+    ("Call jobs.titles_next once for your batch of titles", {"jobsearch__jobs_titles_next"}, "titles"),
+    ("something old nobody knows", set(), "other"),
+])
+def test_each_claude_kind_with_its_own_opening_has_its_own_cost_kind(prompt, tools, kind):
+    assert cost_report.kind_of(prompt, tools) == kind
+
+
+def test_a_parser_session_that_only_ranked_is_the_rank_kind_and_a_mixed_one_stays_the_parser():
+    prompt, tools = "Call jobs.parse_next for the posting", {"jobsearch__jobs_parse_next"}
+    assert cost_report.kind_of(prompt, tools, {"rank"}) == "rank"
+    assert cost_report.kind_of(prompt, tools, {"rank", "recipe"}) == "parser"
+    assert cost_report.kind_of(prompt, tools, set()) == "parser"
+
+
+def test_a_title_session_that_only_tagged_roles_is_the_tags_kind():
+    prompt, tools = "Call jobs.titles_next once for your batch", {"jobsearch__jobs_titles_next"}
+    assert cost_report.kind_of(prompt, tools, {"role"}) == "tags"
+    assert cost_report.kind_of(prompt, tools, {"role", "facts"}) == "titles"
+
+
+def test_the_session_reader_finds_the_modes_a_parse_or_title_reply_was_handed(tmp_path):
+    ranked = _session(tmp_path, "scout", "r1", [
+        _prompt("Call jobs.parse_next for the posting"),
+        _assistant("m1", HAIKU, out=10, content=_tool_use("mcp__jobsearch__jobs_parse_next")),
+        _tool_result('{"ok":true,"id":"x","kind":"rank","text":"t"}'),
+    ])
+    tagged = _session(tmp_path, "scout", "t2", [
+        _prompt("Call jobs.titles_next once for your batch"),
+        _assistant("m1", HAIKU, out=10, content=_tool_use("mcp__jobsearch__jobs_titles_next")),
+        _tool_result('{"ok":true,"postings":[{"id":"ab","kind": "role","title":"t"}]}'),
+    ])
+    assert cost_report.read_session(ranked, PRICED)["kind"] == "rank"
+    assert cost_report.read_session(tagged, PRICED)["kind"] == "tags"
+
+
+async def test_the_new_kinds_have_units_counted_from_the_rows_in_the_window(js, tmp_path):
+    from app.jobsearch.models import CheckJob, GapCoachJob, GapRun, MailMessage, RoleRank, RoleTagJob
+    async with db.session_factory()() as session:
+        roles = [Opportunity(owner=OWNER, slug=f"role-{n}", match_key=f"role-{n}", title=f"Role {n}",
+                             company="Acme Test", location="x") for n in range(2)]
+        session.add_all(roles)
+        await session.flush()
+        await rank_roles(session, {r.id: 50 for r in roles})
+        await session.flush()
+        for role, at in zip(roles, (INSIDE, START - timedelta(days=1)), strict=True):  # one inside, one before
+            (await session.execute(select(RoleRank).where(RoleRank.role_id == role.id))).scalar_one().created_at = at
+        session.add(MailMessage(owner=OWNER, message_key="k1", sender="a", sender_key="a", subject="s", day=NIGHT,
+                                state="classed", decided_by="model", read_at=INSIDE))
+        session.add(MailMessage(owner=OWNER, message_key="k2", sender="a", sender_key="a", subject="s", day=NIGHT,
+                                state="classed", decided_by="rules", read_at=INSIDE))
+        session.add(CheckJob(owner=OWNER, scope="pursued", state="done", finished_at=INSIDE))
+        run = GapRun(owner=OWNER, title="t", state="done", finished_at=INSIDE)
+        session.add(run)
+        await session.flush()
+        session.add(GapCoachJob(owner=OWNER, run_id=run.id, mode="ask", state="done", finished_at=INSIDE))
+        session.add(RoleTagJob(owner=OWNER, status="done", started_at=INSIDE, counts={"tagged": 7, "total": 9}))
+        await session.commit()
+    async with db.session_factory()() as session:
+        units = await cost_report.unit_counts(session, OWNER, START, START + timedelta(hours=24))
+    assert (units["rank"], units["mail"], units["checker"], units["gaps"], units["coach"], units["tags"]) == (
+        1, 1, 1, 1, 1, 7)
+    assert [cost_report.UNIT_NAMES[k] for k in ("rank", "mail", "coach", "gaps", "checker", "tags")] == [
+        "role ranked", "message read", "gap coached", "gap run", "role checked", "role tagged"]
+
+
+def test_each_new_kind_belongs_to_a_function():
+    from app.jobsearch.work import functions
+    assert cost_report.KIND_FUNCTION["mail"] == functions.MAIL
+    assert cost_report.KIND_FUNCTION["coach"] == functions.COACHING
+    assert cost_report.KIND_FUNCTION["rank"] == functions.PARSING
+    assert cost_report.KIND_FUNCTION["tags"] == functions.SCREENING_TITLES
+    assert cost_report.KINDS.index("rank") < cost_report.KINDS.index("other")

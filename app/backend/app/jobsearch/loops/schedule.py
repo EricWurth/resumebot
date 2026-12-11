@@ -6,22 +6,26 @@ import logging
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
 from app import settings as app_settings
+from app.jobsearch import facts
 from app.jobsearch.browser import go_checks
 from app.jobsearch.gating import check as gating
 from app.jobsearch.gating import gate_facts
 from app.jobsearch.missions import core as missions
+from app.jobsearch.missions import record
 from app.jobsearch.models import Todo
 from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.pool import core as pool
 from app.jobsearch.pool import cost_report
-from app.jobsearch.work import dispatcher, queue, wake
+from app.jobsearch.profile import store as profile_store
+from app.jobsearch.work import dispatcher, queue, schedule_gate, wake
+from app.jobsearch.work import hours as night
 from app.jobsearch.work.queue import consume, coverage, topics
 from app.settings import settings
 from app.sites import agent_calls, wake_ops
@@ -76,11 +80,62 @@ async def settle_opened(now: datetime | None = None) -> int:
     now = now or datetime.now(UTC)
     if _opened_read is not None and now - _opened_read < OPENED_MAIL_EVERY:
         return 0
+    async with db.read_session_factory()() as reader:  # the look at the clock takes no writer's turn
+        # The mailbox is read only in a ticked hour of the mail's grid, and while search activity runs
+        # (docs/PRD.md 25.10): no look is made, and none counted, outside them.
+        profile = await profile_store.current(reader, settings.owner)
+        if not await schedule_gate.running(reader, settings.owner, profile.settings, record.READ_MAIL, now):
+            return 0
     _opened_read = now
     async with db.session_factory()() as session:
         moved = await go_checks.applied_by_mail(session, settings.owner, now)
         await session.commit()
     return moved
+
+
+#: The day Go's pre-check was made for, by owner, and the checks in flight (the engine's own memory, never shown).
+_go_prechecked: dict[str, date] = {}
+#: The engine fact that keeps that day across a restart (`facts`): the day's start, as a date.
+PRECHECK_FACT = "go_precheck:checked"
+_go_checks_running: set[asyncio.Task] = set()
+
+
+async def start_go_precheck(owner: str, now: datetime | None = None) -> bool:
+    """Go's pre-check of the next batch of roles (`go_checks.precheck`), once a day, in the first ticked hour of the
+    "Open my apply tabs" grid (docs/PRD.md 25.10, the owner, 2026-11-28: the apply tabs get a grid of their own and the
+    pre-check follows it; the pre-check hours setting is retired). With nothing ticked there is no pre-check, and a
+    paused schedule makes none. It starts the check in the background and returns True; the hour is not made up if the
+    app was down for it."""
+    now = now or datetime.now(UTC)
+    day = night.day_of(now)
+    if _go_prechecked.get(owner) == day:
+        return False
+    async with db.read_session_factory()() as reader:
+        profile = await profile_store.current(reader, owner)
+        paused = await schedule_gate.paused(reader, owner)
+        made = await facts.get(reader, owner, PRECHECK_FACT)
+    first = night.first_ticked_of_day(profile.settings, record.GO, day)
+    if paused or first is None or not night.in_ticked(profile.settings, record.GO, now) or (
+            night.cell_start(now) != first):
+        return False
+    if made == day.isoformat():  # kept in a fact too: a restart in the hour does not repeat it
+        _go_prechecked[owner] = day
+        return False
+    async with db.session_factory()() as session:
+        await facts.put(session, owner, PRECHECK_FACT, day.isoformat())
+        await session.commit()
+    _go_prechecked[owner] = day
+
+    async def run() -> None:
+        try:
+            await go_checks.precheck(owner)
+        except Exception:  # Go checks in full instead
+            log.warning("the pre-check for Go failed", exc_info=True)
+
+    task = asyncio.create_task(run())
+    _go_checks_running.add(task)
+    task.add_done_callback(_go_checks_running.discard)
+    return True
 
 
 #: How long `pipeline_turn` waits for the turn it asked for, and how often it looks.
@@ -254,8 +309,8 @@ async def pipeline_pass(owner: str | None = None) -> bool:
 async def schedule_loop() -> None:
     while True:
         await schedule_pass()
-        try:  # at the end of the off-hours window: Go's checks on the next batch, in the background (go_checks.py)
-            go_checks.start_precheck(settings.owner)
+        try:  # in the first ticked hour of the apply tabs' grid: Go's checks on the next batch, in the background
+            await start_go_precheck(settings.owner)
         except Exception:
             log.warning("the night's pre-check for Go did not start", exc_info=True)
         try:  # roles Go opened become Applied when the owner's mail confirms the application (`go_checks`)

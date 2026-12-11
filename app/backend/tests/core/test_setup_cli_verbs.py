@@ -11,6 +11,8 @@ from app import main_cli, setup_cli
 OWNER = "Sam Example"
 ZONE = "Asia/Tokyo"
 
+pytestmark = pytest.mark.usefixtures("copy_schema")
+
 
 @pytest.fixture(autouse=True)
 def _no_real_file_limits(monkeypatch):
@@ -20,7 +22,6 @@ def _no_real_file_limits(monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
     monkeypatch.delenv(setup_cli.DATA_VARIABLE, raising=False)
-    monkeypatch.setattr(setup_cli, "documents_folder", lambda: tmp_path / "Docs")
     monkeypatch.setattr(setup_cli, "startup_folder", lambda: tmp_path / "Startup")
     monkeypatch.setattr(setup_cli, "_set_user_variable", lambda name, value: pytest.fail("the real registry"))
 
@@ -159,7 +160,7 @@ def test_start_before_init_refuses_and_starts_nothing(tmp_path, monkeypatch, cap
     assert launches.calls == []
 
 
-def test_start_on_windows_runs_a_one_off_task_with_no_logon_trigger_and_waits_for_the_app(
+def test_start_on_windows_registers_the_task_with_one_logon_trigger_runs_it_now_and_waits_for_the_app(
         folder, monkeypatch, capsys, clock):
     shell, launches = Shell(), Launches()
     monkeypatch.setattr(setup_cli.sys, "platform", "win32")
@@ -168,7 +169,11 @@ def test_start_on_windows_runs_a_one_off_task_with_no_logon_trigger_and_waits_fo
     asked = answers_after(monkeypatch, 3)
     assert setup_cli.start(["--data", str(folder)]) == 0
     script, = shell.scripts("Register-ScheduledTask")
-    assert "-AtLogOn" not in script and "-Trigger" not in script
+    # The owner, 2026-12-10 (old: no trigger, 2026-11-16 "Kill the autostart"; new: one at sign-in, never a repetition).
+    assert script.count("New-ScheduledTaskTrigger -AtLogOn") == 1 and "-Trigger $trigger" in script
+    assert "WindowsIdentity]::GetCurrent().Name" in script and "-User $user" in script
+    assert "Repetition" not in script and "-RepetitionInterval" not in script and "-Once" not in script
+    assert "start-watch" not in script
     assert "-RunLevel" not in script and "Highest" not in script  # no administrator
     assert f"-TaskName '{setup_cli.ONE_OFF_TASK}'" in script
     assert "stack.py" in script and str(folder) in script and script.count("start'") >= 1
@@ -187,7 +192,7 @@ def test_start_on_windows_no_longer_cleans_up_the_old_logon_task_that_is_the_sho
     monkeypatch.setattr(setup_cli, "_launch", launches)
     answers_after(monkeypatch, 1)
     assert setup_cli.start(["--data", str(folder)]) == 0
-    assert shell.scripts("Unregister-ScheduledTask") == []
+    assert shell.scripts(f"Unregister-ScheduledTask -TaskName '{setup_cli.TASK_NAME}'") == []  # the logon task stays
     assert shell.scripts(f"Get-ScheduledTask -TaskName '{setup_cli.TASK_NAME}'") == []  # the old logon task: not asked
     script, = shell.scripts("Register-ScheduledTask")  # always its own one-off
     assert f"-TaskName '{setup_cli.ONE_OFF_TASK}'" in script

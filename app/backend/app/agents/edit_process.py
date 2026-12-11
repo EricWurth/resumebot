@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import owner_keys
 from app.errors import DomainError
+from app.jobsearch.profile.store import MOST_VERSIONS
 from app.settings import VERSION
 from app.textutil import squash
 
@@ -212,7 +213,7 @@ async def history(session: AsyncSession, key: str) -> dict:
 async def version_xml(session: AsyncSession, key: str, number: int) -> dict:
     """One earlier version's file, to look at."""
     known(key)
-    if number < 1:
+    if not 1 <= number <= MOST_VERSIONS:
         raise NotFound("there is no such version")
     xml = await versions.xml_of(session, entity(), key, number)
     if xml is None:

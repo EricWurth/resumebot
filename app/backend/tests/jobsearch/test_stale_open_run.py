@@ -26,7 +26,8 @@ async def _open_run(session, seen_minutes_ago: int):
 
 async def _label(session) -> str | None:
     conn = await roster.connection_by_slug(session, OWNER, roster.SCOUT)
-    return roster._session_state(conn, await roster.work_of(session, OWNER, conn), datetime.now(UTC))
+    return roster._session_state(conn, await roster.work_of(session, OWNER, conn), datetime.now(UTC),
+                                 await roster.clocks(session, OWNER))
 
 
 async def test_a_stale_open_run_is_picked_up_at_check_in_and_keeps_its_staged_reports(js):

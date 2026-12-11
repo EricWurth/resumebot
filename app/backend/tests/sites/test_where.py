@@ -93,6 +93,22 @@ async def test_seeding_makes_one_site_per_employer_with_an_address_and_the_known
         assert await skills.current_skill(session, sites["https://borealis.example.test/jobs"].id) is None
 
 
+async def test_no_site_is_made_at_a_job_systems_front_page_but_one_is_at_a_company_board(js):
+    """PRD 29.2 (found 2026-11-26): a site at a system's bare front page asked "which company's board?" and nobody
+    could answer. A board of one company is a site as before."""
+    from app.jobsearch import ats
+
+    front = f"https://{ats.SYSTEMS[SYSTEM_A].domains[0]}/"
+    async with db.session_factory()() as session:
+        await _employer(session, "Nowhere", careers=front)
+        await _employer(session, "Maple", board_url=MAPLE_BOARD, system=SYSTEM_A, board=board_of("maple"))
+        assert where.bare_system_page(front) and not where.bare_system_page(MAPLE_BOARD)
+        # the intended breadth: any page of the system's host that names no company's board is nobody's site
+        assert where.bare_system_page(front + "about/careers-help")
+        await where.seed_employer_sites(session, OWNER)
+        assert set(await _sites(session)) == {MAPLE_BOARD}
+
+
 async def test_a_site_starts_on_for_a_watched_employer_or_a_known_system_and_off_with_no_runbook(js):
     # Edited with PRD 29.10 (a site that holds a runbook is switched on). Old: a site on a known job system started off,
     # and was working only once the owner switched it on. New: its reader switches it on when it is made.
@@ -144,6 +160,36 @@ async def test_an_address_the_owner_added_becomes_its_employers_site_and_two_emp
         await where.seed_employer_sites(session, OWNER)
         assert len(await _sites(session)) == 1
         assert added.employer_id in (acme.id, twin.id) and added.on and added.added_by == "owner"
+
+
+async def test_adding_a_board_address_with_a_language_part_switches_on_the_employers_site(js):
+    """Found 2026-11-24: the address of a board written with a language part (`/en-US/`) made a second row beside the
+    employer's site, which holds the same board without it."""
+    from app.jobsearch.adapters._address import LOCALE  # noqa: F401  (the part under test is a language)
+
+    plain = board_link(SYSTEM_A, "locale-co")
+    async with db.session_factory()() as session:
+        employer = await _employer(session, "Locale Co", careers=plain, system=SYSTEM_A, board=board_of("locale-co"))
+        await where.seed_employer_sites(session, OWNER)
+        [site] = list((await _sites(session)).values())
+        await where.switch(session, OWNER, site.id, False)
+        head, _, tail = plain.partition("//")
+        host, _, path = tail.partition("/")
+        spoken = f"{head}//{host}/en-US/{path}"
+        added = await where.add(session, OWNER, spoken, "job_board")
+        assert added.id == site.id and added.on
+        assert len(await _sites(session)) == 1 and employer.check_directly is True
+
+
+async def test_adding_a_board_address_finds_the_site_that_holds_the_same_board_and_an_unknown_board_makes_a_row(js):
+    async with db.session_factory()() as session:
+        await _employer(session, "Maple Co", careers=MAPLE_BOARD, system=SYSTEM_A, board=board_of("maple"))
+        await where.seed_employer_sites(session, OWNER)
+        [site] = list((await _sites(session)).values())
+        again = await where.add(session, OWNER, MAPLE_BOARD.upper().replace("HTTPS", "https"), "job_board")
+        assert again.id == site.id
+        other = await where.add(session, OWNER, board_link(SYSTEM_A, "unknown-co"), "job_board")
+        assert other.id != site.id and len(await _sites(session)) == 2
 
 
 # --- adding, switching ----------------------------------------------------------------------------------------------
@@ -246,7 +292,8 @@ async def test_the_routes_list_add_and_switch_and_a_switch_starts_nothing(client
     assert rows[0]["on"]
     assert set(rows[0]) == {
         "id", "url", "kind", "label", "on", "employer_id", "state", "off_by", "off_note", "off_at", "by_code", "status",
-        "skill", "needs", "roles", "added_by", "list", "read_by", "read_found", "read_note", "created_at"}
+        "skill", "needs", "roles", "bot_checks", "cloudflare_seen_at", "added_by", "list", "read_by", "read_found",
+        "read_note", "created_at"}
     assert (rows[0]["list"], rows[0]["read_by"]) == ("search", "app")
     made = await client.post("/api/v1/sites", json={"url": "https://board.example.test/jobs", "kind": "job_board"})
     assert made.status_code == 200 and made.json()["on"] is True and made.json()["state"] == "waiting"
@@ -566,6 +613,7 @@ async def test_the_listing_says_where_each_site_stands(js):
         assert row == {"id": str(acme_site.id), "url": "https://acme.example.test/jobs", "kind": "employer",
                        "label": "Acme", "on": True, "employer_id": str(acme.id), "state": "working",
                        "status": "Read nightly", "skill": {"version": 1, "kind": "adapter"}, "needs": None, "roles": 0,
+                       "bot_checks": 0, "cloudflare_seen_at": None,
                        "added_by": "app", "list": "search", "read_by": "app", "read_found": None, "read_note": None,
                        "off_by": None, "off_note": None, "off_at": None, "by_code": True,
                        "created_at": iso_utc(acme_site.created_at)}
@@ -603,3 +651,22 @@ async def test_a_job_systems_portal_address_with_a_public_id_in_its_path_is_take
     async with db.session_factory()() as session:
         site = await where.add(session, OWNER, portal, "employer")
         assert site.url == portal
+
+
+# --- a stopped host spends no session on a site project ---------------------------------------------------------------
+
+
+async def test_a_project_on_a_stopped_host_is_not_offered_until_the_stop_ends(js, monkeypatch):
+    from app.jobsearch.fetch import host_stops
+
+    async with db.session_factory()() as session:
+        await roster.ensure_roster(session, OWNER)
+        await load_profile(session, OWNER)
+        stopped, fine = await _project(session, "https://stopped.example.test/jobs"), await _project(
+            session, "https://fine.example.test/jobs")
+        stops = {"stopped.example.test": "a bot check stays on its page"}
+        monkeypatch.setattr(host_stops, "stopped_reason", lambda host, now=None: next(
+            (why for h, why in stops.items() if h in host), None))
+        assert [w["project"].id for w in await site_tools.waiting_projects(session, OWNER)] == [fine.id]
+        stops.clear()  # the stop ended: the host's state changed
+        assert {w["project"].id for w in await site_tools.waiting_projects(session, OWNER)} == {stopped.id, fine.id}

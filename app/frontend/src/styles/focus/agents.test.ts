@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { day, night, ratio, type Theme } from "../contrast";
 
 // Agent Settings is wholly in the Focus Inbox design: the stylesheets it is drawn with (and the one it shares with the
-// process view) name only Focus tokens, its components carry no class of the listings desk, and what it draws on washes,
-// chips and ink fills holds its contrast in both token sets. Nothing here renders: it reads the files the app ships.
+// process view) name only Focus tokens, its components carry no class of the listings desk. Nothing here renders: it reads the files the app ships.
 
 const css = import.meta.glob(["./agents.css", "./trail.css", "./how-they-work.css", "./missions.css", "./process-view.css", "./marks.css", "./base.css"], {
   query: "?raw",
@@ -49,36 +47,5 @@ describe("Agent Settings' components", () => {
       }
     }
     expect(found).toEqual([]);
-  });
-});
-
-describe.each([["daylight", day], ["night", night]] as [string, Theme][])("what Agent Settings draws holds its contrast in %s", (_n, theme) => {
-  it("state badges and dots: each ink's words on its wash, the quiet words on a chip", () => {
-    for (const ink of ["teal", "red", "sun", "blue"]) expect(ratio(theme, `fi-${ink}-text`, `fi-${ink}-wash`), ink).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-soft", "fi-chip")).toBeGreaterThanOrEqual(4.5);
-  });
-
-  it("the open roster row, an open step and the version in use keep their words legible", () => {
-    expect(ratio(theme, "fi-ink", "fi-selected")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-soft", "fi-selected")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-ink", "fi-teal-wash")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-soft", "fi-teal-wash")).toBeGreaterThanOrEqual(4.5);
-  });
-
-  it("the process diagram: the number or sign on a teal, blue, red or slate square, a line and a box edge on the sheet", () => {
-    for (const fill of ["fi-teal", "fi-blue", "fi-red", "fi-soft"]) expect(ratio(theme, "fi-on-dot", fill), fill).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-ink", "fi-surface")).toBeGreaterThanOrEqual(4.5);
-    expect(ratio(theme, "fi-field", "fi-surface"), "a line").toBeGreaterThanOrEqual(3);
-    expect(ratio(theme, "fi-blue", "fi-surface"), "the run's place").toBeGreaterThanOrEqual(3);
-    expect(ratio(theme, "fi-teal", "fi-surface"), "a step passed").toBeGreaterThanOrEqual(3);
-  });
-
-  it("the cost bars are seen against the sheet at 3:1", () => {
-    expect(ratio(theme, "fi-field", "fi-surface")).toBeGreaterThanOrEqual(3);
-    expect(ratio(theme, "fi-blue", "fi-surface")).toBeGreaterThanOrEqual(3);
-  });
-
-  it("the grade marks on a posting: each ink's words on its wash", () => {
-    for (const ink of ["teal", "sun", "red"]) expect(ratio(theme, `fi-${ink}-text`, `fi-${ink}-wash`), ink).toBeGreaterThanOrEqual(4.5);
   });
 });

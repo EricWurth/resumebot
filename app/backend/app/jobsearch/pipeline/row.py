@@ -38,7 +38,9 @@ and its `new` tag says why: the row carries the bonus as `first_hours_bonus` (20
 **The note** (`next`) is worded here and nothing on the screen rewrites it: the first of the rules in `_next` that
 matches. It is there only when the owner acts on it or something is wrong (docs/PRD.md 24.18): a gate that stopped the
 role, with its reason; a posting the page did not confirm, or the browser could not check; a packet that failed or is
-held; Launch skipping the role; the browser giving up; a read that failed or graded nothing; a pay band mostly under the
+held; Launch skipping the role; the browser giving up; an unread First Impression role above the bar (a challenger)
+with the one reason the deck holds for it and when that ends (`_challenge_words`, `pipeline.Why`, docs/PRD.md 24.15b,
+24.18); a read that failed or graded nothing; a pay band mostly under the
 floor; the opened role waiting to be marked Applied; the reason a role closed. What a stage does as a matter of course
 (waits to be read, is with the analyst, waits for the employer, a packet to build, a posting found open) is not said:
 the stage and the number say all there is, and `next` is None.
@@ -56,31 +58,36 @@ import re
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any, Literal, NotRequired, TypedDict
 
 from sqlalchemy import ColumnElement, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer, load_only
+from sqlalchemy.orm import load_only
 
 from app import db
-from app.jobsearch import stages
+from app.jobsearch import go_notes, stages
 from app.jobsearch.browser import go_checks
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.fit import freshness, scoring
 from app.jobsearch.measures.pay_place import (
+    CURRENCY_DEFAULT,
     below_floor_words,
+    hourly_range,
     is_part_time,
     mostly_below_floor,
     parse_comp_text,
+    says_hourly,
+    sign_of,
 )
 from app.jobsearch.models import JobPosting, Opportunity, Packet
-from app.jobsearch.pipeline import board, ended, stored_order
+from app.jobsearch.pipeline import board, company_name, ended, placement, stored_order
 from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.pipeline import from_posting as role_from_posting
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
 from app.jobsearch.states import PacketState
+from app.jobsearch.work import hours
 from app.timeutil import aware, iso_or_none, owner_today, owner_zone, utc_now
 
 log = logging.getLogger(__name__)
@@ -95,6 +102,20 @@ PAGE_SIZE = 50
 #: (`role_from_posting.waiting_added_where`), not roles yet. A page is this many.
 ADDED_LINKS_PAGE = 50
 
+#: What a challenger's card says for each reason the deck holds for it (`pipeline.Why`, docs/PRD.md 24.15b, 24.18): the
+#: one wording of each. A reason that has a time (`Challenge.until`) is followed by it, in the owner's own time
+#: (`_challenge_words`); no wording names a site.
+CHALLENGE_WORDS: dict[pipeline.Why, str] = {
+    pipeline.Why.READING: "Being read now",
+    pipeline.Why.READ_NEXT: "Marked to be read next",
+    pipeline.Why.LOOKUP_NEXT: "Looking for it on the employer's own site",
+    pipeline.Why.BOARD_STOPPED: "Waiting for its job board, which is stopped",
+    pipeline.Why.EMPLOYER_GAP: placement.GAP_WORDS[0].upper() + placement.GAP_WORDS[1:],
+    pipeline.Why.WAITING_FOR_FACT: "Waiting for a fact it needs",
+    pipeline.Why.WAITING_FOR_RANKING: "Waiting for the other roles to be ranked",
+    pipeline.Why.GIVEN_UP: "Its posting could not be found",
+    pipeline.Why.NO_ITEM: "Waiting to be given its work",
+}
 #: Lanes where the work is ahead: ordered by `pipeline.order`.
 _QUEUED = (stages.FIRST_IMPRESSION, stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH)
 #: What a Ready to Launch role says while its research is being made again: it stays in its lane and is passed over
@@ -162,6 +183,9 @@ class Row(TypedDict):
     #: The role's number (`pipeline.shown`: the number the list is sorted by, with the first hours' bonus and less the
     #: stale penalty, so a new role can show more than 100); None for a role with no score.
     score: int | None
+    #: Whether `score` is an estimate (owner 1, 2026-11-28): the role's Haiku rank as written, not yet read by Sonnet.
+    #: The card prints it as "est. 70". False for a read role's score and for a role with no score.
+    score_estimate: bool
     #: What is wrong with the role or waits on the owner, in words (docs/PRD.md 24.18): nothing on the screen rewrites
     #: it. None for the normal run of a stage, and for an added link.
     next: str | None
@@ -207,13 +231,17 @@ class Column(TypedDict):
 # --- the interface --------------------------------------------------------------------------------------------------
 
 
-async def row(session: AsyncSession, owner: str, role_id: uuid.UUID) -> Row:
+async def row(session: AsyncSession, owner: str, role_id: uuid.UUID, *,
+              boards: frozenset[str] | None = None) -> Row:
     """One role's row whole, as its column shows it: what a move or a star answers with, and the top of the role's own
-    page. Raises `board.NoSuchRole` for an id that is no role of the owner's."""
+    page. Raises `board.NoSuchRole` for an id that is no role of the owner's. `boards`: the owner's job board hosts
+    (`follow.job_board_hosts`), when the caller has read them for the same request already."""
     role = await session.get(Opportunity, role_id)
     if role is None or role.owner != owner:
         raise board.NoSuchRole("no such role")
-    facts = await _page_facts(session, owner, await _owner_facts(session, owner), [role])
+    owner_facts = await _owner_facts(session, owner)
+    owner_facts.boards = boards
+    facts = await _page_facts(session, owner, owner_facts, [role])
     return _shape(role, facts)
 
 
@@ -256,8 +284,10 @@ async def columns(session: AsyncSession, owner: str, key: str | None = None, *, 
     if key is not None and not lanes and key != board.ADDED_LINKS:
         raise board.NoSuchColumn(f"there is no column called {key}")
     out: list[Column] = []
-    if key in (None, board.ADDED_LINKS):
-        out.append(await _added_links(session, owner, max(added_links or ADDED_LINKS_PAGE, 1), on, target_role))
+    added: tuple[int, list[JobPosting]] | None = None
+    owner_facts: _Facts | None = None
+    if key in (None, board.ADDED_LINKS):  # its cards are made once the owner's pay currency is known (below)
+        added = await _added_rows(session, owner, max(added_links or ADDED_LINKS_PAGE, 1), target_role)
     if lanes:
         owner_facts = await _owner_facts(session, owner)
         await _settle_order(session, owner, owner_facts.now)
@@ -282,6 +312,9 @@ async def columns(session: AsyncSession, owner: str, key: str | None = None, *, 
             if paged and page:
                 column["page"], column["pages"] = page, max(math.ceil(column["count"] / step), 1)
             out.append(column)
+    if added is not None:
+        currency = owner_facts.currency if owner_facts else await _currency(session, owner)
+        out.insert(0, _added_column(*added, on, currency))
     return out
 
 
@@ -326,6 +359,8 @@ class _Facts:
     rules: pipeline.QueueRules
     #: The lowest pay the owner's gate checks, or 0 when it checks none.
     floor: int
+    #: The currency the owner's pay is read and shown in (Hard pass: Pay is in).
+    currency: str = CURRENCY_DEFAULT
     #: Each shown role's First Impression estimate, if it has one.
     ranks: dict[uuid.UUID, int] = field(default_factory=dict)
     #: The shown roles the ranker ruled out on a gate, with the line in which it named the gate (`pipeline.ranked`).
@@ -340,6 +375,13 @@ class _Facts:
     #: The owner's job board hosts (`follow.job_board_hosts`), read by the first lane that has cards and kept on the
     #: owner's facts for the lanes after it.
     boards: frozenset[str] | None = None
+    #: The challengers on the page (`pipeline.ledger_of_stored`): the unread First Impression roles above the bar, each
+    #: with the one reason the deck holds for it and when that ends (docs/PRD.md 24.15b). The card says it.
+    challenges: dict[uuid.UUID, pipeline.Challenge] = field(default_factory=dict)
+    #: The owner's settings, for what the board's browser may read while it is signed out.
+    settings: Any = None
+    #: The employer's name for each shown role stored with a host as its company (`company_name`).
+    companies: dict[uuid.UUID, str] = field(default_factory=dict)
 
 
 async def _owner_facts(session: AsyncSession, owner: str) -> _Facts:
@@ -347,7 +389,8 @@ async def _owner_facts(session: AsyncSession, owner: str) -> _Facts:
     profile = await profile_store.current(session, owner)
     gates = profile.gates
     floor = (gates.compensation.amount or 0) if gates.checks_pay() else 0
-    return _Facts(owner_today(), utc_now(), scoring.bounds(profile), pipeline.queue_rules_of(profile.settings), floor)
+    return _Facts(owner_today(), utc_now(), scoring.bounds(profile), pipeline.queue_rules_of(profile.settings), floor,
+                  gates.pay_currency, settings=profile.settings)
 
 
 async def _page_facts(session: AsyncSession, owner: str, facts: _Facts, rows: list[Opportunity], *,
@@ -360,9 +403,10 @@ async def _page_facts(session: AsyncSession, owner: str, facts: _Facts, rows: li
     grades = await analysis.reads_graded(session, ids)
     ranked = await pipeline.ranked(session, owner, ids)
     return replace(
-        facts,
+        facts, challenges=await _challenges(session, owner, facts, rows),
         ranks=ranked.estimates, gates=await pipeline.gate_reasons(session, owner, ranked.gate_zeros),
         posted=await freshness.posted_by_role(session, owner, rows, boards=facts.boards),
+        companies=await company_name.shown_for(session, rows),
         reads=set(grades), graded={i for i, graded in grades.items() if graded},
         packets=await _newest_packets(session, ids),
         asks=await _asks(session, ids) if asks is None else asks)
@@ -443,24 +487,89 @@ def _posting_day() -> ColumnElement:
     return case((posted.is_(None), seen), (seen.is_(None), posted), (posted < seen, posted), else_=seen)
 
 
-async def _added_links(session: AsyncSession, owner: str, size: int, on: date, target_role: str | None) -> Column:
-    """The added links waiting to be read, newest first by the day their cards say (`_shape_posting`: the posting's
-    posted day, `freshness.posted_basis`), so the ages go up down the column; of one day, the one the app saw later
-    first. A posting belongs to no target role until the analyst matches it, so a column narrowed to a role is empty."""
+async def _currency(session: AsyncSession, owner: str) -> str:
+    """The currency the owner's pay is read and shown in (Hard pass: Pay is in)."""
+    return (await profile_store.current(session, owner)).gates.pay_currency
+
+
+async def _added_rows(session: AsyncSession, owner: str, size: int, target_role: str | None
+                      ) -> tuple[int, list[JobPosting]]:
+    """How many added links wait to be read, and the first `size` of them, newest first by the day their cards say
+    (`_shape_posting`: the posting's posted day, `freshness.posted_basis`), so the ages go up down the column; of one
+    day, the one the app saw later first. A posting belongs to no target role until the analyst matches it, so a column
+    narrowed to a role is empty."""
     if target_role:
-        return {"key": board.ADDED_LINKS, "label": board.ADDED_LINKS_LABEL, "count": 0, "cards": []}
+        return 0, []
     where = role_from_posting.waiting_added_where(owner)
     count = await session.scalar(select(func.count()).select_from(JobPosting).where(*where)) or 0
     day = _posting_day()
     rows = (await session.scalars(
-        select(JobPosting).where(*where).options(defer(JobPosting.text))
+        select(JobPosting).where(*where)
         .order_by(day.desc().nulls_last(), JobPosting.first_seen.desc(), JobPosting.id).limit(size))).all()
     await db.release_if_free(session)
+    return count, list(rows)
+
+
+def _added_column(count: int, rows: list[JobPosting], on: date, currency: str) -> Column:
     return {"key": board.ADDED_LINKS, "label": board.ADDED_LINKS_LABEL, "count": count,
-            "cards": [_shape_posting(p, on) for p in rows]}
+            "cards": [_shape_posting(p, on, currency) for p in rows]}
+
+
+async def _added_links(session: AsyncSession, owner: str, size: int, on: date, target_role: str | None) -> Column:
+    """The Added links column on its own (the board's call reads it with the lanes: `columns`)."""
+    count, rows = await _added_rows(session, owner, size, target_role)
+    return _added_column(count, rows, on, await _currency(session, owner) if rows else CURRENCY_DEFAULT)
 
 
 # --- the row --------------------------------------------------------------------------------------------------------
+
+
+async def _challenges(session: AsyncSession, owner: str, facts: _Facts,
+                      rows: list[Opportunity]) -> dict[uuid.UUID, pipeline.Challenge]:
+    """The challengers among `rows` and what the deck does with each (docs/PRD.md 24.15b): the unread First Impression
+    roles above the bar by their stored numbers (`takeable.challengers`, one statement, the browser's own set), with the
+    reasons of the deck's walk (`pipeline.ledger_of_stored`, the same `_why`), so the card and the deck cannot disagree
+    and a board reads no posting date, rank or bar twice. Nothing is read when no page role is First Impression."""
+    from app.jobsearch.browser import takeable  # the browser's queue reads the deck too
+
+    first = [r.id for r in rows if r.status == stages.FIRST_IMPRESSION]
+    if not first:
+        return {}
+    size = facts.settings.second_impression_size
+    looked = takeable.Looked()
+    numbers = await takeable.challengers(session, owner, size, first, looked=looked)
+    # The employers applied to are counted once for the call: the ledger, the gap-held reads and the day each gap ends
+    # all ask (each a read of every Applied move, 0.5 to 1.1 s on the live data).
+    with go_checks.gap_shared():
+        held = await pipeline.ledger_of_stored(session, owner, numbers, looked)
+        held |= await pipeline.gap_held_reads(session, owner, numbers, held)  # a read held by the gap says so too
+        return await _with_times(session, owner, facts, rows, held)
+
+
+async def _with_times(session: AsyncSession, owner: str, facts: _Facts, rows: list[Opportunity],
+                      held: dict[uuid.UUID, pipeline.Challenge]) -> dict[uuid.UUID, pipeline.Challenge]:
+    """`held` with the time the deck's ledger does not carry: the day the gap ends for a role held by the employer gap
+    (the day an application began and the owner's days). It is read only when a card needs it."""
+    out = dict(held)
+    gapped = [r for r in rows if r.id in held and held[r.id].code == pipeline.Why.EMPLOYER_GAP]
+    if gapped:
+        ends = await go_checks.gap_ends(session, owner, facts.on)
+        for r in gapped:
+            if (end := ends.get(go_checks.gap_key(r))) is not None:
+                out[r.id] = out[r.id]._replace(until=datetime.combine(end, time(), owner_zone()))
+    return out
+
+
+def _challenge_words(challenge: pipeline.Challenge, now: datetime) -> str:
+    """What a challenger's card says: the wording of its reason (`CHALLENGE_WORDS`), and, when the hold has an end,
+    when, in the owner's own time (docs/PRD.md 24.15b, 24.18: a reason and a time, no queue position or tries)."""
+    words = CHALLENGE_WORDS[challenge.code]
+    if challenge.until is None:
+        return words
+    if challenge.code == pipeline.Why.EMPLOYER_GAP:  # the day the gap ends, in the owner's own day
+        end = challenge.until.astimezone(owner_zone())
+        return f"{words} until {end.strftime('%b')} {end.day}"
+    return f"{words} until {hours.when_words(challenge.until, now)}"
 
 
 def _shape(role: Opportunity, facts: _Facts) -> Row:
@@ -468,17 +577,18 @@ def _shape(role: Opportunity, facts: _Facts) -> Row:
     day = facts.posted.get(role.id)
     hours = freshness.posting_day_hours(role, facts.on, facts.now, day)
     return {
-        "id": str(role.id), "title": role.title, "company": role.company, "status": role.status,
+        "id": str(role.id), "title": role.title, "company": facts.companies.get(role.id, role.company),
+        "status": role.status,
         "status_label": board.LABELS.get(role.status, role.status),
-        "fit_pct": scoring.percent_of(role, facts.span),
+        "fit_pct": _fit_pct(role, facts),
         # The number shown is the number the list is sorted by (`pipeline.shown`).
-        "score": _score(role, facts),
+        "score": _score(role, facts), "score_estimate": _score_is_estimate(role, facts),
         "next": _next(role, facts),
         "packet": facts.packets.get(role.id),
         "opened_at": iso_or_none(role.go_opened_at),
         "new": pipeline.in_first_hours(hours, facts.rules), "first_hours_bonus": _first_hours_points(role, facts),
         "favorite": role.favorited_at is not None, "favorited_at": iso_or_none(role.favorited_at),
-        "work": _work(role.move_type, role.location), "pay": _pay_words(role.comp, role.title),
+        "work": _work(role.move_type, role.location), "pay": _pay_words(role.comp, role.title, facts.currency),
         "ask": facts.asks.get(role.id),
         "age": _age(role, facts.on, day),
         "ended_reason": role.ended_reason if role.status in stages.ENDED else None, "ended_words": ended.words(role),
@@ -489,13 +599,32 @@ def _shape(role: Opportunity, facts: _Facts) -> Row:
     }
 
 
+#: The stages before a role's first read: a number there comes from a rank of the posting's text, or from nothing.
+_GETTING_READY = (stages.FOLLOWUP_NEEDED, stages.LANDING_ZONE, stages.CLEANSED_DATA, stages.FIRST_IMPRESSION)
+
+
+def _fit_pct(role: Opportunity, facts: _Facts) -> int | None:
+    """The role's fit as a share of what the owner's asks allow, when it has a number of its own. A role still getting
+    ready has one only from a read of it or a Haiku rank of its posting's text (`pipeline.ranked`, which ignores a role
+    the app holds no text of): the scout's own fit is made from a search result, which is not enough to score (the
+    owner, 2026-11-30, docs/PRD.md 24.24). A role past that keeps the fit its read gave it."""
+    if role.status in _GETTING_READY and role.id not in facts.reads and role.id not in facts.ranks:
+        return None
+    return scoring.percent_of(role, facts.span)
+
+
 def _score(role: Opportunity, facts: _Facts) -> int | None:
     """The number the role's card shows (`pipeline.shown`)."""
     return pipeline.shown(role, facts.ranks.get(role.id), facts.span, role.id in facts.reads, facts.on, facts.now,
                           facts.posted.get(role.id), facts.rules)
 
 
-def _shape_posting(p: JobPosting, on: date) -> Row:
+def _score_is_estimate(role: Opportunity, facts: _Facts) -> bool:
+    """Whether the card's number is Haiku's listing rank (`pipeline.RANK`) and not a read's queue score (`FIT`)."""
+    return pipeline.score(role, facts.ranks.get(role.id), facts.span, role.id in facts.reads)[1] == pipeline.RANK
+
+
+def _shape_posting(p: JobPosting, on: date, currency: str = CURRENCY_DEFAULT) -> Row:
     """A waiting posting's row: read-only, with no role behind it (`url` is the posting's own link). Its work, pay and
     age are said by the same words as a role's; its age follows the same rule, the posted day the gates count for the
     one posting (`freshness.posted_basis`): its date when it has one, held to the day the app first saw it, else that
@@ -503,14 +632,15 @@ def _shape_posting(p: JobPosting, on: date) -> Row:
     comp = p.comp
     if not (comp or "").strip() and (p.comp_min or p.comp_max):
         low, high = p.comp_min or 0, p.comp_max or 0
-        comp = f"{_k(low)}–{_k(high)}" if low and high else _k(low or high)
+        comp = f"{_k(low, currency)}–{_k(high, currency)}" if low and high else _k(low or high, currency)
     day = freshness.posted_basis(None, None, [(p.posted, p.first_seen)])
     days = day.days(on)
     return {
         "id": str(p.id), "title": p.title, "company": p.company, "status": board.ADDED_LINKS,
-        "status_label": board.ADDED_LINKS_LABEL, "fit_pct": None, "score": None, "next": None, "packet": None,
+        "status_label": board.ADDED_LINKS_LABEL, "fit_pct": None, "score": None, "score_estimate": False,
+        "next": None, "packet": None,
         "opened_at": None, "new": False, "first_hours_bonus": 0, "favorite": False, "favorited_at": None,
-        "work": _work(p.work_mode, p.location), "pay": _pay_words(comp, p.title), "ask": None,
+        "work": _work(p.work_mode, p.location), "pay": _pay_words(comp, p.title, currency), "ask": None,
         "age": {"days": days, "words": _age_words(days), "from": _age_from(day)},
         "ended_reason": None, "ended_words": None, "reason": None, "url": p.url or p.apply_url,
         "apply_url": p.apply_url, "origin": "posting", "employer_id": None,
@@ -527,7 +657,9 @@ def _next(role: Opportunity, facts: _Facts) -> str | None:
     Ready to Launch role Launch has opened says it is opened: what Go does next with the others (skips one, waits for
     its research) is not said of a role that holds its place by being open (`pipeline.rebalance` fixes it there)."""
     ready = role.status == stages.READY_TO_LAUNCH and role.go_opened_at is None
-    if ready and role.go_skip:
+    if ready and go_notes.is_note(role.go_skip):
+        words = role.go_skip  # Launch passed it over, or did not reach it: the note says when and why
+    elif ready and role.go_skip:
         words = f"Launch in Browser skips it: {role.go_skip}"
     elif ready and role.analysis_state == analysis.WAITING:
         words = RECHECKING_WORDS
@@ -535,10 +667,13 @@ def _next(role: Opportunity, facts: _Facts) -> str | None:
         words = f"The browser gave up after its tries: {role.browser_note}"
     else:
         words = _by_stage(role, facts)
+        if words is None and (challenge := facts.challenges.get(role.id)) is not None:
+            words = _challenge_words(challenge, facts.now)
     if role.status in stages.OPEN and facts.floor:
-        low, high = parse_comp_text(role.comp, part_time=is_part_time(role.title, role.comp))
+        low, high = parse_comp_text(
+            role.comp, part_time=is_part_time(role.title, role.comp), currency=facts.currency)
         if band := mostly_below_floor(low, high, facts.floor):
-            words = " · ".join(x for x in (words, below_floor_words(band)) if x)
+            words = " · ".join(x for x in (words, below_floor_words(band, facts.currency)) if x)
     return words
 
 
@@ -631,17 +766,31 @@ def _work(mode_word: str | None, location: str | None) -> Work:
     return {"mode": mode, "place": place, "words": words}
 
 
-def _k(n: int) -> str:
-    return f"${round(n / 1000)}K" if n >= 1000 else f"${n}"
+def _k(n: int, currency: str = CURRENCY_DEFAULT) -> str:
+    sign = sign_of(currency)
+    return f"{sign}{(n + 500) // 1000}K" if n >= 1000 else f"{sign}{n}"
 
 
-def _pay_words(comp: str | None, title: str | None = None) -> str:
-    """The pay a card shows: a year's range; a fractional or part-time role's hourly pay as it was written."""
-    low, high = parse_comp_text(comp, part_time=is_part_time(title, comp))
+def _dollars(n: float, currency: str = CURRENCY_DEFAULT) -> str:
+    sign = sign_of(currency)
+    return f"{sign}{n:,.0f}" if n == int(n) else f"{sign}{n:,.2f}"
+
+
+def _pay_words(comp: str | None, title: str | None = None, currency: str = CURRENCY_DEFAULT) -> str:
+    """The pay a card shows, with its unit: hourly pay by the hour ("$70–$75 an hour"), a year's pay as a range of
+    thousands; a part-time role's hourly pay as it was written when it says its unit; pay the app cannot read as it was
+    posted. Read by `parse_comp_text`'s own reading (`hourly_range`), so it agrees with the gates and the ask."""
+    if hours := hourly_range(comp, currency):
+        if is_part_time(title, comp) and says_hourly(comp):
+            return (comp or "").strip()[:40]
+        low, high = hours
+        return (f"{_dollars(low, currency)}–{_dollars(high, currency)} an hour" if low != high
+                else f"{_dollars(low, currency)} an hour")
+    low, high = parse_comp_text(comp, part_time=is_part_time(title, comp), currency=currency)
     if low and high and low != high:
-        return f"{_k(low)}–{_k(high)}"
+        return f"{_k(low, currency)}–{_k(high, currency)}"
     if low or high:
-        return _k(low or high or 0)
+        return _k(low or high or 0, currency)
     return "Not posted" if not (comp or "").strip() else (comp or "").strip()[:40]
 
 

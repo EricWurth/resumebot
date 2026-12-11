@@ -88,6 +88,9 @@ async def _retry(project_id: str, since: datetime) -> None:
             if not await work_waiting(project_id, since):
                 return
             if await _knock(project_id):
+                from app.jobsearch.figures import silent  # late: the figures read the app's modules
+
+                silent.note("wake_retries")
                 return
         log.warning("wake: gave up on project %s after %d retries", project_id, len(RETRY_DELAYS))
     except asyncio.CancelledError:

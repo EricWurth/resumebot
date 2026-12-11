@@ -130,8 +130,12 @@ async def test_the_board_loads_no_column_a_card_does_not_read(js):
         await _asked()
     loads = _whole_role_reads(seen)
     assert len(loads) >= 12, "every lane, its cards, the roles with a read and the favorites were loaded"
-    unread = {c.key for c in inspect(Opportunity).column_attrs} - {c.key for c in role_row.CARD_COLUMNS}
-    assert {"gate_facts", "gate_answers", "fit_evidence", "notes", "description", "analysis"} <= unread
+    # Old: a board loaded the card columns and no more. New (docs/PRD.md 24.15b, 24.18): the roles above the bar (a few)
+    # are also loaded by the deck's ledger for the one reason each card says, with the columns of `LEDGER_COLUMNS`.
+    unread = ({c.key for c in inspect(Opportunity).column_attrs} - {c.key for c in role_row.CARD_COLUMNS}
+              - {c.key for c in pipeline.LEDGER_COLUMNS})
+    # 2.39.1: `gate_facts` is read for roles above the bar (placement, a Must on a dial), so the ledger loads it
+    assert {"gate_answers", "fit_evidence", "notes", "description", "analysis"} <= unread
     for query, columns in loads:
         assert not unread & set(columns), f"{sorted(unread & set(columns))} loaded: {query[:200]}"
 
@@ -197,12 +201,13 @@ async def test_the_board_reads_no_column_it_does_not_load(js):
     with column_reads() as read:
         await _asked()
     loaded = {c.key for c in role_row.CARD_COLUMNS}
-    assert not read - loaded, f"read but not loaded: {sorted(read - loaded)}"
+    ledger = {c.key for c in pipeline.LEDGER_COLUMNS}  # new (docs/PRD.md 24.15b): read of the roles above the bar only
+    assert not read - loaded - ledger, f"read but not loaded: {sorted(read - loaded - ledger)}"
     # Old: "ready_asked_at" was among the less common columns a card read, for "Being read for Ready to Launch" in its
     # note. New (docs/PRD.md 24.18): a row says nothing of what a move to Ready waits for, so no card reads it.
     assert {"title", "status", "fit_breakdown", "target_role", "go_skip", "browser_note"} <= read, (
         "and the board reached the branches that read the less common columns")
-    assert "ready_asked_at" not in read | loaded, "a card does not read or load what its note no longer says"
+    assert "ready_asked_at" not in loaded, "a card does not load what its note no longer says"
 
 
 async def test_every_lane_finds_the_postings_of_its_roles_by_the_owner_and_role_index(js):

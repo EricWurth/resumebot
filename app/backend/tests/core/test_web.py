@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urljoin
@@ -459,78 +460,6 @@ def test_the_frontends_package_build_writes_the_folder_the_app_serves():
     assert "outDir" not in scripts["build"], "`build` still writes dist/; only `build:package` fills the package"
 
 
-# --- the browser jobs' window's first tab is a page of the app (the owner, 2026-11-05) -----------------------------
-#
-# The browser jobs' window used to open a data: URL with one line of unstyled text as its first tab. It opens a page the
-# app serves instead (app/scout/own-chrome.mjs `anchorUrl`: the app's address and `/browser-window.html`): a second HTML
-# file of the frontend's build, with no script and no call to the API, in the app's own look. The tests here read the
-# frontend's source, as `test_the_frontends_package_build_writes_the_folder_the_app_serves` does, and are skipped where
-# it is not (the backend image).
-
-WINDOW_PAGE = FRONTEND / "browser-window.html"
-needs_frontend_source = pytest.mark.skipif(
-    not (FRONTEND / "index.html").is_file(), reason="the frontend's source is not here (a checkout has it)")
-
-
-@pytest.fixture
-def window_page(page) -> bytes:
-    """The window's page as the frontend's source holds it, laid beside the made-up shell in the page folder, where a
-    build writes it (its stylesheet named by hash, which the source cannot know)."""
-    source = WINDOW_PAGE.read_bytes()
-    (page / "browser-window.html").write_bytes(source)
-    return source
-
-
-@needs_frontend_source
-async def test_the_browser_jobs_window_page_is_served_with_no_sign_in_titled_resumebot_and_is_not_the_shell(
-        window_page, real):
-    resp = await get(real, "/browser-window.html")  # no cookie, no token: a browser on this machine's own address
-    assert resp.status_code == 200
-    assert resp.content == window_page and resp.content != SHELL, "the page itself, not the shell a missing name gives"
-    assert resp.headers["content-type"].split(";")[0] == "text/html"
-    assert resp.headers["cache-control"] == "no-cache", "asked again on each load, never a release behind"
-    assert resp.text.count("<title>resumebot</title>") == 1
-    assert_secure(resp)
-    head = await get(real, "/browser-window.html", "HEAD")
-    assert head.status_code == 200 and head.content == b""
-    # As guarded as the rest of the page: a name that points here from another site does not get it either.
-    assert (await get(real, "/browser-window.html", host="attacker.example")).status_code == 421
-
-
-@needs_frontend_source
-def test_the_browser_jobs_window_page_has_no_script_and_no_call_so_it_loads_at_once_and_outlives_a_restart():
-    html = WINDOW_PAGE.read_text(encoding="utf-8")
-    assert not re.search(r"<script", html, re.IGNORECASE), "nothing runs in it"
-    assert "/api" not in html and "fetch(" not in html and "XMLHttpRequest" not in html, "nothing is asked of the app"
-    assert "http://" not in html and "https://" not in html, "no address of anyone's, and nothing from another site"
-    assert re.search(r'<a\s[^>]*href="/"', html), "a link back to the app, by no address at all (the app's own)"
-    assert re.search(r'<meta\s+name="color-scheme"\s+content="light dark"', html), "light and dark, as the app's page"
-    words = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
-    for said in ("browser jobs", "tabs of this window", "closes its own tabs", "Leave this window open",
-                 "Back to resumebot"):
-        assert said in words, said
-
-
-@needs_frontend_source
-def test_the_browser_jobs_window_page_is_in_the_apps_own_look_its_tokens_and_its_base():
-    html = WINDOW_PAGE.read_text(encoding="utf-8")
-    sheets = re.findall(r'<link\s[^>]*rel="stylesheet"[^>]*href="(/src/[^"]+\.css)"', html)
-    assert sheets, "it names a stylesheet of the frontend's source, which the build hashes and rewrites"
-    css = "\n".join((FRONTEND / name.lstrip("/")).read_text(encoding="utf-8") for name in sheets)
-    assert "focus/tokens.css" in css and "focus/base.css" in css, "the Focus Inbox's tokens (day and night) and base"
-    assert "archivo" in css.lower(), "its own face"
-    rules = FRONTEND / "src" / "styles" / "focus" / "browser-window.css"
-    assert "./styles/focus/browser-window.css" in css, "and its few rules"
-    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", rules.read_text(encoding="utf-8")), "no colour of its own"
-
-
-@needs_frontend_source
-def test_the_frontends_build_makes_the_window_page_a_second_page_beside_the_shell():
-    config = (FRONTEND / "vite.config.ts").read_text(encoding="utf-8")
-    assert re.search(r"input\s*:\s*\{[^}]*index\.html[^}]*browser-window\.html", config, re.DOTALL), (
-        "both pages are named, or the build writes only the shell and the window opens the shell")
-
-
 BUILT = REAL_PAGE_DIR / "index.html"
 needs_build = pytest.mark.skipif(
     not BUILT.is_file(), reason="the page is not built into this checkout (npm run build:package, in app/frontend)")
@@ -583,31 +512,6 @@ async def test_the_built_page_loads_from_the_package(monkeypatch):
 
     assert await walk_the_page(REAL_PAGE_DIR, fetch) >= 3
 
-@needs_build
-async def test_the_built_browser_window_page_is_a_page_of_the_package_with_its_stylesheet_and_no_script(monkeypatch):
-    monkeypatch.setattr(web, "PAGE_DIR", REAL_PAGE_DIR)
-    built = REAL_PAGE_DIR / "browser-window.html"
-    assert built.is_file(), "the build wrote no browser-window.html: the bridge's first tab would open the shell"
-    resp = await get(stub_app(), "/browser-window.html")
-    assert resp.status_code == 200 and resp.content == built.read_bytes()
-    assert_secure(resp)
-    html = resp.text
-    assert resp.headers["cache-control"] == "no-cache" and "<title>resumebot</title>" in html
-    assert not re.search(r"<script", html, re.IGNORECASE)
-    sheets = re.findall(r'<link\s[^>]*rel="stylesheet"[^>]*href="(/assets/[^"]+\.css)"', html)
-    assert sheets, "the build named the page's stylesheet under /assets/"
-    for name in sheets:
-        sheet = await get(stub_app(), name)
-        assert sheet.status_code == 200 and sheet.headers["content-type"].split(";")[0] == "text/css", name
-        assert sheet.headers["cache-control"] == "public, max-age=31536000, immutable", name
-        assert "--fi-ground" in sheet.text, "the app's own tokens are in it"
-        for url in re.findall(r"url\(\s*['\"]?([^)'\"\s]+)", sheet.text):
-            if url.startswith("data:"):
-                continue
-            font = await get(stub_app(), urljoin(name, re.split(r"[?#]", url)[0]))
-            assert font.status_code == 200, (name, url)
-
-
 #: A server as the app runs: uvicorn on h11 and the standard loop (no uvloop; the one-process app is run plain), a free
 #: loopback port, the page layer on a small API. It has no Node on its path, and says so by failing if it has; it ends
 #: when its parent closes its input, so a test that dies leaves nothing running.
@@ -639,9 +543,23 @@ sock = socket.socket()
 sock.bind(("127.0.0.1", 0))
 sock.listen()
 threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
-Path(sys.argv[2]).write_text(str(sock.getsockname()[1]))
+Path(sys.argv[2] + ".tmp").write_text(str(sock.getsockname()[1]))
+os.replace(sys.argv[2] + ".tmp", sys.argv[2])
 uvicorn.Server(uvicorn.Config(app, http="h11", loop="asyncio", log_level="warning")).run(sockets=[sock])
 '''
+
+
+def wait_for_port(port_file: Path, alive, log, timeout: float = 60) -> int:
+    """The port the server of this one test wrote to its own port file."""
+    deadline = time.monotonic() + timeout
+    while not port_file.exists():
+        assert alive() and time.monotonic() < deadline, log()
+        time.sleep(0.05)
+    while not (text := port_file.read_text().strip()).isdigit():
+        assert alive() and time.monotonic() < deadline, log()
+        time.sleep(0.05)
+    return int(text)
+
 
 
 @contextlib.contextmanager
@@ -657,11 +575,7 @@ def serving(root: Path, tmp_path: Path):
         proc = subprocess.Popen([sys.executable, str(script), str(root), str(port_file)], cwd=db.BACKEND_DIR, env=env,
                                 stdin=subprocess.PIPE, stdout=out, stderr=out)
         try:
-            deadline = time.monotonic() + 60
-            while not port_file.exists():
-                assert proc.poll() is None and time.monotonic() < deadline, log.read_text(errors="replace")
-                time.sleep(0.05)
-            yield int(port_file.read_text())
+            yield wait_for_port(port_file, lambda: proc.poll() is None, lambda: log.read_text(errors="replace"))
         finally:
             assert proc.stdin is not None
             proc.stdin.close()
@@ -735,3 +649,17 @@ async def test_a_real_server_with_no_node_on_its_path_serves_the_built_page_from
 
             assert await walk_the_page(REAL_PAGE_DIR, fetch) >= 3
             assert (await c.get("/some/screen/that/is/no/file")).content == BUILT.read_bytes()
+
+
+def test_a_port_file_seen_before_its_number_is_written_is_waited_for(tmp_path):
+    """Found in the nightly check of 2026-12-06: the server creates its port file and then writes the number, and a
+    reader that came between got an empty file (`int('')`). The wait is for the number, not for the file."""
+    port_file = tmp_path / "port.txt"
+    port_file.write_text("")
+    writer = threading.Timer(0.3, port_file.write_text, args=("4321",))
+    writer.start()
+    try:
+        assert wait_for_port(port_file, lambda: True, lambda: "", timeout=10) == 4321
+    finally:
+        writer.cancel()
+        writer.join()

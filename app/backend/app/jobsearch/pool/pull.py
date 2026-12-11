@@ -1,11 +1,14 @@
 """The pool's pull: which job starts next (`start_next`), the one place that owns the order of the steps, the pause
 rule, the reader or same-session choice and the safe start.
 
-Two things are scheduled, and only they keep to the owner's off hours (the owner, 2026-10-22): the lookups that bring
-new postings in (a search) and the building of site recipes. Everything downstream runs on need at any hour, when work
-waits: the deck's research of employers and its Sonnet reads, the Haiku ranking. Peak hours, when the owner has them
+Everything here is scheduled work and keeps to the ticked hours of the grid of its mission (docs/PRD.md 25.10, the
+owner, 2026-11-28: "nothing scheduled runs outside ticked hours"): the lookups that bring new postings in (a search:
+the scout's grid), the research of employers (Research employers') and the research of roles and the Haiku ranking
+(Analyse the finds'); `session_kinds._look` tells the pull which steps are shut (`STEP_GRIDS`), and work the owner
+started himself is never shut out. Peak hours, when the owner has them
 on, hold every model session (`availability.barred`, in the caller's `look`) and so these too. The descriptions roles
-lack are read by the pipeline's own turn (`schedule.pipeline_pass`), never here: this runs inside a runner's ask for
+lack are read by the app's own turn (`queued_turn`; `schedule.pipeline_pass` is the whole turn for tests and
+tools), never here: this runs inside a runner's ask for
 work, which must answer in seconds.
 
 The look and the choice are a reader's, so the turn is not held while they read
@@ -22,10 +25,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch import off_turn
+from app.jobsearch.figures import sessions as figure
+from app.jobsearch.missions.kinds import analyse as analyse_mission
 from app.jobsearch.models import Employer, Opportunity
 from app.jobsearch.pool import core
 from app.jobsearch.research import analysis, line, rank
 from app.jobsearch.research import employer as employer_research
+from app.jobsearch.work import heartbeat
+from app.jobsearch.work.schedule_gate import STEP_PREFIX
 from app.jobsearch.work.session_kinds import RESEARCHER, SEARCH
 
 #: `look(reader)`: the kinds not to start and whether the owner's off hours and nightly budget have room (`spare`), or
@@ -75,6 +82,7 @@ async def _start_research(session: AsyncSession, owner: str, plan: _Plan) -> boo
     if role is None:
         return False
     await analysis.start(session, owner, role)
+    analyse_mission.tally_hour()  # Analyse the finds worked this hour, though no mission run shows it
     return True
 
 
@@ -87,6 +95,7 @@ async def _start_employer(session: AsyncSession, owner: str, plan: _Plan) -> boo
             employer.researched_at != plan.researched_at):
         return False
     await employer_research.start(session, owner, employer)
+    employer_research.tally_hour()  # Research employers worked this hour, though no mission run shows it
     return True
 
 
@@ -109,10 +118,23 @@ _STEPS = (
 
 
 async def _decide(reader: AsyncSession, owner: str, paused: set[str], bounded: bool) -> _Plan | None:
-    for _, kind, any_hour, plan, _start in _STEPS:
-        if any_hour is bounded and kind not in paused and (planned := await plan(reader, owner)) is not None:
+    for name, kind, any_hour, plan, _start in _STEPS:
+        if (any_hour is bounded and kind not in paused and f"{STEP_PREFIX}{name}" not in paused
+                and (planned := await plan(reader, owner)) is not None):
             return planned
     return None
+
+
+async def _all_busy_while_work_waits(reader: AsyncSession, owner: str) -> bool:
+    """Whether work for a free session waits and no runner is idle to take it (reads only): nothing bars the pool
+    (`availability.barred`, so a hold by a limit is not this), and every runner heard from lately is at work."""
+    from app.jobsearch.work import availability  # it reads the profile, which reads the pool
+
+    if await availability.barred(reader, owner, availability.Question.POOL) is not None:
+        return False
+    from app.jobsearch.work import dispatcher
+
+    return not await dispatcher.idle_runners(reader, owner)
 
 
 async def start_next(session: AsyncSession, owner: str, look: Look) -> bool:
@@ -124,15 +146,23 @@ async def start_next(session: AsyncSession, owner: str, look: Look) -> bool:
     started. A changed world is False, not an error; services flush and the caller commits."""
     async with off_turn.reading(session) as reader:
         looked = await look(reader)
+        waiting = looked is None and await _all_busy_while_work_waits(reader, owner)
+        figure.note_wait(owner, waiting)  # the day's figure of the sessions: the time work waited, every lane busy
         if looked is None:
+            heartbeat.count("pool.held")  # a limit holds the pool, or work for a free session waits already
             return False
         paused, spare = looked
         plan = await _decide(reader, owner, paused, True)
         if plan is None and spare:
             plan = await _decide(reader, owner, paused, False)
     if plan is None:
+        heartbeat.count("pool.nothing")
         return False
     for name, _, _, _, start in _STEPS:
         if name == plan.step:
-            return await start(session, owner, plan)
+            started = await start(session, owner, plan)
+            heartbeat.count(f"pool.{'start' if started else 'changed'}.{name}")  # changed: the world moved meanwhile
+            if started:
+                heartbeat.say("pool.start", step=name)
+            return started
     return False

@@ -8,11 +8,13 @@ from sqlalchemy import select
 
 from app import db
 from app.agents import roster
+from app.inbox import service
 from app.jobsearch.doors import tools
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import SearchRun
 from app.models.agent import AgentConnection, RoleDef
 from app.models.handout import TaskHandout
+from app.models.work import TrailEvent
 from app.settings import VERSION
 from tests.builders import api_url
 from tests.support import OWNER, load_profile, reported
@@ -174,7 +176,7 @@ async def test_how_they_work_draws_the_search_round_with_screening_under_it_and_
                           "jobsearch_library", "jobsearch_library_part", "jobsearch_find_gaps",
                           "jobsearch_clarify_gaps", "jobsearch_catch_up", "jobsearch_read_boards",
                           "jobsearch_research_employer", "jobsearch_prepare_interview", "jobsearch_read_mail",
-                          "jobsearch_go"}
+                          "jobsearch_go", "jobsearch_nightly_backup"}
     assert by_id["jobsearch_read_boards"]["top_level"] is True
     assert by_id["jobsearch_packet"]["top_level"] is True
     top = by_id["jobsearch_round"]
@@ -320,25 +322,38 @@ async def test_a_search_that_found_nothing_to_keep_raises_no_notification_and_no
     assert inbox["items"] == [] and inbox["notifications"] == []
 
 
-async def test_a_search_the_scout_never_finished_asks_the_one_decision_and_search_again_starts_one(client):
+async def test_a_search_the_scout_never_finished_raises_no_notification_and_no_task_but_the_trail_has_it(client):
+    # PRD 25 (the owner, 2026-11-26): the app's own failure, nothing for the owner to decide; the next search starts.
     run_id, _ = await _start_search()
     async with db.session_factory()() as session:
         row = await session.get(SearchRun, run_id)
         await run.fail_run(session, row, "The scout didn't finish this search, so it was closed. Search again.")
         await session.commit()
     inbox = (await client.get("/api/v1/inbox")).json()
-    assert inbox["count"] == 1
-    card = inbox["items"][0]
-    assert card["title"] == "Search again?" and card["recommended"] == "search_again"
-    assert [o["id"] for o in card["options"]] == ["search_again", "not_now"]
-    assert inbox["notifications"][0]["level"] == "attention" and "couldn't finish" in inbox["notifications"][0]["title"]
-    bad = await client.post(f"/api/v1/tasks/{card['id']}/answer", json={"option": "nonsense"})
+    assert inbox["items"] == [] and inbox["notifications"] == []
+    async with db.session_factory()() as session:
+        lines = (await session.scalars(select(TrailEvent.sentence).where(TrailEvent.event == "search_failed"))).all()
+        again = await run.start_round(session, OWNER)  # a failed run is closed: the next search is not blocked
+    assert lines == ["The scout couldn't finish a search, so it was closed."]
+    assert again.status == "open"
+
+
+async def test_an_old_search_again_task_still_answers_and_starts_one(client):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        task = await service.raise_task(
+            session, OWNER, key="search:old:again", kind="search_failed", title="Search again?", detail="x",
+            options=[{"id": "search_again", "label": "Search again"}, {"id": "not_now", "label": "Not now"}],
+            recommended="search_again")
+        task_id = task.id
+        await session.commit()
+    bad = await client.post(f"/api/v1/tasks/{task_id}/answer", json={"option": "nonsense"})
     assert bad.status_code == 409
-    ok = await client.post(f"/api/v1/tasks/{card['id']}/answer", json={"option": "search_again"})
+    ok = await client.post(f"/api/v1/tasks/{task_id}/answer", json={"option": "search_again"})
     assert ok.status_code == 200 and ok.json()["state"] == "done" and ok.json()["answer"] == "search_again"
     async with db.session_factory()() as session:
         runs = (await session.scalars(select(SearchRun))).all()
-    assert len(runs) == 2 and [r.status for r in runs].count("open") == 1, "the new search is the one open"
+    assert [r.status for r in runs].count("open") == 1, "the new search is the one open"
     assert (await client.get("/api/v1/inbox/history")).json()["items"][0]["decision"] == "Search again"
 
 

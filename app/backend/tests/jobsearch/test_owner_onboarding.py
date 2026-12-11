@@ -417,14 +417,21 @@ async def test_tracker_import_refuses_a_spreadsheet_that_is_not_the_tracker_in_w
     assert await _count(Opportunity) == 0 and knocks == []
 
 
-async def test_tracker_import_that_cannot_start_the_catch_up_saves_nothing(js, tmp_path, monkeypatch, knocks):
+async def test_tracker_import_whose_catch_up_cannot_start_keeps_the_roles_and_runs_again(
+        js, tmp_path, monkeypatch, knocks):
     async def cannot(*_a, **_k):
         raise catch_up.CatchUpError("the made-up reason")
 
     monkeypatch.setattr(catch_up, "start", cannot)
     got = await _do("tracker.import", {"path": _tracker(tmp_path)})
     assert got["ok"] is False and got["reason"] == "the made-up reason"
-    assert await _count(Opportunity) == 0 and knocks == [], "the import was not saved, and no one was woken"
+    assert knocks == [], "no one was woken"
+    assert await _count(Opportunity) == 3, "the roles were saved in their own turns, before the catch-up was tried"
+    monkeypatch.undo()
+    again = await _do("tracker.import", {"path": _tracker(tmp_path)})
+    assert again["ok"] is True and again["result"]["counts"]["added"] == 0
+    assert again["result"]["catch_up"].startswith("catch-up:"), "running it again starts the catch-up"
+    assert await _count(Opportunity) == 3
 
 
 async def test_tracker_import_calls_the_one_function_the_command_line_calls(js, tmp_path, monkeypatch, knocks):
@@ -513,7 +520,9 @@ async def test_mail_state_says_who_it_is_saved_for_and_never_the_password(js):
 def test_nothing_in_the_door_takes_a_password_or_opens_the_mailbox():
     for name, action in REGISTRY.items():
         fields = set(action.inputs.model_json_schema().get("properties", {}))
-        assert not {"password", "username", "host"} & fields, f"{name} takes a mail login"
+        # `stops.lift` names the job-board host whose stop it lifts: a site's host, never a mailbox's.
+        login = {"password", "username"} | (set() if name == "stops.lift" else {"host"})
+        assert not login & fields, f"{name} takes a mail login"
     assert not [n for n in REGISTRY if n.startswith("mail.") and REGISTRY[n].writes]
 
 

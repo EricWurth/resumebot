@@ -85,7 +85,7 @@ export default function AgentKinds() {
         )}
         {sessions && sessions.budget !== undefined && (
           <label className="agent-sessions-limit">
-            <span className="fi-label">Nightly budget ($, at API prices)</span>
+            <span className="fi-label">Daily budget ($, at API prices)</span>
             <input
               className="fi-input"
               type="number"
@@ -94,7 +94,7 @@ export default function AgentKinds() {
               key={sessions.budget}
               defaultValue={sessions.budget ?? ""}
               disabled={setSessions.busy}
-              aria-label="Nightly budget"
+              aria-label="Daily budget"
               onBlur={(e) => {
                 const v = e.target.value.trim() === "" ? null : Number(e.target.value);
                 if (v === null ? sessions.budget !== null : v >= 0 && v !== sessions.budget) setSessions.run({ budget: v });

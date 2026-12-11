@@ -104,7 +104,7 @@ def _role_row(r, span) -> dict:
         "status": r.status, "label": stages.LABELS.get(r.status, r.status),
         "lane": board.CLOSED if closed else r.status,
         "closed_reason": key, "closed_label": board.CLOSED_LABELS.get(key) if key else None, "reason": reason,
-        "favorite": r.favorited_at is not None, "fit_pct": scoring.percent_of(r, span),
+        "favorite": r.favorited_at is not None, "fit_pct": scoring.own_percent(r, span),
         "found_at": iso_or_none(r.created_at), "url": r.url,
     }
 

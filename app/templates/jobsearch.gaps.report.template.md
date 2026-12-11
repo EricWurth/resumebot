@@ -1,8 +1,8 @@
 <!-- Used by: the job-search app's scout agent in its analyst role, as the shape of one `jobs.gaps_report` call (handed over in the `jobs.gaps` reply).
      Loaded: by jobs.gaps (backend/app/jobsearch/gap_tools.py); named by playbooks/jobsearch/find_gaps.bpmn.
-     Placeholders: none. Context keys: none. -->
+     Placeholders: {{gap_postings_most}}, {{gap_postings_fewest}} (the owner's most and fewest postings a run reads, Agent Settings, Missions). Context keys: none. -->
 id: "the run's id from jobs.gaps"
-postings:                                 # only for a title searched on the web (mode search): about 10, one from each employer, 5 at least
+postings:                                 # only for a title searched on the web (mode search): about {{gap_postings_most}}, one from each employer, {{gap_postings_fewest}} at least
   - {employer: "Employer name", title: "The posting's title", url: "https://... the page you read"}
 themes:                                   # the asks that repeat across the postings, one theme for one ask
   - name: "The ask in plain words"        # short; the same name for the same ask, and a theme the owner answered keeps its name exactly

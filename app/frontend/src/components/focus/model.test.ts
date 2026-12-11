@@ -19,6 +19,12 @@ describe("fromCard", () => {
     expect(fromCard(makeCard({ status: "added_links", origin: "posting", next: null }), false).next).toBeNull();
   });
 
+  it("says a number is an estimate only when it is a score the server says is one", () => {
+    expect(fromCard(makeCard({ score: 70, score_estimate: true }), false).fitEstimate).toBe(true);
+    expect(fromCard(makeCard({ score: 70, score_estimate: false }), false).fitEstimate).toBe(false);
+    expect(fromCard(makeCard({ score: null, fit_pct: 55, score_estimate: true }), false).fitEstimate).toBe(false);
+  });
+
   it("colours a Ready to Launch sentence by what the owner can do about it and no other", () => {
     const ready = (extra = {}) => fromCard(makeCard({ status: "ready_to_launch", next: "x", ...extra }), false).nextTone;
     const packet = (status: "writing" | "ready" | "held" | "failed" | "replaced") => ({ packet: { id: "p", version: 1, status } });

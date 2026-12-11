@@ -33,6 +33,7 @@ filtered since it was read (another run was first) is left as that run judged it
 written to the rows still open, a few statements. A filter run `only` for the postings the owner just added is one slice
 in the caller's transaction, as it was."""
 
+import logging
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -46,14 +47,17 @@ from app.jobsearch import as_read, off_turn
 from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.fit import classifier
 from app.jobsearch.gating import check as gating
+from app.jobsearch.gating import employer_screen, title_screen
 from app.jobsearch.judged import ROLES as ROUTE_ROLES
 from app.jobsearch.models import JobPosting
+from app.jobsearch.postings import board_log, role_postings, same_role
 from app.jobsearch.postings import index as postings
-from app.jobsearch.postings import same_role
 from app.jobsearch.postings.coop import Cooperate
 from app.jobsearch.profile.schema import Profile
-from app.jobsearch.work import checkpoint
+from app.jobsearch.work import checkpoint, clock, functions
 from app.timeutil import owner_today
+
+log = logging.getLogger(__name__)
 
 #: How many postings one transaction of the filter writes.
 CHUNK = 60
@@ -80,11 +84,21 @@ def waiting_where(owner: str) -> tuple:
 
 async def sift(session: AsyncSession, owner: str, profile: Profile, now: datetime | None = None,
                fetch: Fetcher | None = None, reads: int = 0, only: Collection[uuid.UUID] | None = None) -> dict:
+    """The filter (`_sift`), tagged `screening_titles` and in one time span of the night's ledger (`work/clock.py`)."""
+    with functions.doing(functions.SCREENING_TITLES), clock.span(functions.SCREENING_TITLES):
+        return await _sift(session, owner, profile, now, fetch, reads, only)
+
+
+async def _sift(session: AsyncSession, owner: str, profile: Profile, now: datetime | None = None,
+                fetch: Fetcher | None = None, reads: int = 0, only: Collection[uuid.UUID] | None = None) -> dict:
     """Filter every open posting nobody has filtered yet. Returns the candidates (postings that passed, each with why
     and its route), how many each rule stopped and how many went each route.
 
     A posting that is a role the owner already has, in any writing of its company and title or by its link
     (`same_role`), is linked to that role and judged no further ("already a role").
+
+    A posting a job board brought, of an employer whose own board the night reads, is stopped with its reason
+    (`employer_screen.py`, the owner, 2026-11-25): no page is opened for it and no role is made of it.
 
     A posting that passes the gates is routed to become a role, set on it as `route` `roles`
     (`role_from_posting.make_roles`), whatever the classifier thinks of it; the classifier's probability is kept.
@@ -105,50 +119,79 @@ async def sift(session: AsyncSession, owner: str, profile: Profile, now: datetim
     query = select(JobPosting.id).where(*waiting_where(owner)).order_by(JobPosting.first_seen, JobPosting.id)
     if only is not None:
         query = query.where(JobPosting.id.in_(list(only)))
-    # The rules and the owner's roles are plain data read whole, with no writer's turn where the session is free
-    # (`off_turn.reading`): each posting is asked about in any writing (`same_role`). A statement with a parameter for
-    # each posting's key went over the driver's 32,767 on a big board; this has one. With Company switched off
+    # The rules and the owner's roles are plain data read with no writer's turn where the session is free
+    # (`off_turn.reading`): each posting is asked about in any writing (`same_role`). Only the roles a posting of the
+    # run could be one of are read (`known_roles_for`, in slices: a statement with a parameter for each posting's key
+    # went over the driver's 32,767 on a big board). With Company switched off
     # on Gates, no employer stops a posting (`gating.Rules`).
     roles: same_role.Known[uuid.UUID] = same_role.Known()
     model = None
+    prepared: set[_Asked] = set()  # the writings the index of roles was made for (`same_role.known_roles_for`)
+    at: set[_At] = set()  # the employers the rules were made for (`gating.rules_for`)
+    boards = False  # whether a posting a job board brought is among them: the only kind the employer screen asks about
     async with off_turn.reading(session, apart=slices) as reader:
-        rules = await gating.rules(reader, owner, profile, today=owner_today(now))
         waiting = list((await reader.scalars(query)).all())
         if waiting:
-            roles = await same_role.known_roles(reader, owner)
+            prepared, at, boards = await _asked_of(reader, waiting)
+        rules = await gating.rules_for(reader, owner, profile, today=owner_today(now), at=at)
+        read = (await employer_screen.read_employers(reader, owner, now=now) if boards
+                else employer_screen.ReadEmployers())
+        if waiting:
+            roles = await same_role.known_roles_for(reader, owner, prepared)
     if slices:
         await db.release_if_free(session)  # what was read so far is plain data: training holds no writer turn
-    if waiting:
-        async with off_turn.reading(session, apart=slices) as reader:
-            model = await classifier.train(reader, owner)
-    if slices:
-        await db.release_if_free(session)  # the reading is done: the verdicts are written a slice at a time
+    # A run of one slice has written nothing before it judges, so the model is trained when a posting first needs it
+    # (one that no role, gate or employer screen settles): the same model, on the same rows, and no training for a run
+    # that rates nothing. A longer run trains first: its first slice's writes would change what the model learns from.
+    trained = len(waiting) > CHUNK
+    if waiting and trained:
+        model = await _train(session, owner, slices)
     stopped: dict[str, int] = {}
+    by_gate: dict[str, int] = {}  # the same stops, by the gate that made them (for the night log's line)
     routes = {ROUTE_ROLES: 0}
     candidates = []
-    looked_at, asked = 0, 0
+    looked_at, asked, same = 0, 0, 0  # `same`: the postings found to be a role the owner has, by another link
     left = reads  # the pages still to be read for a place (a negative number is no limit)
     coop = Cooperate()
     for start in range(0, len(waiting), CHUNK):
         chunk = await _read(session, waiting[start:start + CHUNK], fresh=slices)
         if slices:
             await db.release_if_free(session)  # the slice is read: judging it holds no writer turn
+        rules = await _rules_for(session, owner, profile, now, chunk, at, rules, slices)
+        if not boards and any(employer_screen.from_a_board(posting) for posting in chunk):
+            boards = True  # a posting read again as it is now is a job board's: the screen is read for it
+            async with off_turn.reading(session, apart=slices) as reader:
+                read = await employer_screen.read_employers(reader, owner, now=now)
+            if slices:
+                await db.release_if_free(session)
+        roles = await _roles_for(session, owner, chunk, prepared, roles, slices)
         looked_at += len(chunk)
         if fetch is not None and left != 0 and rules.gates.places_gated:
             # The first `left` postings of the slice that want their places read, in the order they were first seen.
             wanting = [p for p in chunk if roles.find(p.company, p.title, same_role.posting_links(p),
-                                                      key=p.match_key) is None and postings.wants_places(p)]
+                                                      key=p.match_key) is None and postings.wants_places(p)
+                       and title_screen.passes(p.title, rules.title_words if gating.listed(p) else frozenset())
+                       and not read.screens(p) and not _stopped_without_place(p, rules)]
             reading = wanting if left < 0 else wanting[:left]
             if reading:
+                if not trained:  # the pages may give what the model reads: it learns from the rows as they were
+                    model, trained = await _train(session, owner, slices), True
                 left = left if left < 0 else left - len(reading)
                 asked += len(reading)
                 await postings.read_places(session, fetch, reading, now)
                 if slices:
                     await db.release_if_free(session)  # what the pages gave is saved: the judging holds no row
-        verdicts = []
+                roles = await _roles_for(session, owner, chunk, prepared, roles, slices)
+        screened = []
         for posting in chunk:
             await coop()
-            verdicts.append(_judge(posting, roles, rules, model))
+            screened.append(_screen(posting, roles, rules, read))
+        if not trained and any(verdict is None for verdict in screened):
+            model, trained = await _train(session, owner, slices), True
+        verdicts = []
+        for posting, verdict in zip(chunk, screened, strict=True):
+            await coop()
+            verdicts.append(verdict if verdict is not None else _ranked(posting, model))
         # The postings of the slice still open, unfiltered and no role's, read again in id order under this writer's
         # turn; one filtered since it was read is left out.
         open_still = (await as_read.lock(session, JobPosting, chunk, where=waiting_where(owner),
@@ -157,8 +200,13 @@ async def sift(session: AsyncSession, owner: str, profile: Profile, now: datetim
             if open_still is not None and posting.id not in open_still:
                 continue  # filtered by another run since it was read, or held by one: not judged twice
             word = _write(posting, verdict, rules, now)
+            if verdict.role is not None:
+                same += 1
             if word is not None:
                 stopped[word] = stopped.get(word, 0) + 1
+                if verdict.stop is not None:
+                    gate = str(verdict.stop.gate.value)
+                    by_gate[gate] = by_gate.get(gate, 0) + 1
             else:
                 routes[ROUTE_ROLES] += 1
                 candidates.append({"posting": posting, "why": verdict.why, "route": ROUTE_ROLES,
@@ -167,8 +215,79 @@ async def sift(session: AsyncSession, owner: str, profile: Profile, now: datetim
         if slices:
             await checkpoint.reached()  # a slice is whole: the driver of a long read saves here
             await db.release_if_free(session)
+    if looked_at:  # how many duplicates arrive by a new link: one line, with the gates' counts and the rules' versions
+        board_log.write(
+            logging.INFO, "sift.run", looked_at=board_log.num(looked_at), same_role=board_log.num(same),
+            passed=board_log.num(routes[ROUTE_ROLES]), stopped_by_gate=board_log.mix(by_gate),
+            places_read=board_log.num(asked), criteria_v=board_log.num(rules.criteria),
+            hard_pass_v=board_log.num(rules.hard_pass), only=only is not None)
     return {"looked_at": looked_at, "candidates": candidates, "stopped": stopped, "routes": routes,
             "model": model.summary() if model else None, "read": asked}
+
+
+#: What a posting is asked about the roles by (`Known.find`): its company, title, stored key and every address.
+_Asked = tuple[str | None, str | None, str | None, tuple[str | None, ...]]
+#: What a posting is asked about the employers by (`gating.EmployerIndex.of`): its employer's id and its company.
+_At = tuple[uuid.UUID | None, str | None]
+
+
+def _asked(posting: JobPosting) -> _Asked:
+    return posting.company, posting.title, posting.match_key, tuple(same_role.posting_links(posting))
+
+
+async def _asked_of(reader: AsyncSession, ids: list[uuid.UUID]) -> tuple[set[_Asked], set[_At], bool]:
+    """What the postings of `ids` are asked about the roles by and about the employers by, and whether one of them is a
+    job board's (`employer_screen.from_a_board`), read by their ids in slices (`same_role.AT_ONCE`)."""
+    asked: set[_Asked] = set()
+    at: set[_At] = set()
+    boards = False
+    step = same_role.AT_ONCE
+    columns = (JobPosting.company, JobPosting.title, JobPosting.match_key, JobPosting.url, JobPosting.apply_url,
+               JobPosting.links, JobPosting.employer_id, JobPosting.ats, JobPosting.owner_override)
+    for start in range(0, len(ids), step):
+        for row in await reader.execute(select(*columns).where(JobPosting.id.in_(ids[start:start + step]))):
+            asked.add((row.company, row.title, row.match_key, (row.url, row.apply_url, *(row.links or []))))
+            at.add((row.employer_id, row.company))
+            boards = boards or employer_screen.from_a_board(row)
+    return asked, at, boards
+
+
+async def _rules_for(session: AsyncSession, owner: str, profile: Profile, now: datetime, chunk: list[JobPosting],
+                     at: set[_At], rules: gating.Rules, slices: bool) -> gating.Rules:
+    """The rules, made again when a posting of the slice is at an employer they were not made for (a posting read again
+    as it is now can be at another employer or company than when the ids were read)."""
+    new = {asked for posting in chunk if (asked := (posting.employer_id, posting.company)) not in at}
+    if not new:
+        return rules
+    at |= new
+    async with off_turn.reading(session, apart=slices) as reader:
+        made = await gating.rules_for(reader, owner, profile, today=owner_today(now), at=at)
+    if slices:
+        await db.release_if_free(session)
+    return made
+
+
+async def _roles_for(session: AsyncSession, owner: str, chunk: list[JobPosting], prepared: set[_Asked],
+                     roles: same_role.Known[uuid.UUID], slices: bool) -> same_role.Known[uuid.UUID]:
+    """The index of roles, made again when a posting of the slice is asked about by something it was not made for (a
+    posting read again as it is now can have another company, title, key or address than when the ids were read)."""
+    new = {asked for posting in chunk if (asked := _asked(posting)) not in prepared}
+    if not new:
+        return roles
+    prepared |= new
+    async with off_turn.reading(session, apart=slices) as reader:
+        made = await same_role.known_roles_for(reader, owner, prepared)
+    if slices:
+        await db.release_if_free(session)
+    return made
+
+
+async def _train(session: AsyncSession, owner: str, slices: bool) -> classifier.Model | None:
+    async with off_turn.reading(session, apart=slices) as reader:
+        model = await classifier.train(reader, owner)
+    if slices:
+        await db.release_if_free(session)  # the reading is done: the verdicts are written a slice at a time
+    return model
 
 
 async def _read(session: AsyncSession, ids: list[uuid.UUID], *, fresh: bool) -> list[JobPosting]:
@@ -179,6 +298,7 @@ async def _read(session: AsyncSession, ids: list[uuid.UUID], *, fresh: bool) -> 
     if fresh:
         query = query.execution_options(populate_existing=True)
     rows = {p.id: p for p in (await session.scalars(query)).all()}
+    await role_postings.stash_copies(session, rows.values())
     return [rows[i] for i in ids if i in rows]
 
 
@@ -193,9 +313,19 @@ class _Verdict:
     prob: float | None = None
 
 
-def _judge(posting: JobPosting, roles: same_role.Known[uuid.UUID], rules: gating.Rules,
-           model: classifier.Model | None) -> _Verdict:
-    """The verdict on one posting: a pure reading of its columns (none of the columns a verdict writes is read)."""
+def _stopped_without_place(posting: JobPosting, rules: gating.Rules) -> bool:
+    """Whether a gate that needs no place already stops the posting: a site the owner avoids or an employer they never
+    work for. Its page is not opened for its places then (deep review 2, item 53). The pay and the age can change with
+    the page, so they are left to the judging after the read."""
+    employer = rules.index.of(posting.employer_id, posting.company)
+    return any(line.result == gating.FAIL and line.kind in ("site", "employer")
+               for line in gating.results(gating.posting_subject(posting, employer), rules))
+
+
+def _screen(posting: JobPosting, roles: same_role.Known[uuid.UUID], rules: gating.Rules,
+            read: employer_screen.ReadEmployers | None = None) -> _Verdict | None:
+    """The verdict of what needs no model: a role the owner has, a gate, an employer screen. None when the posting is
+    neither and goes on to be rated (`_ranked`)."""
     role = roles.find(posting.company, posting.title, same_role.posting_links(posting), key=posting.match_key)
     if role is not None:
         return _Verdict(role=role)
@@ -203,6 +333,13 @@ def _judge(posting: JobPosting, roles: same_role.Known[uuid.UUID], rules: gating
     stop = gating.check(gating.posting_subject(posting, employer), rules)
     if stop is not None:
         return _Verdict(stop=stop)
+    if read is not None and read.screens(posting):  # a job board's posting of an employer whose own board is read
+        return _Verdict(stop=employer_screen.stop_of(posting.company))
+    return None
+
+
+def _ranked(posting: JobPosting, model: classifier.Model | None) -> _Verdict:
+    """The verdict on a posting that passed: the classifier's rating (`rank`)."""
     why, prob = rank(model, posting)
     return _Verdict(why=why, prob=prob)
 

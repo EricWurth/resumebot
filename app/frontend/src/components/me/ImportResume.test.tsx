@@ -6,6 +6,7 @@ import { json, render, stubFetch } from "../../test-utils";
 import { fakeLive, pollTimers } from "../../test-live";
 import { ToastProvider } from "../toast/ToastProvider";
 import MeScreen from "./MeScreen";
+import { WRITING_SETTINGS } from "./writingSettingsFixture";
 
 // Made up: no real person's resume, contact details or rules.
 const DOCS: Documents = {
@@ -33,7 +34,7 @@ const DOCS: Documents = {
     notes: [],
   },
   writing: {
-    voice_rules: [{ id: "voice", says: "Plain." }], ats_rules: [], interview_rules: [], resume_global: [], resume_header: [], resume_summary: [], resume_competencies: [], resume_achievements: [], resume_experience: [], resume_education: [], role_rules: {}, page_margin_inches: null, letter_global: [], letter_header: [], letter_greeting: [], letter_opening: [], letter_body: [], letter_closing: [], letter_signoff: [], letter_role_rules: {}, banned: [], legacy_patterns: [], review_steps: [],
+    voice_rules: [{ id: "voice", says: "Plain." }], ats_rules: [], interview_rules: [], resume_global: [], resume_header: [], resume_summary: [], resume_competencies: [], resume_achievements: [], resume_experience: [], resume_education: [], role_rules: {}, page_margin_inches: null, ...WRITING_SETTINGS, letter_global: [], letter_header: [], letter_greeting: [], letter_opening: [], letter_body: [], letter_closing: [], letter_signoff: [], letter_role_rules: {}, banned: [], legacy_patterns: [], review_steps: [],
     drift_patterns: [], review_flags: [], humanizing: [], style_off: [], credentials: [], notes: [],
   },
   versions: { resume: 3, about: 1, writing: 1 },

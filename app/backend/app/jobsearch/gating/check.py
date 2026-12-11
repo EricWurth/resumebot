@@ -2,9 +2,13 @@
 
 The gates code can decide are the work location, the lowest pay, a posting's age, an employer the owner never works
 for (a gated employer's record, or a name on the Hard pass list), a site the owner avoids, an employer fact the
-record holds and a sentence the analyst's classes decide. A sentence rule a reader answers is checked here too, on
-the answer a role holds. Each is a line of `results`, cheapest first: the site, the employer, the work location
-(All's, then the role's own tab), the lowest pay (the same), then the owner's lines in the order they are listed.
+record holds and a sentence the analyst's classes decide. One more is for a board's listing alone: the title screen
+(`title_screen.py`, the owner, 2026-11-24) stops a listing row whose title holds none of the words of his target
+titles, so its page is never opened. A sentence rule a reader answers is checked here too, on
+the answer a role holds. Each is a line of `results`: the site, the employer, the work location
+(All's, then the role's own tab), the lowest pay (the same), then the owner's lines in the order they are listed. When
+more than one fails, the reason shown is the first by the stage it is checked in (found, read, researched), then by row
+(`first_stop`).
 
 The same check runs when a board is read (`sift.py`), when a title check names a tab (`titles.py`), when a reader's
 report is stored (`actions.store`), when a role is settled (`settle.roles`: after research, when its classes are
@@ -26,40 +30,48 @@ replaces it.
 The check itself reads no database: `results` and `check` work over a `Subject` and `Rules`. `rules` reads the
 owner's employers, sites and versions once for a whole run, and `Rules.of` builds the same from a profile alone."""
 
+import re
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import date
+from typing import cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import make_transient_to_detached
 
-from app.jobsearch import judged, stages
+from app.jobsearch import ats, judged, stages
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fit import freshness, scoring
-from app.jobsearch.gating import sentence_gates
+from app.jobsearch.gating import posting_terms, relay, sentence_gates, title_screen
 from app.jobsearch.measures import dials, distance, employer_name
 from app.jobsearch.measures.pay_place import (
-    ASSUMED_WAY,
-    ASSUMED_WAY_WORDS,
+    CURRENCY_DEFAULT,
     Gates,
     age_in_days,
     as_date,
+    assumed_way_words,
     fails_every_way,
     hourly_part_time,
+    in_other_currency,
     is_excluded,
     location_ok,
+    matching_place,
+    names_a_town,
     parse_comp_text,
     pay_check,
     posted_pay_verdict,
     says_no_place,
+    sign_of,
     states_a_way,
     text_states_a_way,
 )
 from app.jobsearch.models import Employer, Opportunity
+from app.jobsearch.postings import cleansed
 from app.jobsearch.postings.record import CODE, HAIKU, LISTING, SONNET
 from app.jobsearch.profile import store as profile_store
+from app.jobsearch.profile.gate_words import STAGE_IDS, stage_of_job_fact
 from app.jobsearch.profile.gates import compensation_says, gate_says, location_says
 from app.jobsearch.profile.schema import Profile
 from app.jobsearch.profile.views import engine_gates
@@ -77,6 +89,11 @@ PASS, FAIL, UNKNOWN = "pass", "fail", "unknown"
 WAITS = "waits"
 #: The line id of the employer gate (`states.EMPLOYER_LINE`).
 EMPLOYER = EMPLOYER_LINE
+#: The title screen's line (`title_screen.py`): a listing row whose title holds none of the words of the owner's target
+#: titles. It is a stop of the kind of job, made by code, and only a board's listing row is read by it.
+TITLE_SCREEN = "title_screen"
+TITLE_SCREEN_SAYS = "The title has none of the words of your target titles."
+TITLE_SCREEN_SHORT = "no word of your target titles in the title"
 #: What a role's `gate_facts["state"]` says of where the step that reads a posting for the gate facts is with it
 #: (`gate_facts.SETTLED`, `PENDING`, `GATED`): read and settled, a Haiku read still to come, or stopped by a gate.
 FACTS_SETTLED, FACTS_PENDING, FACTS_GATED = "settled", "pending", "gated"
@@ -87,7 +104,8 @@ FACTS_WAY = "way"
 STEP_STATES = (None, "waiting", "no_text", "failed")
 
 #: Which gate a line of the owner's (`other`) is, by its kind; a sentence is a rule.
-_GATE_OF_KIND = {"employer_fact": StopGate.EMPLOYER, "posting_age": StopGate.AGE, "job_fact": StopGate.RULE}
+_GATE_OF_KIND = {"employer_fact": StopGate.EMPLOYER, "posting_age": StopGate.AGE, "job_fact": StopGate.RULE,
+                 "posting_terms": StopGate.RULE}
 
 
 @dataclass(frozen=True)
@@ -106,6 +124,9 @@ class Subject:
     found: date | None
     target_role: str | None = None
     links: tuple = ()
+    #: Where a role was found (its own address columns), which only the relay test reads: a role carries no `links` to
+    #: judge a site to avoid on (`role_subject`).
+    found_links: tuple = ()
     employer: Employer | None = None
     answers: list | None = None
     analysis: dict | None = None
@@ -114,10 +135,19 @@ class Subject:
     stored: dict | None = None
     #: The posting's or role's title, which the Title words dial reads (docs/PRD.md 46.4).
     title: str | None = None
+    #: Whether the subject is a row of a board's listing, whose title the title screen reads (`title_screen`): a posting
+    #: no role came from and the owner did not ask to read anyway, not one the owner added, the scout reported or the
+    #: tracker held. A role is never one, except a Gated out role the title screen itself closed (the one-time pass over
+    #: Followup needed, `followup_titles.py`): a later re-gate judges it by the same screen, so it is kept while the
+    #: words say so and released when the owner's words change.
+    listed: bool = False
     #: What `posted` or `found` was counted from (`freshness.PostedDay.basis`: the employer's date, the day the app
     #: first saw a posting, the day the role was found), which the sentence that says why a role was stopped on its age
     #: names. None for a subject built by hand, which names nothing.
     age_from: str | None = None
+    #: Whether a `POSTED` day is a job board's date (`freshness.PostedDay.board`), which the sentence names as the job
+    #: board's, not the employer's.
+    age_board: bool = False
     #: Whether every reader of a way of working has had the posting's whole text and found none (the cleaned copy is
     #: whole and says nothing of remote or hybrid work, and the step that reads a posting for its gate facts is done
     #: with it, its Haiku read included), so a way of working the subject does not state is one the posting does not
@@ -128,6 +158,13 @@ class Subject:
     #: Whether the role is already in play: researched (`analysis_state` done) or Ready to Launch. The Main work read
     #: is stored for such a role but never moves it (`job_facts` gives it no `main_work` fact).
     in_play: bool = False
+    #: The text the app holds of the role's posting (`postings.text.held`), which a gate that searches a part of the
+    #: posting reads (`posting_terms`). None for a subject built without it (a listing, a report): that gate is then
+    #: unknown and passes, as every gate does until it is proven failed.
+    text: str | None = None
+    #: Whether `location` is the place the subject's own link names (`link_place`), not one it states: it was taken
+    #: only because the subject states none, and it is judged with no way of working. A stop on it writes it on the row.
+    place_from_link: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,6 +185,9 @@ class Line:
     short: str | None = None
     reason: str | None = None
     step: StopStep | None = None
+    #: The stage the line is checked in (`gate_words.STAGES`), when its kind alone does not say (`_STAGE_OF_KIND`): a
+    #: job fact by the fact, a sentence by who answered it.
+    stage: str | None = None
 
     def as_dict(self) -> dict:
         """The line as the role page lists it."""
@@ -168,6 +208,9 @@ class Stop:
     fact: str
     posting_words: str
     role_words: str
+    #: The place a stop on the work location rests on when the subject's own link gave it (`Subject.place_from_link`),
+    #: so the row shows the place its stop names; None for every other stop.
+    place: str | None = None
 
 
 def stop_of(line: Line) -> Stop:
@@ -180,16 +223,34 @@ def stop_of(line: Line) -> Stop:
                 posting_words=line.short or line.says, role_words=role_words)
 
 
+def _group_boards(rows: list[Employer], only: Collection[uuid.UUID] | None = None) -> frozenset[uuid.UUID]:
+    """The employers whose board is a group's (`group_board.parent_of`), worked out when the index is made, while the
+    records are loaded: the check reads no database. `only` names the employers whose board is looked at (the rest are
+    read as not a group's): the index of a caller that asks about a few employers works out theirs and no others."""
+    from app.jobsearch.postings import group_board  # it imports the employers' package, as this module does
+
+    # what is loaded on a record only: a record whose board was never loaded (or is expired and detached) says nothing
+    held = [e for e in rows if e.__dict__.get("ats") and e.__dict__.get("board") and (only is None or e.id in only)]
+    if not held:
+        return frozenset()
+    names = group_board.Names(rows)
+    return frozenset(e.id for e in held if group_board.parent_of(e, names) is not None)
+
+
 class EmployerIndex:
     """The owner's employer records, found the way `employers.find` finds one: by id, then a name's key, then an
     alias's."""
 
-    def __init__(self, rows: Iterable[Employer]) -> None:
+    def __init__(self, rows: Iterable[Employer], boards: Collection[uuid.UUID] | None = None) -> None:
+        """`boards`: the employers whose board is looked at for being a group's (`_group_boards`); None is every one.
+        `of` is the only reader of it, and only for the record a posting's own id names, so an index asked of by name
+        alone (`find`) needs none (`()`)."""
         rows = list(rows)
         self.rows = rows
         self.by_id: dict[uuid.UUID, Employer] = {e.id: e for e in rows}
         self.by_key: dict[str, Employer] = {}
         self.by_alias: dict[str, Employer] = {}
+        self.group_boards: frozenset[uuid.UUID] = _group_boards(rows, boards)
         for e in rows:
             self.by_key.setdefault(e.key, e)
         for e in rows:
@@ -202,8 +263,15 @@ class EmployerIndex:
         return (self.by_key.get(key) or self.by_alias.get(key)) if key else None
 
     def of(self, employer_id: uuid.UUID | None, company: str | None) -> Employer | None:
-        """The record a posting or a role is at: the one its link names, else the one its company's name does."""
-        return (self.by_id.get(employer_id) if employer_id else None) or self.find(company)
+        """The record a posting or a role is at: the one its link names, else the one its company's name does. A
+        posting read from a group's board that names another company is that company's (2.55.1): the record its
+        company names, not the board's employer."""
+        at = self.by_id.get(employer_id) if employer_id else None
+        if at is None:
+            return self.find(company)
+        if company and (named := self.find(company)) is not None and named is not at and at.id in self.group_boards:
+            return named
+        return at
 
     def gated_keys(self) -> frozenset[str]:
         """The keys of every name and alias of the employers the owner gated, however a posting writes the company."""
@@ -225,30 +293,36 @@ class Rules:
     index: EmployerIndex = field(default_factory=lambda: EmployerIndex(()))
     hard_pass: int | None = None
     criteria: int | None = None
+    #: The owner's search words that count for the title screen (`title_screen.for_criteria`); empty passes
+    #: every title.
+    title_words: frozenset[str] = frozenset()
     _facts: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def of(cls, profile: Profile, *, today: date | None = None, avoided: Iterable[str] = (),
-           rows: Iterable[Employer] = (), hard_pass: int | None = None, criteria: int | None = None) -> "Rules":
+           rows: Iterable[Employer] = (), hard_pass: int | None = None, criteria: int | None = None,
+           boards: Collection[uuid.UUID] | None = None) -> "Rules":
         """The rules from a profile and what the caller has to hand. With Company switched off no employer stops
-        anything, as in `profile_views.engine_gates`."""
-        index = EmployerIndex(rows)
+        anything, as in `profile_views.engine_gates`. `boards` is for `EmployerIndex`."""
+        index = EmployerIndex(rows, boards)
         return cls(profile=profile, gates=engine_gates(profile), today=today or owner_today(),
                    gated=index.gated_keys() if profile.gates.checks_employers() else frozenset(),
-                   avoided=frozenset(avoided), index=index, hard_pass=hard_pass, criteria=criteria)
+                   avoided=frozenset(avoided), index=index, hard_pass=hard_pass, criteria=criteria,
+                   title_words=title_screen.for_criteria(profile.criteria))
 
     def facts(self, employer: Employer | None) -> dict:
         """The employer record's facts the gates compare (`employers.facts`), worked out once for each employer."""
         if employer is None:
             return {}
         if employer.id not in self._facts:
-            self._facts[employer.id] = employers.facts(employer, self.today)
+            self._facts[employer.id] = employers.facts(employer, self.today, self.profile.settings.layoff_window_days)
         return self._facts[employer.id]
 
 
 #: The columns of an employer's record that the gates read, in the rules and everywhere a `Subject` carries the record
 #: (`EmployerIndex` its id, key, name and aliases; `Rules.gated` and the gate on a record `gated`, `gated_reason` and
-#: `name`; `employers.facts` the facts the employer lines compare). Found by listing every reader of `Rules.index` and
+#: `name`; `employers.facts` the facts the employer lines compare; `website`, `careers_url` and `board_url` the relay
+#: line, `relay.py`). Found by listing every reader of `Rules.index` and
 #: of `Subject.employer` (the gate-facts step, the re-gate, `stated_place`, the deck's gate pass, `placement`,
 #: `from_posting`, `sift`, `settle`, `linkedin.compare`; `tests/jobsearch/test_rules_kept.py` runs each gate line on
 #: rules built from these columns alone and on the whole records, and demands the same lines). The rules kept for the
@@ -257,7 +331,7 @@ class Rules:
 #: the night's reads rewrite for every employer) changes nothing here and costs no rebuild.
 GATE_EMPLOYER_COLUMNS = (
     "id", "key", "name", "aliases", "gated", "gated_reason", "founded", "employees", "ownership", "ai_native",
-    "industry", "sectors", "local", "work_style", "events", "sources")
+    "industry", "sectors", "local", "work_style", "events", "sources", "website", "careers_url", "board_url")
 
 async def _employers_digest(session: AsyncSession, owner: str) -> tuple[int, int, int]:
     """A digest (`row_digest`) of every employer record's `GATE_EMPLOYER_COLUMNS`, from one statement over the owner's
@@ -297,12 +371,12 @@ async def rules(session: AsyncSession, owner: str, profile: Profile | None = Non
     """The owner's rules now: the profile in force, every employer record, the sites avoided and the two versions.
 
     With no profile given they are kept for the next call: the rules are a function of the four documents in force, the
-    employer records' gate columns (`GATE_EMPLOYER_COLUMNS`), the sites avoided and the day, so each call asks the
-    database for those (the rows' ids, a digest, the sites: three statements) and builds nothing when they are the ones
-    the kept rules were built from (each call indexed every employer). A profile given is the caller's own, which may be
-    an older or a
-    changed one, so the rules for it are built fresh from every record as before. What is returned is a copy that
-    shares the employer records and the index, which no caller writes to."""
+    employer records' gate columns (`GATE_EMPLOYER_COLUMNS`), the sites avoided and the day, so each
+    call asks the database for those (the rows' ids, a digest, the sites: three statements) and
+    builds nothing when they are the ones the kept rules were built from (each call indexed every employer). A
+    profile given is the caller's own, which may be an older or a changed one, so the rules for it are built fresh
+    from every record as before. What is returned is a copy that shares the employer records and the index, which no
+    caller writes to."""
     if profile is not None:
         rows = (await session.scalars(select(Employer).where(Employer.owner == owner))).all()
         return Rules.of(
@@ -329,7 +403,94 @@ async def rules(session: AsyncSession, owner: str, profile: Profile | None = Non
     return replace(kept.rules, profile=kept.profile.model_copy(deep=True))
 
 
+#: The columns of an employer's record the index of employers reads to find one (`EmployerIndex`: its id, key, name and
+#: aliases, `gated` and `gated_reason` for the names gated, `ats` and `board` for a group's board). A record no posting
+#: of a run asks about is read by these alone (`rules_for`).
+INDEX_COLUMNS = ("id", "key", "name", "aliases", "gated", "gated_reason", "ats", "board")
+#: How many records are read whole in one statement.
+WHOLE_AT_ONCE = 500
+
+
+@dataclass(frozen=True)
+class _Indexed:
+    """An employer's record as the index finds it by, from `INDEX_COLUMNS` alone (no instance of the model is made: a
+    record that nothing asked about is never read further, and a column outside these raises `AttributeError`)."""
+
+    id: uuid.UUID
+    key: str
+    name: str
+    aliases: list | None
+    gated: bool
+    gated_reason: str | None
+    ats: str | None
+    board: dict | None
+
+
+async def rules_for(session: AsyncSession, owner: str, profile: Profile, *, today: date | None = None,
+                    at: Iterable[tuple[uuid.UUID | None, str | None]]) -> Rules:
+    """`rules` for a profile the caller holds, made for the postings (or roles) that ask the index `at`: each
+    `(employer id, company)` is what `index.of` and `index.find` are later given. Every employer's record is read by
+    the columns the index finds one by, and whole (as `rules` reads them) only those a writing in `at` is at: the one
+    its id names and the one its company's name does, which are the only records `of`, `find` and the gates read the
+    facts of. Nothing is kept: it reads the records as they are and returns rules of its own, so there is nothing to
+    go stale. **The answers are the rules'.** The index holds every employer's names, so a name finds the record it
+    always found, the group's boards are looked at for the records an id names (the only ones `of` asks), and a record
+    outside `at` is one nothing asked about: reading a column of it beyond `INDEX_COLUMNS` raises, as in the rules
+    kept for the next call (`GATE_EMPLOYER_COLUMNS`), instead of being quietly old. A caller that asks of a record not
+    in `at` makes these rules again with it added."""
+    columns = [Employer.__table__.c[name] for name in INDEX_COLUMNS]
+    light = [cast(Employer, _Indexed(*values)) for values in (
+        await session.execute(select(*columns).where(Employer.owner == owner))).all()]
+    first = EmployerIndex(light, boards=())
+    whole_ids: set[uuid.UUID] = set()
+    boards: set[uuid.UUID] = set()
+    for employer_id, company in set(at):
+        if (named := first.find(company)) is not None:
+            whole_ids.add(named.id)
+        if employer_id is not None and (held := first.by_id.get(employer_id)) is not None:
+            whole_ids.add(held.id)
+            boards.add(held.id)
+    whole: dict[uuid.UUID, Employer] = {}
+    ordered = sorted(whole_ids)
+    for start in range(0, len(ordered), WHOLE_AT_ONCE):
+        for e in (await session.scalars(select(Employer).where(
+                Employer.owner == owner, Employer.id.in_(ordered[start:start + WHOLE_AT_ONCE])))).all():
+            whole[e.id] = e
+    return Rules.of(
+        profile, today=today, avoided=await avoid.hosts(session, owner), rows=[whole.get(e.id) or e for e in light],
+        hard_pass=await profile_store.newest_version(session, owner, "gates"),
+        criteria=await profile_store.newest_version(session, owner, "criteria"), boards=boards)
+
+
 # --- the subject: what is stored of a posting or a role ------------------------------------------------------------
+
+
+_SEVERAL = re.compile(r"\d+|multiple|various|several|many|locations?", re.I)
+
+
+def link_place(location: str | None, links: Iterable[str | None]) -> str | None:
+    """The place a subject's own link names (`ats.place_of_link`), for the work location gate alone, when the subject
+    states none: its location is empty or a bare placeholder ("N/A", "Not stated"). A count of places ("2 Locations")
+    or any several-places word is a place stated as many, which the link never replaces. The first link that names one
+    wins; None when none does (a link no job system's reader reads, a place the reader cannot make of it)."""
+    held = (location or "").strip()
+    if held and (not says_no_place(held) or _SEVERAL.search(held)):
+        return None
+    for url in links:
+        if (place := ats.place_of_link(url)):
+            return place
+    return None
+
+
+def _from_link(s: Subject, links: Iterable[str | None]) -> Subject:
+    """`s` judged on the place its link names, when it states none (`link_place`). The way of working is none: the
+    link says nothing of it, and a stored tag is not what the place was read with, so only a place that fails remote,
+    hybrid and in person alike stops it (`fails_every_way`). A subject stating its way as remote keeps what it states
+    (the way is read as now)."""
+    if "remote" in (s.work_mode or "").lower():
+        return s
+    place = link_place(s.location, links)
+    return replace(s, location=place, work_mode=None, place_from_link=True) if place else s
 
 
 def posting_subject(posting, employer: Employer | None, target_role: str | None = None) -> Subject:
@@ -338,11 +499,19 @@ def posting_subject(posting, employer: Employer | None, target_role: str | None 
     first saw it, else from that day. The role's own gates apply to it once a tab's title check has named the role
     (`target_role`, else the one the posting holds)."""
     day = freshness.posted_basis(None, None, [(posting.posted, posting.first_seen)])
-    return Subject(
+    subject = Subject(
         company=posting.company, location=posting.location, work_mode=posting.work_mode, comp=posting.comp,
         comp_min=posting.comp_min, comp_max=posting.comp_max, posted=day.posted, found=day.found,
         target_role=target_role or posting.target_role, links=(posting.url, posting.apply_url), employer=employer,
-        title=posting.title, age_from=day.basis)
+        title=posting.title, age_from=day.basis, age_board=day.board,
+        listed=listed(posting))
+    return _from_link(subject, subject.links)
+
+
+def listed(posting) -> bool:
+    """Whether a posting is a row of a board's listing, which the title screen reads (`Subject.listed`)."""
+    system = getattr(posting, "ats", None)  # a row with no system (a hand-made one) is nobody's listing
+    return system is not None and system not in ats.OF_ROLES and not getattr(posting, "owner_override", False)
 
 
 #: Who read a fact when it rests on the posting's own words, with the line it was read from (`posting_facts.Found.by`):
@@ -392,8 +561,9 @@ def facts_read(role) -> bool:
 
 def whole_copy(copy) -> bool:
     """Whether a cleaned copy is of a whole posting: a partial one (a snippet, a cut-off text) says nothing of what the
-    posting does not state (`record.py`: a partial record never fails a gate on an empty field)."""
-    return copy is not None and not copy.partial
+    posting does not state (`record.py`: a partial record never fails a gate on an empty field). The same answer as
+    `cleansed.whole` and `raw_copies.whole_copy`: non-empty, not under `cleansed.MIN_TEXT` characters, not partial."""
+    return cleansed.whole(copy)
 
 
 def silent_copy(copy) -> bool:
@@ -412,8 +582,23 @@ def way_assumed(s: Subject) -> bool:
     return s.way_read and not states_a_way(s.work_mode, s.location)
 
 
+def _listed_places(copy_places: list[str], held: str | None) -> str:
+    """The places the work location gate reads when a copy states some: the copy's, then every town the role's own
+    listing names that the copy does not (the owner, 2026-11-22: "Yes, if the name of a city is listed, it should
+    count."). A role listed in about forty cities whose chosen posting names one other is not stopped on that one
+    (docs/PRD.md 54.6). A held place that names no town ("United States") adds nothing."""
+    out = list(copy_places)
+    seen = {" ".join(p.lower().split()) for place in out for p in place.split(";")}
+    for piece in (held or "").split(";"):
+        key = " ".join(piece.lower().split())
+        if key and key not in seen and names_a_town(piece):
+            seen.add(key)
+            out.append(piece.strip())
+    return "; ".join(out)
+
+
 def role_subject(role, employer: Employer | None, copy=None, posted: freshness.PostedDay | None = None,
-                 read: bool | None = None) -> Subject:
+                 read: bool | None = None, text: str | None = None) -> Subject:
     """A role as the gates read it: its own facts, the reader's answers and the analyst's research. A site to avoid is
     a posting's gate (docs/PRD.md 30.3), so a role carries no links to judge. With `copy`, the role's cleansed copy
     (`cleansed.py`: of the posting the owner's rule picks for a role with several, the employer's own, else the newest,
@@ -435,47 +620,60 @@ def role_subject(role, employer: Employer | None, copy=None, posted: freshness.P
     is true when the copy is whole and says nothing of remote or hybrid work and the gate-facts step is done with the
     role, no ask for the way outstanding (`silent_copy`, `facts_read`): a role with no copy, a partial one, a copy that
     speaks of a way, or a read still to come is not assumed to be anything. The step itself says it when it has just
-    finished a read the role does not hold yet."""
+    finished a read the role does not hold yet. `text` is the text the app holds of the posting (`postings.text.held`),
+    which a gate that searches a part of it reads."""
     day = posted or freshness.posted_basis(role.posted, role.found, ())
     subject = Subject(
         company=role.company, location=role.location, work_mode=role.move_type, comp=role.comp, comp_min=None,
         comp_max=None, posted=day.posted, found=day.found, target_role=getattr(role, "target_role", None),
         employer=employer, answers=getattr(role, "gate_answers", None), analysis=getattr(role, "analysis", None) or {},
+        found_links=tuple(getattr(role, name, None) for name in ("url", "apply_url", "board_url")),
         stored=(getattr(role, "gate_facts", None) or {}).get("facts"), title=getattr(role, "title", None),
-        age_from=day.basis, way_read=(facts_read(role) and silent_copy(copy)) if read is None else read,
+        age_from=day.basis, age_board=day.board,
+        listed=getattr(role, "screened_out_gate_id", None) == TITLE_SCREEN
+        and getattr(role, "status", None) == stages.GATED_OUT,
+        way_read=(facts_read(role) and silent_copy(copy)) if read is None else read,
         in_play=(getattr(role, "analysis_state", None) == "done"
-                 or getattr(role, "status", None) == stages.READY_TO_LAUNCH))
+                 or getattr(role, "status", None) == stages.READY_TO_LAUNCH),
+        text=text)
     if copy is None:
-        return subject
+        return _from_link(subject, subject.found_links + (getattr(role, "source_url", None),))
     # A place that says nothing (a board's count, "3 Locations") states no place, so the role's own stands: the copy of
     # the posting the gates read may hold only the count while the role holds the places themselves.
     places = [place for place in (copy.locations or []) if not says_no_place(place)]
-    stated = {"company": copy.employer, "location": "; ".join(places) or None, "work_mode": copy.work_mode}
+    stated = {"company": copy.employer, "location": _listed_places(places, role.location) or None,
+              "work_mode": copy.work_mode}
     if copy.pay_min or copy.pay_max:
         stated.update(comp=None, comp_min=copy.pay_min, comp_max=copy.pay_max)
     if _own_way_stands(role, copy):
         del stated["work_mode"]
-    return replace(subject, **{k: v for k, v in stated.items() if v})
+    subject = replace(subject, **{k: v for k, v in stated.items() if v})
+    return _from_link(subject, subject.found_links + (getattr(role, "source_url", None),))
 
 
 def report_subject(raw: dict, employer: Employer | None, target_role: str | None) -> Subject:
     """A role a reader reported (not stored yet), as the gates read it: it has no posting, so its age is counted from
     its own date, else the day it was found (`freshness.posted_basis`)."""
     day = freshness.posted_basis(as_date(raw.get("posted")), as_date(raw.get("found")), ())
-    return Subject(
+    subject = Subject(
         company=raw.get("company"), location=raw.get("location"), work_mode=raw.get("work_mode"),
         comp=raw.get("comp"), comp_min=raw.get("comp_min"), comp_max=raw.get("comp_max"),
         posted=day.posted, found=day.found, target_role=target_role,
-        employer=employer, answers=raw.get("gate_answers"), title=raw.get("title"), age_from=day.basis)
+        employer=employer, answers=raw.get("gate_answers"), title=raw.get("title"), age_from=day.basis,
+        age_board=day.board)
+    return _from_link(subject, tuple(raw.get(name) for name in ("url", "apply_url", "board_url", "source_url")))
 
 
-def posted_band(s: Subject) -> tuple[int | None, int | None]:
-    """The pay the subject states, as (low, high) a year: its figures, else what its pay line says."""
+def posted_band(s: Subject, currency: str = CURRENCY_DEFAULT) -> tuple[int | None, int | None]:
+    """The pay the subject states, as (low, high) a year: its figures, else what its pay line says. Pay in another
+    currency than the owner's (`currency`, Hard pass's Pay is in) is left as posted and not judged."""
     if hourly_part_time(s.title, s.comp):
         return None, None  # a fractional or part-time hour is no full-time year, whatever figure was stored (PRD 30.4)
+    if in_other_currency(s.comp, currency):
+        return None, None
     low, high = s.comp_min, s.comp_max
     if low is None and high is None:
-        low, high = parse_comp_text(s.comp)
+        low, high = parse_comp_text(s.comp, currency=currency)
     return (int(low) if low else None), (int(high) if high else None)
 
 
@@ -542,7 +740,7 @@ def job_facts(s: Subject, profile: Profile, today: date) -> dict:
             and said.get("value") not in (None, "", "none", "unknown") and said.get("quote")):
         out[dials.MAIN_WORK] = str(said["value"])
         out[f"{dials.MAIN_WORK}_why"] = str(said["quote"])
-    if (high := posted_band(s)[1]):
+    if (high := posted_band(s, profile.gates.pay_currency)[1]):
         out["pay_top"] = high
     mode = (s.work_mode or "").strip().lower().replace(" ", "_")
     mode = "remote" if mode == "restricted_remote" else mode
@@ -565,7 +763,8 @@ _COUNTED_FROM = {freshness.POSTED: "the employer's date", freshness.SEEN: "the d
 
 def _counted_from(fact: str, s: Subject) -> str:
     """`fact`, a sentence about the subject's age, with what it was counted from when the subject says."""
-    words = _COUNTED_FROM.get(s.age_from or "")
+    words = "the job board's date" if s.age_board and s.age_from == freshness.POSTED else _COUNTED_FROM.get(
+        s.age_from or "")
     return f"{fact}, counted from {words}" if words else fact
 
 
@@ -575,6 +774,8 @@ def _scope_lines(s: Subject, scope, mine: Gates, prefix: str, *, place: str, ass
     of them (docs/PRD.md 31.9). Each is judged alone, so the page says which one stopped the subject."""
     if want_location and scope.checks_location():
         ok, fact = location_ok(s.location, s.work_mode, mine), place
+        if ok is True and (named := matching_place(s.location, s.work_mode, mine)):
+            fact = " · ".join(x for x in (named, s.work_mode) if x)  # the place of the many that let it through
         if ok is None and fails_every_way(s.location, s.work_mode, mine):
             # No way of working stated, and the place fails remote, hybrid and in person alike: no missing fact can
             # rescue it, so it is no unknown (the owner, 2026-10-23), and the assumption is not what stops it.
@@ -583,8 +784,9 @@ def _scope_lines(s: Subject, scope, mine: Gates, prefix: str, *, place: str, ass
         elif assumed:
             # A posting read whole that states no way of working is judged as in person (the owner, 2026-11-05); the
             # line says so, so a stop on it names the assumption it rests on.
-            ok = location_ok(s.location, ASSUMED_WAY, mine)
-            fact = place if ok is None else f"{place} · {ASSUMED_WAY_WORDS}"
+            way = mine.assumed_way
+            ok = None if way == "unknown" else location_ok(s.location, way, mine)
+            fact = place if ok is None and way != "unknown" else f"{place} · {assumed_way_words(way)}"
         yield Line(f"location{prefix}", "location", location_says(scope.location),
                    {True: PASS, False: FAIL, None: UNKNOWN}[ok], fact, "app", StopGate.LOCATION)
     if want_pay and scope.checks_pay():
@@ -593,10 +795,20 @@ def _scope_lines(s: Subject, scope, mine: Gates, prefix: str, *, place: str, ass
         if settled is not None and settled[0] == "fail":  # the posted range alone settled it, before any ask
             fact = settled[1]
         else:
-            fact = (f"the {source} ${figure:,}" if figure is not None
+            sign = sign_of(mine.pay_currency)
+            fact = (f"the {source} {sign}{figure:,}" if figure is not None
                     else "no pay posted and no ask worked out yet")
-        yield Line(f"compensation{prefix}", "compensation", compensation_says(scope.compensation), result, fact,
+        yield Line(f"compensation{prefix}", "compensation", compensation_says(scope.compensation, mine.pay_currency),
+                   result, fact,
                    "app", StopGate.COMPENSATION)
+
+
+def location_lines(s: Subject, scope, mine: Gates, prefix: str = "", *, assumed: bool = False) -> Iterator[Line]:
+    """The work location line of one scope alone: no pay, no posted band, no ask. The same line `results` gives, so a
+    screen that needs only the place (`place_screen`) reads exactly what the gate reads."""
+    place = " · ".join(x for x in (s.location, s.work_mode) if x) or "no place stated"
+    yield from _scope_lines(s, scope, mine, prefix, place=place, assumed=assumed, low=None, high=None, worked=None,
+                            want_pay=False)
 
 
 def location_undecided(s: Subject, rules: Rules) -> bool:
@@ -625,6 +837,15 @@ def results(s: Subject, rules: Rules) -> Iterator[Line]:
     if rules.avoided and (host := avoid.matching(s.links, rules.avoided)):
         yield Line(host, "site", "A site you avoid.", FAIL, host, "app", StopGate.SITE, short=avoid.REASON)
 
+    employer = s.employer or rules.index.find(s.company)
+    if employer is not None and (
+            (relay.is_relay(employer.website, employer.careers_url) and relay.only_on_boards(s.links))
+            or relay.relays_by_words(employer.industry, employer.sectors, employer.board_url,
+                                     s.links or s.found_links)):
+        name = employer.name or s.company or ""
+        yield Line(relay.LINE, "employer", relay.SAYS, FAIL, name, "app", StopGate.EMPLOYER,
+                   short=relay.SAYS.rstrip("."), reason=f"{relay.SAYS.rstrip('.')} ({name}).", stage="found")
+
     # With Company switched off, no employer stops a subject; every other off section drops its lines the same way.
     on_record = check_employers and s.employer is not None and bool(s.employer.gated)
     by_name = check_employers and bool(rules.gated) and employers.key_of(s.company) in rules.gated
@@ -638,7 +859,11 @@ def results(s: Subject, rules: Rules) -> Iterator[Line]:
                    f"{s.company}: gated on its page" if gated else (s.company or ""), "app", StopGate.EMPLOYER,
                    short="an employer you never work for", reason=why)
 
-    low, high = posted_band(s)
+    if s.listed and not title_screen.passes(s.title, rules.title_words):
+        yield Line(TITLE_SCREEN, "title_screen", TITLE_SCREEN_SAYS, FAIL, s.title or "", "app", StopGate.KIND,
+                   short=TITLE_SCREEN_SHORT, stage="found")
+
+    low, high = posted_band(s, gates.pay_currency)
     worked = ((s.analysis or {}).get("ask") or {}).get("ask")
     place = " · ".join(x for x in (s.location, s.work_mode) if x) or "no place stated"
     assumed = way_assumed(s)
@@ -651,10 +876,12 @@ def results(s: Subject, rules: Rules) -> Iterator[Line]:
 
     age = age_in_days(s.posted, s.found, rules.today)
     owned = g.lines_for(target)
-    jobs = job_facts(s, rules.profile, rules.today) if any(o.kind == "job_fact" for o in owned) else {}
+    jobs = (job_facts(s, rules.profile, rules.today)
+            if any(o.kind == "job_fact" or o.dial_fact for o in owned) else {})
     for other in owned:
         result, fact, by = UNKNOWN, "", "app"
         step = None
+        said = None
         gate = _GATE_OF_KIND.get(other.kind, StopGate.RULE)
         if other.kind == "employer_fact" and dials.is_dial(other.fact, other.op):
             result, fact = scoring.dial_gate(other, rules.facts(s.employer))
@@ -664,6 +891,13 @@ def results(s: Subject, rules: Rules) -> Iterator[Line]:
             result, fact = scoring.dial_gate(other, jobs)
             if other.fact == "posted_days" and result != WAITS:
                 fact = _counted_from(fact, s)
+        elif other.dial_fact:
+            result, fact = scoring.terms_dial_gate(other, jobs)
+            if result == FAIL:  # the stop keeps the dial's own sentence, with the fact it rests on
+                said = f"{scoring.terms_dial_says(other).rstrip('.')} ({fact})."
+        elif other.kind == "posting_terms":
+            verdict = posting_terms.judge(other, s.text, s.stored)
+            result, fact, said = verdict.result, verdict.fact, verdict.said
         elif other.kind == "posting_age" and other.days:
             if age is not None:
                 result = FAIL if age > other.days else PASS
@@ -684,12 +918,17 @@ def results(s: Subject, rules: Rules) -> Iterator[Line]:
                     step = StopStep.RESEARCH
                 elif given.get("by") == sentence_gates.BY_FACTS:
                     by, step = "app", StopStep.GATE
-        said = None
         if result == FAIL and other.kind == "job_fact" and other.fact == "title" and jobs.get("title"):
             # Title words: name the word that hit, not the whole list the gate's sentence holds.
             if hits := dials.title_hits(str(jobs["title"]), other.value, other.except_words):
                 said = dials.title_hit_words(hits)
-        yield Line(other.id, other.kind, gate_says(other), result, fact, by, gate, short=said, reason=said, step=step)
+        stage = None
+        if other.kind == "job_fact":
+            stage = stage_of_job_fact(other.fact)
+        elif other.kind == "rule" and (other.follows_classes() or step == StopStep.RESEARCH):
+            stage = "researched"
+        yield Line(other.id, other.kind, gate_says(other), result, fact, by, gate, short=said, reason=said, step=step,
+                   stage=stage)
 
 
 def waiting_dials(s: Subject, rules: Rules) -> list[str]:
@@ -719,23 +958,38 @@ def waiting_dials(s: Subject, rules: Rules) -> list[str]:
     return waiting
 
 
-#: The order gates are tried in when more than one fails, cheapest first, as `screen_one_role.bpmn` tries them: a site
-#: the owner avoids, the employer, the work location (All's and the role's), the lowest pay, the posting's age, then
-#: the owner's other lines in the order they are listed. `results` keeps the page's order (each scope's pair).
-_PHASE = {"site": 0, "employer": 1, "location": 2, "compensation": 3, "posting_age": 4}
+#: The stage each kind of line is checked in (`gate_words.STAGES`) when the line does not carry one: what the job brings
+#: with it (the site, the employer's record, the place, the pay, the age) is `found`; the employer's facts are
+#: `researched`; a terms gate and a sentence a reader answers are `read`.
+_STAGE_OF_KIND = {"title_screen": "found", "site": "found", "employer": "found", "location": "found",
+                  "compensation": "found", "posting_age": "found", "job_fact": "read", "employer_fact": "researched",
+                  "posting_terms": "read", "rule": "read"}
+
+
+def _stage_of(line: Line) -> tuple[int, int]:
+    """Where a line sorts: its stage, and a site you avoid first of all (it is the first check)."""
+    stage = line.stage or _STAGE_OF_KIND.get(line.kind, "read")
+    return STAGE_IDS.index(stage), 0 if line.kind == "site" else 1
 
 
 def check(s: Subject, rules: Rules) -> Stop | None:
-    """The first gate that fails for this subject (in the order above), as data, or None when it passes every one.
+    """The first gate that fails for this subject (by stage, then row: `first_stop`), as data, or None when none fails.
     The same answer wherever it is asked: when a board is read, when a title check names a tab, when a reader's report
     is stored, after research and when Hard pass is saved (docs/PRD.md 39.11)."""
-    return first_stop(results(s, rules))
+    stop = first_stop(results(s, rules))
+    if stop is not None and s.place_from_link and stop.gate == StopGate.LOCATION:
+        stop = replace(stop, place=s.location)
+    return stop
 
 
 def first_stop(lines: Iterable[Line]) -> Stop | None:
-    """The stop of the cheapest failed line (the order above), or None when none failed."""
+    """The stop of the first failed line, or None when none failed: the line whose stage comes first in the order the
+    app checks (when the job is found, when the posting is read, after the employer is researched or the role analysed),
+    and within a stage the first row, as `results` yields them (the app's own rows, then the owner's in the order they
+    are listed); a site you avoid is always first. Which roles are stopped does not depend on it, only which reason
+    shows first (docs/PRD.md 30.4, 30.12)."""
     failed = [line for line in lines if line.result == FAIL]
-    return stop_of(min(failed, key=lambda line: _PHASE.get(line.kind, 5))) if failed else None
+    return stop_of(min(failed, key=_stage_of)) if failed else None  # min keeps the first of equals
 
 
 # --- recording a stop ----------------------------------------------------------------------------------------------
@@ -754,7 +1008,7 @@ def posting_stop_values(stop: Stop, rules: Rules, *, criteria: int | None = None
     return {"filtered_by": stop.posting_words, "judged_by": judged.GATE,
             "judged_by_version": rules.criteria if criteria is None else criteria,
             "stop_gate": stop.gate.value, "stop_gate_id": stop.gate_id, "stop_hard_pass": rules.hard_pass,
-            "route": None, "route_why": None}
+            "route": None, "route_why": None, **({"location": stop.place} if stop.place else {})}
 
 
 def role_stop_values(stop: Stop, rules: Rules) -> dict:
@@ -762,7 +1016,8 @@ def role_stop_values(stop: Stop, rules: Rules) -> dict:
     versions."""
     return {"screened_out_reason": stop.role_words, "screened_out_by": stop.gate.value,
             "screened_out_step": stop.step.value, "screened_out_gate_id": stop.gate_id,
-            "screened_out_hard_pass": rules.hard_pass, "screened_out_criteria": rules.criteria}
+            "screened_out_hard_pass": rules.hard_pass, "screened_out_criteria": rules.criteria,
+            **({"location": stop.place} if stop.place else {})}
 
 
 def stop_role(role: Opportunity, stop: Stop, rules: Rules) -> str:

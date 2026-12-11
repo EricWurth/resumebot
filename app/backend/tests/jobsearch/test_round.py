@@ -78,7 +78,8 @@ async def test_a_round_dedupes_against_the_tracker_screens_and_stores_every_new_
         assert row.status == "done" and row.ended_at is not None
         assert row.counts == {"reported": 9, "kept": 3, "screened_out": 3, "duplicates": 3}
         assert row.summary.startswith("Reviewed 9 roles: 3 kept, 3 gated out, 3 already known.")
-        assert "Head of Delivery at Fabrikam (fit 100%)" in row.summary
+        # the scout fit comes from a search result alone: no number for a role still getting ready (PRD 24.24)
+        assert "Likeliest: Head of Delivery at Fabrikam;" in row.summary and "fit" not in row.summary
         instance = await session.get(ProcInstance, row.instance_id)
         assert instance.status == COMPLETED and instance.mode == "live", "driven by the engine, no shadow"
         kinds = [h.kind for h in (await session.scalars(select(ProcHistory).where(
@@ -212,6 +213,40 @@ async def test_a_search_that_reports_nothing_still_closes_with_a_plain_summary(j
         assert [h.flow_id for h in history] == ["F_none", "F_no_research"]
 
 
+async def test_roles_past_the_owners_most_for_a_run_are_left_out_and_the_runs_report_says_how_many(js):
+    """Old: the 401st role refused the whole batch and the scout was told to finish; the limit was 400 in the code. New:
+    the owner's `max_roles_per_run` (400 unless they change it) keeps the first roles, drops the rest, and the run's
+    summary and counts say how many (PRD 30.5)."""
+    from tests.support import PROFILE
+
+    roles = [reported(f"Company {i}", f"Lead {i}") for i in range(5)]
+    run_id = await run_round(roles, done_in_batches=2, criteria={**PROFILE["criteria"], "max_roles_per_run": 3})
+    async with db.session_factory()() as session:
+        row = await session.get(SearchRun, run_id)
+        assert row.status == "done" and len(row.reported) == 3
+        assert row.counts["dropped"] == 2 and row.counts["reported"] == 3
+        assert ("2 roles came in past the most one search run keeps (set on What to look for) and were left out."
+                in row.summary)
+    assert set(await stored_by_title(run_id)) == {"Lead 0", "Lead 1", "Lead 2"}
+
+
+async def test_a_run_over_the_most_says_one_dropped_and_a_run_within_it_says_nothing_of_dropping(js):
+    """The default (400) is pinned in test_profile; a small most keeps this fast and pins the same behaviour."""
+    from tests.support import PROFILE
+
+    small = {**PROFILE["criteria"], "max_roles_per_run": 5}
+    roles = [reported(f"Company {i}", f"Lead {i}") for i in range(6)]
+    run_id = await run_round(roles, done_in_batches=2, criteria=small)
+    async with db.session_factory()() as session:
+        row = await session.get(SearchRun, run_id)
+        assert len(row.reported) == 5 and row.counts["dropped"] == 1
+        assert "left out" in row.summary
+    run_id = await run_round([reported("Company A", "Lead A")], criteria=small)
+    async with db.session_factory()() as session:
+        row = await session.get(SearchRun, run_id)
+        assert "dropped" not in row.counts and "left out" not in row.summary
+
+
 async def test_one_search_at_a_time_and_none_before_the_profile_is_loaded(js):
     async with db.session_factory()() as session:
         with pytest.raises(run.RunError, match="what to look for first"):
@@ -247,12 +282,16 @@ async def test_a_batch_with_a_bad_role_is_refused_whole_and_every_problem_is_nam
         assert started.reported == [], "not even the good role was staged"
 
 
-async def test_a_round_that_fails_is_closed_whole_with_nothing_stored_and_the_next_search_can_start(js, monkeypatch):
+@pytest.mark.parametrize(("failing", "kept"), [("jobs.store", 0), ("jobs.summarize", 1)])
+async def test_a_round_that_fails_is_closed_and_the_next_search_can_start(js, monkeypatch, failing, kept):
+    """A step before the follow fails: nothing of the round is stored. A step after it fails: the roles stored before
+    the follow (committed, so that the follow runs in short turns) stay, as every role is kept, and the run is closed
+    as failed."""
     async def boom(session, instance, data):
         raise RuntimeError("the database hiccuped")
 
-    original = actions.registry.get("jobs.summarize")
-    monkeypatch.setitem(actions.registry._actions, "jobs.summarize", type(original)(
+    original = actions.registry.get(failing)
+    monkeypatch.setitem(actions.registry._actions, failing, type(original)(
         original.name, boom, original.inputs, original.outputs, original.description, original.source))
     async with db.session_factory()() as session:
         await _load_profile(session)
@@ -266,7 +305,7 @@ async def test_a_round_that_fails_is_closed_whole_with_nothing_stored_and_the_ne
         row = await session.get(SearchRun, run_id)
         assert row.status == "failed" and "database hiccuped" in row.summary
         assert (await session.get(ProcInstance, row.instance_id)).status == CANCELLED
-        assert list((await session.scalars(select(Opportunity))).all()) == [], "a failed round keeps no half-done work"
+        assert len((await session.scalars(select(Opportunity))).all()) == kept
         monkeypatch.undo()
         again = await run.start_round(session, OWNER)
         assert again.status == "open"

@@ -5,6 +5,7 @@ Each test builds a throwaway git repo with a base commit and a change on top of 
 
 import contextlib
 import io
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,8 @@ import check_migrations as g  # noqa: E402
 V = "app/backend/migrations/versions/"
 FIRST = '"""Add a column."""\n\nrevision = "0001"\n\n\ndef upgrade():\n    """Does it."""\n    run("add")\n'
 
+FAKE_UPGRADE = '"""Fake."""\n\nrevision = "x"\n\n\ndef upgrade():\n'
+
 
 def git(repo: Path, *args: str) -> None:
     subprocess.run(
@@ -27,13 +30,40 @@ def git(repo: Path, *args: str) -> None:
     )
 
 
+def build_base(path: Path) -> None:
+    """The base repository: one migration, committed on main, with a `base` branch at it."""
+    repo = Repo(path)
+    git(path, "init", "-q", "-b", "main")
+    repo.write(V + "0001_first.py", FIRST)
+    repo.commit("base")
+    git(path, "branch", "base")
+
+
+class RepoCase(unittest.TestCase):
+    """Builds the base repository once per class; each test gets a copy of it (a git repository is a folder)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._base_tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._base_tmp.cleanup)
+        cls._base = Path(cls._base_tmp.name) / "base"
+        cls._base.mkdir()
+        build_base(cls._base)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Repo.copy_of(self._base, Path(self._tmp.name) / "repo")
+
+
 class Repo:
-    def __init__(self, tmp: str):
-        self.path = Path(tmp)
-        git(self.path, "init", "-q", "-b", "main")
-        self.write(V + "0001_first.py", FIRST)
-        self.commit("base")
-        git(self.path, "branch", "base")
+    def __init__(self, path: Path):
+        self.path = path
+
+    @classmethod
+    def copy_of(cls, base: Path, path: Path) -> "Repo":
+        shutil.copytree(base, path)
+        return cls(path)
 
     def write(self, rel: str, text: str) -> None:
         p = self.path / rel
@@ -48,12 +78,7 @@ class Repo:
         return g.problems("base", self.path)
 
 
-class ForwardOnly(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.repo = Repo(self._tmp.name)
-
+class ForwardOnly(RepoCase):
     def test_a_new_migration_is_fine(self):
         self.repo.write(V + "0002_second.py", FIRST.replace("0001", "0002"))
         self.repo.commit("add")
@@ -93,20 +118,15 @@ class ForwardOnly(unittest.TestCase):
         self.assertEqual(self.repo.problems(), [])
 
 
-class SqliteSafe(unittest.TestCase):
+class SqliteSafe(RepoCase):
     """A migration newer than 0154 (the last written for Postgres) may hold no Postgres-only SQL."""
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.repo = Repo(self._tmp.name)
 
     def add(self, name: str, body: str) -> list[str]:
         self.repo.write(V + name, '"""Fake."""\n\nrevision = "x"\n\n\ndef upgrade():\n' + body + "\n")
         self.repo.commit("add")
         return self.repo.problems()
 
-    def test_each_postgres_only_form_is_refused_in_a_new_migration(self):
+    def test_each_postgres_only_form_is_one_finding(self):
         forms = {
             "plpgsql": '    op.execute("DO $$ BEGIN END $$ LANGUAGE plpgsql")',
             "create function": '    op.execute("CREATE OR REPLACE FUNCTION f() RETURNS int AS $$ SELECT 1 $$")',
@@ -128,11 +148,8 @@ class SqliteSafe(unittest.TestCase):
         }
         for label, code in forms.items():
             with self.subTest(label):
-                found = self.add("0155_new.py", code)
-                self.assertEqual(len(found), 1, found)
-                self.assertIn("0155_new.py", found[0])
-                git(self.repo.path, "rm", "-q", "-f", V + "0155_new.py")
-                self.repo.commit("remove")
+                text = FAKE_UPGRADE + code + "\n"
+                self.assertEqual(len(g.postgres_only(text)), 1, label)
 
     def test_the_boundary_and_earlier_migrations_are_exempt(self):
         for name in ("0154_last_postgres.py", "0153_before.py", "0133_old.py"):
@@ -166,9 +183,9 @@ class NoBase(unittest.TestCase):
 
     def test_ref_exists_tells_a_real_ref_from_a_missing_one(self):
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Repo(tmp)
-            self.assertTrue(g.ref_exists("base", repo.path))
-            self.assertFalse(g.ref_exists("origin/main", repo.path))
+            build_base(Path(tmp))
+            self.assertTrue(g.ref_exists("base", Path(tmp)))
+            self.assertFalse(g.ref_exists("origin/main", Path(tmp)))
 
 
 class PublicChain(unittest.TestCase):

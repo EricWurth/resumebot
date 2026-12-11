@@ -33,19 +33,22 @@ import logging
 import uuid
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from process_engine.models import COMPLETED
+from process_engine.models import COMPLETED, RUNNING
+from process_engine.models import WAITING as PROC_WAITING
 from process_engine.registry import actions as registry
 from pydantic import ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
+from app import db
 from app.errors import DomainError
 from app.jobsearch import ats, limits, process, stages
 from app.jobsearch.actors import BY_APP
 from app.jobsearch.address import is_board_link
+from app.jobsearch.browser import use
 from app.jobsearch.employers import core as employers
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.employers import match as employer_match
@@ -53,13 +56,15 @@ from app.jobsearch.employers import pairs as employer_pairs
 from app.jobsearch.employers import records as employer_records
 from app.jobsearch.employers import resolve
 from app.jobsearch.employers.core import EmployerError
-from app.jobsearch.fetch import polite
+from app.jobsearch.fetch import polite, robots_kept
+from app.jobsearch.missions.record import RESEARCH
 from app.jobsearch.models import Employer, Opportunity
+from app.jobsearch.profile import schema
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.schema import Profile
 from app.jobsearch.profile.scoring import Group
 from app.jobsearch.research import analysis, line, settle
-from app.jobsearch.work import hand_outs, instruction_files, stuck
+from app.jobsearch.work import day_tally, functions, hand_outs, hours, instruction_files, stuck
 from app.sites import avoid, where
 from app.timeutil import utc_now
 from app.trail import service as trail
@@ -68,15 +73,32 @@ log = logging.getLogger(__name__)
 
 #: Who the researcher is called in Activity and on what it remembers.
 BY = "Researcher"
+
+#: The day's tally set of the hours Research employers worked without a mission run (`missions/measures.py` counts
+#: them as ran hours, as it does Follow up's `ran:followup`): the pool's employer step and a careers-page look.
+RAN_RESEARCH = "ran:research_employers"
+
+
+def tally_hour(now: datetime | None = None) -> None:
+    """Mark the hour cell of `now` as an hour Research employers worked. In memory only, never raises, no database."""
+    now = now or utc_now()
+    day_tally.member(hours.day_of(now), RAN_RESEARCH, hours.cell_start(now).isoformat())
 #: An employer's research: none yet | waiting for the researcher | done | failed (a session took it and never sent it,
 #: or the stuck sweep gave up on it). A failed one is picked again the next night, after the others.
 WAITING, DONE, FAILED = "waiting", "done", "failed"
+#: Set on an employer's research when its report is taken (the facts stored): from then on it is never handed to
+#: another session, never failed for a report that "never came", and the rest of the process is code's to finish
+#: (`finish_boards`; docs/PRD.md 36.3a).
+TAKEN = "taken"
+#: The owner's day (ISO date) a research failed on, kept on `Employer.research` (`_give_up`): `picks` leaves it
+#: out for the rest of that day.
+FAILED_ON = "failed_on"
 #: How long a session keeps the employer it took before another may take it (the times it may be taken and never
 #: answered are `hand_outs.MAX_CLAIMS`). One nobody has taken waits in line however long it takes.
 CLAIM_LEASE = timedelta(minutes=20)
 #: The facts a report may hold (docs/PRD.md 36.2), and the most roles, candidates and sentences a task or card holds.
 FACTS = ("website", "careers_url", "reviews_url", "industry", "sectors", "employees", "ownership", "headquarters",
-         "offices", "founded", "ai_native", "events")
+         "offices", "founded", "ai_native", "events", "values")
 ROLES_SHOWN, CANDIDATES_SHOWN, MOST_PROPOSALS = 12, 10, 12
 SOURCE_CHARS = analysis.SOURCE_CHARS
 #: Where each employer fact a gate or an ask reads is found on the record, by the researcher's field (the app decides
@@ -95,9 +117,11 @@ class ResearchError(DomainError):
 # --- which employers, and in what order (36.1) ----------------------------------------------------------------------
 
 
-#: The statuses a role holds that make its employer worth researching (the owner, 2026-10-21: no research on roles that
-#: score low): on deck, Ready to Launch, Applied and Active Discussion. An employer with none is not researched.
-WORTH_RESEARCH = (stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH, stages.APPLIED, stages.ACTIVE_DISCUSSION)
+#: The statuses a role may hold that make its employer worth researching (the owner, 2026-10-21: no research on roles
+#: that score low): on deck, Ready to Launch, Applied and Active Discussion. Which of them count is the owner's (Agent
+#: Settings, `Settings.research_stages`, all of them until they untick one); an employer with a role in none of those is
+#: not researched.
+WORTH_RESEARCH = schema.RESEARCH_STAGES
 #: Set on the research of an employer queued because a role of it went on deck: it is handed out at any hour, and the
 #: deck's read of that role waits for it a short while (`EMPLOYER_WAIT`).
 FOR_DECK = "for_deck"
@@ -110,13 +134,15 @@ EMPLOYER_WAIT = timedelta(minutes=15)
 
 async def picks(session: AsyncSession, owner: str, limit: int | None, again_after_days: int,
                 now: datetime | None = None) -> list[Employer]:
-    """The employers the night should research, up to `limit` (None: all): those with a role on deck or later
-    (`WORTH_RESEARCH`), not gated and not already with the researcher, and not researched in the last
+    """The employers the night should research, up to `limit` (None: all): those with a role in one of the stages the
+    owner chose (`Settings.research_stages`), not gated and not already with the researcher, and not researched in the
+    last
     `again_after_days`. The order is 36.1's: the one with the most open roles, then the never researched (one that
     failed last time after the rest), then by name."""
     cutoff = (now or utc_now()) - timedelta(days=again_after_days)
+    chosen = (await profile_store.current(session, owner)).settings.research_stages
     worth = select(Opportunity.employer_id).where(
-        Opportunity.owner == owner, Opportunity.employer_id.is_not(None), Opportunity.status.in_(WORTH_RESEARCH))
+        Opportunity.owner == owner, Opportunity.employer_id.is_not(None), Opportunity.status.in_(chosen))
     rows = (await session.scalars(select(Employer).where(
         Employer.owner == owner, Employer.gated.is_(False), Employer.id.in_(worth),
         or_(Employer.research_state.is_(None), Employer.research_state != WAITING),
@@ -129,6 +155,8 @@ async def picks(session: AsyncSession, owner: str, limit: int | None, again_afte
         return (e.id not in in_play, -(e.open_roles or 0), e.research_state == FAILED, e.researched_at is not None,
                 e.name.lower(), str(e.id))
 
+    today = hours.day_of(now or utc_now()).isoformat()
+    rows = [e for e in rows if not (e.research_state == FAILED and (e.research or {}).get(FAILED_ON) == today)]
     return limits.upto(sorted(rows, key=key), limit if limit is not None else limits.NO_LIMIT)
 
 
@@ -138,7 +166,7 @@ async def start(session: AsyncSession, owner: str, employer: Employer, *, for_de
     if employer.research_state == WAITING:
         raise ResearchError("this employer is with the researcher already")
     employer.research_state, employer.research_asked_at, employer.research_claimed_at = WAITING, utc_now(), None
-    employer.research = {k: v for k, v in (employer.research or {}).items() if k not in ("claims", FOR_DECK)}
+    employer.research = {k: v for k, v in (employer.research or {}).items() if k not in ("claims", FOR_DECK, TAKEN)}
     if for_deck:
         employer.research = {**(employer.research or {}), FOR_DECK: True}
     await session.flush()
@@ -150,37 +178,44 @@ async def start(session: AsyncSession, owner: str, employer: Employer, *, for_de
     return employer
 
 
-def _needing_deck_research(owner: str, again_after_days: int, now: datetime | None):
+def _needing_deck_research(owner: str, again_after_days: int, now: datetime | None,
+                           unsourced: Collection[uuid.UUID] = ()):
     """The where clause of the employers `queue_for_deck` queues: of the roles on deck, not gated, not with the
-    researcher, never researched or researched before the cutoff."""
+    researcher, never researched or researched before the cutoff. `unsourced`: also the employers of the followed
+    board's roles above the read bar that wait to be found on the employer's own site, when the employer has no job
+    system known (`deck.own_site_candidates`; the employers' ids, read by the caller: PRD 32.3b, 2.36.1)."""
     cutoff = (now or utc_now()) - timedelta(days=again_after_days)
     on_deck = select(Opportunity.employer_id).where(
         Opportunity.owner == owner, Opportunity.employer_id.is_not(None),
         or_(Opportunity.status == stages.SECOND_IMPRESSION, line.marked_next()))
-    return (Employer.owner == owner, Employer.gated.is_(False), Employer.id.in_(on_deck),
+    wanted = Employer.id.in_(on_deck)
+    if unsourced:
+        wanted = or_(wanted, and_(Employer.id.in_(list(unsourced)), Employer.ats.is_(None)))
+    return (Employer.owner == owner, Employer.gated.is_(False), wanted,
             or_(Employer.research_state.is_(None), Employer.research_state == DONE),
             or_(Employer.researched_at.is_(None), Employer.researched_at < cutoff))
 
 
 async def deck_research_ids(session: AsyncSession, owner: str, again_after_days: int,
-                            now: datetime | None = None) -> list[uuid.UUID]:
+                            now: datetime | None = None, unsourced: Collection[uuid.UUID] = ()) -> list[uuid.UUID]:
     """The ids `queue_for_deck` would queue, read alone (a reader's session can ask: `off_turn.reading`)."""
     if not DECK_RESEARCH:
         return []
     return list((await session.scalars(select(Employer.id).where(
-        *_needing_deck_research(owner, again_after_days, now)))).all())
+        *_needing_deck_research(owner, again_after_days, now, unsourced)))).all())
 
 
 async def queue_for_deck(session: AsyncSession, owner: str, again_after_days: int, now: datetime | None = None,
-                         *, only: Collection[uuid.UUID] | None = None) -> int:
+                         *, only: Collection[uuid.UUID] | None = None,
+                         unsourced: Collection[uuid.UUID] = ()) -> int:
     """Research, at once, of the employers of the roles on deck that have none: never researched or researched more
     than `again_after_days` ago, not gated, not with the researcher already, and not one whose research failed (the
     night picks that again after the others). Handed out at any hour, ahead of the deck's read
     (`session_kinds.next_kind`). `only`: just these employers, each judged afresh by the same rule (ids read earlier
-    by `deck_research_ids`). Returns how many were queued."""
+    by `deck_research_ids`). `unsourced`: as `_needing_deck_research`. Returns how many were queued."""
     if not DECK_RESEARCH:
         return 0
-    query = select(Employer).where(*_needing_deck_research(owner, again_after_days, now))
+    query = select(Employer).where(*_needing_deck_research(owner, again_after_days, now, unsourced))
     if only is not None:
         query = query.where(Employer.id.in_(list(only)))
     rows = (await session.scalars(query)).all()
@@ -212,6 +247,28 @@ def _free(moment: datetime):
     return or_(Employer.research_claimed_at.is_(None), Employer.research_claimed_at < moment - CLAIM_LEASE)
 
 
+def _not_taken():
+    """The employers whose report has not been taken (`TAKEN`): the only ones a session may be handed."""
+    return Employer.research[TAKEN].as_boolean().is_not(True)
+
+
+def _utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def reported(employer: Employer) -> bool:
+    """Whether the researcher's report for this research was taken: flagged, or (an employer the old behaviour left)
+    a report saved after the research was asked for."""
+    held = employer.research or {}
+    if held.get(TAKEN):
+        return True
+    try:
+        at = datetime.fromisoformat(held["at"]) if "report" in held and held.get("at") else None
+    except (TypeError, ValueError):
+        return False
+    return bool(at and employer.research_asked_at and _utc(at) >= _utc(employer.research_asked_at))
+
+
 async def free(session: AsyncSession, owner: str, now: datetime | None = None, *, mine: Collection[uuid.UUID] = (),
                scope: str | None = None) -> list[uuid.UUID]:
     """The employers a session could take now, in the order they would be handed: the one that has waited longest
@@ -219,7 +276,7 @@ async def free(session: AsyncSession, owner: str, now: datetime | None = None, *
     claimed for the caller (`mine`) first. What makes `researcher` the answer to "which work waits"
     (`session_kinds.next_kind`), what a claim holds, and what `claim_next` takes from."""
     query = select(Employer.id).where(Employer.owner == owner, Employer.research_state == WAITING,
-                                      _free(now or utc_now()))
+                                      _free(now or utc_now()), _not_taken())
     if skip := await hand_outs.held_uuids(session, owner, hand_outs.RESEARCHER):
         query = query.where(Employer.id.not_in(skip))
     return hand_outs.claimed_first((await session.scalars(query.order_by(Employer.research_asked_at))).all(), mine)
@@ -236,6 +293,8 @@ def _times_taken(employer: Employer) -> int:
 
 
 async def _drop(session: AsyncSession, employer: Employer) -> None:
+    if reported(employer):  # its facts are stored: code finishes it (`finish_boards`), it is not failed
+        return
     await _give_up(session, employer, "no session managed to send its report")
 
 
@@ -247,7 +306,7 @@ async def _take(session: AsyncSession, employer: Employer, now: datetime) -> boo
 
 #: What the ledger needs to take an employer for a session (`hand_outs.take_next`).
 LINE = hand_outs.Line(free=free, model=Employer, take=_take, taken=_times_taken, give_up=_drop,
-                      where=lambda moment: (Employer.research_state == WAITING, _free(moment)))
+                      where=lambda moment: (Employer.research_state == WAITING, _free(moment), _not_taken()))
 
 
 async def claim_next(session: AsyncSession, owner: str, now: datetime | None = None, *,
@@ -264,6 +323,8 @@ async def claim_next(session: AsyncSession, owner: str, now: datetime | None = N
 async def _give_up(session: AsyncSession, employer: Employer, why: str) -> None:
     await stuck.cancel_instance(session, employer.research_instance_id, why, f"the research of employer {employer.id}")
     employer.research_state = FAILED
+    # The day it failed, so `picks` holds it out until a later owner's day (a failure must not restart at once).
+    employer.research = {**(employer.research or {}), FAILED_ON: hours.day_of(utc_now()).isoformat()}
     await trail.record(session, employer.owner, event="employer_research_failed", actor="agent", who=BY,
                        sentence=f"The researcher didn't finish researching {employer.name}.",
                        link=(employer_records.LINK, employer.id), detail=why)
@@ -272,31 +333,37 @@ async def _give_up(session: AsyncSession, employer: Employer, why: str) -> None:
 
 async def settle_stuck(session: AsyncSession, owner: str, now: datetime | None = None,
                        since: datetime | None = None) -> int:
-    """A research the researcher never sent fails, so the line moves on: a session took the employer and `stuck_minutes`
-    have passed since (counted from `since` when that is later: the end of peak hours). An employer no session has taken
+    """A research the researcher never sent fails, so the line moves on: a session took the employer and the owner's
+    `silent_run_minutes` have passed since (counted from `since` when that is later: the end of peak hours). An employer
+    no session has taken
     is waiting in line, not stuck, and stays however long it waits. Returns how many."""
 
     async def find(cutoff: datetime) -> list[Employer]:
         return list((await session.scalars(select(Employer).where(
             Employer.owner == owner, Employer.research_state == WAITING,
-            Employer.research_claimed_at.is_not(None), Employer.research_claimed_at < cutoff))).all())
+            Employer.research_claimed_at.is_not(None), Employer.research_claimed_at < cutoff,
+            _not_taken()))).all())
 
     async def close(employer: Employer) -> None:
+        if reported(employer):
+            return
         await _give_up(session, employer, "the researcher didn't send its report")
 
-    return await stuck.settle_stuck(session, now=now, since=since, what="employer research", find=find, close=close)
+    return await stuck.settle_stuck(session, owner, now=now, since=since, what="employer research", find=find,
+                                    close=close)
 
 
 async def release(session: AsyncSession, owner: str, ids: Iterable[str], why: str) -> int:
     """Send back the employers of a night that was stopped (the finish time, Claude's usage limit) that no session has
     finished: each research is cancelled and the employer is in the line for the next night. Returns how many."""
-    rows = (await session.scalars(select(Employer).where(
+    rows = [e for e in (await session.scalars(select(Employer).where(
         Employer.owner == owner, Employer.id.in_([uuid.UUID(i) for i in ids]),
-        Employer.research_state == WAITING))).all()
+        Employer.research_state == WAITING))).all() if not reported(e)]  # a taken report is the board step's to finish
     for employer in rows:
         await stuck.cancel_instance(session, employer.research_instance_id, why,
                                     f"the research of employer {employer.id}")
         employer.research_state, employer.research_instance_id, employer.research_claimed_at = None, None, None
+        employer.research = {k: v for k, v in (employer.research or {}).items() if k != TAKEN}
     await session.flush()
     return len(rows)
 
@@ -398,7 +465,7 @@ def _known(employer: Employer) -> dict:
     """The employer's record as the researcher is shown it: the facts it may fill, each with where it came from, and
     the fields the owner set (which it cannot change)."""
     out = {name: getattr(employer, name) for name in FACTS
-           if getattr(employer, name, None) not in (None, [], "unknown")}
+           if getattr(employer, name, None) not in (None, [], {}, "unknown")}
     return {"facts": out, "sources": {k: (v.get("source") if isinstance(v, dict) else v)
                                       for k, v in (employer.sources or {}).items() if k in out},
             "owner_set": sorted(set(employer.owner_fields or []) & set(FACTS))}
@@ -506,7 +573,7 @@ def check(employer: Employer, body: dict, hosts: frozenset[str] | set[str] = fro
         value = reported.get(name)
         # events: an empty list with a source is "looked for layoffs and found none", and is kept; without a source it
         # is refused, so a researcher that did not look never marks the record checked
-        if value is None or value == "" or (value == [] and name != "events"):
+        if value is None or value == "" or value == {} or (value == [] and name != "events"):
             continue
         if name == "ownership" and value == "unknown":
             continue
@@ -515,6 +582,8 @@ def check(employer: Employer, body: dict, hosts: frozenset[str] | set[str] = fro
             out.refused.append({"field": name, "reason": "no source: say where you found it, a web address or words"})
             continue
         kept, why = _one(name, value)
+        if why is None and kept is None and name == "values":
+            continue  # no mission and no value in it: nothing was found, and nothing is kept
         if why is None and kept is not None and name in ("website", "careers_url", "reviews_url"):
             why = _address_problem(employer, name, kept, out.facts.get("website") or employer.website, hosts)
         if why is not None:
@@ -618,6 +687,10 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
         employer = None
     if employer is None or employer.owner != owner:
         raise ResearchError("no such employer: use the id jobs.employer gave")
+    is_report = any(k in body for k in ("facts", "same_as", "split", "board_url", "notes"))
+    if is_report and (employer.research or {}).get(TAKEN):
+        # Its report was taken already (a second session, or the same one sending it again): nothing starts again.
+        return {"ok": True, "taken": True, "again": True, "set": [], "left_alone": [], "refused": []}
     if employer.research_state != WAITING:
         raise ResearchError("that employer isn't waiting for research")
     if not any(k in body for k in ("facts", "same_as", "split", "board_url", "notes")):
@@ -642,22 +715,77 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
     mine = set(employer.owner_fields or [])
     left = [n for n in checked.facts if n in mine or (n == "careers_url" and employer.careers_url)]
     employer.research = {
-        **{k: v for k, v in (employer.research or {}).items() if k == "claims"},
+        **{k: v for k, v in (employer.research or {}).items() if k == "claims"}, TAKEN: True,
         "report": {"facts": checked.facts, "sources": checked.sources, "board": board,
                    "same_as": proposals["same_as"], "split": proposals["split"],
                    "notes": " ".join(str(body.get("notes") or "").split())[:1000]},
         "refused": refused, "at": utc_now().isoformat()}
     await session.flush()
     # The step that looks for the employer's job system reads its pages and the open feeds: the engine stops there and
-    # it runs outside the engine's call, with the report saved first and no transaction open while it reads.
+    # it runs outside the engine's call, with the report saved first and no transaction open while it reads. The
+    # report is answered once the facts are taken: a board step that fails or is cut (the call's time limit) stays
+    # where it is, for `finish_boards` to run in the engine's next pass, and never sends the employer to a new session
+    # (docs/PRD.md 36.3a).
     moving = process.reading_engine()
     instance = await moving.complete(session, employer.research_instance_id, process.RESEARCHER_STEP,
                                      {"submitted": True})
-    instance = await process.run_deferred(session, moving, instance.id)
-    if instance.status != COMPLETED:
-        raise ResearchError(instance.error or f"the research's process {instance.status}")
+    try:
+        await process.run_deferred(session, moving, instance.id, leave_on_failure=True)
+    except Exception:
+        log.exception("the board step of the research of employer %s was left for the next pass", employer.id)
     return {"ok": True, "taken": True, "set": [n for n in checked.facts if n not in left], "left_alone": left,
             "refused": refused}
+
+
+async def _finish_by_code(session: AsyncSession, employer: Employer) -> None:
+    """The rest of an employer's research when its process can no longer run it (the old behaviour cancelled it): its
+    facts again (never over the owner's word), its job board, its pairs, and the gates and scores, in the process's own
+    order, as code."""
+    await take_facts(session, employer)
+    await db.release(session)
+    board = await find_board(session, employer.owner, employer)
+    pairs = await settle_pairs(session, employer.owner, employer)
+    await action_settle(session, None, {"employer": str(employer.id), "board": board, "pairs": {
+        "employer": str(pairs.employer.id), "merged": pairs.merged, "kept_separate": pairs.kept_separate,
+        "splits": pairs.splits, "problems": pairs.problems}})
+
+
+async def finish_boards(session: AsyncSession, owner: str) -> int:
+    """Finish, by code and with no session, the research of every employer whose report was taken and whose board
+    step (or what follows it) has not run: one still waiting that the process holds at a step of the app's own, and one
+    the old behaviour failed or whose process was cancelled with the facts stored. Each runs on its own; one that fails
+    is logged and the rest go on. Returns how many were finished (docs/PRD.md 36.3a)."""
+    rows = (await session.scalars(select(Employer).where(
+        Employer.owner == owner, Employer.research_state.in_((WAITING, FAILED)), Employer.research.is_not(None)))
+            ).all()
+    todo = [e.id for e in rows if reported(e)]
+    done = 0
+    moving = process.reading_engine()
+    for ident in todo:
+        try:
+            await db.release_if_free(session)
+            employer = await session.get(Employer, ident)
+            if employer is None or employer.research_state == DONE:
+                continue
+            employer.research = {**(employer.research or {}), TAKEN: True}
+            await session.flush()
+            status = None
+            if employer.research_instance_id:
+                status = (await moving.where_is(session, employer.research_instance_id))["status"]
+            if employer.research_state == WAITING and status in (RUNNING, PROC_WAITING):
+                instance = await process.run_deferred(session, moving, employer.research_instance_id,
+                                                      leave_on_failure=True)
+                if instance.status != COMPLETED:
+                    continue
+            else:
+                await _finish_by_code(session, employer)
+            await db.release_if_free(session)
+            done += 1
+        except Exception:
+            log.exception("couldn't finish the research of employer %s", ident)
+            if db.can_release(session):  # inside a savepoint a rollback would end the caller's whole turn
+                await session.rollback()
+    return done
 
 
 # --- the process's steps (playbooks/jobsearch/research_employer.bpmn) -----------------------------------------------
@@ -701,7 +829,39 @@ def _wants_a_board(employer: Employer) -> bool:
         employer.ats, resolve.address(employer.board)))
 
 
+@functions.tagged(functions.RESEARCHING, explicit=True)
 async def find_board(session: AsyncSession, owner: str, employer: Employer) -> dict:
+    with use.by("research"):  # the page browser's use is counted as the research's (`browser/use.py`)
+        return await _find_board(session, owner, employer)
+
+
+def _hours_go_on(owner: str):
+    """The `go_on` of the research's look: the hours that let it start (`page_browser_hours_open`) must still hold
+    after the wait for its turn, so a page is not loaded once the Research employers hour has ended. Asked on a
+    reader: the look's own session holds the writer's turn."""
+    async def go_on() -> bool:
+        async with db.read_session_factory()() as asking:
+            return await page_browser_hours_open(asking, owner)
+
+    return go_on
+
+
+async def page_browser_hours_open(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether a page-browser load of a careers page may start now: a ticked hour of the Research employers grid
+    and search activity not paused (docs/PRD.md 25.10, 25.14; the 2.51.0 ruling: the research's careers-page loads
+    belong to the research mission's hours), or the owner started research lately (Run now, Wake up). Until then the
+    employer's look is not marked, so a later ticked hour makes it. The Follow up grid governs only the own-site
+    board lookup (`postings/sourced.py`)."""
+    from app.jobsearch.pool import core as pool
+    from app.jobsearch.work import schedule_gate
+
+    if await pool.owner_running(session, owner, hand_outs.RESEARCHER, now):
+        return True
+    settings = (await profile_store.current(session, owner)).settings
+    return await schedule_gate.running(session, owner, settings, RESEARCH, now)
+
+
+async def _find_board(session: AsyncSession, owner: str, employer: Employer) -> dict:
     """The employer's job board, from the address the researcher gave and then by the app's own detection (the links it
     holds, the careers page, the open feeds: what code can do). Never over the owner's word. Returns whether the
     employer has a job system now that it had none of before."""
@@ -715,11 +875,19 @@ async def find_board(session: AsyncSession, owner: str, employer: Employer) -> d
         try:
             await resolve.complete_boards(session, owner, fetch, limit=1, only={employer.id})
             await resolve.from_pages(session, owner, fetch, limit=1, only={employer.id})
-            await resolve.probe(session, owner, fetch, only={employer.id})
+            if await page_browser_hours_open(session, owner):
+                looks = await resolve.look(session, owner, limit=1, only={employer.id}, go_on=_hours_go_on(owner))
+                if looks.get("looked"):
+                    tally_hour()
+            await resolve.find_by_search(session, owner, only={employer.id})
         finally:
             await fetch.close()
     found = bool(employer.ats and ats.complete(employer.ats, resolve.address(employer.board)))
     if found and not had:
+        # Each board's host has a robots.txt of its own: it is read once now that the board is found, and kept, so the
+        # night never asks (the owner, 2026-11-29; `robots_kept.learn`). No transaction is held while it is read.
+        await db.release_if_free(session)
+        await robots_kept.learn([employer.board_url, (employer.board or {}).get("host")])
         await where.seed_employer_sites(session, owner)
     return {"found": found and not had, "has": found}
 

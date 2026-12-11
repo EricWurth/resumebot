@@ -190,13 +190,13 @@ async def test_the_page_holds_no_transaction_during_the_wait_and_another_writer_
                 rung.set()  # a commit's own hook may nudge too, inside the commit: only the ask's own ring counts
 
         monkeypatch.setattr(engine_calls, "nudge", ring)
-        waiting = asyncio.create_task(engine_calls.ask(session, OWNER, "rank", {"n": 1}, 10))
-        await asyncio.wait_for(rung.wait(), 5)
+        waiting = asyncio.create_task(engine_calls.ask(session, OWNER, "rank", {"n": 1}, 2))
+        await asyncio.wait_for(rung.wait(), 30)
         async with db.session_factory()() as other:
             await facts.put(other, OWNER, "night_left", "x", now=NOW)
             await other.commit()  # the turn is free: with the ask holding it this would end in Busy
         notice.waiters.notify("ask", [ID])
-        assert await asyncio.wait_for(waiting, 5) is None  # woken, and the engine wrote no answer
+        assert await asyncio.wait_for(waiting, 30) is None  # the engine wrote no answer: the wait ran its 2 seconds out
     assert open_when_rung[-1] is False
     assert await _get("night_left") == "x"
 
@@ -326,3 +326,29 @@ async def test_with_a_listener_on_the_engines_port_the_ask_waits_as_it_did(js, p
             got = await asyncio.wait_for(engine_calls.ask(session, OWNER, "rank", {}, 30), 5)
     assert waited == [30], "it waited the time it was given"
     assert got == {"ranked": 7}
+
+
+async def test_a_wake_of_every_waiter_with_no_answer_does_not_end_the_wait_before_its_time(js, pinned, monkeypatch):
+    """Deep review 2, item 65: the engine's restart wakes every waiter (`wake_all`: "re-read your row"), and the ask
+    read the answer once and gave up, so the route said the engine was not running while the restarted engine was about
+    to answer. It reads, and when there is none yet and time is left, waits on."""
+    rung = asyncio.Event()
+
+    def nudge() -> None:
+        rung.set()
+
+    monkeypatch.setattr(engine_calls, "nudge", nudge)
+
+    async def engine() -> None:
+        await rung.wait()
+        await asyncio.sleep(0.05)
+        assert notice.waiters.wake_all() == 1  # the restart: no answer yet
+        await asyncio.sleep(0.05)
+        await _put(f"answer:{ID}", json.dumps({"ranked": 3}))
+        notice.waiters.notify("ask", [ID])
+
+    answering = asyncio.create_task(engine())
+    async with db.session_factory()() as session:
+        got = await asyncio.wait_for(engine_calls.ask(session, OWNER, "rank", {}, 10), 20)
+    await answering
+    assert got == {"ranked": 3}

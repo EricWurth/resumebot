@@ -87,7 +87,7 @@ async def test_a_new_prioritization_has_its_scores_worked_out_again_by_the_engin
 
 async def test_a_part_that_nothing_follows_is_answered_with_an_empty_sentence_and_still_said(js):
     await _loaded()
-    version = await _saved("criteria", {**PROFILE["criteria"], "positioning": "A director who builds things."})
+    version = await _saved("criteria", {**PROFILE["criteria"], "company": "A made-up changed kind of employer."})
     assert version == 2
     await _asked("criteria", version)
     await engine_asks.answer_due(OWNER, [ID], NOW)

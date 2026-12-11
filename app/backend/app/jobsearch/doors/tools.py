@@ -28,6 +28,7 @@ from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.views import for_scout, for_titles
 from app.jobsearch.states import FetchKind
 from app.jobsearch.work import hand_outs, instruction_files, tagging, titles
+from app.models.agent import AgentConnection, RoleDef
 from app.planengine import handouts
 from app.planengine.budget import payload_chars
 from app.sites import where
@@ -37,13 +38,45 @@ from app.timeutil import utc_now
 MAX_ANSWERS = 1000
 
 
-async def profile_reply(session: AsyncSession, owner: str) -> dict:
-    """The scout's task and profile: the owner's text, whole."""
+class ProfileHandout:
+    """What the write of a `jobs.profile` call needs, worked out on a reader: the open run, its title, and the
+    connection (None when its row is missing). Its `reply` is the answer."""
+
+    def __init__(self, reply: dict, run_id: uuid.UUID | None, title: str, connection: AgentConnection | None,
+                 stale: bool) -> None:
+        self.reply = reply
+        self.run_id = run_id
+        self.title = title
+        self.connection = connection
+        self.stale = stale
+
+    @property
+    def writes(self) -> bool:
+        """A task was handed out (its copy is kept, and the event noted), or the roster needs bringing up to date."""
+        return self.run_id is not None or self.stale
+
+
+async def _roster_is_stale(session: AsyncSession, owner: str, conn: AgentConnection | None) -> bool:
+    """True when `roster.ensure_roster` would write: the connection row is missing or differs from the shipped words, or
+    a role row is missing or differs."""
+    if conn is None or conn.description != roster.SCOUT_DESCRIPTION:
+        return True
+    if any(r not in (conn.roles or []) for r in (roster.ANALYST, roster.WRITER)):
+        return True
+    for role in (roster.SCOUT_ROLE, roster.ANALYST_ROLE, roster.WRITER_ROLE):
+        row = await session.get(RoleDef, role.key)
+        if row is None or row.about != role.about:
+            return True
+    return False
+
+
+async def profile_read(session: AsyncSession, owner: str) -> ProfileHandout:
+    """The scout's task and profile: the owner's text, whole. Only reads, so it answers on a reader's session."""
     profile = await profile_store.current(session, owner)
     if not profile.is_set():
         raise run.RunError("the owner hasn't said what to look for yet (no company or target role in their profile)")
-    scout = await roster.ensure_roster(session, owner)
-    paused = scout.paused
+    scout = await roster.connection_by_slug(session, owner, roster.SCOUT, writing=False)
+    paused = bool(scout is not None and scout.paused)
     open_run = await run.open_run(session, owner)
     task = None
     if open_run is not None and not paused:
@@ -70,14 +103,32 @@ async def profile_reply(session: AsyncSession, owner: str) -> dict:
         "roles_already_known": known,
         "profile": for_scout(profile),  # the owner's own text, whole
     }
+    title = ""
     if task is not None and open_run is not None:
         title = "Find employers' job boards" + (f": {open_run.focus}" if open_run.focus else "")
+    return ProfileHandout(reply, open_run.id if task is not None and open_run is not None else None, title, scout,
+                          await _roster_is_stale(session, owner, scout))
+
+
+async def profile_handed(session: AsyncSession, owner: str, handout: ProfileHandout) -> None:
+    """The writes of a `jobs.profile` call, in a short turn of their own: the roster when it is stale, and, when a task
+    was handed out, the kept copy of it and the event."""
+    scout = await roster.ensure_roster(session, owner) if handout.stale else handout.connection
+    if handout.run_id is not None:
         await handouts.sent(
-            session, owner, open_run.id, reply, title=title,
+            session, owner, handout.run_id, handout.reply, title=handout.title,
             process=process.ROUND, step=process.SCOUT_STEP, connection=scout,
         )
-        await events.scout_handed_task(session, owner, open_run.id)
-    return reply
+        await events.scout_handed_task(session, owner, handout.run_id)
+
+
+async def profile_reply(session: AsyncSession, owner: str) -> dict:
+    """The scout's task and profile, with its writes in the same session (the whole of `jobs.profile` for a caller that
+    holds a writer's session; the door reads, then writes in a short turn)."""
+    await roster.ensure_roster(session, owner)
+    handout = await profile_read(session, owner)
+    await profile_handed(session, owner, handout)
+    return handout.reply
 
 
 def _fit_to_budget(reply: dict, rows: list, item_of, budget: int, key: str = "candidates") -> dict:
@@ -271,12 +322,16 @@ async def boards_handed_out(session: AsyncSession, owner: str, search_ids: list[
         Employer.owner == owner, Employer.sources[OFFERED]["search"].as_string().in_(search_ids)).limit(1)) is not None
 
 
+def utc_instant(at: datetime) -> str:
+    """An instant as the answers' `at` stamps are compared: an ISO string in UTC (a naive one is taken as UTC)."""
+    return (at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)).isoformat()
+
+
 async def boards_answered_since(session: AsyncSession, owner: str, since: datetime) -> bool:
     """Whether the scout has answered for any employer's job board since `since` (`board_found`: a board, or none to
     find). Being handed an employer is the app's doing; an answer is the scout's work (docs/PRD.md 25.12)."""
-    when = (since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)).isoformat()
     return await session.scalar(select(Employer.id).where(
-        Employer.owner == owner, Employer.sources[ASKED]["at"].as_string() >= when).limit(1)) is not None
+        Employer.owner == owner, Employer.sources[ASKED]["at"].as_string() >= utc_instant(since)).limit(1)) is not None
 
 
 async def boards_reply(session: AsyncSession, owner: str) -> dict:

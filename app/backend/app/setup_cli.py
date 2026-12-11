@@ -75,11 +75,13 @@ EXIT_REFUSED = 2  # the command line was wrong: a blank owner, an unknown time z
 EXIT_NOT_BUILT = 3  # the same meaning as in app/main_cli.py: asked for, and not built for this system yet
 DATABASE_SETTING = "JOBSEARCH_DATABASE_URL"
 DATABASE_FILE = "resumebot.db"
-PACKET_SETTING = "RESUMEBOT_PACKET_DIR"
 TASK_NAME = "resumebot"
 #: TASK_NAME is the logon task of the removed `autostart` verb (only cleaned up now); ONE_OFF_TASK is the task
-#: `resumebot start` makes: no trigger, run once now.
+#: `resumebot start` makes: one trigger at the current user's sign-in (the owner, 2026-12-10), and run once now.
 ONE_OFF_TASK = "resumebot-start"
+#: The watch task of 2.53.0, no longer registered (the owner, 2026-12-04: "a watcher to watch the watcher"); an install
+#: that has one gets it removed (`remove_watch_task`).
+WATCH_TASK = "resumebot-start-watch"
 #: How long `start` waits for the app to answer (the same as stack.py's own wait), and how often it asks.
 START_WAIT_SECONDS = 300
 START_POLL_SECONDS = 2.0
@@ -130,50 +132,6 @@ def data_folder(named: str | None = None) -> Path:
     """`--data`, else RESUMEBOT_DATA_DIR, else the default folder."""
     value = (named or os.environ.get(DATA_VARIABLE) or "").strip()
     return Path(value).expanduser().resolve() if value else default_data_folder()
-
-
-def documents_folder() -> Path:
-    """The user's Documents folder. On Windows it is asked of the known-folder API (it may be redirected, for example
-    to OneDrive); when that fails, and on every other system, it is `Documents` in the home folder."""
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            class Guid(ctypes.Structure):
-                _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort),
-                            ("Data4", ctypes.c_ubyte * 8)]
-
-            tail = (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7)
-            documents = Guid(0xFDD39AD0, 0x238F, 0x46AF, tail)  # FOLDERID_Documents
-            get = ctypes.windll.shell32.SHGetKnownFolderPath
-            get.restype = ctypes.HRESULT
-            get.argtypes = [ctypes.POINTER(Guid), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
-            free = ctypes.windll.ole32.CoTaskMemFree
-            free.restype = None
-            free.argtypes = [ctypes.c_void_p]
-            out = ctypes.c_void_p()
-            try:
-                get(ctypes.byref(documents), 0, None, ctypes.byref(out))  # a nonzero HRESULT raises OSError
-                found = ctypes.wstring_at(out.value) if out.value else ""
-            finally:
-                if out.value:
-                    free(out)
-            if found:
-                return Path(found)
-        except Exception:
-            pass
-    return Path.home() / "Documents"
-
-
-def packet_setting_line() -> str:
-    """`RESUMEBOT_PACKET_DIR=<Documents>/resumebot` for a new settings file, or "" (said on stdout) when that path
-    could not be stored in it: a `$`, a line break, or whitespace then `#` (the readers strip that as a comment)."""
-    where = str(documents_folder() / "resumebot")
-    if re.search(r"[$\r\n]|\s#", where):
-        print("packet folder: not set (the Documents path cannot be stored in settings)")
-        return ""
-    return f"{PACKET_SETTING}={where}\n"
 
 
 ENV_NOT_UTF8 = ("{path} is not saved as UTF-8 (a Windows editor or PowerShell redirect may have saved it as "
@@ -415,10 +373,12 @@ STARTER_NIGHTLY_BUDGET = 5.0
 
 
 def seed_starter_settings(url: str, owner: str) -> None:
-    """Save the first version of the owner's Settings in a database `init` has just made: the night's spend limit set
-    (`STARTER_NIGHTLY_BUDGET`), the signed-out job board read off (written out, not left to the default), and the job
-    systems a new install starts without (`ats.NOT_OFFERED`: the runbooks that say `starts_off`; the owner's "Off and
-    hidden", docs/PRD.md path 55) switched off. Nothing else is set. The schema's default is every system on, so an
+    """Save the first version of the owner's Settings in a database `init` has just made: the day's spend limit set
+    (`STARTER_NIGHTLY_BUDGET`), "When it runs" written out (each mission's grid at what it does today, `DEFAULT_HOURS`:
+    the boards, scout, browser queue and Follow up 1 to 7 AM every day, research and analysis every hour, the mail at 5
+    AM and 5 PM, the apply tabs off), the signed-out job board read off (written out, not left to the default), and the
+    job systems a new install starts without (`ats.NOT_OFFERED`: the runbooks that say `starts_off`; the owner's "Off
+    and hidden", docs/PRD.md path 55) switched off. Nothing else is set. The schema's default is every system on, so an
     install that already exists is given none of this."""
     path = database_file(url)
     if path is None:
@@ -428,11 +388,11 @@ def seed_starter_settings(url: str, owner: str) -> None:
     from app.jobsearch import ats
     from app.jobsearch.actors import BY_APP
     from app.jobsearch.models import ProfileVersion
-    from app.jobsearch.profile.schema import Settings
+    from app.jobsearch.profile.schema import Settings, default_run_hours
     from app.jobsearch.work import queue
 
     data = Settings.model_validate(
-        {"nightly_budget": STARTER_NIGHTLY_BUDGET, "read_robots_exempt": False,
+        {"nightly_budget": STARTER_NIGHTLY_BUDGET, "read_robots_exempt": False, "run_hours": default_run_hours(),
          "job_systems_off": list(ats.NOT_OFFERED)}).model_dump(mode="json")
     engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
     try:
@@ -554,8 +514,7 @@ def init(argv: list[str]) -> int:
     if install.is_set_up:
         text = install.env_file.read_text(encoding="utf-8-sig")
     else:
-        text = (f"# resumebot settings, made by `resumebot init`\nJOBSEARCH_OWNER={owner}\nJOBSEARCH_TIMEZONE={zone}\n"
-                f"{packet_setting_line()}")
+        text = (f"# resumebot settings, made by `resumebot init`\nJOBSEARCH_OWNER={owner}\nJOBSEARCH_TIMEZONE={zone}\n")
     added = False
     for key, value in wanted:
         if key not in install.env:
@@ -689,6 +648,17 @@ def token_age_days(install: Install) -> int | None:
         return None
 
 
+REHEARSAL_VARIABLE = "RESUMEBOT_REHEARSAL"  #: a guard the real-PC rehearsal sets for its command; not a user setting
+
+
+def _rehearsal_refuses_signin() -> bool:
+    """True, with one line said, when this is a rehearsal: a rehearsal never opens a real sign-in page."""
+    if os.environ.get(REHEARSAL_VARIABLE) != "1":
+        return False
+    print(f"a rehearsal never signs in: seed a token-shaped file at secrets/{TOKEN_FILE}", file=sys.stderr)
+    return True
+
+
 def signin(argv: list[str]) -> int:
     """sign the agents in: runs `claude setup-token` out of sight, so you only approve it in the browser"""
     parser = argparse.ArgumentParser(prog="resumebot signin", description=signin.__doc__)
@@ -709,6 +679,8 @@ def signin(argv: list[str]) -> int:
         print("already signed in: a token is stored, so nothing was changed "  # with --again
               "(`resumebot signin --again` signs in anew and replaces it only if that works)")
         return 0
+    if _rehearsal_refuses_signin():  # before `claude` is looked for
+        return 1
     claude = PLATFORM.find_claude()
     if claude is None:
         print(CLAUDE_NOT_FOUND, file=sys.stderr)
@@ -967,6 +939,8 @@ def _run_signin(install: Install, claude: str) -> int:
     """Run `claude setup-token` on a pseudo-terminal and wait up to ten minutes for its token, which goes to the
     agents' file and nowhere else (never printed). The user approves in the browser tab setup-token opens; if none
     opened, they open the printed address and give back the code its page shows."""
+    if _rehearsal_refuses_signin():  # before any child is started
+        return 1
     waiting = ("a sign-in is already waiting: approve it in the browser, or give its code with "
                "`resumebot signin --code` (nothing was changed)")
     if _signin_is_live(install) and _signin_pid(install) != os.getpid():
@@ -1745,13 +1719,44 @@ def _desktop_shortcut_arguments(file: str) -> str | None:
     return None if link is None else link.partition("	")[2]
 
 
+def remove_watch_task(data: Path, name: str = WATCH_TASK) -> bool:
+    """Remove the watch task `name` only when its arguments name this data folder (another install's is left as it
+    is); True when it was removed. Windows only."""
+    if sys.platform != "win32":
+        return False
+    held = _task_arguments(name)
+    if held is None or not _names_data(held, data):
+        return False
+    try:
+        PLATFORM.powershell(f"Unregister-ScheduledTask -TaskName {_quoted(name)} -Confirm:$false "
+                            "-ErrorAction SilentlyContinue")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return _task_arguments(name) is None
+
+
+def remove_leftover_watch_tasks(data: Path) -> list[str]:
+    """Remove the watch task a 2.53.0 install registered (plain name, or with this install's tag), only when it names
+    this data folder; returns the names removed. Windows only."""
+    names = (WATCH_TASK, f"{WATCH_TASK}-{_data_tag(data)}")
+    removed = [name for name in names if remove_watch_task(data, name)]
+    if removed:
+        print(f"removed the old supervisor watch task ({', '.join(removed)}): it is no longer used")
+    return removed
+
+
 def _register_task(program: str, arguments: str, name: str = ONE_OFF_TASK) -> str | None:
-    """Register a task with no trigger and start it now; None when it worked, else why Windows refused."""
+    """Register a task with one trigger, the current user's sign-in, and start it now; None when it worked, else why
+    Windows refused. The trigger is the owner's (2026-12-10): after a restart the app starts itself once when he signs
+    in. It repeats nothing and watches nothing; a start with the app already up does nothing (stack.py start)."""
     script = (
+        "$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; "
         f"$action = New-ScheduledTaskAction -Execute {_quoted(program)} -Argument {_quoted(arguments)}; "
         "$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable "
         "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
-        f"Register-ScheduledTask -TaskName {_quoted(name)} -Action $action -Settings $settings -Force | Out-Null")
+        f"Register-ScheduledTask -TaskName {_quoted(name)} -Action $action -Trigger $trigger -Settings $settings "
+        "-Force | Out-Null")
     try:
         done = PLATFORM.powershell(script)
     except (OSError, subprocess.SubprocessError) as error:
@@ -1868,6 +1873,7 @@ def shortcut(argv: list[str]) -> int:
         return 1
     where = next((line[9:].strip() for line in done.stdout.splitlines() if line.startswith("SHORTCUT ")), None)
     remove_old_autostart(install)
+    remove_leftover_watch_tasks(install.data)
     print(f"shortcut {file} is on your desktop" + (f" ({where})" if where else "")
           + ": double-click it to start the app and open its page")
     return 0
@@ -1889,7 +1895,9 @@ def _bring_up(install: Install) -> int:
     noted_before = _last_start_note(install)  # a start that Task Scheduler runs has no handle: start.log tells it
     if sys.platform == "win32":
         program, arguments = start_command(install.data)
-        refused = _register_task(program, arguments, start_task_name(install.data))
+        start_name = start_task_name(install.data)
+        remove_leftover_watch_tasks(install.data)
+        refused = _register_task(program, arguments, start_name)
         if refused is not None:  # Task Scheduler refused: a detached process of our own
             flags = (getattr(subprocess, "DETACHED_PROCESS", 0x8)
                      | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)

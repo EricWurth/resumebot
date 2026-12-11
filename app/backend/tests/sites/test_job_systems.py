@@ -99,6 +99,8 @@ async def test_the_listing_has_the_systems_employers_use_readable_ones_first(js)
         await _posting(session, world["borealis"], "3", became_a_role=False)
         await _posting(session, world["cirrus"], "4", became_a_role=True, system=SYSTEM_B)
         await _posting(session, world["acme"], "5", became_a_role=True, status="gated_out")
+        world["acme"].fetch_ok = True  # a board was read through it: only then is it "Read nightly"
+        await session.flush()
         rows = await job_systems.listing(session, OWNER)
         first, second = sorted([SYSTEM_A, SYSTEM_B])
         assert [r["key"] for r in rows] == [first, second, UNREAD], (

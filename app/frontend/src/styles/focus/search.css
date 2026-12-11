@@ -27,6 +27,7 @@
 .fi-ss-section.is-off .fi-ss-sub { opacity: 0.55; }
 .fi-ss-sub { list-style: none; margin: 0; padding: 0; }
 .fi-ss-add { list-style: none; display: flex; flex-wrap: wrap; gap: var(--fi-s2) var(--fi-s6); padding: var(--fi-s3) var(--fi-s5) var(--fi-s5); font-size: var(--fi-size-m); }
+.fi-ss-foot { list-style: none; padding-inline: var(--fi-s5); }
 .fi-ss-none { list-style: none; padding: var(--fi-s4) var(--fi-s5); color: var(--fi-soft); font-size: var(--fi-size-m); }
 .fi-ss-line {
   list-style: none;
@@ -40,6 +41,7 @@
 }
 .fi-ss-line small { display: block; margin-block-start: var(--fi-s2); font-weight: normal; font-size: var(--fi-size-m); color: var(--fi-soft); }
 .fi-ss .fi-row-meta { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fi-ss .fi-row-meta:has(> .fi-ss-meta-whole) { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .fi-ss .fi-row-meta > * + *::before { content: "·"; margin-inline: var(--fi-s4); color: var(--fi-faint); }
 .fi-ss .fi-row-title { overflow-wrap: anywhere; }
 .fi-ss-points.is-plus { background: var(--fi-teal-wash); color: var(--fi-teal-text); }
@@ -56,6 +58,7 @@
 
 /* --- the pane's body --------------------------------------------------------------------------------------------- */
 
+.fi-ss-used { color: var(--fi-soft); font-weight: normal; }
 .fi-ss-quiet { margin: 0; color: var(--fi-soft); font-size: var(--fi-size-m); }
 .fi-ss-label { font-size: var(--fi-size-s); font-weight: var(--fi-weight-semi); color: var(--fi-soft); }
 .fi-ss-fields { display: grid; gap: var(--fi-s7); }
@@ -238,12 +241,8 @@
 
 /* --- the measurable dials (docs/PRD.md path 46): one row each, its choice, its band or pick list and its points ------ */
 
-.fi-ss-dial { display: grid; gap: var(--fi-s5); padding: var(--fi-s5) var(--fi-s6); }
-.fi-ss-dial-head { display: flex; align-items: center; justify-content: space-between; gap: var(--fi-s5); }
-.fi-ss-dial-name { font-weight: var(--fi-weight-semi); color: var(--fi-ink); }
-.fi-ss-dial-choice { inline-size: auto; min-inline-size: 10rem; }
 .fi-ss-dial-picks { display: flex; flex-wrap: wrap; gap: 0 var(--fi-s8); border: 0; margin: 0; padding: 0; }
-.fi-ss-dial-pick, .fi-ss-dial-number, .fi-ss-dial-points { display: inline-flex; align-items: center; gap: var(--fi-s4); min-block-size: var(--fi-target); }
+.fi-ss-dial-pick, .fi-ss-dial-number { display: inline-flex; align-items: center; gap: var(--fi-s4); min-block-size: var(--fi-target); }
 .fi-ss-dial-words { display: grid; gap: var(--fi-s3); color: var(--fi-soft); }
 .fi-ss-dial-pick input { inline-size: 20px; block-size: 20px; margin: 0; accent-color: var(--fi-blue); }
 
@@ -267,9 +266,54 @@
   .fi-ss-sug-actions { flex-direction: column; align-items: stretch; }
   .fi-ss-sug-actions .fi-btn { justify-content: center; }
   .fi-ss-set-remove { margin-inline-start: 0; }
-  .fi-ss-dial-head { flex-wrap: wrap; }
-  .fi-ss-dial-choice { inline-size: 100%; }
   /* The tiers table narrows its numbers and its gaps so each row's words and box stay on one line. */
   .fi-ss-tiers .fi-ss-num { inline-size: 3.75rem; padding-inline: var(--fi-s3); }
   .fi-ss-tiers th, .fi-ss-tiers td { padding-inline-end: var(--fi-s3); }
+}
+
+
+/* --- Schedule: the "When it runs" grids (docs/PRD.md 25.10) ------------------------------------------------------- */
+
+.fi-ss .fi-pane-in.is-grid { max-inline-size: calc(var(--fi-pane-measure) + 280px); }
+.fi-ss-grid-wrap { display: grid; gap: var(--fi-s5); margin-block: var(--fi-s5); }
+.fi-ss-grid {
+  display: grid;
+  grid-template-columns: 3.2rem repeat(24, minmax(1.15rem, 1fr));
+  gap: 2px;
+  overflow-x: auto;
+  padding-block-end: var(--fi-s2);
+  user-select: none;
+}
+.fi-ss-grid-row { display: contents; }
+.fi-ss-grid-head, .fi-ss-grid-day, .fi-ss-grid-cell { appearance: none; margin: 0; padding: 0; border: 0; font: inherit; color: inherit; cursor: pointer; }
+.fi-ss-grid-head { min-inline-size: 0; background: none; color: var(--fi-faint); font-size: var(--fi-size-xs); line-height: 1.6; text-align: start; overflow: visible; white-space: nowrap; }
+.fi-ss-grid-head[aria-pressed="true"], .fi-ss-grid-day[aria-pressed="true"] { color: var(--fi-teal-text); font-weight: var(--fi-weight-bold); }
+.fi-ss-grid-day { background: none; color: var(--fi-soft); font-size: var(--fi-size-s); text-align: start; padding-inline-end: var(--fi-s3); }
+.fi-ss-grid-cell {
+  min-block-size: 1.7rem;
+  border-radius: var(--fi-r-s);
+  background: var(--fi-chip);
+  touch-action: manipulation;
+}
+.fi-ss-grid-cell:hover:not(:disabled) { background: var(--fi-seg); }
+.fi-ss-grid-cell.is-on { background: var(--fi-teal); }
+.fi-ss-grid-cell.is-on:hover:not(:disabled) { background: var(--fi-teal-text); }
+.fi-ss-grid-cell.is-peak {
+  cursor: not-allowed;
+  background: repeating-linear-gradient(135deg, var(--fi-chip) 0 4px, var(--fi-line) 4px 6px);
+}
+.fi-ss-grid-cell.is-now { outline: 2px solid var(--fi-ink); outline-offset: 1px; }
+.fi-ss-grid-cell:focus-visible, .fi-ss-grid-head:focus-visible, .fi-ss-grid-day:focus-visible { outline: 2px solid var(--fi-focus); outline-offset: 2px; }
+.fi-ss-grid-sum { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--fi-s1); color: var(--fi-soft); font-size: var(--fi-size-m); }
+.fi-ss-grid-sum-day { display: inline-block; min-inline-size: 6.5rem; color: var(--fi-ink); font-weight: var(--fi-weight-mid); }
+.fi-ss-grid-sum-n { color: var(--fi-faint); }
+.fi-ss-grid-warn { margin: var(--fi-s5) 0 0; padding: var(--fi-s4) var(--fi-s6); border-radius: var(--fi-r-m); background: var(--fi-sun-wash); color: var(--fi-sun-text); font-size: var(--fi-size-m); }
+.fi-ss-measure { margin-block-start: var(--fi-s2); font-size: var(--fi-size-s); font-variant-numeric: tabular-nums; }
+.fi-ss-measure.is-skip { color: var(--fi-sun-text); }
+.fi-ss-pause { min-block-size: 3.4rem; inline-size: 100%; max-inline-size: 28rem; justify-content: center; font-size: var(--fi-size-l); }
+
+@media (max-width: 760px) {
+  .fi-ss-grid { grid-template-columns: 2.6rem repeat(24, minmax(1.4rem, 1fr)); }
+  .fi-ss-grid-sum-day { min-inline-size: 5.5rem; }
+  .fi-ss-pause { max-inline-size: none; }
 }

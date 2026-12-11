@@ -1,4 +1,5 @@
-"""A board read by a code recipe (a data request, an html page, a page read in Chrome) says where a role's own apply or
+"""A board read by a code recipe (a data request, an html page, a page read in the browser) says where a role's own
+apply or
 employer address sits (`apply`, PRD 37.17). The read only reads that address, never opens or clicks it; the existing
 follow flow takes the role there. An address back on the board, or on another board, is refused. Every site is made up
 (`*.example.test`); nothing here reaches the network, a model or a browser."""
@@ -144,7 +145,8 @@ def test_the_recording_finds_the_apply_selector_by_code_when_most_cards_carry_an
     assert html_record.row_fields(anchors, "a.job", "li.row", f"{HOME}/openings").get("apply") == "a.apply-link"
 
 
-# --- a page read in Chrome: the address is an attribute on the card -------------------------------------------------
+# --- a page read in the browser: the address is an attribute on the card
+# -------------------------------------------------
 
 
 def test_a_page_row_keeps_the_employers_address_the_card_holds_and_drops_one_that_is_not_the_employers():

@@ -16,7 +16,7 @@ goes, and what is your risk. It is not legal advice.
   The app reads the site's terms once, for what they ask of a reader (a request rate, hours to avoid), and keeps the
   decision on the site's row. It reads at the strictest of three paces: what the site asks, its `robots.txt` crawl delay
   and the app's own default (about a request a second), never faster than the app's default and never slower than 600
-  seconds between requests. A refusal of any kind (a 401, a 403, a bot check) pauses that site until your next off hours,
+  seconds between requests. A refusal of any kind (a 401, a 403, a bot check) pauses that site for two days (48 hours, then your next ticked hour on the Schedule tab),
   not for good. It never goes around a refusal. A site the app found for you, a site you chose to avoid and a site you
   switched off are not read this way. The app types your own job titles and places, and nothing else, into the text fields
   of a site's own job-search form to learn how its search works, picks the site's own matching suggestion and sets its
@@ -29,8 +29,8 @@ goes, and what is your risk. It is not legal advice.
   automated readers not to, and its terms forbid automated access. This is the owner's own exception and a site you add does
   not use it: the setting is not touched by adding a site. Leave the setting off unless you accept that risk. The app never
   suggests it.
-- **The browser jobs, only if you use them.** For sites a server cannot read, the app can use one Chrome window on its own
-  profile, which you sign in to yourself. Every session works in tabs of its own in that window and touches none of yours.
+- **The browser jobs, only if you use them.** For sites a server cannot read, the app can use its page browser (Camoufox) with
+  a profile of its own. Every session works in a tab of its own and touches none of yours.
   The app never signs in, types or stores credentials, and a signed-in page is only read, as you would see it. The
   mission starts paused. See [`browser-reader.md`](browser-reader.md).
 - **Your mailbox, only if you connect it.** The app can read your mail to see replies and confirmations. It sends only the
@@ -42,8 +42,8 @@ goes, and what is your risk. It is not legal advice.
 - It never applies to a job, submits anything, signs in for you, fills in a form (other than a site's own
   job-search form: your own titles and places in its text fields, the matching suggestion, its filters and sort) or solves a CAPTCHA. The Go button opens
   your roles in tabs and stops.
-- It never gets around a block. A CAPTCHA, a refusal or a rate-limit page stops reading that site for a while (for a site you
-  added, until your next off hours).
+- A CAPTCHA, a refusal or a rate-limit page stops reading that site for a while (for a site you
+  added, two days, then your next ticked hour on the Schedule tab).
 - It never rewords your master resume. Only you change it.
 - It never drops a role silently.
 - It never sends your data to anyone but Claude, below.
@@ -58,7 +58,7 @@ secrets folder is limited to your user.
 The one place it goes out is Claude. The agents are Claude Code sessions on your own subscription, and what they work on
 is sent to Claude as any Claude Code session's is: your resume's lines, your targets, the postings, a role's text. Claude's
 own terms and privacy policy govern that. The app has no server of its own, no account, no telemetry and no hosted
-service. Backups stay in your data folder unless you name a second folder yourself (`RESUMEBOT_BACKUP_DIR`).
+service. Backups stay in your data folder, compressed, and are never copied anywhere else; the app keeps 7 days of nightly ones unless you choose another number, and the one backup an update takes first (kept for a rollback, replaced by the next update's) in addition. You can switch the nightly backup off in Agent Settings.
 
 ## Your own risk with site terms
 

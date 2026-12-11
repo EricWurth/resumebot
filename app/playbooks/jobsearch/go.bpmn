@@ -1,41 +1,49 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Job search: "Launch in Browser" (Go, docs/PRD.md path 18). The day's Ready to Launch roles checked, their packets
-     built one after another, and each role opened as a tab in the app's own Chrome, which is then handed to the owner.
+<!-- Job search: "Launch in Browser" (Go, docs/PRD.md path 18). The day's Ready to Launch roles are prepared first, top of
+     the queue first: every role's mail and posting are checked, then the packets of the active roles are asked for
+     together and waited for; then one window of the owner's browser is opened with every prepared role as a tab.
      Nothing is clicked, filled in or submitted. -->
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                   xmlns:porter="http://porter.local/bpmn/ext"
                   id="Definitions_jobsearch_go" targetNamespace="http://porter.local/bpmn">
   <bpmn:process id="Process_jobsearch_go" name="Launch in Browser" porter:key="jobsearch_go" isExecutable="true">
-    <bpmn:documentation>One press of Launch in Browser: the day's Ready to Launch roles are checked (the owner's mail for an application already sent, the posting for whether it is still open), the roles whose packet is finished open at once, and the rest are built one after another, each opening as its packet is done. When a role drops out while the writers work, the day's list is rebalanced and the roles that moved up are taken by the same run, up to 20 laps. Every Ready role that is not Applied or closed gets a tab on every Go (the owner, 2026-10-22); a role Go opened keeps its Ready place and its seat until it is Applied or closes (docs/PRD.md 24.20). Each role's packet is its own process, `jobsearch_packet`: it is asked for, the Launch writer session writes it, the reviewer reads it, and only then is the next asked. Nothing is clicked, filled in or submitted.
+    <bpmn:documentation>One press of Launch in Browser (the owner, 2026-12-01: "yes, go with prepare then open"; "No need to build a packet if it closed. I'd check first, then use all 5 sessions for launch."; it replaces the one-role-at-a-time order of 2026-11-24): the day's Ready to Launch roles are prepared first, the roles Launch opened before first and then the board's order. Every role's mail is checked (an application already sent) and its posting is checked (in code, and through the page browser when code cannot tell); a role whose posting is closed leaves Ready to Launch with its reason, and nothing is built or opened for it. When every role of the lap is checked, the packets of the active roles that have none are asked for together and waited for: the Launch writer sessions take them at once, up to the pool's five whatever the owner's limit on active sessions. When a role drops out while the run goes (closed, applied, a packet that could not be built), the day's list is rebalanced and the roles that moved up are taken by the same run, up to 20 laps. After the last lap each prepared role is read again and the owner's browser is handed one launch: a new window with every prepared role as a tab, in queue order. A role Go opened keeps its Ready place and its seat until it is Applied or closes (docs/PRD.md 24.20). Each role's packet is its own process, `jobsearch_packet`: it is asked for, the Launch writer session writes it, and the reviewer reads it. Nothing is clicked, filled in or submitted.
 Rules:
 1. The number of laps in the gateway after the refill is the one in force; the code's `MAX_ROUNDS` is only the shipped default, and a test keeps the two equal.
-2. If the owner's saved version of this process drops Hand_over or Finish, the run follows the saved version; the safety net in the code only covers a step that fails.</bpmn:documentation>
+2. If the owner's saved version of this process drops Hand_over or Finish, the run follows the saved version; the safety net in the code only covers a step that fails.
+3. No tab of the owner's browser opens before the last packet is ready: the app cannot close a tab in the owner's browser, and the owner is not to be interrupted window by window.
+4. A run that fails with an error after roles were prepared opens those roles once; a run that is cancelled or stopped opens nothing.</bpmn:documentation>
     <bpmn:extensionElements>
       <porter:dataModel>
         <porter:field path="owner" type="string" description="Whose run this is."/>
-        <porter:field path="poll" type="number" description="Seconds between looks at the packets being written."/>
-        <porter:field path="wait" type="number" description="The longest wait, in seconds, for one packet (written and read)."/>
-        <porter:field path="built" type="object" description="What the building step answered."/>
-        <porter:field path="built.fill" type="boolean" description="Whether a role dropped out while the writers worked, so the day's list is refilled."/>
+        <porter:field path="poll" type="number" description="Seconds between looks at the packets being built."/>
+        <porter:field path="wait" type="number" description="The longest wait, in seconds, for one packet with no progress (written and read)."/>
+        <porter:field path="line" type="object" description="What the listing and the checking answered."/>
+        <porter:field path="line.left" type="number" description="How many roles of the day's list are still waiting to be taken."/>
+        <porter:field path="lap" type="object" description="What the end of the lap answered."/>
+        <porter:field path="lap.fill" type="boolean" description="Whether a role dropped out while the run went, so the day's list is refilled."/>
         <porter:field path="refill" type="object" description="What the refill answered."/>
-        <porter:field path="refill.again" type="boolean" description="Whether the refill found a role to open or build."/>
+        <porter:field path="refill.again" type="boolean" description="Whether the refill found a role that moved up and is waiting to be taken."/>
         <porter:field path="refill.round" type="number" description="The lap just made, counting from 1."/>
       </porter:dataModel>
     </bpmn:extensionElements>
     <bpmn:laneSet id="LaneSet_jobsearch_go">
-      <bpmn:lane id="Lane_go_app" name="Job search: check, open, build, hand over (code)">
+      <bpmn:lane id="Lane_go_app" name="Job search: check every role, build the packets together, open one window (code)">
         <bpmn:flowNodeRef>Start_go</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Begin</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Turn_first</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Check_roles</bpmn:flowNodeRef>
-        <bpmn:flowNodeRef>Open_built</bpmn:flowNodeRef>
-        <bpmn:flowNodeRef>Build_rest</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Gw_next</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Examine</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Wait_packets</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Lap_end</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Gw_dropped</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Refill</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Gw_more</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Open_all</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Hand_over</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>Finish</bpmn:flowNodeRef>
-        <bpmn:flowNodeRef>Gw_dropped</bpmn:flowNodeRef>
-        <bpmn:flowNodeRef>Gw_more</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>End_go</bpmn:flowNodeRef>
       </bpmn:lane>
     </bpmn:laneSet>
@@ -73,73 +81,112 @@ What the owner sees: Nothing at this step.</bpmn:documentation>
       <bpmn:incoming>S_Begin__Turn_first</bpmn:incoming>
       <bpmn:outgoing>S_Turn_first__Check_roles</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:serviceTask id="Check_roles" name="Check the day's roles" porter:action="jobs.go_check">
-      <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/browser/go_checks.py -->
+    <bpmn:serviceTask id="Check_roles" name="List the day's roles, best first" porter:action="jobs.go_check" porter:output="line">
+      <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/pipeline/board.py -->
       <bpmn:documentation>Actor: Job search.
 Trigger: The day's list was rebalanced.
 Rules:
-1. Before anything is built, Go's checks run: the owner's mail for an application already sent (the role moves to Applied), and the posting for whether it is still open (closed: Gone Quiet).
-2. Every Ready role that is not Applied or closed gets a tab on every Go (the owner, 2026-10-22), so a role Go opened earlier is opened again.
-3. A role with no web address is skipped, and the reason is kept on its card and said. Roles whose packet is finished open at once; the rest are built.
-4. A Go with nothing in Ready to Launch to open says so, never a silent done.
-Outputs: The day's roles, sorted into those to open now and those to build; the notes the checks made.
-What the owner sees: the progress bar: the roles checked, the total to open, the notes.</bpmn:documentation>
+1. The owner's mail is read for applications already sent first: a role Launch opened that the mail confirms moves to Applied.
+2. The roles are taken from the day's list of Ready to Launch in this order: the roles Launch opened before, then the board's order (the highest in the queue first). Nothing is checked here: each role is checked at its own turn.
+3. A Go with nothing in Ready to Launch to open says so, never a silent done.
+4. A Ready to Launch role the list leaves out (its research is being made again, or no read graded its posting) is told so on the role with the time (`go_skip`, a pass, not a skip: it holds nothing), and the notes of the run before are cleared first.
+Outputs: `line.left`, the roles waiting.
+What the owner sees: the progress bar: the total, starting.</bpmn:documentation>
       <bpmn:incoming>S_Turn_first__Check_roles</bpmn:incoming>
-      <bpmn:outgoing>S_Check_roles__Open_built</bpmn:outgoing>
+      <bpmn:outgoing>S_Check_roles__Gw_next</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:serviceTask id="Open_built" name="Open what is built" porter:action="jobs.go_open">
-      <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/browser/code.py -->
+    <bpmn:exclusiveGateway id="Gw_next" name="Is there a role still to take, and a place for it?" default="F_none">
       <bpmn:documentation>Actor: Job search.
-Trigger: The roles were checked, or a lap pulled more roles forward.
+Trigger: The day's roles were listed, or the role before was checked.
 Rules:
-1. A role whose packet already passed its checks opens at once as a tab in the one window of the app's own Chrome, before anything is written, and counts as built.
-2. As the tab loads the app reads it: a changed posting is flagged on its history and stays open; a closed posting's role ends (Gone Quiet) and its tab is closed.
-3. A role Go opened keeps its Ready place and its seat until it is Applied or closes (docs/PRD.md 24.20).
-4. On the first lap the checks' own skips count as skipped before the lap; on later laps, those so far. The lap number starts at 1.
-Outputs: The tabs opened.
-What the owner sees: the tabs opening, one after another, and the progress bar.</bpmn:documentation>
-      <bpmn:incoming>S_Check_roles__Open_built</bpmn:incoming>
-      <bpmn:incoming>F_more</bpmn:incoming>
-      <bpmn:outgoing>S_Open_built__Build_rest</bpmn:outgoing>
-    </bpmn:serviceTask>
-    <bpmn:serviceTask id="Build_rest" name="Build the rest, one after another" porter:action="jobs.go_build" porter:output="built">
-      <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/writing/packets.py -->
-      <bpmn:documentation>Actor: Job search.
-Trigger: What was built has been opened.
-Rules:
-1. A packet is asked for each role that has none (`packets.start`, marked Launch's), up to the number of sessions the owner allows in Agent Settings. The Launch writer session writes it (the process `jobsearch_packet`), the reviewer reads it, and only then is the next asked. Trouble goes to the supervisor once; a second trouble for the same role is final.
-2. A role whose packet is done opens at once. A packet not done in the longest wait stops the run's building: the roles not reached are skipped and said.
-3. `built.fill` is true when the writers did not stop and a role dropped out (skipped or closed) while they worked; then the day's list is rebalanced and the roles that moved up are taken by the same run.
-Outputs: `built.fill`.
-What the owner sees: the progress bar: the role being written, what it waits for, and a stall said in a sentence.</bpmn:documentation>
-      <bpmn:incoming>S_Open_built__Build_rest</bpmn:incoming>
-      <bpmn:outgoing>S_Build_rest__Gw_dropped</bpmn:outgoing>
-    </bpmn:serviceTask>
-    <bpmn:serviceTask id="Refill" name="Pull forward the roles that moved up" porter:action="jobs.go_refill" porter:output="refill">
+1. The next role is taken while one is waiting and the day's places (Ready to Launch's size) are not filled by roles that passed their checks. A role closed, applied or skipped by a check leaves its place to the next. When none is waiting, the lap's packets are waited for.
+Outputs: The way out taken.
+What the owner sees: Nothing at this step.</bpmn:documentation>
+      <bpmn:incoming>S_Check_roles__Gw_next</bpmn:incoming>
+      <bpmn:incoming>S_Examine__Gw_next</bpmn:incoming>
+      <bpmn:outgoing>F_role</bpmn:outgoing>
+      <bpmn:outgoing>F_none</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="Examine" name="Check the role: mail, then is the posting still active" porter:action="jobs.go_examine" porter:output="line">
       <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/browser/go_checks.py -->
       <bpmn:documentation>Actor: Job search.
-Trigger: A role dropped out while the writers worked.
+Trigger: A role is waiting.
 Rules:
-1. The day's list is rebalanced, the roles that moved up into Ready to Launch are checked as before, and each one is named: "Pulled forward: ...", with the role it took the place of.
+1. The owner's mail first: a confirmation of an application already sent moves the role to Applied and it is skipped, with the mail's date and subject on its history. An unsure match blocks nothing and is noted.
+2. Then the posting: in code first (the job system's own answer, or the page read politely). When code cannot tell (a job board's page, a page that refuses the app, one that says nothing), the page browser loads the page once, under its job system's turn, and the page is judged as it shows. A page that is still unknown counts as open.
+3. A role checked within the owner's freshness hours is taken as it stands. A role at an employer applied to within the owner's gap, or with no web address, is skipped with the reason on its card.
+4. A posting found closed ends its role as Gone Quiet ("the posting went", with the evidence): it leaves Ready to Launch, nothing is built for it and no tab is opened for it.
+5. A role that passes is kept on the run's list of roles to open, in the order taken. No packet is asked for yet, so every role of the lap is checked before the first packet is. A role whose packet is not built when the app is held is skipped here (no writer runs).
+Outputs: `line.left`, the roles still waiting.
+What the owner sees: the progress bar: the role being checked, and how many are checked.</bpmn:documentation>
+      <bpmn:incoming>F_role</bpmn:incoming>
+      <bpmn:incoming>F_more</bpmn:incoming>
+      <bpmn:outgoing>S_Examine__Gw_next</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="Wait_packets" name="Ask for the packets together and wait for them" porter:action="jobs.go_wait_packets">
+      <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/writing/packets.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: Every role of the lap was checked.
+Rules:
+1. A role whose packet is finished builds nothing. Every other role that passed its checks has its packet asked for now (`packets.start`, marked Launch's), all together; a role closed or skipped by its check has none. The Launch writer sessions take them at once, up to the pool's five, whatever the owner's limit on active sessions (the owner, 2026-12-01: "use all 5 sessions for launch"), and the run waits until every packet is done.
+2. A packet's clock counts no progress: it restarts whenever the packet's step or seat changes and does not run while the packet only waits for a free session. Trouble goes to the supervisor once; a second trouble for the same role is final.
+3. A packet that failed, was skipped or was not done in the longest wait leaves its role out of the window, with the reason on its card; it counts as dropped out, so the day's list is refilled, and the next Launch joins its packet. The first packet not done in time stops the asking of the roles after it, and the run opens what is ready.
+Outputs: Nothing.
+What the owner sees: the progress bar: the roles being written, what each waits for, and a stall said in a sentence.</bpmn:documentation>
+      <bpmn:incoming>F_none</bpmn:incoming>
+      <bpmn:outgoing>S_Wait_packets__Lap_end</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="Lap_end" name="Close the lap" porter:action="jobs.go_lap" porter:output="lap">
+      <!-- code: backend/app/jobsearch/browser/go.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: The lap's roles were checked and their packets waited for.
+Rules:
+1. `lap.fill` is true when the writers were not given up on and a role dropped out (skipped, closed or its packet not built) while the lap went; then the day's list is rebalanced and the roles that moved up are taken by the same run.
+Outputs: `lap.fill`.
+What the owner sees: Nothing at this step.</bpmn:documentation>
+      <bpmn:incoming>S_Wait_packets__Lap_end</bpmn:incoming>
+      <bpmn:outgoing>S_Lap_end__Gw_dropped</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="Refill" name="Pull forward the roles that moved up" porter:action="jobs.go_refill" porter:output="refill">
+      <!-- code: backend/app/jobsearch/browser/go.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: A role dropped out while the lap went.
+Rules:
+1. The day's list is rebalanced, and the roles that moved up into Ready to Launch are taken next, each checked at its own turn and named when it passes: "Pulled forward: ...", with the role it took the place of.
 2. The run's own skip reasons stay on their cards.
-3. `refill.round` is the lap just made, counting from 1. `refill.again` is true when there is something to open or build.
+3. `refill.round` is the lap just made, counting from 1. `refill.again` is true when a role that moved up is waiting and a place is free.
 Outputs: `refill.again`, `refill.round`.
 What the owner sees: the progress bar: the notes naming the roles pulled forward, and the total.</bpmn:documentation>
       <bpmn:incoming>F_dropped</bpmn:incoming>
       <bpmn:outgoing>S_Refill__Gw_more</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:serviceTask id="Hand_over" name="Hand the tabs to the owner" porter:action="jobs.go_hand_over">
-      <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/browser/code.py -->
+    <bpmn:serviceTask id="Open_all" name="Open one window with every prepared role" porter:action="jobs.go_open_all">
+      <!-- code: backend/app/jobsearch/browser/go.py, backend/app/jobsearch/browser/launch_link.py -->
       <bpmn:documentation>Actor: Job search.
-Trigger: Nothing more is to be opened or built, or a step after the checks failed.
+Trigger: Nothing more is to be taken, or the laps are used.
 Rules:
-1. A role whose tab the app's Chrome confirmed open stays in Ready to Launch, marked opened with the time, and keeps its place in the day's list; it becomes Applied when the owner's mail confirms the application or when the owner marks it.
-2. Every tab is handed to the owner: the app never navigates, closes or minimizes them again. If the app's Chrome cannot be started, the pages open in a new window of the owner's own Chrome and the reply says why; those roles are not marked opened.
-3. A turn of the pipeline follows, so the list is rebalanced after the hand-over.
-Outputs: The tabs, handed over.
-What the owner sees: the tabs in one window, and the progress bar.</bpmn:documentation>
+1. Each prepared role is read again, because a long run goes by between its check and now: it must still be in Ready to Launch with its packet built, the owner's mail is read again (an application sent meanwhile moves the role to Applied), and its posting is looked at in code alone, never through the page browser. A role found applied or closed gets no tab (closed goes to Gone Quiet with its reason).
+2. The rest are given to the browser chosen for Launch in one launch: a new window with every role as a tab, in the order the roles were taken. The app cannot close a tab in the owner's browser, which is why the checks came first. Links past the command line's limit stay in Ready to Launch, said, for the next Launch.
+3. Each role opened stays in Ready to Launch, marked opened with the time, and keeps its place in the day's list until it is Applied or closes (docs/PRD.md 24.20).
+4. A browser that cannot be started is said, once, and marks nothing: the roles stay Ready with their packets built, and the next Launch opens them without building again. A run with nothing prepared opens nothing and says why.
+Outputs: The window, opened.
+What the owner sees: the progress bar, opening the tabs, then one window of their browser with every tab.</bpmn:documentation>
       <bpmn:incoming>F_not_dropped</bpmn:incoming>
       <bpmn:incoming>F_done</bpmn:incoming>
+      <bpmn:outgoing>S_Open_all__Hand_over</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="Hand_over" name="Hand the tabs to the owner" porter:action="jobs.go_hand_over">
+      <!-- code: backend/app/jobsearch/browser/go.py -->
+      <bpmn:documentation>Actor: Job search.
+Trigger: The window was opened, or a step after the checks began failed.
+Rules:
+1. A role whose page was opened stays in Ready to Launch, marked opened with the time, and keeps its place in the day's list; it becomes Applied when the owner's mail confirms the application or when the owner marks it.
+2. Every tab is the owner's: the app never navigates, closes or minimizes them.
+3. A Ready to Launch role the run never took is told so on the role, with the time and why the run ended (the day's places were filled, the run ended with an error before it was checked, its laps ran out); an app that stops mid-run says the same at its next start. Opening a page that cannot be opened says so on its role too. These are passes, not skips: they hold nothing.
+4. A turn of the pipeline follows, so the list is rebalanced after the hand-over.
+Outputs: The tabs, handed over.
+What the owner sees: the tabs in one window, and the progress bar.</bpmn:documentation>
+      <bpmn:incoming>S_Open_all__Hand_over</bpmn:incoming>
       <bpmn:outgoing>S_Hand_over__Finish</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:serviceTask id="Finish" name="Say how it ended" porter:action="jobs.go_finish">
@@ -153,23 +200,23 @@ What the owner sees: the progress bar, done.</bpmn:documentation>
       <bpmn:incoming>S_Hand_over__Finish</bpmn:incoming>
       <bpmn:outgoing>S_Finish__End_go</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:exclusiveGateway id="Gw_dropped" name="Did a role drop out while the writers kept working?" default="F_not_dropped">
+    <bpmn:exclusiveGateway id="Gw_dropped" name="Did a role drop out while the run went?" default="F_not_dropped">
       <bpmn:documentation>Actor: Job search.
-Trigger: The rest were built.
+Trigger: The lap was closed.
 Rules:
-1. A role skipped or closed while the writers worked leaves a place in the day's list: the list is refilled. When the writers stopped waiting, or nothing dropped out, the run hands over.
+1. A role skipped or closed while the lap went leaves a place in the day's list: the list is refilled. When the writers were given up on, or nothing dropped out, the window is opened.
 Outputs: The way out taken.
 What the owner sees: Nothing at this step.</bpmn:documentation>
-      <bpmn:incoming>S_Build_rest__Gw_dropped</bpmn:incoming>
+      <bpmn:incoming>S_Lap_end__Gw_dropped</bpmn:incoming>
       <bpmn:outgoing>F_dropped</bpmn:outgoing>
       <bpmn:outgoing>F_not_dropped</bpmn:outgoing>
     </bpmn:exclusiveGateway>
-    <bpmn:exclusiveGateway id="Gw_more" name="Is there more to open or build, and are there laps left?" default="F_done">
+    <bpmn:exclusiveGateway id="Gw_more" name="Is there a role waiting, and are there laps left?" default="F_done">
       <bpmn:documentation>Actor: Job search.
 Trigger: The day's list was refilled.
 Rules:
-1. Another lap is made while the refill found something to open or build and fewer than 20 laps have been made; the 20th lap still refills and names the roles pulled forward, and no 21st lap follows.
-2. The 20 is the number in the condition on the way back to Open what is built.
+1. Another lap is made while the refill found a role to take and fewer than 20 laps have been made; the 20th lap still refills and names the roles pulled forward, and no 21st lap follows.
+2. The 20 is the number in the condition on the way back to Check the role.
 Outputs: The way out taken.
 What the owner sees: Nothing at this step.</bpmn:documentation>
       <bpmn:incoming>S_Refill__Gw_more</bpmn:incoming>
@@ -186,19 +233,25 @@ What the owner sees: the progress bar, done, with what opened and what was skipp
     <bpmn:sequenceFlow id="S_Start_go__Begin" sourceRef="Start_go" targetRef="Begin"/>
     <bpmn:sequenceFlow id="S_Begin__Turn_first" sourceRef="Begin" targetRef="Turn_first"/>
     <bpmn:sequenceFlow id="S_Turn_first__Check_roles" sourceRef="Turn_first" targetRef="Check_roles"/>
-    <bpmn:sequenceFlow id="S_Check_roles__Open_built" sourceRef="Check_roles" targetRef="Open_built"/>
-    <bpmn:sequenceFlow id="S_Open_built__Build_rest" sourceRef="Open_built" targetRef="Build_rest"/>
-    <bpmn:sequenceFlow id="S_Build_rest__Gw_dropped" sourceRef="Build_rest" targetRef="Gw_dropped"/>
+    <bpmn:sequenceFlow id="S_Check_roles__Gw_next" sourceRef="Check_roles" targetRef="Gw_next"/>
+    <bpmn:sequenceFlow id="F_role" name="A role is waiting" sourceRef="Gw_next" targetRef="Examine">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">line.left &gt; 0</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="F_none" name="No role is waiting" sourceRef="Gw_next" targetRef="Wait_packets"/>
+    <bpmn:sequenceFlow id="S_Examine__Gw_next" sourceRef="Examine" targetRef="Gw_next"/>
+    <bpmn:sequenceFlow id="S_Wait_packets__Lap_end" sourceRef="Wait_packets" targetRef="Lap_end"/>
+    <bpmn:sequenceFlow id="S_Lap_end__Gw_dropped" sourceRef="Lap_end" targetRef="Gw_dropped"/>
     <bpmn:sequenceFlow id="S_Refill__Gw_more" sourceRef="Refill" targetRef="Gw_more"/>
+    <bpmn:sequenceFlow id="S_Open_all__Hand_over" sourceRef="Open_all" targetRef="Hand_over"/>
     <bpmn:sequenceFlow id="S_Hand_over__Finish" sourceRef="Hand_over" targetRef="Finish"/>
     <bpmn:sequenceFlow id="S_Finish__End_go" sourceRef="Finish" targetRef="End_go"/>
     <bpmn:sequenceFlow id="F_dropped" name="A role dropped out" sourceRef="Gw_dropped" targetRef="Refill">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">built.fill = true</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">lap.fill = true</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="F_not_dropped" name="None dropped out" sourceRef="Gw_dropped" targetRef="Hand_over"/>
-    <bpmn:sequenceFlow id="F_more" name="More to open or build" sourceRef="Gw_more" targetRef="Open_built">
+    <bpmn:sequenceFlow id="F_not_dropped" name="None dropped out" sourceRef="Gw_dropped" targetRef="Open_all"/>
+    <bpmn:sequenceFlow id="F_more" name="A role is waiting" sourceRef="Gw_more" targetRef="Examine">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">refill.again = true and refill.round &lt; 20</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="F_done" name="Nothing more, or the laps are used" sourceRef="Gw_more" targetRef="Hand_over"/>
+    <bpmn:sequenceFlow id="F_done" name="Nothing more, or the laps are used" sourceRef="Gw_more" targetRef="Open_all"/>
   </bpmn:process>
 </bpmn:definitions>

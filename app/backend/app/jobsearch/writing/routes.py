@@ -72,18 +72,30 @@ owner_file_name = packet_files.owner_file_name
 _filename = packet_files.file_name
 
 
+async def _files(session):
+    """What the owner's saved files are named by (`PacketFiles`), from the writing rules in force now."""
+    return (await profile_store.owner_documents(session, settings.owner)).writing.files
+
+
 async def _page_margin(session) -> float | None:
     """The owner's page margin in inches, from the writing rules in force now (None: the export keeps its own)."""
     return (await profile_store.owner_documents(session, settings.owner)).writing.page_margin_inches
+
+
+async def _look(session):
+    """How the owner has the resume look (`DocumentLook`), from the writing rules in force now."""
+    return (await profile_store.owner_documents(session, settings.owner)).writing.look
 
 
 @router.get("/api/v1/packets/{packet_id}/resume.pdf")
 async def packet_resume_pdf(packet_id: uuid.UUID, session: ReadSession) -> Response:
     packet, role = await _packet_and_role(session, packet_id)
     data = await asyncio.to_thread(
-        docs_render.resume_pdf, packet.resume, margin_inches=await _page_margin(session))
+        docs_render.resume_pdf, packet.resume, margin_inches=await _page_margin(session),
+        look=await _look(session))
     return Response(data, media_type=PDF,
-                    headers={"Content-Disposition": attachment(_filename(packet, role, "Resume", "pdf"))})
+                    headers={"Content-Disposition": attachment(
+                        _filename(packet, role, "Resume", "pdf", await _files(session)))})
 
 
 @router.get("/api/v1/packets/{packet_id}/letter.pdf")
@@ -95,16 +107,19 @@ async def packet_letter_pdf(packet_id: uuid.UUID, session: ReadSession) -> Respo
         docs_render.letter_pdf, packet.letter, packet.resume, role.company if role else "",
         margin_inches=await _page_margin(session), role_title=role.title if role else "")
     return Response(data, media_type=PDF,
-                    headers={"Content-Disposition": attachment(_filename(packet, role, "CoverLetter", "pdf"))})
+                    headers={"Content-Disposition": attachment(
+                        _filename(packet, role, "CoverLetter", "pdf", await _files(session)))})
 
 
 @router.get("/api/v1/packets/{packet_id}/resume.docx")
 async def packet_resume_docx(packet_id: uuid.UUID, session: ReadSession) -> Response:
     packet, role = await _packet_and_role(session, packet_id)
     data = await asyncio.to_thread(
-        docs_render.resume_docx, packet.resume, margin_inches=await _page_margin(session))
+        docs_render.resume_docx, packet.resume, margin_inches=await _page_margin(session),
+        look=await _look(session))
     return Response(data, media_type=DOCX,
-                    headers={"Content-Disposition": attachment(_filename(packet, role, "Resume"))})
+                    headers={"Content-Disposition": attachment(
+                        _filename(packet, role, "Resume", "docx", await _files(session)))})
 
 
 @router.get("/api/v1/packets/{packet_id}/letter.docx")
@@ -116,7 +131,8 @@ async def packet_letter_docx(packet_id: uuid.UUID, session: ReadSession) -> Resp
         docs_render.letter_docx, packet.letter, packet.resume, role.company if role else "",
         margin_inches=await _page_margin(session), role_title=role.title if role else "")
     return Response(data, media_type=DOCX,
-                    headers={"Content-Disposition": attachment(_filename(packet, role, "CoverLetter"))})
+                    headers={"Content-Disposition": attachment(
+                        _filename(packet, role, "CoverLetter", "docx", await _files(session)))})
 
 
 @router.get("/api/v1/export.xlsx")

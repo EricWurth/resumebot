@@ -143,6 +143,8 @@ async def test_a_copy_that_names_a_place_still_takes_the_place_of_the_roles_own(
     (85_000, 130_000, "unknown"),  # middle $107,500, bottom under: not decided by the posting
     (105_000, 140_000, "pass"),    # bottom at the floor: no ask is below it
     (None, None, "unknown"),       # no pay posted
+    (83_200, 104_000, "fail"),     # hourly $40-$50 annualised before the bound, middle $93,600
+    (108_160, 124_800, "pass"),    # hourly $52-$60 annualised, bottom over the floor
 ])
 def test_the_pay_gate_on_the_estimated_ask_before_any_ask_is_worked_out_fails_only_what_the_posted_range_settles(
         low, high, result):
@@ -170,7 +172,8 @@ async def test_the_fact_paths_check_is_the_one_gate_check_on_the_role_as_it_hold
 
 @pytest.mark.parametrize(("own", "stated", "gated"), [
     (("US, OH, Riverton", "hybrid"), (["Oakfield"], "hybrid"), False),  # the copy states a place the owner works in
-    (("Oakfield", "hybrid"), (["US, OH, Riverton"], "hybrid"), True),  # and one the owner does not
+    (("United States", "hybrid"), (["US, OH, Riverton"], "hybrid"), True),  # and one the owner does not
+    (("Oakfield", "hybrid"), (["US, OH, Riverton"], "hybrid"), False),  # a town the role lists counts too (2026-11-22)
     (("US, OH, Riverton", "hybrid"), (["Oakfield"], "remote"), False),  # the way of working the copy states
     (("US, OH, Riverton", "hybrid"), (["3 Locations"], None), True),  # a count states nothing: the role's own stands
 ])
@@ -236,10 +239,11 @@ async def test_a_listings_tag_does_not_lift_a_way_of_working_the_postings_own_wo
 
 
 async def test_decide_reads_the_place_the_copy_states_and_a_role_in_area_by_its_own_columns_is_gated_out(js):
-    """The role's own columns say Oakfield, where the owner works; its copy says the work is in Riverton."""
+    """The role's own columns name no town; its copy says the work is in Riverton. (Until 2026-11-22 the role's own
+    column said Oakfield, where the owner works, and the copy's place replaced it; a town the role lists now counts.)"""
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
-        role = await make_role(session, "Fabrikam", POSTING_WORDS, location="Oakfield", move_type="hybrid",
+        role = await make_role(session, "Fabrikam", POSTING_WORDS, location="United States", move_type="hybrid",
                                status=stages.READY_TO_LAUNCH)
         await give_copy(session, role, locations=["US, OH, Riverton"], work_mode="hybrid")
         rules = await gating.rules(session, OWNER)
@@ -284,7 +288,7 @@ async def test_every_source_read_judges_a_role_in_ready_to_launch_on_its_place_n
     """The read gave the role nothing of its own; it gave its posting (so its copy) another place."""
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
-        role = await make_role(session, "Fabrikam", POSTING_WORDS, location="Oakfield", move_type="hybrid",
+        role = await make_role(session, "Fabrikam", POSTING_WORDS, location="United States", move_type="hybrid",
                                status=stages.READY_TO_LAUNCH)
         await give_copy(session, role, locations=["US, OH, Riverton"], work_mode="hybrid")
 
@@ -297,7 +301,7 @@ async def test_the_decks_turn_judges_a_ready_role_whose_copy_states_a_place_that
     """A changed copy of a posting is a place input: a role in Ready to Launch is looked at when it is made."""
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
-        out = await make_role(session, "Fabrikam", POSTING_WORDS, location="Oakfield", move_type="hybrid",
+        out = await make_role(session, "Fabrikam", POSTING_WORDS, location="United States", move_type="hybrid",
                               status=stages.READY_TO_LAUNCH)
         await give_copy(session, out, locations=["US, OH, Riverton"], work_mode="hybrid")
         same = await make_role(session, "Initech", POSTING_WORDS, location="Oakfield", move_type="hybrid",
@@ -320,7 +324,8 @@ async def test_the_decks_turn_judges_a_ready_role_whose_copy_states_a_place_that
 async def test_the_gate_facts_step_does_not_ask_haiku_for_a_place_the_roles_copy_states(js, monkeypatch):
     """The role holds only a country and a way of working; the copy says where. The step decides on that: nothing is
     left for a Haiku read."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)  # the tests leave the short read off (`conftest.py`)
+    # the tests leave the short read off (`conftest.py`)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
         bare = await make_role(session, "Initech", POSTING_WORDS, location="United States", move_type="onsite")

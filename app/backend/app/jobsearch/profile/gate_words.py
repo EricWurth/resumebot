@@ -20,6 +20,28 @@ GATE_HOME: dict[str, str] = {"rule": "description", "employer_fact": "company", 
                              "job_fact": "posting"}
 
 
+#: The four stages Hard pass is grouped by, in the order the app checks a row (docs/PRD.md 30.12, the owner,
+#: 2026-11-18): when the job is found, when the posting is read, after the employer is researched or the role analysed,
+#: and all the time (the open-applications limit). The reason a role shows follows them, then the row. The page keeps
+#: the same list (`search/rows.ts`, `STAGES`).
+STAGES: tuple[tuple[str, str], ...] = (
+    ("found", "When the job is found"),
+    ("read", "When the posting is read"),
+    ("researched", "After the employer is researched or the role analysed"),
+    ("always", "All the time"),
+)
+STAGE_IDS = tuple(s for s, _ in STAGES)
+
+#: The facts of a posting a job dial reads that arrive with the job itself (its title, its place, its date and pay);
+#: every other job fact is read from the posting's text.
+FOUND_JOB_FACTS = frozenset({"title", "employer_named", "distance_miles", "posted_days", "pay_top", "work_mode"})
+
+
+def stage_of_job_fact(fact: str | None) -> str:
+    """The stage a job dial's row is checked in: `found` for a fact the job carries, else `read`."""
+    return "found" if fact in FOUND_JOB_FACTS else "read"
+
+
 def in_order(ids, allowed: tuple[str, ...]) -> list[str]:
     """Section ids once each, in the order of the outline; anything that is not a section is dropped."""
     wanted = {i for i in ids or [] if isinstance(i, str)}
@@ -57,12 +79,12 @@ def location_words(remote: tuple[bool, list[str]], hybrid: tuple[bool, list[str]
     return sentence + "."
 
 
-def compensation_words(amount: int | None, against: str) -> str:
+def compensation_words(amount: int | None, against: str, sign: str = "$") -> str:
     if amount is None:
         return "Pay: no amount set yet."
     way = {"minimum": "the posted minimum", "maximum": "the posted maximum", "ask": "the estimated ask"}.get(
         against, "the estimated ask")
-    return f"Pay must be at least ${amount:,} a year, on {way}."
+    return f"Pay must be at least {sign}{amount:,} a year, on {way}."
 
 
 def line_words(kind: str, text: str, days, fact, op, value, except_words=None) -> str:
@@ -80,6 +102,20 @@ def line_words(kind: str, text: str, days, fact, op, value, except_words=None) -
                  "contains": "includes", "excludes": "doesn't include"}.get(op or "=", "is")
         return f"The employer's {str(fact).replace('_', ' ')} {words} {value}."
     return text or "A rule with no words yet."
+
+
+#: What each part of a posting is called in a sentence about a terms gate (`profile/base.py` SECTIONS names them).
+PART_WORDS = {"description": "posting", "responsibilities": "responsibilities", "qualifications": "qualifications",
+              "preferred": "preferred qualifications", "compensation": "benefits and compensation"}
+
+
+def terms_words(part: str, terms: list[str], claude_check: bool = False) -> str:
+    """The sentence for a gate that searches a part of the posting for terms."""
+    name = PART_WORDS.get(part, part)
+    if not terms:
+        return f"Search the {name}: no terms listed yet."
+    check = " A Claude check reads the matching sentences first." if claude_check else ""
+    return f"Stop when the {name} has any of: {list_words(terms)}.{check}"
 
 
 # --- the work location: one list of locations for each way of working ---------------------------------------------

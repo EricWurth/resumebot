@@ -19,7 +19,7 @@ from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import routes as mission_routes
 from app.jobsearch.models import Mission, MissionRun
 from app.jobsearch.work import engine_calls
-from tests.split import asked_support, fresh
+from tests.split import asked_support
 from tests.split.test_route_programs import _keys
 from tests.support import OWNER, load_profile
 
@@ -54,12 +54,6 @@ def test_the_page_serves_run_now_on_a_mission_and_the_engine_does_not():
     page_keys, engine_keys = (set(_keys(build_app(role))) for role in ("page", "engine"))
     assert RUN in page_keys
     assert RUN not in engine_keys
-
-
-def test_the_page_program_does_not_load_the_engines_side_of_run_now():
-    (loaded,) = fresh.loaded_after_importing("app.jobsearch.page")
-    assert "app.jobsearch.missions.routes" in loaded, "the page did not load the mission routes"
-    assert "app.jobsearch.missions.asked" not in loaded, "the page loaded the engine side of Run now"
 
 
 async def test_the_engine_runs_the_mission_the_page_asked_and_the_page_answers_the_run(js, monkeypatch):

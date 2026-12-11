@@ -12,6 +12,7 @@
 
 import { api as defaultApi, ApiError, errorMessage } from "../api/client";
 import type { LiveConnection, LiveHandler, LiveTopic } from "../api/live";
+import type { Mission, PeakView } from "../api/types/agents";
 import type { LiveProfileVersion } from "../api/types/pipeline";
 import type { AgentReady, Profile, ProfilePart, ProfileSaved } from "../api/types/profile";
 import type { JobSystem, Site, SiteList, SiteReadBy } from "../api/types/where";
@@ -31,7 +32,8 @@ export type SearchApi = Pick<
   | "profile" | "saveProfile" | "profileWhy" | "profileHistory" | "gatesStopped" | "roleTrend" | "agentReady"
   | "sites" | "setSite" | "setJobSystem" | "setSiteReadBy" | "addSite" | "removeSite" | "setWatchInPlay"
   | "siteRoles" | "jobSystemRoles" | "employers"
-  | "fitsNone" | "roleFromRole" | "dismissFitsNone" | "checkRoles" | "checkJob" | "parseExample" | "parseJob" | "compExample"
+  | "missions" | "profileSchedule" | "pauseSearch" | "resumeSearch" | "saveMissionNumbers"
+  | "fitsNone" | "roleFromRole" | "gateFitsNone" | "checkRoles" | "checkJob" | "parseExample" | "parseJob" | "compExample"
 >;
 
 /** The parts of the profile the screen saves. */
@@ -54,6 +56,17 @@ export interface SaveLine {
   typed: string | null;
 }
 
+/** What the Schedule tab draws besides the grids (docs/PRD.md 25.10): the missions that have one (their names, whether they
+ * need Claude), Claude's peak-hours section, this week's peak cells in the owner's hours, and whether search activity is
+ * paused and since when. */
+export interface ScheduleData {
+  missions: Mission[];
+  peak: PeakView;
+  peakCells: Record<string, number[]>;
+  paused: boolean;
+  since: string | null;
+}
+
 export interface SearchState {
   status: "idle" | "loading" | "ready" | "error";
   error: string | null;
@@ -62,6 +75,9 @@ export interface SearchState {
   sites: WherePage | null;
   sitesStatus: "idle" | "loading" | "ready" | "error";
   sitesError: string | null;
+  /** The Schedule tab's data, read when it opens (null until then). */
+  schedule: ScheduleData | null;
+  scheduleError: string | null;
   /** How many each line of Hard pass stopped, by the line's id. */
   stopped: Record<string, number>;
   /** Roles found for each target role in the last week, by the role's id. */
@@ -93,6 +109,8 @@ function initialState(): SearchState {
     sites: null,
     sitesStatus: "idle",
     sitesError: null,
+    schedule: null,
+    scheduleError: null,
     stopped: {},
     foundWeek: {},
     ready: null,
@@ -185,6 +203,19 @@ export function createSearchStore(opts: { api?: SearchApi; openLive?: OpenLive; 
       set({ sites, sitesStatus: "ready", sitesError: null });
     } catch (err) {
       if (!current().sites) set({ sitesStatus: "error", sitesError: errorMessage(err, "Couldn't load the sites.") });
+    }
+  }
+
+  /** The Schedule tab's data: the missions and their peak section, the peak cells and the pause. Quiet once it is shown. */
+  async function loadSchedule(): Promise<void> {
+    try {
+      const [list, view] = await Promise.all([api.missions(), api.profileSchedule()]);
+      set({
+        schedule: { missions: list.missions, peak: list.peak, peakCells: view.peak_cells, paused: list.schedule.paused, since: list.schedule.since },
+        scheduleError: null,
+      });
+    } catch (err) {
+      if (!current().schedule) set({ scheduleError: errorMessage(err, "Couldn't load the schedule.") });
     }
   }
 
@@ -387,6 +418,22 @@ export function createSearchStore(opts: { api?: SearchApi; openLive?: OpenLive; 
       };
     }).start,
     reload: () => Promise.all([loadProfile(true), loadSites(), loadStopped()]).then(() => undefined),
+    loadSchedule,
+    /** "Pause search activity", and its Resume: nothing the schedule runs starts while it is paused. Rejects in words. */
+    pauseSearch: async (): Promise<void> => {
+      await api.pauseSearch();
+      await loadSchedule();
+    },
+    resumeSearch: async (): Promise<void> => {
+      await api.resumeSearch();
+      await loadSchedule();
+    },
+    /** Saves the peak-hours settings (the next version of the settings), then reads the profile and the schedule again, so
+     * the next grid edit is made on the version this made. Rejects in words. */
+    savePeak: async (values: Record<string, number | boolean | string | null>, why: string): Promise<void> => {
+      await api.saveMissionNumbers(values, why);
+      await Promise.all([loadProfile(true), loadSchedule()]);
+    },
     checkReady,
 
     edit,
@@ -511,7 +558,12 @@ export function createSearchStore(opts: { api?: SearchApi; openLive?: OpenLive; 
     },
     fitsNone: (limit: number) => api.fitsNone({ limit }),
     roleFromRole: (id: string) => api.roleFromRole(id),
-    dismissFitsNone: (id: string) => api.dismissFitsNone(id),
+    /** Gate a Fits no role row's title: the answer is read, and the profile with it, since Hard pass has a new version. */
+    gateFitsNone: async (id: string) => {
+      const done = await api.gateFitsNone(id);
+      await loadProfile(true);
+      return done;
+    },
     checkRoles: api.checkRoles,
     checkJob: api.checkJob,
     parseExample: api.parseExample,

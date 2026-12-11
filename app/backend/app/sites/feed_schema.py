@@ -14,7 +14,8 @@ Code names the problem, never the site. Each item below is there because a feed 
   - `work_mode`: the way of working from a written field, yes/no flags and the place's own words.
   - `comp`: the pay as the posting writes it, and its numbers from a structured pay object (one of a list, picked by
     what it says; cents; only a yearly range; only some currencies).
-  - `paging`: by offset or page, stopped by the total the first answer states.
+  - `paging`: by offset or page, stopped by the total the first answer states (`newest_first`: newest first by
+    its `posted` field: between full reads the read stops at the first page older than the days asked).
   - `detail`: one posting's own answer, or the list read again and the posting picked out of it, or the schema.org
     posting a page carries, for the fields the list left out.
   - board parts (`{slug}`, `{host}` and the parts named in `board_parts`) in the addresses.
@@ -46,7 +47,7 @@ DEPTH_MAX = 4
 PATTERN_MAX = 200
 PAGE_SIZE_MAX = 200
 FIELDS = ("ext_id", "title", "location", "posted", "url", "apply_url", "text", "department")
-DETAIL_FIELDS = ("text", "posted", "location", "apply_url", "department")
+DETAIL_FIELDS = ("text", "title", "posted", "location", "apply_url", "department")
 #: The most pages a read goes through before it asks for the list.
 STEPS_MAX = 3
 #: What a captured value must be: a short plain word (it goes into an address).
@@ -307,6 +308,9 @@ class Paging(_Model):
     counts: Literal["pages", "kept"] = "pages"
     #: A first answer with no total is a changed shape, not a board of one page.
     total_required: bool = False
+    #: The list is newest first by the date its `posted` field gives: between full reads the read stops after the first
+    #: page whose postings are all older than the days it is asked for (`feed_read.read_board`, docs/PRD.md 39.5).
+    newest_first: bool = False
 
     @model_validator(mode="after")
     def _plain(self) -> "Paging":
@@ -335,6 +339,9 @@ class Detail(_Model):
     list_pattern: str | None = None
     marker: str | None = None
     at: str = ""
+    #: A JSON answer that holds nothing at this path (inside `at`'s object) is the system saying the posting is no
+    #: longer there, as a 404 does (empty: no check).
+    live: str = ""
     objects: tuple[str, ...] = ()
     fields: dict[str, Any] = Field(default_factory=dict)
     work_mode: WorkMode | None = None
@@ -359,11 +366,11 @@ class Detail(_Model):
         if self.answer != "page_encoded_list" and (self.list_pattern is not None or self.marker is not None):
             raise ValueError("list_pattern and marker go with a page_encoded_list answer")
         if self.answer == "page_job_posting":
-            if self.fields or self.work_mode or self.comp or self.at or self.objects:
+            if self.fields or self.work_mode or self.comp or self.at or self.objects or self.live:
                 raise ValueError("a page's JobPosting is read whole: it takes no fields")
             return self
         if self.answer == "page_encoded_list":
-            if self.fields or self.work_mode or self.comp or self.at or self.objects:
+            if self.fields or self.work_mode or self.comp or self.at or self.objects or self.live:
                 raise ValueError("a page's encoded list is read whole: it takes no fields")
             if (not self.list_pattern or not self.marker or len(self.list_pattern) > PATTERN_MAX
                     or len(self.marker) > 10):
@@ -376,6 +383,8 @@ class Detail(_Model):
             return self
         if self.at:
             path_ok(self.at, "detail.at")
+        if self.live:
+            path_ok(self.live, "detail.live")
         for path in self.objects:
             path_ok(path, "detail.objects")
         if not self.fields and not self.work_mode and not self.comp:
@@ -457,10 +466,16 @@ class Read(_Model):
     unavailable: Unavailable | None = None
     #: The board parts that are not `slug` or `host`: each with the pattern its value must match whole.
     board_parts: dict[str, str] = Field(default_factory=dict)
+    #: Dotted path, in a list item, to the time the feed says the posting last changed (a day or a time). A posting
+    #: whose list says it changed since the text was read has its text read again (`postings.store`); a feed that says
+    #: nothing of it is read as before.
+    updated: str | None = None
 
     @model_validator(mode="after")
     def _plain(self) -> "Read":
         path_ok(self.items, "items", allow_empty=True)
+        if self.updated is not None:
+            path_ok(self.updated, "updated")
         for name in self.fields:
             if name not in FIELDS:
                 raise ValueError(f"fields has no {name!r} (use {', '.join(FIELDS)})")
@@ -520,6 +535,8 @@ class Read(_Model):
                 raise ValueError("blob names where the list is in the page: script:<id>, ldjson:<n> or var:<name>")
         elif self.blob is not None:
             raise ValueError("blob is for an embedded read")
+        if self.paging is not None and self.paging.newest_first and "posted" not in self.fields:
+            raise ValueError("paging.newest_first goes with a posted field: the date the newest first order is read by")
         if self.detail is not None and self.detail.from_list and self.paging is not None:
             raise ValueError("a detail picked from the list is for a list that is one answer")
         return self

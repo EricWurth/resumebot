@@ -17,7 +17,6 @@
 // Settings, from the `.env` in the data folder (the file the app's settings come from too) and then the environment, which wins:
 //   RESUMEBOT_APP_URL       where the lanes' app is, on this machine: http://127.0.0.1:8430 (stack.py sets the engine's address,
 //                           the page's port plus 100). Another machine is refused.
-//   RESUMEBOT_PAGE_URL      the owner's page, for the browser window's first tab (default: RESUMEBOT_APP_URL).
 //   SCOUT_PORT              the search lane's port, where the app sends its wake (JOBSEARCH_WAKE_URL: http://127.0.0.1:8651/wake);
 //                           the analysis lanes, the owner's and the writer's take the next four. The app is told it has two
 //                           researchers (JOBSEARCH_ANALYSTS=2, which stack.py sets when it starts the app).
@@ -28,25 +27,8 @@
 //                           token overrides that login, so an expired or invalid one fails the lane). Default:
 //                           secrets/ in the data folder, readable by this user only.
 //   SCOUT_INSTRUCTIONS_DIR  the instruction files, if the app cannot give a lane the owner's version. Default: ../instructions.
-//   SCOUT_BROWSER           which Chrome the browser workers use. `profile` (the default, the owner 2026-10-16): one visible Chrome on a profile of the install's own
-//                           (SCOUT_BROWSER_PROFILE), which the bridge of own-chrome.mjs starts when a session needs it. `own`:
-//                           the user's everyday Chrome, signed in to their accounts; this launcher starts no Chrome for
-//                           it (remote debugging switched on once at chrome://inspect/#remote-debugging, and Chrome's Allow
-//                           each time it starts). Either way the bridge holds one DevTools connection and shows each session
-//                           only the tabs it opened, all in one "resumebot" window.
-//   SCOUT_BROWSER_PROFILE   with `profile`, that profile's folder, which the owner signs in to themselves (`node
-//                           app/scout/lanes-local.mjs open-browser-profile` opens it). Default: browser-profile in the data
-//                           folder, made at the start.
-//   SCOUT_BROWSER_PORT      the bridge's port, which every session attaches to, on 127.0.0.1 only. Unset: 9333, or any free
-//                           port when 9333 is taken (a Chrome an older runner started on it, say); the lanes are told the one
-//                           in use. Set: that port, or the launcher says it is taken and does not start.
-//   SCOUT_CHROME_USER_DATA  with `own`, the owner's Chrome profile folder when it is not in its usual place.
-//   SCOUT_CHROME_BIN        Chrome, when it is not in its usual place.
-//   SCOUT_BROWSER_MCP       the DevTools MCP server those sessions start, as its npm package and version
-//                           (chrome-devtools-mcp@<version>): a line of the .env, passed on as it is; without it scout.mjs
-//                           starts the version it pins.
-//   any other SCOUT_* or RESUMEBOT_* line of the file goes to the lanes as it is (SCOUT_MODEL, SCOUT_EFFORT, SCOUT_MAX_TURNS ...,
-//   scout.mjs has the list).
+//   any other SCOUT_* or RESUMEBOT_* line of the file goes to the lanes as it is (scout.mjs has the list; the models and the
+//   session limits are not in it: they are Agent Settings in the app).
 //
 // What the lanes are given, each its own (these folders and the session flags are the boundary): under the data folder, a working folder that holds nothing (work/<runner>), a Claude folder
 // (claude/<runner>: the user's CLAUDE.md, hooks and memory are not in it), its MCP config (run/<runner>.mcp.json) and its log
@@ -63,13 +45,11 @@
 // Node makes for what it starts lets what a process starts break away from it, so a runner's own Job Object must not.
 
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ownChromeBridge, profileChromeArgs, resetWindowPlacement } from "./own-chrome.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -85,8 +65,6 @@ export const LANES = [
 
 const DEFAULT_APP_URL = "http://127.0.0.1:8430";
 const DEFAULT_PORT = 8651;
-// The shared browser's DevTools port, on 127.0.0.1 (scout.mjs has the same default).
-const DEFAULT_BROWSER_PORT = 9333;
 
 const pathFor = (platform) => (platform === "win32" ? path.win32 : path.posix);
 
@@ -106,7 +84,7 @@ export function parseEnvFile(text) {
     const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(raw);
     if (!m) continue;
     let value = m[2];
-    const quoted = /^(["'])(.*)\1$/.exec(value);
+    const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(value);
     value = quoted ? quoted[2] : value.replace(/\s+#.*$/, "");
     out[m[1]] = value;
   }
@@ -139,32 +117,19 @@ export function readSettings({ env = process.env, platform = process.platform, h
   }
   const get = (name) => (env[name] ? env[name] : file[name] || "");
   const port = Number(get("SCOUT_PORT"));
-  const browser = (get("SCOUT_BROWSER") || "profile").trim().toLowerCase();
-  if (browser !== "own" && browser !== "profile") throw new Error(`SCOUT_BROWSER must be own or profile, not ${browser}`);
   // The SCOUT_* and RESUMEBOT_* lines of the file that the environment does not set: the lanes get them as they are.
   const passed = {};
   for (const [name, value] of Object.entries(file)) {
-    if (/^(?:SCOUT|RESUMEBOT)_/.test(name) && !env[name]) passed[name] = value;
+    if (/^(?:SCOUT_|RESUMEBOT_)/.test(name) && !env[name]) passed[name] = value;
   }
   return {
     platform,
     data,
     appUrl: checkAppUrl(get("RESUMEBOT_APP_URL") || DEFAULT_APP_URL),
-    // The owner's page, which the browser window's first tab shows. The lanes are pointed at the engine (appUrl) when the
-    // launcher starts two programs, and the engine serves no page; with no page address given it is the app's.
-    pageUrl: get("RESUMEBOT_PAGE_URL")
-      ? checkAppUrl(get("RESUMEBOT_PAGE_URL"), "RESUMEBOT_PAGE_URL")
-      : checkAppUrl(get("RESUMEBOT_APP_URL") || DEFAULT_APP_URL),
     basePort: Number.isInteger(port) && port > 0 && port + LANES.length - 1 < 65536 ? port : DEFAULT_PORT,
     secrets: get("SCOUT_SECRETS_DIR") || p.join(data, "secrets"),
     instructions: get("SCOUT_INSTRUCTIONS_DIR") || p.resolve(here, "..", "instructions"),
     scout: p.join(here, "scout.mjs"),
-    browser,
-    browserProfile: get("SCOUT_BROWSER_PROFILE") || p.join(data, "browser-profile"),
-    browserPort: Number(get("SCOUT_BROWSER_PORT")) > 0 ? Number(get("SCOUT_BROWSER_PORT")) : DEFAULT_BROWSER_PORT,
-    // Whether the install named the port: then only that one will do; else a free one stands in when it is taken.
-    browserPortSet: Number(get("SCOUT_BROWSER_PORT")) > 0,
-    chromeBin: get("SCOUT_CHROME_BIN"),
     // The owner's time zone (the app's JOBSEARCH_TIMEZONE), for the nightly prune's hour; empty when unset or not a zone name.
     timezone: zoneKnown(get("JOBSEARCH_TIMEZONE").trim()) ? get("JOBSEARCH_TIMEZONE").trim() : "",
     passed,
@@ -190,10 +155,6 @@ export function laneEnv(settings, lane, index, { env = process.env } = {}) {
     SCOUT_MCP_CONFIG: own("run", `${lane.runner}.mcp.json`),
     SCOUT_WORKDIR: own("work"),
     SCOUT_CLAUDE_CONFIG_DIR: own("claude"),
-    SCOUT_BROWSER: settings.browser,
-    SCOUT_BROWSER_PROFILE: settings.browserProfile,
-    SCOUT_BROWSER_PORT: String(settings.browserPort), // the bridge's, as it is listening (`startBridge`)
-    SCOUT_BROWSER_BRIDGE: "1", // the sessions attach to this launcher's bridge, which starts the profile's Chrome itself
     ...(settings.platform === "win32" ? { SCOUT_JOB_WRAP: "1" } : {}), // each session in a Job Object (jobwrap.py, PRD 52.6)
   };
 }
@@ -310,7 +271,6 @@ export async function checkStart(settings, say = () => {}) {
   if (!existsSync(settings.instructions)) problems.push(`the instruction files are not in ${settings.instructions} (SCOUT_INSTRUCTIONS_DIR)`);
   if (!existsSync(settings.scout)) problems.push(`${settings.scout} is not there`);
   for (const kind of ["logs", "run"]) mkdirSync(p.join(settings.data, kind), { recursive: true });
-  if (settings.browser === "profile" && settings.browserProfile) mkdirSync(settings.browserProfile, { recursive: true });
   for (const [index, lane] of LANES.entries()) {
     const port = settings.basePort + index;
     if (!(await portIsFree(port))) problems.push(`port ${port} (the ${lane.runner} lane's) is in use on 127.0.0.1: are the lanes running already? (SCOUT_PORT is the first of ${LANES.length})`);
@@ -341,9 +301,12 @@ export function startLanes(settings, { env = process.env, say = console.log, res
     const ended = (what) => {
       if (over || stopping) return;
       over = true;
-      state.delay = Date.now() - started >= stableMs ? restartMs : Math.min(state.delay * 2, restartMaxMs);
-      say(`lane ${state.runner} ${what}; starting it again in ${Math.round(state.delay / 1000)}s`);
-      state.timer = setTimeout(() => { if (!stopping) launch(state, index); }, state.delay);
+      // The first quick failure waits restartMs; each quick failure after it waits twice the one before, up to restartMaxMs.
+      if (Date.now() - started >= stableMs) state.delay = restartMs;
+      const wait = state.delay;
+      state.delay = Math.min(wait * 2, restartMaxMs);
+      say(`lane ${state.runner} ${what}; starting it again in ${Math.round(wait / 1000)}s`);
+      state.timer = setTimeout(() => { if (!stopping) launch(state, index); }, wait);
     };
     child.on("error", (e) => ended(`could not start (${e.message})`));
     child.on("exit", (code, signal) => ended(`ended (${signal || `exit ${code}`})`));
@@ -366,83 +329,16 @@ export function startLanes(settings, { env = process.env, say = console.log, res
   };
 }
 
-// The bridge's register of open tabs, which is the app's (docs/PRD.md path 52): the bridge tells the app whose each tab is
-// and asks it, when it connects to the app's own Chrome, which tabs to keep. Every call is the agent's, with the token in
-// the secrets folder read each time; an app that does not answer is no one's error (the bridge closes nothing then).
-export function appRegister({ appUrl, token, fetchImpl = globalThis.fetch }) {
-  const call = async (method, suffix, body, at = "/tabs") => {
-    const bearer = typeof token === "function" ? token() : token;
-    if (!bearer) return null;
-    try {
-      const res = await fetchImpl(`${appUrl}/api/v1/agent/browser${at}${suffix}`, {
-        method,
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(5000),
-      });
-      return res.ok ? await res.json() : null;
-    } catch {
-      return null;
-    }
-  };
-  return {
-    opened: (targetId, ownerId, kind) => call("POST", "", { target_id: targetId, owner_id: ownerId, kind }),
-    removed: (targetId) => call("DELETE", `/${encodeURIComponent(targetId)}`),
-    released: (ownerId) => call("POST", "/release", { owner_id: ownerId }),
-    reconcile: async () => {
-      const said = await call("POST", "/reconcile", {});
-      return said && Array.isArray(said.keep) ? said.keep : null;
-    },
-    // What the browser queue holds ({ waiting, leased }: the items a worker could be handed now, and those it holds), which the
-    // bridge asks before it closes the app's Chrome for want of work (PRD 52.9). null when the app does not say.
-    busy: async () => {
-      const said = await call("GET", "", undefined, "/busy");
-      return said && Number.isInteger(said.waiting) && Number.isInteger(said.leased) ? { waiting: said.waiting, leased: said.leased } : null;
-    },
-  };
-}
+// The most a stop waits, after the app has given every held item back, for the count of items still held to reach zero
+// (it is zero in the app's own answer to the ask unless a try would not let go). Not a wait for work to finish.
+export const DRAIN_WAIT_MS = 10_000;
 
-// The key the browser bridge asks of every request (docs/PRD.md path 52; the owner, 2026-11-14): a random secret (32 bytes,
-// hex) in the data folder's secrets, made the first time the lanes start and kept across restarts, like the app's other
-// secrets. Never printed or logged. The app and every session read the same file.
-export const BRIDGE_KEY_FILE = "bridge-key";
-export function readBridgeKey(settings) {
-  try { return readFileSync(path.join(settings.secrets, BRIDGE_KEY_FILE), "utf8").trim(); } catch { return ""; }
-}
-export function ensureBridgeKey(settings, say = () => {}) {
-  const found = readBridgeKey(settings);
-  if (found) return found;
-  const key = randomBytes(32).toString("hex");
-  mkdirSync(settings.secrets, { recursive: true });
-  writeFileSync(path.join(settings.secrets, BRIDGE_KEY_FILE), key, { mode: 0o600 });
-  say(`made ${path.join(settings.secrets, BRIDGE_KEY_FILE)}`);
-  return key;
-}
-
-// What the browser bridge (own-chrome.mjs `ownChromeBridge`) is made with: the port, which Chrome and whose profile, the app's
-// register of tabs (at the address the lanes are pointed at, `settings.appUrl`), and the owner's page (`settings.pageUrl`: the
-// bridge's first tab shows the page the app serves there, the owner 2026-11-05). `say` is where its log goes.
-export function bridgeOptions(settings, port, say = () => {}, { env = process.env, exists = existsSync } = {}) {
-  return {
-    port, mode: settings.browser, profile: settings.browserProfile, chromeBin: browserCommand(settings, { env, exists }).file,
-    appUrl: settings.pageUrl,
-    key: readBridgeKey(settings),
-    log: (line) => say(`browser: ${line}`),
-    register: appRegister({
-      appUrl: settings.appUrl,
-      token: () => { try { return readFileSync(path.join(settings.secrets, "agent-token"), "utf8").trim(); } catch { return ""; } },
-    }),
-  };
-}
-
-// How long a stop waits for the browser workers to finish the item each holds (about three minutes).
-export const DRAIN_WAIT_MS = 180_000;
-
-// Before the lanes stop (Ctrl+C, a stop, a release): the app is asked to drain the browser workers (it hands out no item
-// and starts no session, and each worker finishes the item it holds and is told to stop), and the stop waits until no
-// worker holds one, or `waitMs`. Resolves with whether every worker finished. The app not answering stops nothing: the
-// lanes stop at once, as before, and a lost item comes back when its lease runs out.
-export async function drainBrowser({ appUrl, token, waitMs = DRAIN_WAIT_MS, everyMs = 2000, fetchImpl = globalThis.fetch, say = () => {} }) {
+// Before the lanes stop (Ctrl+C, a stop, a release): the app is asked to drain the browser workers. It hands out no item and
+// starts no session, cancels every try in flight (a pace wait or a read: the tab closes) and puts each held item back in the
+// queue untried, with no try or refusal counted, so nothing is waited out. The stop then waits only until the app says no
+// worker holds an item, or `waitMs`. Resolves with whether none does. The app not answering stops nothing: the lanes stop at
+// once, as before, and a lost item comes back when its lease runs out.
+export async function drainBrowser({ appUrl, token, waitMs = DRAIN_WAIT_MS, everyMs = 250, fetchImpl = globalThis.fetch, say = () => {} }) {
   const call = async (method) => {
     const res = await fetchImpl(`${appUrl}/api/v1/agent/browser/drain`, {
       method,
@@ -463,87 +359,17 @@ export async function drainBrowser({ appUrl, token, waitMs = DRAIN_WAIT_MS, ever
   const until = Date.now() + waitMs;
   let told = false;
   while (Number(said?.holding) > 0 && Date.now() < until) {
-    if (!told) say(`waiting for ${said.holding} browser worker(s) to finish the item they hold (up to ${Math.round(waitMs / 60000)} minutes)`);
+    if (!told) say(`waiting for ${said.holding} browser worker(s) to hand back the item they hold (up to ${Math.round(waitMs / 1000)} seconds)`);
     told = true;
     await new Promise((resolve) => setTimeout(resolve, everyMs));
     try { said = await call("GET"); } catch { break; }
   }
   const done = !(Number(said?.holding) > 0);
-  if (told) say(done ? "the browser workers finished their items" : "the browser workers did not finish in time; their items go back to the queue");
+  if (told) say(done ? "the browser items are back in the queue" : "the browser items were not all given back in time; they return when their leases run out");
   return done;
 }
 
-// Starts the browser bridge on the install's port. A port the install did not name (SCOUT_BROWSER_PORT unset) that is taken,
-// by a Chrome an older runner started on 9333 or by anything else, is no reason to stop: the bridge listens on a free port
-// instead, and `settings.browserPort` becomes the one in use, which every lane is told (`laneEnv`). A port the install named
-// is the only one used. `make(port)` makes the bridge (own-chrome.mjs `ownChromeBridge`); resolves with it, started.
-// The port in use is written to the data folder's BROWSER_PORT_FILE, which the app reads (browser/code.py: its own code
-// reaches the browser through the bridge too), so a free port picked here reaches the app as well as the lanes.
-export const BROWSER_PORT_FILE = "browser-port";
-export async function startBridge(settings, make, say = () => {}) {
-  const on = async (port) => {
-    const bridge = make(port);
-    await bridge.start();
-    settings.browserPort = bridge.port ?? port;
-    if (settings.data) {
-      try {
-        writeFileSync(path.join(settings.data, BROWSER_PORT_FILE), `${settings.browserPort}\n`);
-      } catch (e) {
-        say(`could not tell the app the browser bridge's port (${e.message}); it uses SCOUT_BROWSER_PORT or 9333`);
-      }
-    }
-    return bridge;
-  };
-  try {
-    return await on(settings.browserPort);
-  } catch (e) {
-    if (e?.code !== "EADDRINUSE" || settings.browserPortSet) throw e;
-    say(`127.0.0.1:${settings.browserPort} is in use (perhaps a Chrome an older runner started on it); the browser bridge takes a free port instead`);
-    return await on(0);
-  }
-}
-
-// How the Chrome of the install's own profile is started (SCOUT_BROWSER=profile): visible, its DevTools port picked by Chrome
-// on 127.0.0.1 only and found by the bridge in the profile's DevToolsActivePort (own-chrome.mjs starts it the same way when a
-// browser session needs it). On a Mac it is looked for in the machine's Applications folder, then the user's own (as the
-// apply tabs look, browser/go.py). `file` is "" when Chrome is not found (SCOUT_CHROME_BIN names it).
-export function browserCommand(settings, { env = process.env, exists = existsSync, home = homedir() } = {}) {
-  const p = pathFor(settings.platform);
-  const places = settings.platform === "win32"
-    ? [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA].filter(Boolean).map((d) => p.join(d, "Google", "Chrome", "Application", "chrome.exe"))
-    : settings.platform === "darwin"
-      ? ["/Applications", p.join(home, "Applications")].map((d) => p.join(d, "Google Chrome.app", "Contents", "MacOS", "Google Chrome"))
-      : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
-  return {
-    file: settings.chromeBin || places.find((place) => exists(place)) || "",
-    args: profileChromeArgs(settings.browserProfile),
-  };
-}
-
-// `node app/scout/lanes-local.mjs open-browser-profile`: opens the shared browser, visible, on its profile, so the owner signs
-// in to the sites they want themselves. Nothing is typed or stored for them; Chrome keeps its own sign-ins in the profile.
-// The browser sessions attach to this same Chrome while it is open.
-function openBrowserProfile() {
-  const settings = readSettings();
-  mkdirSync(settings.browserProfile, { recursive: true });
-  const { file, args } = browserCommand(settings);
-  if (!file) {
-    console.error("Chrome was not found: set SCOUT_CHROME_BIN in the data folder's .env to it");
-    process.exit(1);
-  }
-  resetWindowPlacement(settings.browserProfile);
-  spawn(file, args, { detached: true, stdio: "ignore" }).on("error", (e) => {
-    console.error(`Chrome could not be started: ${e.message}`);
-    process.exit(1);
-  }).unref();
-  console.log(`Opened Chrome on the browser profile (${settings.browserProfile}). Sign in to the sites you want, then leave it open or close it.`);
-}
-
 async function main() {
-  if (process.argv[2] === "open-browser-profile") {
-    openBrowserProfile();
-    return;
-  }
   let settings;
   const logFile = () => path.join(settings.data, "logs", "lanes.log");
   // Started with no console (a scheduled task) or with its pipe closed, the launcher goes on: the log file is the record.
@@ -573,18 +399,6 @@ async function main() {
     process.exit(1);
   }
   say(`resumebot lanes: the app at ${settings.appUrl}, data in ${settings.data}; the first session takes the app's wake at http://127.0.0.1:${settings.basePort}/wake`);
-  // The bridge the browser sessions attach to (own-chrome.mjs): one window, each session in tabs of its own. It connects
-  // when a browser session first needs it: to the Chrome of the app's own profile, which it starts, or to the user's everyday Chrome.
-  let bridge;
-  try {
-    ensureBridgeKey(settings, say);
-    bridge = await startBridge(settings, (port) => ownChromeBridge(bridgeOptions(settings, port, say)), say);
-    say(`browser jobs use ${settings.browser === "own" ? "your own Chrome" : "the Chrome of the browser profile"}, through 127.0.0.1:${settings.browserPort}`);
-  } catch (e) {
-    say(`not starting: the browser bridge could not listen on 127.0.0.1:${settings.browserPort} (${e.message})${e.code === "EADDRINUSE"
-      ? ": SCOUT_BROWSER_PORT names a port that is in use; name another, or leave it out and a free one is used" : ""}`);
-    process.exit(1);
-  }
   const prune = () => { try { pruneTranscripts(settings, { say }); } catch (e) { say(`could not prune the lane transcripts (${e.message})`); } };
   prune(); // at start, and every night
   const nightly = () => setTimeout(() => { prune(); nightly(); }, untilNightly(new Date(), settings.timezone)).unref();
@@ -595,12 +409,11 @@ async function main() {
     if (ending) return;
     ending = true;
     say(`${why}: stopping the lanes`);
-    // The browser workers finish the item each holds first.
+    // The app gives every held browser item back untried first (a moment's work).
     let token = "";
     try { token = readFileSync(path.join(settings.secrets, "agent-token"), "utf8").trim(); } catch { /* none: no drain */ }
     if (token) await drainBrowser({ appUrl: settings.appUrl, token, say });
     await running.stop();
-    await bridge.stop();
     process.exit(0);
   };
   for (const signal of ["SIGINT", "SIGTERM", ...(process.platform === "win32" ? ["SIGBREAK", "SIGHUP"] : [])]) {

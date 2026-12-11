@@ -93,7 +93,7 @@ async def _dump(session, employer_id) -> dict:
 
 
 MARKERS = {"open_within": "count(", "heads": "js_raw_postings.body_sha256", "parse": "js_raw_postings.parsed",
-           "current_copies": "js_cleansed_postings.raw_id", "existing": "ORDER BY js_postings.ext_id"}
+           "current_copies": "js_cleansed_postings.raw_id", "existing": "js_postings.ext_id IN ("}
 
 
 async def test_a_board_refresh_reads_apart_and_gives_the_answers_it_gave_in_its_own_session(js, monkeypatch,
@@ -158,10 +158,11 @@ async def test_a_board_refresh_reads_apart_and_gives_the_answers_it_gave_in_its_
 
     async with db.session_factory()() as session:
         acme_dump, birch_dump = await _dump(session, acme_id), await _dump(session, birch_id)
-        assert acme_dump["employer"][0] == await _reference_open_within(session, acme_id, _asked()) == NEW + 4
+        assert acme_dump["employer"][0] == NEW + 4, "what the read listed in the places"
+        assert await _reference_open_within(session, acme_id, _asked()) == NEW + 5, "6 is known and open, unlisted"
     assert acme_dump == birch_dump
     closed_at = {job[0]: job[6] for job in acme_dump["jobs"]}
-    assert closed_at["6"] is not None and closed_at["4"] is None  # 6 closed; the Elsewhere posting left alone
+    assert closed_at["6"] is None and closed_at["4"] is None  # no read closes a posting (the owner, 2026-11-24)
     keys = ("employers", "failed", "seen", "new", "closed", "reopened", "faults")
     assert {k: first[k] for k in keys} == {k: second[k] for k in keys}
-    assert (first["seen"], first["new"], first["closed"]) == (NEW + 4, NEW, 1) and first["faults"] == []
+    assert (first["seen"], first["new"], first["closed"]) == (NEW + 4, NEW, 0) and first["faults"] == []

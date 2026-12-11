@@ -4,6 +4,7 @@ source (`Source`), only what a posting of the role holds (`FromPostings`), what 
 (`Capture`). The tests cross that interface and nothing behind it: the test Postgres, and the one seam to the network,
 `polite.make`, answered by a fetcher on a mock transport. Every name, address and sentence is made up."""
 
+import hashlib
 import uuid
 from datetime import UTC, date, datetime
 
@@ -22,7 +23,8 @@ from app.models.work import TrailEvent
 from tests.builders import analysis_setup, made_up_words
 from tests.jobsearch.made_up_sites_b import made_up_boards  # noqa: F401 (used through pytestmark)
 from tests.jobsearch.test_posting_text_fetch import CAREER_PAGE, MARKUP, WHOLE, web
-from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS
+from tests.jobsearch.text_layers import enter_texts, holding, raw_texts, role_text
+from tests.support import CHECK_PAGE, EXAMPLE_SYSTEM, OWNER, POSTING_WORDS
 
 pytestmark = pytest.mark.usefixtures("made_up_boards")
 
@@ -40,9 +42,9 @@ HTML = {"content-type": "text/html"}
 
 def posting(role_id, text=None, system=EXAMPLE_SYSTEM, ext="1", detail_at=SEEN, url=None) -> JobPosting:
     """A posting of the role: the job system's (or the owner's browser's, the scout's ...) own, holding `text`."""
-    return JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=system, ext_id=ext, company="Fabrikam",
-                      title=f"Programs Lead {ext}", match_key=f"fabrikam|programs lead {ext}", first_seen=SEEN,
-                      last_seen=SEEN, links=[], opportunity_id=role_id, text=text, detail_at=detail_at, url=url)
+    return holding(JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=system, ext_id=ext, company="Fabrikam",
+                              title=f"Programs Lead {ext}", match_key=f"fabrikam|programs lead {ext}", first_seen=SEEN,
+                              last_seen=SEEN, links=[], opportunity_id=role_id, detail_at=detail_at, url=url), text)
 
 
 async def role_with(*postings: JobPosting, who: str = "Fabrikam", **role_fields) -> uuid.UUID:
@@ -58,6 +60,7 @@ async def role_with(*postings: JobPosting, who: str = "Fabrikam", **role_fields)
         for p in postings:
             p.opportunity_id = role.id
             session.add(p)
+        await enter_texts(session, *postings, now=SEEN)
         await session.commit()
     return ids[who]
 
@@ -130,7 +133,9 @@ async def test_a_role_with_no_text_is_given_the_text_a_posting_holds_dated_as_th
     role_id = await role_with(posting(None, WHOLE))
     assert await run(role_id, posting_text.FromPostings(), NOW) == posting_text.HELD
     role, (row,), _ = await state(role_id)
-    assert role.description == WHOLE and role.description_at == SEEN and row.text == WHOLE
+    assert (role.description, role.text_posting_id, role.description_at) == (None, row.id, SEEN), (
+        "the posting holds the text in its copy, and the role names it")
+    assert (await raw_texts([row]))[row.ext_id] == WHOLE == await role_text(role_id)
 
 
 async def test_a_snippet_description_gives_way_and_is_dated_now_so_its_research_is_queued_again_at_once(js):
@@ -142,8 +147,9 @@ async def test_a_snippet_description_gives_way_and_is_dated_now_so_its_research_
     role_id = await role_with(posting(None, WHOLE), description=SNIPPET, description_at=SEEN,
                               analysis_state=analysis.DONE, analysed_at=RESEARCHED, analysis={"at": "x"})
     assert await run(role_id, posting_text.FromPostings(), NOW) == posting_text.HELD
-    role, _, _ = await state(role_id)
-    assert role.description == WHOLE and role.description_at == NOW
+    role, (row,), _ = await state(role_id)
+    assert (role.description, role.text_posting_id, role.description_at) == (None, row.id, NOW)
+    assert await role_text(role_id) == WHOLE
     assert role.analysis_state == analysis.WAITING and role.analysis_instance_id is not None, "queued again at once"
     assert not analysis.is_stale(role), "so it is no longer waiting to be queued"
 
@@ -200,14 +206,20 @@ async def test_a_capture_is_kept_stripped_on_the_role_and_on_the_postings_with_n
         posting(None, "A snippet the system gave.", ext="5"))
     assert await capture(role_id, "  " + POSTING_WORDS + "  ") == posting_text.FETCHED
     role, rows, raw = await state(role_id)
-    assert (role.description, role.description_at) == (POSTING_WORDS, NOW)
-    texts = {p.ext_id: p.text for p in rows}
+    # old: the role's description was POSTING_WORDS and each posting's column too; new: the role names a posting that
+    # took it and writes no description, and the text is the postings' raw rows' (docs/PRD.md 58)
+    assert (role.description, role.description_at) == (None, NOW)
+    assert role.text_posting_id in {p.id for p in rows if p.ext_id in ("1", "2", "4")}
+    assert await role_text(role_id) == POSTING_WORDS
+    texts = await raw_texts(rows)
     assert texts["1"] == texts["2"] == texts["4"] == POSTING_WORDS, "none, an empty text and a browser snippet take it"
     assert texts["3"] == WHOLE and texts["5"] == "A snippet the system gave.", "any other text is the system's own"
     read = {p.ext_id: p.detail_at for p in rows}  # every posting starts SEEN; the browser snippet's was never read
     assert read["1"] == read["2"] == read["4"] == NOW, "a posting that took the text is marked read, as a read does"
     assert read["3"] == read["5"] == SEEN, "a posting that kept its own text keeps the day it was read"
-    assert sorted(r.reader for r in raw) == ["browser:page"] * 3 and all(r.content_type == "text/plain" for r in raw)
+    taken = [r for r in raw if r.reader != "code:text"]  # bar the seed rows of the postings that held a text (3, 4, 5)
+    assert sorted(r.reader for r in taken) == ["browser:page"] * 3
+    assert all(r.content_type == "text/plain" for r in taken)
 
 
 @pytest.mark.parametrize("text", [FRAGMENT, CUT, WALL, TOO_LONG, "", "   "],
@@ -216,30 +228,34 @@ async def test_a_capture_that_is_not_the_whole_posting_is_refused_and_nothing_ch
     role_id = await role_with(posting(None, None))
     assert await capture(role_id, text) is None
     role, (row,), raw = await state(role_id)
-    assert role.description is None and role.description_at is None and row.text is None and raw == []
+    assert role.description is None and role.description_at is None and raw == []
+    assert not (await raw_texts([row]))[row.ext_id]
 
 
 async def test_a_capture_for_a_role_with_no_source_is_refused(js):
     role_id = await role_with(posting(None, None), source_url=None, source_kind=None, sourced_at=None)
     assert await capture(role_id, WHOLE) is None
     role, (row,), _ = await state(role_id)
-    assert role.description is None and row.text is None, "only a source's own text is a description"
+    assert role.description is None, "only a source's own text is a description"
+    assert not (await raw_texts([row]))[row.ext_id]
 
 
 async def test_a_capture_never_overwrites_a_usable_description_unless_it_replaces_it(js):
     role_id = await role_with(posting(None, None), description=POSTING_WORDS, description_at=SEEN)
     assert await capture(role_id, WHOLE) == posting_text.HELD
     role, (row,), raw = await state(role_id)
-    assert (role.description, role.description_at, row.text, raw) == (POSTING_WORDS, SEEN, None, [])
+    assert (role.description, role.description_at, raw) == (POSTING_WORDS, SEEN, [])
+    assert not (await raw_texts([row]))[row.ext_id]
     assert await capture(role_id, WHOLE, replaces=True) == posting_text.FETCHED
     role, (row,), _ = await state(role_id)
-    assert (role.description, role.description_at, row.text) == (WHOLE, NOW, WHOLE)
+    assert (role.description, role.text_posting_id, role.description_at) == (None, row.id, NOW)
+    assert await role_text(role_id) == WHOLE and (await raw_texts([row]))["1"] == WHOLE
 
 
 async def test_a_capture_takes_the_place_of_a_snippet_description(js):
     role_id = await role_with(description=SNIPPET, description_at=SEEN)
     assert await capture(role_id, WHOLE) == posting_text.FETCHED
-    assert (await state(role_id))[0].description == WHOLE
+    assert (await state(role_id))[0].description == WHOLE, "a role with no posting to hold it keeps its description"
 
 
 async def test_a_capture_with_its_page_keeps_the_page_as_the_one_raw_copy_of_every_posting_even_when_held(js):
@@ -247,8 +263,9 @@ async def test_a_capture_with_its_page_keeps_the_page_as_the_one_raw_copy_of_eve
     role_id = await role_with(posting(None, None, ext="1"), posting(None, WHOLE, ext="2"))
     assert await capture(role_id, WHOLE, page=page) == posting_text.FETCHED
     _, _, raw = await state(role_id)
-    assert [(r.reader, r.content_type, raw_copies.inflate(r.body)) for r in raw] == [
-        ("code:page", "text/html", page)] * 2, "one row each, not a text row beside it"
+    raw = [r for r in raw if r.reader != "code:text"]  # the seed row that gives posting 2 the text it holds
+    assert [(r.reader, r.content_type, r.body, r.body_sha256) for r in raw] == [
+        ("code:page", "text/html", b"", hashlib.sha256(page).hexdigest())] * 2, "one row each, not a text row beside it"
 
 
 async def test_a_role_that_holds_its_text_keeps_the_page_a_capture_came_from_and_nothing_else_changes(js):
@@ -257,8 +274,9 @@ async def test_a_role_that_holds_its_text_keeps_the_page_a_capture_came_from_and
                               description=POSTING_WORDS, description_at=SEEN)
     assert await capture(role_id, WHOLE, page=page) == posting_text.HELD
     role, rows, raw = await state(role_id)
-    assert (role.description, role.description_at, rows[0].text) == (POSTING_WORDS, SEEN, None)
-    assert [r.reader for r in raw] == ["code:page"] * 2
+    assert (role.description, role.description_at) == (POSTING_WORDS, SEEN)
+    assert not (await raw_texts([rows[0]]))[rows[0].ext_id]
+    assert [r.reader for r in raw if r.reader != "code:text"] == ["code:page"] * 2, "bar the seed row of posting 2"
 
 
 async def snippet_copy(role_id) -> None:
@@ -291,7 +309,7 @@ async def test_an_easy_apply_boards_own_posting_enters_its_text_in_the_cleansed_
         await session.commit()
     assert said == sourced.SOURCED
     role, (row,), _ = await state(role_id)
-    assert role.description == WHOLE and row.text == WHOLE
+    assert role.description is None and role.text_posting_id == row.id and await role_text(role_id) == WHOLE
     async with db.session_factory()() as session:
         assert (await cleansed.copy_of(session, OWNER, role_id)).text_clean == WHOLE
 
@@ -330,8 +348,9 @@ async def test_the_source_is_read_and_its_text_is_kept_on_the_role_and_its_posti
     assert await run(role_id, now=NOW) == posting_text.FETCHED
     assert [r.url.path for r in seen.pages] == ["/fabrikam"]
     role, (row,), raw = await state(role_id)
-    assert role.description == WHOLE and role.description_at == NOW and row.text == WHOLE, "a browser snippet takes it"
-    assert raw[-1].reader == "code:text" and raw_copies.inflate(raw[-1].body) == WHOLE.encode()
+    assert (role.description, role.description_at) == (None, NOW), "the posting holds it, and the role names it"
+    assert role.text_posting_id == row.id and await role_text(role_id) == WHOLE, "a browser snippet takes it"
+    assert raw[-1].reader == "code:text" and raw[-1].text == WHOLE and raw[-1].body == b""
     async with db.session_factory()() as session:
         assert (await cleansed.copy_of(session, OWNER, role_id)).text_clean == WHOLE
 
@@ -359,9 +378,9 @@ async def test_a_source_that_says_the_posting_is_gone_ends_the_role_and_take_say
 
 
 @pytest.mark.parametrize("status, text", [
-    (403, "Forbidden"), (429, "Slow down"), (500, "Oops"), (503, "Try later"),
+    (403, CHECK_PAGE), (429, "Slow down"), (500, "Oops"), (503, "Try later"),
     (200, "<html><body><p>Sign in to view this job. Create an account.</p></body></html>")],
-    ids=["a block", "a rate limit", "a 500", "a 503", "a sign-in wall"])
+    ids=["a bot check", "a rate limit", "a 500", "a 503", "a sign-in wall"])
 async def test_a_block_a_rate_limit_a_server_error_or_a_wall_is_never_gone(js, monkeypatch, status, text):
     web(monkeypatch, lambda request: httpx.Response(status, headers=HTML, text=text))
     role_id = await role_with(url=CAREER_PAGE, source_url=CAREER_PAGE)
@@ -414,4 +433,5 @@ async def test_a_text_the_app_reads_is_kept_whole_at_any_length(js, monkeypatch)
     role_id = await role_with(posting(None, None))
     assert await run(role_id, now=NOW) == posting_text.FETCHED
     role, (row,), _ = await state(role_id)
-    assert role.description == row.text and len(role.description) > 55_000, "nothing was cut"
+    assert role.description is None and role.text_posting_id == row.id
+    assert len(await role_text(role_id)) > 55_000 and len((await raw_texts([row]))["1"]) > 55_000, "nothing was cut"

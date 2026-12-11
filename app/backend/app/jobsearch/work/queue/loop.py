@@ -39,8 +39,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from app import db
-from app.jobsearch.work import queue
+from app import db, night_log
+from app.jobsearch.work import clock as time_clock
+from app.jobsearch.work import functions, heartbeat, queue
 from app.jobsearch.work.queue import consume, handlers, service, topics
 from app.settings import settings
 from app.timeutil import utc_now
@@ -56,6 +57,23 @@ LANES = {"db": 2, "net": 1, "runner": 1, "ask": 2}
 #: The name the settle of the stored order runs under in `Dispatcher.in_flight`. It is no topic and has no to-do: the
 #: lines the triggers write (`QueueDirty`) are its record.
 ORDER = "stored-order"
+
+
+def say_run(group: service.Group, outcome: handlers.Outcome | None, meter: time_clock.Meter) -> None:
+    """One `handler.run` line for a handler run that began (debug mode only; the night log): its topic, wall seconds,
+    CPU seconds of the loop's thread, the to-dos by cause, how many keys and whether it read the whole owner (`*`), and
+    whether it changed anything (`ok=no` for a run that failed). The CPU is the thread's own between the run's start
+    and end, so it includes any other task the loop ran meanwhile, and none of the SQLite worker threads' time. Counts
+    and names only: never a key's text. Never raises."""
+    if meter.began is None:
+        return  # the lane was never entered (cancelled while waiting for it)
+    changed = outcome.changed if outcome is not None else 0
+    night_log.emit_debug(
+        "queue", "handler.run", topic=group.topic, wall_s=meter.wall, cpu_s=meter.cpu, todos=len(group.ids),
+        causes=",".join(f"{c}:{n}" for c, n in group.cause_counts) or ",".join(sorted(group.causes)) or "none",
+        keys=len(group.keys), star="yes" if "*" in group.keys else "no", changed=changed,
+        anything_changed=changed > 0, cheap=bool(outcome and outcome.cheap), more=bool(outcome and outcome.more),
+        ok=outcome is not None)
 
 
 @dataclass
@@ -84,6 +102,8 @@ class Dispatcher:
         self.in_flight: dict[str, asyncio.Task] = {}
         self.finished: dict[str, datetime] = {}
         self.tally = handlers.Tally()
+        #: Failures in a row for each topic, for the night log's episodes (`heartbeat.handler_failed`).
+        self.failing: dict[str, int] = {}
         self.lanes = {lane: asyncio.Semaphore(n) for lane, n in LANES.items()}
 
     # --- one look -------------------------------------------------------------------------------------------------
@@ -199,20 +219,31 @@ class Dispatcher:
 
     async def _handle(self, group: service.Group, handler: handlers.Handler) -> None:
         paused = True  # a run starts its topic's pause, unless it found nothing owed and read next to nothing
+        outcome: handlers.Outcome | None = None
+        meter = time_clock.Meter()
         try:
             async with self.lanes[handler.lane]:
                 started = self.clock()
-                with service.suppressing(*handler.takes):  # its own writes are not another look at what it looks at
-                    outcome = await handler.run(handlers.Run(self.owner, group, started, self.tally, self.swept()))
+                meter.start()
+                function = functions.of_topic(group.topic)  # the run default of the night's resource ledger
+                with functions.doing(function), time_clock.span(function):
+                    with service.suppressing(*handler.takes):  # its own writes are not another look at what it looks at
+                        outcome = await handler.run(handlers.Run(self.owner, group, started, self.tally, self.swept()))
+            meter.stop()
             paused = not outcome.cheap
             await self._finish(group, handler, outcome, started)
+            heartbeat.handler_recovered(group.topic, self.failing.pop(group.topic, 0))  # after _finish: it may fail
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.warning("work-queue: the handler of %s failed; its to-dos stay and back off", group.topic,
                         exc_info=True)
+            self.failing[group.topic] = self.failing.get(group.topic, 0) + 1
+            heartbeat.handler_failed(group.topic, self.failing[group.topic], type(exc).__name__)
             await self._fail(group, exc)
         finally:
+            meter.stop()
+            say_run(group, outcome, meter)
             if paused:
                 self.finished[group.topic] = self.clock()
             self.in_flight.pop(group.flight, None)
@@ -312,7 +343,22 @@ class Dispatcher:
             await asyncio.gather(*running, return_exceptions=True)
 
 
+#: The dispatchers running in this program, so the nightly backup can ask what is still being handled.
+_running: list[Dispatcher] = []
+
+
+def handlers_running(*, besides: tuple[str, ...] = ()) -> int:
+    """How many handlers are running now in this program's dispatchers, not counting the topics in `besides` (the
+    clock's own tick, which is the caller that asks)."""
+    return sum(1 for d in _running for flight in d.in_flight if flight not in besides)
+
+
 async def run(owner: str | None = None, only: frozenset[str] | None = None) -> None:
     """The app's dispatcher, started with the app beside the schedule (`main.lifespan`). `only`: the topics it takes
     (a held engine takes just the page's asks)."""
-    await Dispatcher(owner, only=only).run()
+    dispatcher = Dispatcher(owner, only=only)
+    _running.append(dispatcher)
+    try:
+        await dispatcher.run()
+    finally:
+        _running.remove(dispatcher)

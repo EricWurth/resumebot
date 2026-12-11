@@ -21,7 +21,7 @@ from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, Parse
 from app.jobsearch.postings import cleansed, raw_copies
 from app.jobsearch.research import rank
 from app.jobsearch.states import ParseKind, ParseState
-from tests.support import OWNER
+from tests.support import OWNER, POSTING_WORDS
 
 OTHER = "someone-else"
 #: The version of the short profile in force here; ranks are made at the one before and the one after too.
@@ -84,7 +84,7 @@ class Line:
         posted, found, created = next(self._dates)
         role = Opportunity(owner=owner, slug=name, company=f"Firm {name}", title=f"Lead {name}", origin="scout",
                            match_key=f"firm {name}|lead {name}", status=status, posted=posted, found=found,
-                           created_at=created)
+                           created_at=created, description=POSTING_WORDS)  # only a role with text is ranked (24.24)
         self.session.add(role)
         await self.session.flush()
         self.roles[name], self._owners[name] = role.id, owner

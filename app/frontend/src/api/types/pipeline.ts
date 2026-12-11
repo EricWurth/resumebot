@@ -38,6 +38,9 @@ export interface BoardCard {
    * until Sonnet has read it, Sonnet's score after, with the first hours' bonus of a new posting and less the stale penalty
    * of an old one (a new role scored 70 shows 90); null for a role with no score, which shows `fit_pct` if it has one. */
   score?: number | null;
+  /** True when `score` is an estimate: the role's Haiku rank as written, not yet read by Sonnet (owner, 2026-11-28). The
+   * list prints it as "est. 70" in lighter type. False once the role is read, and for a role with no score. */
+  score_estimate?: boolean;
   /** What is wrong with the role or waits on the owner, in the server's words ("The packet failed", "Posting not
    * confirmed when checked today", "They said no"); null for the normal run of a stage and for a posting that is no role
    * yet (docs/PRD.md 24.18). */
@@ -63,7 +66,7 @@ export interface BoardCard {
   url: string | null;
   apply_url: string | null;
   /** Where the role came from: your tracker, a search, a link you pasted in, or a posting that is no role yet. */
-  origin: "tracker" | "scout" | "owner" | "posting";
+  origin: "tracker" | "scout" | "owner" | "posting" | "email";
   /** The employer's record, for its page. */
   employer_id: string | null;
   /** The role's newest packet version, or null when none was asked for; `progress` is where it is on its way. */
@@ -231,13 +234,16 @@ export type LiveSite = { id: string; deleted: true } | { id: string; url?: strin
 
 /** What the Go button did: the roles it opened a tab for, the ones it skipped and why (no apply link, already applied,
  * posting closed), and any note (mail not set up). */
-/** Where Go stands (GET and POST /api/v1/apply/go): it checks the day's Ready to Launch roles, builds their packets and
- * opens each role's tab as its packet is done. `total` roles are to open, `built` of them have a finished packet. */
+/** Where Go stands (GET and POST /api/v1/apply/go): it checks the day's Ready to Launch roles one at a time, top first,
+ * builds the packets of the roles that passed, and only then opens their tabs of the owner's own browser in one window.
+ * `total` roles are to open, `built` of them have a finished packet, `checked` roles were checked (`check_total` may
+ * grow from lap to lap, so no fixed total is promised). */
 export interface ApplyGo {
   phase: "idle" | "asked" | "checking" | "opening" | "building" | "done" | "stopped";
   total: number;
   built: number;
   checked?: number;
+  check_total?: number;
   opened: { id: string; title: string; company: string; url: string }[];
   skipped: { id: string; title: string; company: string; why: string }[];
   notes: string[];
@@ -316,6 +322,18 @@ export interface PacketReasoning {
   left_out?: { from: string; why: string }[];
   letter?: string;
   for_owner?: string[];
+  /** Where each attention check's standard line went (docs/PRD.md 43.11): `document` is the one it ends, or null when it
+   * was not added, with `reason` saying why. Absent on a packet written before the line existed. */
+  placed?: { ask: string; document: "resume" | "cover_letter" | null; reason?: string }[];
+}
+
+/** A sentence planted in a posting (docs/PRD.md 43.11): for the human reader (`person`) or about AI use or addressed to an
+ * AI (`ai`), the word or phrase it asks for, and where it asks for it. */
+export interface PostingAsk {
+  quote: string;
+  to: "person" | "ai";
+  ask: string;
+  where: "resume" | "cover_letter" | "application" | "message" | "other";
 }
 
 export interface Packet {
@@ -387,6 +405,12 @@ export interface RoleDetail {
    * researched before they were classed. Read-only. */
   responsibilities?: RequirementRow[];
   peak?: PeakView;
+  /** The sentences the analyst found planted in the posting; none for a role researched before they were listed. */
+  posting_asks?: PostingAsk[];
+  /** The AI-aimed asks the owner said yes to on this role, each as its normalized words (lower case, single spaces). */
+  posting_asks_yes?: string[];
+  /** Each of `posting_asks`' keys, in the same order, as the server keeps the owner's yes: compare `posting_asks_yes` with these. */
+  posting_asks_keys?: string[];
   timeline: RoleEvent[];
   packets: Packet[];
   /** The role's interviews, by time (docs/PRD.md 15.2). */

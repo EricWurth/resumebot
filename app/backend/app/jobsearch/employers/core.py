@@ -2,6 +2,7 @@
 reads, and the owner's edits. Services flush; the route or command commits.
 """
 
+import logging
 import re
 import uuid
 from collections.abc import Iterable, Sequence
@@ -9,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select, true
+from sqlalchemy import func, literal, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
@@ -22,11 +23,14 @@ from app.jobsearch.measures import dials
 from app.jobsearch.measures.places import match as place_match
 from app.jobsearch.models import ADDED_LINK, OWNERSHIPS, WORK_STYLES, Employer, JobPosting, Opportunity, is_unnamed
 from app.jobsearch.profile import store as profile_store
+from app.jobsearch.profile.schema import LAYOFF_WINDOW_DAYS
 from app.jobsearch.states import EMPLOYER_LINE, FetchKind, StopGate, StopStep
 from app.models.work import TrailEvent
 from app.sites import watch_record
 from app.timeutil import iso_utc, owner_today
 from app.web_address import http_url
+
+log = logging.getLogger(__name__)
 
 #: Words that don't tell one employer from another ("Globex Inc." is "Globex"). "and" is one, so that "&" and "and" are
 #: the same ("Northwind & Fabrikam", "Northwind and Fabrikam") and the tail of a legal name leaves nothing behind
@@ -124,11 +128,89 @@ async def find_many(session: AsyncSession, owner: str,
     return out
 
 
-async def find_or_make(session: AsyncSession, owner: str, name: str) -> Employer | None:
+async def find_or_make(session: AsyncSession, owner: str, name: str, *,
+                       links: Iterable[str | None] = ()) -> Employer | None:
+    """The employer a company name is, made when there is none. `links` are the addresses of the posting the name came
+    with: a name that is only the host of one of them is no company's name (`host_named`), so no employer is made from
+    it (2.54.4, 2.55.1): the employer the link belongs to (`of_link`), else the customer the link names
+    (`ats.customer_name`), found or made by that name; else none."""
     found = await find(session, owner, name)
     if found is not None or not key_of(name) or key_of(name) == PLACEHOLDER_KEY:
         return found
+    links = [x for x in links if x]
+    if host_named(name, links):
+        found, said = await of_link_or_name(session, owner, links)
+        if found is None and said:
+            found = await find(session, owner, said) or await make(session, owner, said)
+        return found
     return await make(session, owner, name)
+
+
+def _host(url: str | None) -> str:
+    try:
+        return (urlsplit((url or "").strip()).hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
+def host_named(name: str | None, links: Iterable[str | None]) -> bool:
+    """Whether a company name is only the host of one of the posting's links (`acme.example.test`): it names a server
+    or a job system, not an employer, and no employer record is made from it (2.54.4)."""
+    said = (name or "").strip().lower().removeprefix("www.")
+    return bool(said) and any(_host(x) == said for x in links)
+
+
+async def of_link(session: AsyncSession, owner: str, links: Iterable[str | None]) -> Employer | None:
+    """The existing employer a posting's links belong to, when the posting names no company: the one whose own
+    job-system board a link is (`resolve.board_key`), else the one whose website is on a link's host, else the one whose
+    name the customer part of a link carries as whole words, run together or not (`resolve.carries`). None when there is
+    none: nothing is made."""
+    return (await of_link_or_name(session, owner, links, make_name=False))[0]
+
+
+async def owned(session: AsyncSession, owner: str) -> list[Employer]:
+    """Every employer of the owner, read once: a batch of postings passes it to `of_link_or_name` for each row."""
+    return list((await session.scalars(select(Employer).where(Employer.owner == owner))).all())
+
+
+async def of_link_or_name(session: AsyncSession, owner: str, links: Iterable[str | None], *,
+                          make_name: bool = True, pool: list[Employer] | None = None
+                          ) -> tuple[Employer | None, str | None]:
+    """`(employer, name)` for a posting that names no company (docs/PRD.md 32.3l): the existing employer the links
+    belong to (`of_link`), or else, with no employer, the customer's name in words that the links say
+    (`ats.customer_name`), which is never a job system's own domain word, a generic word or a bare host. Both None when
+    the links say nothing. `pool` is the owner's employers (`owned`) when the caller has read them for a batch; with
+    none they are read here, once, and only when a link needs them."""
+    from app.jobsearch.employers import resolve  # it imports this module
+
+    links = [x for x in links if x]
+    wanted: set[tuple] = set()
+    for link in links:
+        found = ats.parse(link)
+        if found is not None and found.board is not None:
+            if key := resolve.board_key(found.board.system, found.board.parts):
+                wanted.add(key)
+    hosts = {h for h in (_host(x) for x in links) if h and not ats.board_named(h)}
+    said = next((n for n in (ats.customer_name(x) for x in links) if n), None)
+    if not wanted and not hosts and said is None:
+        return None, None
+    if pool is None:
+        pool = await owned(session, owner)
+    if wanted:
+        for key in wanted:
+            for employer in pool:
+                if employer.ats is not None and resolve.board_key(employer.ats, employer.board or {}) == key:
+                    return employer, None
+    if hosts:
+        for employer in pool:
+            if employer.website is not None and _host(employer.website) in hosts:
+                return employer, None
+    if said is None:
+        return None, None
+    for employer in pool:
+        if not host_named(employer.name, links) and resolve.carries(employer, [said]):
+            return employer, None
+    return None, said if make_name else None
 
 
 async def make(session: AsyncSession, owner: str, name: str) -> Employer:
@@ -140,6 +222,115 @@ async def make(session: AsyncSession, owner: str, name: str) -> Employer:
     return employer
 
 
+_CAREERS_WORDS = ("career", "job", "recruit", "joinus", "workwithus", "workat", "workfor", "workingat", "employment",
+                  "opportunit", "opening", "vacanc", "hiring", "talent")
+_CAREERS_WHOLE = frozenset({"join", "work"})
+#: A backslash, a space or a character no address holds: a stray one is a typo, not the page meant.
+_MALFORMED = re.compile(r"[\\\s<>\"'`{}|^]")
+_NAME_WORD_MIN = 4
+_SHORTEST_NAME = 3
+
+
+def _compact(text: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def _name_forms(employer: Employer) -> tuple[list[str], list[str], list[str]]:
+    """`(whole names, name words, initials)`, compact: what a host or a board's name may hold to be the employer's.
+    Words are the first word of the name without its legal tail, when it is long enough; initials are those of a name
+    of at least three words."""
+    wholes: list[str] = []
+    words: list[str] = []
+    initials: list[str] = []
+    for name in (getattr(employer, "name", None), *(getattr(employer, "aliases", None) or [])):
+        if not name:
+            continue
+        whole = _compact(key_of(name))
+        if len(whole) >= _SHORTEST_NAME:
+            wholes.append(whole)
+        parts = [_compact(w) for w in key_of(name).split()]
+        if parts and len(parts[0]) >= _NAME_WORD_MIN:
+            words.append(parts[0])
+        letters = "".join(p[0] for p in parts if p)
+        if len(parts) >= _SHORTEST_NAME and len(letters) >= _SHORTEST_NAME:
+            initials.append(letters)
+    return wholes, words, initials
+
+
+def _name_in(label: str, wholes: list[str], words: list[str], initials: tuple[str, ...] | list[str] = ()) -> bool:
+    """Whether a compact host or board label is the employer's: it is a name, or starts or ends with a whole name, or
+    is or starts with the name's first word, or is exactly the name's initials (at least three letters). Never a name
+    or initials found in the middle of a longer word."""
+    return any(label == n or label.startswith(n) or label.endswith(n) for n in wholes) or any(
+        label == w or label.startswith(w) for w in words) or label in initials
+
+
+def _looks_like_careers(link: str) -> bool:
+    """Whether the address is a careers or jobs page by its own labels or path: a `careers.` or `jobs.` label before
+    its domain, or a path segment that says careers, jobs, join or work with us."""
+    from app.jobsearch.employers import follow
+
+    parsed = urlsplit(link)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    own = host.removesuffix(follow.base_domain(host)).strip(".")
+    segments = [*own.split("."), *[p for p in parsed.path.split("/") if p]]
+    for segment in segments:
+        text = _compact(segment)
+        if text in _CAREERS_WHOLE or any(word in text for word in _CAREERS_WORDS):
+            return True
+    return False
+
+
+def careers_refusal(employer: Employer, link: str) -> str | None:
+    """Why `link` is no careers page of this employer, or None when it is: it is taken only when it is the
+    employer's own careers or jobs page, whoever sends it (the search's pick, the scout, the analyst, the card
+    lookup). Its host is the employer's website domain or holds the employer's name, or it is the employer's own board
+    on a known job system;
+    and the address looks like a careers page (a careers, jobs or join path or label) or is that board. Never an
+    encyclopedia, a data broker, an aggregator, a social or a sign-in page, a bare job-system root, an address that
+    names no employer, or a malformed address. By shape: no host is named (docs/PRD.md 32.3)."""
+    from app.jobsearch.employers import follow, pairs
+
+    if _MALFORMED.search(link):
+        return "a malformed address"
+    try:
+        parsed = urlsplit(link)
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return "a malformed address"
+    if not host or "." not in host:
+        return "a malformed address"
+    named = ats.parse(link)
+    wholes, words, initials = _name_forms(employer)
+    if named is not None:
+        board = named.board
+        if board is None or not board.parts or not ats.own(board.system, board.parts):
+            return "a job system's page that is no employer's own board"
+        mine = getattr(employer, "ats", None) == board.system and all(
+            (getattr(employer, "board", None) or {}).get(k) == v for k, v in board.parts.items())
+        held = [_compact(x) for x in ats.board_labels(board.system, board.parts)]
+        if mine or any(_name_in(x, wholes, words, initials) for x in held if x):
+            return None
+        return "a job system's board that is not this employer's"
+    if ats.board_named(host) and not ats.own_careers_posting(link):
+        return "a job board's page"
+    base = follow.base_domain(host)
+    site = pairs.domain_of(getattr(employer, "website", None)) if getattr(employer, "website", None) else None
+    if base != site:
+        if pairs.domain_of(link) is None:
+            return "a page on a site anyone can have a page on, or that lists other companies"
+        label = _compact(base.partition(".")[0])
+        if not _name_in(label, wholes, words, initials):
+            return "a site that is not the employer's own (its name is not in the host)"
+    from app.jobsearch.address import _LOGIN, _LOGIN_HOSTS
+
+    if host.startswith(_LOGIN_HOSTS) or any(p.lower() in _LOGIN for p in parsed.path.split("/") if p):
+        return "a sign-in page"
+    if not _looks_like_careers(link):
+        return "not a careers or jobs page by its address"
+    return None
+
+
 def learn_careers_url(employer: Employer, link: str | None, source: str, by: str = BY_APP) -> bool:
     """Keep a careers site the app has learned (from the job system the employer posts through, from the scout finding
     its board, from the analyst), with where it came from. Only where the record has none: a careers page already known
@@ -148,7 +339,14 @@ def learn_careers_url(employer: Employer, link: str | None, source: str, by: str
     link = http_url(link)
     if not link or not public_url(link) or employer.careers_url or "careers_url" in (employer.owner_fields or []):
         return False
-    employer.careers_url = link[:500]
+    if len(link) > 500:  # the column holds 500: an address cut short is another address, so none is kept
+        log.info("careers page not taken for %r: longer than 500 characters (%s)", getattr(employer, "name", None),
+                 source)
+        return False
+    if (why := careers_refusal(employer, link)) is not None:
+        log.info("careers page not taken for %r: %s (%s)", getattr(employer, "name", None), why, source)
+        return False
+    employer.careers_url = link
     employer.sources = {**(employer.sources or {}),
                         "careers_url": {"source": source, "at": datetime.now(UTC).isoformat(), "by": by}}
     return True
@@ -193,8 +391,7 @@ async def link_roles(session: AsyncSession, owner: str) -> int:
     """Give every role without an employer its employer record (made when there is none). Returns how many linked. A job
     the owner added by its link has none until research names it (`models.is_unnamed`): "Added link" is no employer.
     The roles are taken oldest first, so a record two names share ("Globex Inc.", "GLOBEX") is named by the role that
-    came first: unordered, Postgres returned them in whatever order the table's free space held them (found as a test
-    that failed only in the full run, where a worker's tables are emptied by DELETE and reused).
+    came first.
 
     Whether any role has none is a read in a reader's session (`off_turn.reading`), so a start with every role linked
     (and the owner's added links, which wait for research, are not counted) takes no writer turn here. The pass never
@@ -212,7 +409,8 @@ async def link_roles(session: AsyncSession, owner: str) -> int:
     for role in rows:
         if is_unnamed(role):
             continue
-        employer = await find_or_make(session, owner, role.company)
+        employer = await find_or_make(session, owner, role.company,
+                                      links=(role.url, role.apply_url, role.board_url))
         if employer is not None:
             role.employer_id = employer.id
             linked += 1
@@ -224,28 +422,31 @@ async def mark_local(session: AsyncSession, owner: str) -> None:
     """An employer is local when one of its offices, or a place one of its roles names, is among the places the owner
     works on site, hybrid or in person (the work location gate's places), by the gate's own rule: a town the owner wrote
     with its state is that town in that state only, one written alone is named in any state, and an office that names
-    the town and no state is not known to be local (`places.match`).
+    the town and no state is not known to be local (`places.match`). With no such place at all
+    no employer is local, and a flag the app set before is cleared (the owner's own is never touched).
 
     Every employer is judged in a reader's session (`off_turn.reading`: the writer's turn is not held for it), and only
     the employers whose answer differs from what is stored are
     written, each read again first: one the owner set by hand, or that changed since the read, is left as it is. A
     start that changes nothing takes no turn."""
-    changes: dict[uuid.UUID, tuple[bool | None, bool]] = {}
+    changes: dict[uuid.UUID, tuple[bool | None, bool | None]] = {}
     async with off_turn.reading(session) as reader:
         location = (await profile_store.current(reader, owner)).gates.location
         towns = sorted({t.lower() for t in [*location.hybrid.locations, *location.in_person.locations] if t})
-        if not towns:
-            return
         places: dict[uuid.UUID, list[str]] = {}
         for employer_id, place in (await reader.execute(select(Opportunity.employer_id, Opportunity.location).where(
                 Opportunity.owner == owner, Opportunity.employer_id.is_not(None),
-                Opportunity.location.is_not(None)))).all():
+                Opportunity.location.is_not(None)))).all() if towns else ():
             if employer_id is not None and place is not None:  # the query asks for neither; this tells the checker
                 places.setdefault(employer_id, []).append(place)
         for employer_id, owner_fields, offices, was in (await reader.execute(select(
                 Employer.id, Employer.owner_fields, Employer.offices, Employer.local)
                 .where(Employer.owner == owner))).all():
             if "local" in (owner_fields or []):
+                continue
+            if not towns:  # no place to work on site: no employer is local, and one flagged before is cleared
+                if was is not None:
+                    changes[employer_id] = (was, None)
                 continue
             seen = " | ".join([*(offices or []), *places.get(employer_id, [])])
             if seen:
@@ -274,12 +475,11 @@ async def settle(session: AsyncSession, owner: str) -> dict:
 
 #: What an Activity line about an employer links to (`employer_records.LINK`, the same word).
 EMPLOYER_LINK = "employer"
-#: The span `layoffs_in_2_years` counts dated layoff events over.
-LAYOFF_WINDOW_DAYS = 730
-
-
-def facts(employer: Employer | None, today: date | None = None) -> dict:
-    """What scoring can read about an employer, by fact name; a fact the record doesn't hold is left out."""
+def facts(employer: Employer | None, today: date | None = None,
+          layoff_window_days: int = LAYOFF_WINDOW_DAYS) -> dict:
+    """What scoring can read about an employer, by fact name; a fact the record doesn't hold is left out.
+    `layoffs_in_2_years` counts the dated layoffs within `layoff_window_days` of today (the owner's setting,
+    `Settings.layoff_window_days`; the fact keeps its stored name)."""
     if employer is None:
         return {}
     today = today or owner_today()
@@ -314,7 +514,7 @@ def facts(employer: Employer | None, today: date | None = None) -> dict:
         for e in layoffs:
             try:
                 year, month = (int(x) for x in (str(e["date"]) + "-01").split("-")[:2])
-                recent += (today - date(year, month, 1)).days <= LAYOFF_WINDOW_DAYS
+                recent += (today - date(year, month, 1)).days <= layoff_window_days
             except ValueError:
                 pass
         out["layoffs_in_2_years"] = recent
@@ -339,9 +539,15 @@ def view(employer: Employer, roles: Sequence[Any] | None = None) -> dict:
         "fetch_ok": employer.fetch_ok, "fetch_note": employer.fetch_note, "open_roles": employer.open_roles,
     }
     if roles is not None:
-        out["roles"] = [{"id": str(r.id), "title": r.title, "status": r.status, "fit": r.fit,
+        out["roles"] = [{"id": str(r.id), "title": r.title, "status": r.status,
+                         "fit": None if r.status in _GETTING_READY else r.fit,
                          "found": r.found.isoformat() if r.found else None} for r in roles]
     return out
+
+
+#: The stages before a role's first read: a fit stored there is the scout's, from a search result, and is no number
+#: (the owner, 2026-11-30, docs/PRD.md 24.24; `scoring.own_fit` says the same).
+_GETTING_READY = (stages.FOLLOWUP_NEEDED, stages.LANDING_ZONE, stages.CLEANSED_DATA, stages.FIRST_IMPRESSION)
 
 
 def row(employer: Employer) -> dict:
@@ -374,7 +580,7 @@ def _view_clause(view: str, owner: str):
     from app.sites.models import Site  # imported here to avoid an import loop with the sites
 
     if view == "open":
-        return select(Opportunity.id).where(Opportunity.owner == owner, Opportunity.employer_id == Employer.id,
+        return select(literal(1)).where(Opportunity.owner == owner, Opportunity.employer_id == Employer.id,
                                             Opportunity.status.in_(stages.OPEN)).exists()
     if view == "watched":
         return select(Site.id).where(Site.owner == owner, Site.employer_id == Employer.id, Site.on.is_(True)).exists()
@@ -501,7 +707,7 @@ async def detail(session: AsyncSession, owner: str, employer_id: uuid.UUID) -> d
     if employer is None or employer.owner != owner:
         raise NoSuchEmployer("no such employer")
     roles = (await session.execute(roles_shown(employer.id))).all()
-    site = (await _sites_by_employer(session, owner)).get(employer.id)
+    site = (await _sites_by_employer(session, owner, [employer.id])).get(employer.id)  # this employer's, not all
     if site is not None:  # why it is watched, when the app set the watch for a role in play (docs/PRD.md 29.9)
         site = {**site, "watched_for": watch_record.watched_for(employer, site["on"])}
     return {**view(employer, roles), "hiring": await hiring(session, employer), "site": site,
@@ -522,18 +728,16 @@ async def history(session: AsyncSession, owner: str, employer_id: uuid.UUID) -> 
 
 
 async def hiring(session: AsyncSession, employer: Employer, days: int = 30) -> dict | None:
-    """How fast the employer is hiring, counted from its own board in the posting index (docs/PRD.md 28.12): open
-    now, opened and closed in the last `days`. The app's own count, not a reported fact; None before any read."""
+    """How many postings the employer's board showed for the first time in the last `days`, and the owner's day of
+    the newest (docs/PRD.md 28.12). Postings no longer close when they drop off a listing, so no open or closed
+    count is kept. The app's own count, not a reported fact; None before any read."""
     if employer.fetched_at is None:
         return None
     since = datetime.now(UTC) - timedelta(days=days)
-    base = (JobPosting.owner == employer.owner, JobPosting.employer_id == employer.id)
-    count = lambda *where: select(func.count()).select_from(JobPosting).where(*base, *where)  # noqa: E731
-    first = await session.scalar(select(func.min(JobPosting.first_seen)).where(*base))
-    return {"open": await session.scalar(count(JobPosting.is_open)) or 0,
-            "opened": await session.scalar(count(JobPosting.first_seen >= since)) or 0,
-            "closed": await session.scalar(count(JobPosting.closed_at >= since)) or 0,
-            "days": days, "since": owner_today(first).isoformat() if first else None}
+    row = (await session.execute(select(func.count(), func.max(JobPosting.first_seen)).where(
+        JobPosting.owner == employer.owner, JobPosting.employer_id == employer.id,
+        JobPosting.first_seen >= since))).one()
+    return {"found": row[0] or 0, "newest": owner_today(row[1]).isoformat() if row[1] else None, "days": days}
 
 
 def _coerce(field: str, value):
@@ -613,19 +817,31 @@ GATE_TAKES = stages.PRE_APPLY
 async def gate_roles(session: AsyncSession, owner: str, employer: Employer) -> int:
     """Send the roles of a gated employer that are not yet applied to into Gated out, with the reason, kept as data like
     any stop (the employer's gate, the step `gate`, the versions of Hard pass and What to look for in force; docs/PRD.md
-    39.12). Returns how many moved. The merge of two records uses it too: a hard pass on either holds on the one record
-    left."""
+    39.12). A role the owner placed by hand is left where he put it, as every other gate path leaves it (PRD 23.8,
+    `placement.Purpose.GATES`), and each role moved has its line in the history, as the re-gate writes it. Returns how
+    many moved. The merge of two records uses it too: a hard pass on either holds on the one record left."""
+    from app.jobsearch.gating import regate  # re-gating reads the employers; imported here so the two never loop
+    from app.jobsearch.pipeline import placement  # it reads the gates, which read the employers
+    from app.trail import service as trail
+
     reason = f"employer gated: {employer.gated_reason or employer.name}"
     hard_pass = await profile_store.newest_version(session, owner, "gates")
     criteria = await profile_store.newest_version(session, owner, "criteria")
     rows = (await session.scalars(select(Opportunity).where(
         Opportunity.owner == owner, Opportunity.employer_id == employer.id,
         Opportunity.status.in_(GATE_TAKES)))).all()
-    for role in rows:
+    places = await placement.load(session, owner, rows, placement.Purpose.GATES)
+    moved = [role for role in rows if not places[role.id].held]
+    for role in moved:
+        was = stages.LABELS.get(role.status, role.status)
         role.status, role.screened_out_reason, role.screened_out_by = "gated_out", reason, StopGate.EMPLOYER
         role.screened_out_step, role.screened_out_gate_id = StopStep.GATE, EMPLOYER_LINE
         role.screened_out_hard_pass, role.screened_out_criteria = hard_pass, criteria
-    return len(rows)
+        trail.add(session, owner, event=regate.STOPPED_EVENT, sentence=f"Gated out: {reason}.", actor="app",
+                  who=trail.APP_WHO, link=("opportunity", role.id),
+                  detail=f"{employer.name} was merged or split into a hard-passed record, so the gates were checked "
+                         f"again. {role.title} at {role.company} passed them before. It was in {was}.")
+    return len(moved)
 
 
 async def gate_changed(session: AsyncSession, owner: str, employer: Employer, by: str):

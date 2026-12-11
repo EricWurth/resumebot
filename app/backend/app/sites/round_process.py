@@ -55,6 +55,11 @@ OPEN = (RUNNING, WAITING)
 # Steps the code feeds: the round's, the item's and the check's.
 SCOUT_PLANS = "PR-4"
 DO_ITEMS, MAKE_CHECKS_STEP, RUN_CHECKS, ACT = "PR-9", "PR-11A", "PR-11", "PR-13"
+#: Act as the stronger agent's review (`oversight`): the same step after the report, taken by a session on the stronger
+#: model; the file picks it at PR-12G. Either of the two is the scout's step after a round's report.
+OVERSEE = "PR-13R"
+ACT_STEPS = (ACT, OVERSEE)
+REST_END = "E-rested"
 HAND_OUT_STEP, SCOUT_DOES, SITE_CHECKS = "Hand_out", "Specialist_does", "Site_checks"
 
 # The actions the three files name.
@@ -62,6 +67,7 @@ ASSEMBLE, START_PLAN, NEXT_PLAN = "round.assemble_task", "round.start_plan", "ro
 TURN_SITE_OFF, HAND_TO_BROWSER = "round.turn_site_off", "round.hand_to_browser"
 MAKE_CHECKS, WRITE_REPORT, FINISH, RETRY_PLANNER = (
     "round.make_checks", "round.write_report", "round.finish", "round.retry_planner")
+REST = "round.rest"
 HAND_OUT, READ_ITEM, MAKE_CHECK, SITE_CHECK = "item.hand_out", "item.read", "check.make", "site.check"
 
 #: `session.info` keys: the Act task and the next planning task the steps made (handed back to the code that asked), and
@@ -113,7 +119,7 @@ async def plan_facts(session: AsyncSession, project, plan) -> dict:
 
 async def start_facts(session: AsyncSession, project, plan) -> dict:
     """The facts the file's gateway reads: `unreadable` (`autostart.unreadable_clause`: the plan says the site asks not
-    to be read, so nothing can read it; a project past its rounds is `unreadable` too, `autostart.ROUND_CAP`),
+    to be read, so nothing can read it; a project past its rounds is `unreadable` too, the owner's `learn_rounds`),
     `needs_browser` (`autostart.needs_browser`: the plan says the server cannot read it, its listings only load in a
     browser, but the browser has not been tried; never with `unreadable`) and `why` (the clause that says why, for
     whichever it is). Never both: a site the server cannot read asks the owner nothing. Reads only."""
@@ -280,16 +286,32 @@ async def _make_checks_action(session, instance, data) -> dict:
 
 
 async def _write_report_action(session, instance, data) -> dict:
+    from app.sites import oversight
     from app.sites.plan_check import _investigate_count, closable_by_act, write_check_report
 
-    plan = await _plan(session, data)
-    report = await write_check_report(session, await _project(session, data), plan)
+    plan, project = await _plan(session, data), await _project(session, data)
+    report = await write_check_report(session, project, plan)
     checks = data.get("checked") or []
     return {
         "verdict": report.verdict, "on_plan": sum(1 for c in checks if c is True),
         "off_plan": sum(1 for c in checks if c is False), "more": await _investigate_count(session, plan),
         "closable": await closable_by_act(session, plan, report),
+        "oversight": await oversight.state(session, project, plan, report),
     }
+
+
+async def _rest_action(session, instance, data) -> dict:
+    """PR-14R: the stronger agent's review was followed by two rounds that failed too, so the project rests: it ends
+    here, in the round's own step, the site stays on and nobody is told. The site is started fresh on a later calendar
+    day (`autostart._why_project`)."""
+    from app.sites import escalation, oversight, records, resolution
+
+    project = await _project(session, data)
+    await escalation.end_project(
+        session, project, oversight.RESTED_REASON, activity=("app", "site_rested", "This project rested."),
+        ending=resolution.RESTED)
+    records.say("project.rest", reason=oversight.RESTED_REASON)
+    return {"why": oversight.RESTED_REASON}
 
 
 async def _next_plan_action(session, instance, data) -> dict:
@@ -375,7 +397,9 @@ async def _site_check_action(session, instance, data) -> dict:
     difference = _text(found.get("difference"), 300)
     if not on_plan and not difference:
         difference = "It differs from the plan."
-    await check_flow.complete_plan_check(session, check, project, bool(on_plan), difference or None)
+    await check_flow.complete_plan_check(
+        session, check, project, bool(on_plan), difference or None, cause=found.get("cause"),
+        scan=found.get("scan"))
     return {"on_plan": bool(on_plan), "difference": "" if on_plan else difference}
 
 
@@ -402,10 +426,15 @@ _register(MAKE_CHECKS, _make_checks_action, ["owner", "project", "plan.id"], ["i
           "Makes one check for each item that was tried (done or off plan, never one that wasn't tried).",
           "sites/plan_check.py:_create_plan_checks; sites/check_flow.py:advance_plan_checks")
 _register(WRITE_REPORT, _write_report_action, ["owner", "project", "plan.id", "checked"],
-          ["verdict", "on_plan", "off_plan", "more", "closable"],
+          ["verdict", "on_plan", "off_plan", "more", "closable", "oversight"],
           "Writes the round's report with no model: how many checks were on plan and off plan, grouped by difference; "
-          "iterate when something is off plan or still to look into, else accepted.",
-          "sites/plan_check.py:write_check_report, _investigate_count")
+          "iterate when something is off plan or still to look into, else accepted. Says whether a stronger agent "
+          "reviews the round (`review`), or the project rests (`rest`), or neither.",
+          "sites/plan_check.py:write_check_report, _investigate_count; sites/oversight.py:state")
+_register(REST, _rest_action, ["owner", "project", "plan.id"], ["why"],
+          "Ends the project that a stronger agent's review could not mend: it rests, the site stays on and nobody is "
+          "told, and the site is started fresh on a later calendar day.",
+          "sites/oversight.py:state; sites/escalation.py:end_project; sites/autostart.py:_why_project")
 _register(NEXT_PLAN, _next_plan_action, ["owner", "project", "plan.id"], ["version"],
           "Makes \"Write plan v(n+1)\" from what the round's review found, once for each version.",
           "sites/loop.py:_create_next_plan_task, advance_after_report")
@@ -622,7 +651,8 @@ async def drive_make_checks(session: AsyncSession, project, plan) -> list | None
             raise live.DriveFailed("the checks that were made aren't the items that were tried")
         instance = live.ensure_ok(await live.live_engine(KEY).complete(session, run.id, MAKE_CHECKS_STEP, facts))
         where = await _step_of(session, instance)
-        if where not in (RUN_CHECKS, ACT):
+        rested = where is None and await live.last_end(session, instance) == REST_END  # the review's fix failed too
+        if where not in (RUN_CHECKS, *ACT_STEPS) and not rested:
             raise live.DriveFailed(f"the checks were made and the round waits at '{where}', which it shouldn't")
         return made
 
@@ -676,7 +706,8 @@ async def drive_after_report(session: AsyncSession, project, plan) -> tuple:
     if not await _driving(session, project):
         return None, None
     run = await _live_run(session, project)
-    if run is None or _plan_version(run) != plan.version or ACT not in await _waiting_at(session, run):
+    waiting = [step for step in ACT_STEPS if step in await _waiting_at(session, run)] if run is not None else []
+    if run is None or _plan_version(run) != plan.version or not waiting:
         return None, None
     made = session.info.pop(ACT_KEY, None)
     if made is not None:
@@ -687,7 +718,7 @@ async def drive_after_report(session: AsyncSession, project, plan) -> tuple:
     await session.flush()
 
     async def work() -> tuple:
-        instance = live.ensure_ok(await live.live_engine(KEY).complete(session, run.id, ACT, {
+        instance = live.ensure_ok(await live.live_engine(KEY).complete(session, run.id, waiting[0], {
             "summary": _text(act.evidence, 300), "resolved": resolution.of_act(act) is not None,
         }))
         where = await _step_of(session, instance)
@@ -901,14 +932,14 @@ async def _agent_handout(session: AsyncSession, instance: ProcInstance, wait) ->
         task = await _open_plan_task(session, project)
         if task is None:
             return  # an agent that started the project writes its own plan: there is no planning task to stamp
-    elif wait.element_id == ACT:
+    elif wait.element_id in ACT_STEPS:
         plan = await _plan(session, data)
         report = await report_for_version(session, project.id, plan.version)
         if report is None:
             raise ActionError("no_report", "Act waits for a report that isn't written.")
         task = await loop._loop_task(session, project.id, plan.id, PlanItemAction.act)
         if task is None:
-            task = await loop._create_act_task(session, project, plan, report)
+            task = await loop._create_act_task(session, project, plan, report, oversee=wait.element_id == OVERSEE)
             session.info[ACT_KEY] = task
     else:
         raise ActionError("no_step", f"resumebot doesn't know how to hand out the step '{wait.element_id}'.")

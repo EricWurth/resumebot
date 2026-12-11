@@ -22,7 +22,7 @@ from app.jobsearch.profile import store as profile_store
 from app.sites import autostart, avoid, completion, projects, where, where_view
 from app.sites.base import PlanEngineError
 from app.sites.models import Site
-from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
+from tests.support import EXAMPLE_SYSTEM, NO_SCREEN, OWNER, PROFILE, load_profile
 
 SITES = "/api/v1/sites"
 
@@ -238,7 +238,8 @@ def _posting(employer, ext_id, title, **more):
 
 async def test_the_filter_stops_a_posting_whose_link_goes_to_an_avoided_site_and_says_why(js):
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], "search_plan": ["data governance"]})
+        await load_profile(session, OWNER,
+                           criteria={**PROFILE["criteria"], **NO_SCREEN, "search_plan": ["data governance"]})
         profile = await profile_store.current(session, OWNER)
         fab = await employers.find_or_make(session, OWNER, "Fabrikam")
         await where.add(session, OWNER, "https://www.jobs.example.test/", list_name="avoid")

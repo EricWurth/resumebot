@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Task } from "../../api/types/inbox";
-import { agentItems, linkTo, matching, needsItems, ordered, shortAge } from "./model";
+import { agentItems, linkTo, matching, needsItems, ordered, pastItems, shortAge } from "./model";
 
 function task(id: string, extra: Partial<Task> = {}): Task {
   return {
@@ -47,5 +47,21 @@ describe("Notifications' rows", () => {
     expect(items.map((i) => i.id)).toEqual(["open", "theirs"]);
     expect(items[1].meta).toEqual(["Finished by Writer"]);
     expect(matching(items, "writer task").map((i) => i.id)).toEqual(["theirs"]);
+  });
+});
+
+describe("pastItems", () => {
+  const rec = (title: string, at: string) => ({ at, title, decision: "Yes", decided_by: "You", why: null, link: null });
+
+  it("keeps a row's id when a decision is added above it or an earlier page below", () => {
+    const old = [rec("A", "2026-10-22T08:00:00Z"), rec("B", "2026-10-21T08:00:00Z")];
+    const ids = pastItems(old).map((i) => i.id);
+    const grown = pastItems([rec("New", "2026-10-23T08:00:00Z"), ...old, rec("C", "2026-10-01T08:00:00Z")]).map((i) => i.id);
+    expect(grown.slice(1, 3)).toEqual(ids);
+  });
+
+  it("tells identical records apart", () => {
+    const ids = pastItems([rec("A", "2026-10-22T08:00:00Z"), rec("A", "2026-10-22T08:00:00Z")]).map((i) => i.id);
+    expect(new Set(ids).size).toBe(2);
   });
 });

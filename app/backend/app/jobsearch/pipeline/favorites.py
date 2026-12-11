@@ -42,8 +42,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import DomainError
-from app.jobsearch import stages
+from app.jobsearch import off_turn, stages
 from app.jobsearch.actors import BY_FAVORITE, actor_name
+from app.jobsearch.browser import launch_link
+from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.gating import stated_place
 from app.jobsearch.models import Opportunity, Packet, ParseJob, RoleRank, read_first
 from app.jobsearch.pipeline import placement
@@ -90,9 +92,27 @@ async def ask_packet(session: AsyncSession, owner: str, role: Opportunity) -> Pa
         return None
 
 
+async def _has_link(session: AsyncSession, owner: str, role: Opportunity) -> bool:
+    """Whether the role has a link the owner's chosen Launch browser can open (`launch_link`); a role Go opened has."""
+    if role.go_opened_at is not None:
+        return True
+    return launch_link.has_link(role)
+
+
+async def _no_link(session: AsyncSession, owner: str, role: Opportunity) -> None:
+    """Say, on the role's history, that it stays where it is for want of a link."""
+    await trail.record(session, owner, event="ready_no_link", actor="app", who=trail.APP_WHO,
+                       link=("opportunity", role.id),
+                       sentence=f"{role.title} at {role.company} stays in {stages.LABELS.get(role.status, role.status)}"
+                                f": {launch_link.NO_LINK_WORDS}")
+
+
 async def to_ready(session: AsyncSession, owner: str, role: Opportunity) -> bool:
     """Put a read favorite before Ready to Launch there. Returns whether it moved."""
     if role.status not in stages.PRE_READY:
+        return False
+    if not await _has_link(session, owner, role):  # Launch opens only a role's own link (the owner, 2026-11-21)
+        await _no_link(session, owner, role)
         return False
     was, role.status = role.status, stages.READY_TO_LAUNCH
     role.ready_asked_at = None  # the place the owner asked for is taken (a star and a move can both be on a role)
@@ -110,6 +130,10 @@ async def place_asked(session: AsyncSession, owner: str, role: Opportunity) -> b
     transaction that changes the status), so it holds its place as any role the owner placed does. Returns whether it
     moved. The caller has checked that the role has a read that graded its posting."""
     if role.ready_asked_at is None or role.status not in stages.PRE_READY:
+        return False
+    if not await _has_link(session, owner, role):  # Launch opens only a role's own link (the owner, 2026-11-21)
+        role.ready_asked_at = None
+        await _no_link(session, owner, role)
         return False
     was, role.status = role.status, stages.READY_TO_LAUNCH
     role.ready_asked_at = None
@@ -141,7 +165,8 @@ async def _rank_is_open(session: AsyncSession, owner: str, role: Opportunity) ->
     return False
 
 
-async def get_read(session: AsyncSession, owner: str, role: Opportunity, done: dict) -> None:
+async def get_read(session: AsyncSession, owner: str, role: Opportunity, done: dict,
+                   hosts: frozenset[str] | None = None) -> None:
     """Put an unread favorite at the front of what it still lacks, and say what was asked in `done` (`source`, `rank`,
     `research`): its posting first (`sourcing.source_stored` now, else the browser's queue), then its rank
     (`rank.ask_first`), then, once it has one, the owner's research ask (`analysis.ask`). A role in the analyst's line
@@ -153,7 +178,7 @@ async def get_read(session: AsyncSession, owner: str, role: Opportunity, done: d
     if role.sourced_at is None and role.analysis_state != analysis.WAITING:
         # Its posting first (the owner, 2026-10-28): what the app already holds sources it now, else its sourcing is
         # first in the browser's queue (`browser_reader.board_roles`), and the rank and the research follow.
-        if await sourcing.source_stored(session, role) != sourcing.SOURCED:
+        if await sourcing.source_stored(session, role, hosts) != sourcing.SOURCED:
             done["source"] = True
             return
     if role.analysis_state == analysis.WAITING:
@@ -173,15 +198,18 @@ async def advance(session: AsyncSession, owner: str) -> int:
     lacks (`get_read`), so the research follows the rank without waiting for anyone, and a favorite with research
     waiting is put first in the line. One whose rank or research is asked for already is asked nothing again. Returns
     how many research asks were made."""
-    roles = (await session.scalars(select(Opportunity).where(
-        Opportunity.owner == owner, read_first(), Opportunity.status.in_(FAST_TRACKED))
-        .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
+    fast = (Opportunity.owner == owner, read_first(), Opportunity.status.in_(FAST_TRACKED))
+    if await off_turn.no_role(session, *fast):  # a look on a reader: nothing to ask, no turn
+        return 0
+    roles = (await session.scalars(select(Opportunity).where(*fast)
+                                   .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
     asked = 0
+    hosts = await employer_posting.job_board_hosts(session, owner) if roles else None  # once for the pass
     for role in roles:
         if analysis.counts(role):
             continue
         done: dict = {"source": False, "rank": False, "research": None}
-        await get_read(session, owner, role, done)
+        await get_read(session, owner, role, done, hosts)
         asked += bool(done["research"] and not done["research"]["already"])
     return asked
 
@@ -228,6 +256,8 @@ async def fast_track(session: AsyncSession, owner: str, role: Opportunity) -> di
             done["research"] = {"already": False, "role": str(role.id)}
             return done
     done["moved"] = await to_ready(session, owner, role)
+    if not done["moved"] and role.status in stages.PRE_READY and not await _has_link(session, owner, role):
+        done["note"] = launch_link.NO_LINK_WORDS  # it stays where it is, and the answer says why
     await session.flush()
     packet = await ask_packet(session, owner, role)
     done["packet"] = str(packet.id) if packet is not None else None

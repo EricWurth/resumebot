@@ -3,11 +3,13 @@ health line, the stall (see `browser/items.py`)."""
 
 import asyncio
 import logging
+import re
 import uuid
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as lite_insert
@@ -21,6 +23,7 @@ from app.jobsearch.browser import leases as browser_leases
 from app.jobsearch.browser import pace as browser_pace
 from app.jobsearch.browser import reader as br
 from app.jobsearch.browser.pace import (
+    ADDED,
     BACKLOG,
     CODE,
     DONE,
@@ -41,32 +44,41 @@ from app.jobsearch.browser.pace import (
 )
 from app.jobsearch.browser.takeable import Taker
 from app.jobsearch.fetch import host_stops
-from app.jobsearch.missions import record
 from app.jobsearch.models import (
+    ORIGIN_OWNER,
     OWN_ORIGINS,
     BrowserAttempt,
     BrowserDomain,
     BrowserItem,
-    Mission,
     Opportunity,
     read_first,
 )
-from app.jobsearch.postings import chase
+from app.jobsearch.postings import chase, noise
 from app.jobsearch.postings import sourced as sourcing
 from app.jobsearch.postings.chase import YIELD_EVERY
-from app.jobsearch.work import availability, hand_outs, queue
+from app.jobsearch.profile import schema as profile_schema
+from app.jobsearch.profile import store as profile_store
+from app.jobsearch.work import availability, queue
+from app.jobsearch.work import hours as night
 from app.models.agent import AgentKindPause
 from app.models.work import TASK_DONE, TASK_OPEN
-from app.settings import settings
-from app.sites import where
+from app.sites import registry, where
 from app.sites.models import Site
 from app.timeutil import aware
 
 log = logging.getLogger(__name__)
 
 
-#: A site is scanned again this long after its last scan.
-SCAN_EVERY = timedelta(hours=8)
+#: A site is scanned again this long after its last scan: the owner's `Settings.scan_again_hours` (Where to look). A
+#: plan reads it from the profile with the rest and keeps it here, for the work queue's hook (`scan_every`, called by
+#: `work/queue/watch._scan_again`), which is no async code and reads no database. Until a plan has read the profile
+#: it is the setting's default, defined once in the schema.
+_scan_every = timedelta(hours=profile_schema.SCAN_AGAIN_HOURS)
+
+
+def scan_every() -> timedelta:
+    """How long after its last scan a site is scanned again, as the last plan read it from the owner's settings."""
+    return _scan_every
 
 #: A stall: work waits and nothing has been handed back for this long. Told to the owner when it lasts `STALL_TELLS`.
 STALL, STALL_TELLS = timedelta(minutes=30), timedelta(hours=2)
@@ -83,8 +95,11 @@ def _spec(**fields) -> dict:
             **fields}
 
 
-async def _wanted(session: AsyncSession, owner: str, sites: dict[str, list[Site]]) -> dict[tuple[str, str], dict]:
-    """Every piece of browser work the roles and sites call for now, by (kind, target)."""
+async def _wanted(session: AsyncSession, owner: str, sites: dict[str, list[Site]], *, now: datetime | None = None,
+                  aging: set[uuid.UUID] | None = None) -> dict[tuple[str, str], dict]:
+    """Every piece of browser work the roles and sites call for now, by (kind, target). A Followup needed role that
+    would be over the freshness limit before the queue reaches it has no item (`_unreachable`); `aging`, when given, is
+    filled with those roles' ids."""
     out: dict[tuple[str, str], dict] = {}
     # Gates first: a role in Fact checking is judged on what its listing shows
     # before a browser item is queued for it, so a role a cheap gate stops (it is gated out) is never opened. The
@@ -114,13 +129,15 @@ async def _wanted(session: AsyncSession, owner: str, sites: dict[str, list[Site]
                                             domain=br.domain(r["link"]), **first)
     # A followed board's role in Followup needed has its page read by the app's own code (the owner, 2026-11-05,
     # docs/PRD.md 48.14): its text takes the role out of Followup needed, and the employer's posting is looked for at
-    # the read-next mark (`models.SOURCE_NEXT`). The backlog: after everything else, in the off hours, the youngest role
-    # first. The page of a role the owner is in talks about, whose employer's text is out of reach, is the owner's own
-    # (priority 0, any hour: the board-copy module of `postings/`, `reader.listing_roles` says which); every other page
-    # is the backlog.
+    # the read-next mark (`models.SOURCE_NEXT`). The backlog: after everything else, in the ticked hours, the youngest
+    # role first. The page of a role the owner is in talks about, whose employer's text is out of reach, is the
+    # owner's own (priority 0, any hour: the board-copy module of `postings/`, `reader.listing_roles` says which);
+    # every other page is the backlog.
     for r in await br.listing_roles(session, owner, held=held):
         first = {"priority": 0, "order_at": datetime.now(UTC), "stamped": True} if r.get("first") else {
             "priority": BACKLOG, "order_at": r["order_at"]}
+        # a role in Followup needed is never handed to a session (PRD 32.6): its page is code's alone
+        first["code_only"] = bool(r.get("backlog")) and r.get("origin") not in OWN_ORIGINS
         out[(LISTING, r["role_id"])] = _spec(role_id=uuid.UUID(r["role_id"]), posting_id=uuid.UUID(r["posting_id"]),
                                              link=r["link"], domain=br.domain(r["link"]), **first)
     added = await br.to_read_added(session, owner, -1)
@@ -128,10 +145,24 @@ async def _wanted(session: AsyncSession, owner: str, sites: dict[str, list[Site]
     at_source = await br.to_read_at_source(session, owner, -1, skip=[r["role_id"] for r in added + in_full])
     for r in added:
         out[(READ, r["role_id"])] = _spec(posting_id=uuid.UUID(r["role_id"]), link=r["link"],
-                                          domain=br.domain(r["link"]), priority=0, order_at=r.get("order_at"))
+                                          domain=br.domain(r["link"]), priority=ADDED, order_at=r.get("order_at"))
     for r in in_full + at_source:
+        # a role in Followup needed is read by code only, as its source is (PRD 32.6; found 2026-11-30: code passed such
+        # a read on and a session was free to take it); the owner's own data keeps its fallback
         out[(READ, r["role_id"])] = _spec(role_id=uuid.UUID(r["role_id"]), link=r["link"], domain=br.domain(r["link"]),
-                                          order_at=r.get("order_at"))
+                                          order_at=r.get("order_at"),
+                                          code_only=bool(r.get("backlog")) and r.get("origin") not in OWN_ORIGINS)
+    # A challenger (docs/PRD.md 24.15b) with a step missing has an item for it, whatever the app gave up on: the role
+    # the browser or the analyst gave up on is tried again once a night, in the order of its number (`takeable._order`).
+    # Found when three Sourced roles in "waiting for the posting's text" had no read item at all.
+    challenging = await takeable.challengers(
+        session, owner, (await profile_store.current(session, owner)).settings.second_impression_size)
+    have = {key[1] for key in out if key[0] in (SOURCE, READ, LISTING)}
+    if lacking := {str(i) for i in challenging} - have:
+        for r in await br.to_read_at_source(session, owner, -1, skip=have, given_up=True):
+            if r["role_id"] in lacking:
+                out[(READ, r["role_id"])] = _spec(role_id=uuid.UUID(r["role_id"]), link=r["link"],
+                                                  domain=br.domain(r["link"]), order_at=r.get("order_at"))
     for role_id, link in await go_checks.browser_checks(session, owner):  # Go's check that a posting is still open
         out[(READ, str(role_id))] = _spec(role_id=role_id, link=link, domain=br.domain(link), priority=0)
     from app.jobsearch.browser.recipes import (
@@ -148,36 +179,92 @@ async def _wanted(session: AsyncSession, owner: str, sites: dict[str, list[Site]
     # to is the backlog, after everything else (`BACKLOG`).
     from app.jobsearch.research import line  # it reads the browser code, which reads this module
 
+    # A role the owner's link made or adopted (`origin` owner, asked for by `add_link`/`from_posting`) is theirs but
+    # added, not urgent: it waits for the next ticked hour and goes first in it (`ADDED`, the owner, 2026-11-23: "A
+    # job i add should wait unless its urgent"). A star, a move to Ready to Launch and Active Discussion stay at any
+    # hour.
     asked = set((await session.scalars(select(Opportunity.id).where(
         Opportunity.owner == owner,
-        or_(read_first(), line.owners_asks(), Opportunity.status == stages.ACTIVE_DISCUSSION)))).all())
+        or_(read_first(), and_(line.owners_asks(), Opportunity.origin != ORIGIN_OWNER),
+            Opportunity.status == stages.ACTIVE_DISCUSSION)))).all())
+    added_roles = set((await session.scalars(select(Opportunity.id).where(
+        Opportunity.owner == owner, line.owners_asks(), Opportunity.origin == ORIGIN_OWNER))).all()) - asked
     applied = set((await session.scalars(select(Opportunity.id).where(
         Opportunity.owner == owner, Opportunity.status == stages.APPLIED))).all())
     for (kind, _), spec in out.items():
         if kind in (SOURCE, READ) and spec["role_id"] in asked:
             spec["priority"] = 0
             spec["code_only"] = False
+        elif kind in (SOURCE, READ) and spec["role_id"] in added_roles:
+            spec["priority"] = ADDED
+            spec["code_only"] = False
         elif kind in (SOURCE, READ) and spec["role_id"] in applied:
             spec["priority"] = BACKLOG
             spec["code_only"] = False
+    for role_id in await _unreachable(session, owner, out, now or datetime.now(UTC), held):
+        if aging is not None:
+            aging.add(role_id)
+        for key in [k for k, spec in out.items() if k[0] in CHASED and spec["role_id"] == role_id]:
+            del out[key]
     learning = await br.to_learn(session, owner, sites)
     for host, rows in sites.items():
+        # No map or scan of a board only its own browser reads.
+        if registry.own_browser(host):
+            continue
+        can_map = can_scan = True
         start = br.recorded_portal(rows) or rows[0].url
-        if host in learning:
+        if can_map and host in learning:
+            # A site the owner added is mapped first and outside the daily budget (`priority` 0), in a ticked hour
+            # like the app's own (`takeable.map_held`: the owner, 2026-11-23, "it waits until midnight").
+            added = any(r.added_by == "owner" for r in rows)
             out[(MAP, host)] = _spec(site=host, link=rows[0].url, domain=br.domain(host),
-                                     order_at=rows[0].learn_tried_at)
-        if await br.browser_recipe(session, rows[0]) is not None:
+                                     order_at=rows[0].learn_tried_at, priority=0 if added else 1)
+        if can_scan and await br.browser_recipe(session, rows[0]) is not None:
             out[(SCAN, host)] = _spec(site=host, link=start, domain=br.domain(start))
+    if out and takeable.board_unusable() is not None:  # nothing waits for the board's sign-in (PRD 48.20, 2026-11-27)
+        out = takeable.without_sign_in_waits(out, (await profile_store.current(session, owner)).settings)
     return {key: spec for key, spec in out.items() if spec["domain"]}
+
+
+#: The kinds of item a Followup needed role's chase makes.
+CHASED = (SOURCE, READ, LISTING)
+
+
+async def _unreachable(session: AsyncSession, owner: str, out: dict[tuple[str, str], dict], now: datetime,
+                       held: chase.HeldOnce) -> set[uuid.UUID]:
+    """The Followup needed roles whose code-only items (the chase: source, read, listing) the queue would reach too
+    late (`chase.unreachable`): the items ahead of one are the code-only items of its read group that
+    `takeable._order` puts before it, and the rate is what the group settled in the last days. Roles the owner asked for
+    or applied to are no code-only item (above), so never here."""
+    from app.jobsearch.fetch import groups
+
+    # An item that is stuck takes no turn in the queue (nothing is handed it until a refresh opens it again): it is no
+    # item ahead of another, and no role is judged by it.
+    stuck = set((await session.execute(select(BrowserItem.kind, BrowserItem.target).where(
+        BrowserItem.owner == owner, BrowserItem.state == STUCK, BrowserItem.kind.in_(CHASED)))).all())
+    rows = [(key, spec) for key, spec in out.items()
+            if key[0] in CHASED and spec["code_only"] and spec["role_id"] is not None and key not in stuck]
+    if not rows:
+        return set()
+    made = [SimpleNamespace(id=spec["role_id"], role_id=spec["role_id"], kind=key[0], priority=spec["priority"],
+                            order_at=spec["order_at"], created_at=None) for key, spec in rows]
+    matches = await takeable.matches_of(session, owner, made)
+    night_key = night.day_of(now).isoformat()
+    entries = {}
+    for (_key, spec), row in zip(rows, made, strict=True):
+        entry = (spec["role_id"], groups.group_of_host(spec["domain"]),
+                 takeable._order(row, night_key, None, matches.get(spec["role_id"])))
+        entries.setdefault(spec["role_id"], entry)  # a role's items are one turn
+    return await chase.unreachable(session, owner, entries.values(), now, held)
 
 
 #: The facts of a piece of work that a refresh keeps current on its item.
 FIELDS = ("role_id", "posting_id", "site", "link", "domain", "priority", "order_at", "code_only")
 #: What a plan reads of an item: the key it is found by and its state, and the facts it compares (`FIELDS`), which it
 #: compares only for an item that waits, so the others come with none; and when a scan was done (a scan is opened again
-#: only `SCAN_EVERY` after it). The item's lease, tries and notes are not read, and not loaded: a plan reads every item
-#: the queue has ever made (tens of thousands, most of them done or dropped), as plain rows (it writes nothing:
-#: `_apply` takes the rows it changes again, locked). Taken a few hundred at a time (`PLAN_FETCH`).
+#: only `Settings.scan_again_hours` after it). The item's lease, tries and notes are not read, and not loaded: a plan
+#: reads every item the queue has ever made (tens of thousands, most of them done or dropped), as plain rows (it
+#: writes nothing: `_apply` takes the rows it changes again, locked). Taken a few hundred at a time (`PLAN_FETCH`).
 PLAN_ITEM_COLUMNS = (
     BrowserItem.id, BrowserItem.kind, BrowserItem.target, BrowserItem.state,
     BrowserItem.code_only.label("was_code_only"),
@@ -204,6 +291,12 @@ class _Plan:
     #: note, the stop's words, is cleared with them.
     thaws: set[uuid.UUID] = field(default_factory=set)
     drops: list[uuid.UUID] = field(default_factory=list)
+    #: The Followup needed roles left unchased now because they would be over the freshness limit before their turn
+    #: (`_unreachable`): they hold `chase.AGING_NOTE`, and a role that holds it and is not here has it taken off.
+    aging: set[uuid.UUID] = field(default_factory=set)
+    #: The roles that hold `chase.AGING_NOTE` now, read with the plan on a reader: the scan of every role's note is not
+    #: made under the writer's turn. `_note_aging`'s updates still test each note as it is when they write.
+    holding_aging: set[uuid.UUID] = field(default_factory=set)
 
 
 async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | None:
@@ -212,18 +305,24 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
     # The mission and the sites are read in a reader's session: in the writer's they began the turn here, and it lasted
     # to `source_held`'s release (a loaded drain made it long). Where the caller
     # holds a transaction the reader is the session itself, as it was.
+    global _scan_every
     async with off_turn.reading(session) as reader:
-        mission = await reader.scalar(select(Mission).where(Mission.owner == owner, Mission.key == record.BROWSER))
-        if mission is None or mission.state != "on":
+        _scan_every = timedelta(hours=(await profile_store.current(reader, owner)).settings.scan_again_hours)
+        if not any(await takeable.missions_on(reader, owner)):  # either mission's items are planned; none paused away
             return None
         stopped = {r.domain for r in (await reader.scalars(select(BrowserDomain).where(
             BrowserDomain.owner == owner, BrowserDomain.stopped_at.is_not(None)))).all() if host_stops.in_force(r, now)}
         sites = await br.browser_sites(reader, owner)  # none left: every open item of a site's is dropped below
-    wanted = await _wanted(session, owner, sites)
+    plan = _Plan()
+    wanted = await _wanted(session, owner, sites, now=now, aging=plan.aging)
+    plan.holding_aging = set((await session.scalars(select(Opportunity.id).where(
+        Opportunity.owner == owner, Opportunity.browser_note == chase.AGING_NOTE))).all())
     rows = {}
     # The stuck items a stop ended (a refusal is the only way an item ends stuck as blocked): read apart, a few rows, so
     # that the plan's wide read of every item carries no result column.
-    blocked = set((await session.scalars(select(BrowserItem.id).where(
+    # With its words, which end "(at <address>)" when the refusal was met at another address than the item's own
+    # (`handback`): a few rows, and the only ones whose note is read.
+    blocked = dict((await session.execute(select(BrowserItem.id, BrowserItem.last_note).where(
         BrowserItem.owner == owner, BrowserItem.state == STUCK,
         BrowserItem.last_result == browser_pace.BLOCKED))).all())
     items = await session.stream(
@@ -231,7 +330,6 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
     async for part in items.partitions(PLAN_FETCH):  # a few hundred rows at a time, the loop given back between
         rows.update({(r.kind, r.target): r for r in part})
         await asyncio.sleep(0)
-    plan = _Plan()
     for n, ((kind, target), spec) in enumerate(wanted.items(), 1):
         if n % YIELD_EVERY == 0:
             await asyncio.sleep(0)
@@ -244,12 +342,14 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
             # stored row ever equals: one that waits at that priority already keeps the stamp it has (otherwise every
             # such item would be filled again at every refresh, and the hourly sweep would log a catch each time). The
             # mark is the plan's own and is on no row (`FIELDS`).
-            kept = ("order_at",) if spec.get("stamped") and row.priority == spec["priority"] else ()
+            # A scan has no order of its own to compare: its place is when it was done (a reopen sets it, below), and a
+            # waiting scan keeps it, or the next refresh would write None over "scanned longest ago first".
+            kept = ("order_at",) if (spec.get("stamped") and row.priority == spec["priority"]) or kind == SCAN else ()
             if changed := {f: spec[f] for f in FIELDS if f not in kept and getattr(row, f) != spec[f]}:
                 plan.fills[row.id] = changed
         elif row.state in (DONE, DROPPED):
             done = aware(row.done_at)
-            if kind == SCAN and row.state == DONE and done is not None and now - done < SCAN_EVERY:
+            if kind == SCAN and row.state == DONE and done is not None and now - done < _scan_every:
                 continue
             values = {f: spec[f] for f in FIELDS}
             if kind == SCAN:
@@ -258,19 +358,23 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
             # "not found" would still mark the role's employer text out of reach (the board-copy module of `postings/`)
             # while the new lookup is waiting or made.
             plan.reopens[row.id] = {**values, "state": WAITING, "tries": 0, "next_at": now, "done_at": None,
-                                    "code_at": None, "last_result": None, "last_note": None}
+                                    "code_at": None, "last_result": None, "last_note": None,
+                                    "created_at": now}
         elif (row.state == STUCK and row.id in blocked
-              and host_stops.key_for(row.stuck_link, row.stuck_domain) not in stopped):
+              and not host_stops.held(host_stops.key_for(row.stuck_link, row.stuck_domain), stopped)
+              and not _blocked_elsewhere(blocked[row.id], row.stuck_domain, stopped)):
             # A stop ended it (a refusal is the only way an item ends stuck as blocked) and the host has none in force
             # now, the owner having lifted it in the data: it is read again, as one just made (the owner, 2026-11-15).
             plan.reopens[row.id] = {**{f: spec[f] for f in FIELDS}, "state": WAITING, "tries": 0, "next_at": now,
-                                    "done_at": None, "code_at": None, "last_result": None, "last_note": None}
+                                    "done_at": None, "code_at": None, "last_result": None, "last_note": None,
+                                    "created_at": now}
             plan.thaws.add(row.id)
         elif row.state == STUCK and spec["code_only"] and not row.was_code_only:
             # Once, when the rule is new for the item: an item a session gave up on, under the shapes the code did not
             # read, is tried again by code with them, and the role is closed as noise if code cannot get it either.
             plan.reopens[row.id] = {**{f: spec[f] for f in FIELDS}, "state": WAITING, "tries": 0, "next_at": now,
-                                    "done_at": None, "code_at": None, "last_result": None, "last_note": None}
+                                    "done_at": None, "code_at": None, "last_result": None, "last_note": None,
+                                    "created_at": now}
     for n, (key, row) in enumerate(rows.items(), 1):
         if key not in wanted and row.state in (WAITING, STUCK):
             plan.drops.append(row.id)
@@ -279,31 +383,35 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
     return plan
 
 
+_BLOCKED_AT = re.compile(r"\(at (\S+)\)\s*$")
+
+
+def _blocked_elsewhere(note: str | None, domain: str, stopped: set[str]) -> bool:
+    """Whether the address a refusal was met at (`handback` ends the note of a blocked item with "(at <address>)") is a
+    host with a stop in force: the stop is kept under that address's key, which is not always the item's own."""
+    if not note or not (found := _BLOCKED_AT.search(note)):
+        return False
+    try:
+        address = br.web_address(found.group(1))
+    except br.BrowserError:
+        return False
+    at = br.domain(address) or domain
+    key = host_stops.scope_key(address)
+    if host_stops.domain_of(host_stops.host_of_key(key)) != at:
+        key = at
+    return host_stops.held(key, stopped)
+
+
 def _chunks[T](items: list[T]) -> list[list[T]]:
     return [items[start:start + CHUNK] for start in range(0, len(items), CHUNK)]
-
-
-_NO_KEY = uuid.UUID(int=0)
-
-
-def _by_key(add: dict) -> tuple[bool, uuid.UUID, uuid.UUID]:
-    """Where a new item sits in the statements that insert them: the items of a role first, by role id, then those of a
-    posting, by posting id (an item of a site has neither). The insert checks each item's `role_id` and `posting_id`
-    foreign key by taking that row `FOR KEY SHARE`, in the order the items are listed and held until the transaction
-    ends, and the passes that lock roles `FOR UPDATE` and wait take them in id order (`as_read.lock`): the keys must be
-    taken in that order too, or the insert holds a later role and asks for an earlier one such a pass holds while it
-    asks for the later."""
-    role, posting = add["role_id"], add["posting_id"]
-    return role is not None, role if role is not None else _NO_KEY, posting if posting is not None else _NO_KEY
 
 
 async def _apply(session: AsyncSession, owner: str, plan: _Plan, now: datetime) -> None:
     """Write the plan, in a short transaction of its own, to the rows as they are now: each item that changes is locked
     in id order (an item another transaction holds is left for the next refresh) and looked at again, and is written
     only if it is still in the state the plan found it in (a session that leased it meanwhile keeps it). A new item
-    that is there already (another refresh was first) is not added twice. The new items are inserted in the order of
-    their keys (`_by_key`), across all the statements, whatever order the plan listed them in."""
-    for chunk in _chunks(sorted(plan.adds, key=_by_key)):
+    that is there already (another refresh was first) is not added twice."""
+    for chunk in _chunks(plan.adds):
         chunk = [{**a, "code_only": bool(a.get("code_only"))} for a in chunk]  # a spec with no word is a session's
         await session.execute(lite_insert(BrowserItem).values(chunk).on_conflict_do_nothing(
             index_elements=["owner", "kind", "target"]))
@@ -345,17 +453,35 @@ async def _apply(session: AsyncSession, owner: str, plan: _Plan, now: datetime) 
         )).values(browser_note=None))
         # The note is read by the deck: a followed board's role it parked (`deck._given_up`) rejoins the walk.
         queue.post(session, owner, queue.DECK_DIRTY, [""], cause="core:browser.queue._apply")
+    await _note_aging(session, owner, plan.aging, plan.holding_aging)
     await session.flush()
     await host_stops.end_waiting(session, owner, now)  # a stopped domain's items end with the reason, never wait
     await browser_pace.mark_held(session, owner)
 
 
+async def _note_aging(session: AsyncSession, owner: str, aging: set[uuid.UUID], held: set[uuid.UUID]) -> None:
+    """The reason on a role the queue leaves unchased for its age (`chase.AGING_NOTE`): set on a role with no note,
+    taken off a role that holds it and is no longer left. A role keeps any other note it has. The role stays in Followup
+    needed either way; only the re-gate closes it. `held` is who held the note when the plan was read (`_plan`): it is
+    never read here, under the turn, and each update tests the note again as it is."""
+    for chunk in _chunks(sorted(aging - held)):
+        await session.execute(update(Opportunity).where(
+            Opportunity.owner == owner, Opportunity.id.in_(chunk), Opportunity.browser_note.is_(None))
+            .values(browser_note=chase.AGING_NOTE))
+    for chunk in _chunks(sorted(held - aging)):
+        await session.execute(update(Opportunity).where(
+            Opportunity.owner == owner, Opportunity.id.in_(chunk), Opportunity.browser_note == chase.AGING_NOTE)
+            .values(browser_note=None))
+    if aging != held:  # the deck reads the note (`deck._given_up`)
+        queue.post(session, owner, queue.DECK_DIRTY, [""], cause="core:browser.queue._note_aging")
+
+
 async def refresh(session: AsyncSession, owner: str, now: datetime | None = None) -> int:
     """Make the queue match the roles and sites: an item for each piece of work that has none open (a done or dropped
-    one is opened again, a scan only `SCAN_EVERY` after its last), and an open one no longer called for is dropped (a
-    stuck one too, its role's note cleared: the role was sourced or read another way, or left play). A leased item is
-    left to its worker. While the owner has paused the mission nothing changes. This is also the queue's seed: the app
-    runs it at every start.
+    one is opened again, a scan only `Settings.scan_again_hours` after its last), and an open one no longer called for
+    is dropped (a stuck one too, its role's note cleared: the role was sourced or read another way, or left play). A
+    leased item is left to its worker. While the owner has paused the mission nothing changes. This is also the
+    queue's seed: the app runs it at every start.
 
     It reads first (`_plan`, which locks nothing), ends the transaction (`db.release_if_free`: what the caller had
     written is committed with it, and inside a savepoint it is one transaction, as before), and writes (`_apply`) to the
@@ -370,6 +496,8 @@ async def refresh(session: AsyncSession, owner: str, now: datetime | None = None
         return 0
     await db.release_if_free(session)
     await _apply(session, owner, plan, now)
+    await db.release_if_free(session)  # the sweep is its own short transaction, the apply's writes already committed
+    await noise.sweep(session, owner)  # roles waiting with no way forward for the code are closed as noise
     return len(plan.adds) + len(plan.fills) + len(plan.reopens) + len(plan.drops)
 
 
@@ -400,32 +528,6 @@ async def waiting_count(session: AsyncSession, owner: str, kinds: tuple[str, ...
     return int(await session.scalar(select(func.count(BrowserItem.id)).where(
         BrowserItem.owner == owner, BrowserItem.state == WAITING, BrowserItem.kind.in_(list(kinds)),
         BrowserItem.code_only.is_(False))) or 0)
-
-
-async def open_work(session: AsyncSession, owner: str, now: datetime | None = None) -> dict[str, int]:
-    """What keeps the app's Chrome open (docs/PRD.md 52.9): `leased`, the items workers hold now, and `waiting`, the
-    items a session or the app's own code could be handed now or within `WAIT_UP_TO` (what `free` and `code_take` would
-    hand out), and the items claimed for a session that has not leased them yet (`hand_outs`, path 47: the runner is
-    starting Claude and its tools, which takes twenty seconds or more, and `takeable.ask` leaves a claimed item and its
-    domain
-    out). Not counted: work waiting for the night, work the pool is held from (peak hours), an item on a domain that is
-    cooling, and anything while a drain is on or the mission is paused, as none of it is handed out. The bridge asks
-    before it closes Chrome. Reads only: a lease that ran out is counted as leased until the engine's minute tick
-    gives it back (`browser_leases.held_count`)."""
-    now = now or datetime.now(UTC)
-    leased = await browser_leases.held_count(session, owner)
-    waiting = 0
-    if not availability.draining(owner, now) and await br.pullable_sites(session, owner) is not None:
-        claimed = await hand_outs.held_of_kinds(session, owner, hand_outs.BROWSER_KINDS, now)  # not in `ask`'s lists
-        if claimed:
-            waiting += int(await session.scalar(select(func.count(BrowserItem.id)).where(
-                BrowserItem.id.in_(claimed), BrowserItem.state == WAITING)) or 0)
-        if not await availability.standing(session, owner, availability.Question.POOL):
-            for worker in WORK:
-                waiting += len(await takeable.ask(session, Taker.session(owner, worker), now))
-        if owner in browser_pace._code_on:
-            waiting += len(await takeable.ask(session, Taker.code(owner), now))
-    return {"waiting": waiting, "leased": leased}
 
 
 async def doing(session: AsyncSession, owner: str) -> dict[str, str]:
@@ -495,12 +597,12 @@ async def health(session: AsyncSession, owner: str, worker: str, now: datetime |
     if not done and not count:
         return None
     words = "Done in the last hour: " + ", ".join(f"{done[k]} {LABELS[k]}" for k in kinds) + "."
-    if settings.browser_scope():
+    if scope := await browser_pace.scope_of(session, owner):
         held = int(await session.scalar(select(func.count(BrowserItem.id)).where(
             BrowserItem.owner == owner, BrowserItem.state == WAITING, BrowserItem.kind.in_(list(kinds)),
-            BrowserItem.last_note == browser_pace.held_note())) or 0)
+            BrowserItem.last_note == browser_pace.held_note(scope))) or 0)
         if held:
-            words += f" {held} {browser_pace.held_note()}."
+            words += f" {held} {browser_pace.held_note(scope)}."
     if count:
         words += (f" {count} waiting, the oldest for {browser_pace._ago(now - oldest)}." if oldest
                   else f" {count} waiting.")
@@ -523,10 +625,29 @@ async def paced(session: AsyncSession, owner: str, worker: str, now: datetime | 
     return sum(on.values()), (on.most_common(1)[0][0] if on else None)
 
 
+#: How many times the minute tick's look at the queue is made when the database answers busy, and the pause between.
+WATCH_TRIES, WATCH_RETRY_SECONDS = 3, 1.0
+
+
 async def watch(session: AsyncSession, owner: str, now: datetime | None = None) -> None:
     """The schedule's look at the queue (every pass): leases that ran out return their items, quiet runs close, and a
     stall is raised. A stall over `STALL` is logged once; one that lasts `STALL_TELLS`
-    becomes one Inbox item for the owner, closed when work moves again."""
+    becomes one Inbox item for the owner, closed when work moves again. A look the database answers busy to (a write
+    turn held for 27 seconds by another call, found on the night of 2026-11-29) is made again at once, up to
+    `WATCH_TRIES` times, not left for the next minute: what it does is the same each time."""
+    for attempt in range(1, WATCH_TRIES + 1):
+        try:
+            await _watch(session, owner, now)
+            return
+        except Exception as exc:
+            if attempt == WATCH_TRIES or not db.is_busy(exc):
+                raise
+            log.info("the look at the browser's queue found the database busy (try %d of %d): again", attempt,
+                     WATCH_TRIES)
+            await asyncio.sleep(WATCH_RETRY_SECONDS)
+
+
+async def _watch(session: AsyncSession, owner: str, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     await browser_leases.expire(session, owner, now)
     for entry in await br.open_runs(session, owner):
@@ -555,7 +676,7 @@ async def watch(session: AsyncSession, owner: str, now: datetime | None = None) 
                 session, owner, key=key, kind=where.NOTICE_KIND,
                 title=(f"The {label} work has stalled: nothing handed back for {browser_pace._ago(stall)} while "
                        "work waits."),
-                detail="Check that the agents run and Chrome opens on the app's own profile.")
+                detail="Check that the agents run and the page browser (Camoufox) opens.")
     await session.flush()
 
 

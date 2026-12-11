@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from app import db
 from app.jobsearch import adapters
@@ -21,6 +21,7 @@ from app.jobsearch.fetch.polite import Fetcher, Refused
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import JobPosting
 from app.jobsearch.postings import index as postings
+from app.jobsearch.postings import raw_copies
 from tests.support import EXAMPLE_SYSTEM, OWNER
 
 NIGHT = datetime(2026, 10, 8, 5, 0, tzinfo=UTC)
@@ -79,7 +80,7 @@ async def _rows(session):
     return {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
 
 
-async def test_reads_keep_first_seen_mark_last_seen_close_and_reopen(js, fake):
+async def test_reads_keep_first_seen_stamp_no_last_seen_and_close_nothing(js, fake):
     fake.answers = [
         FakeListing([_posting("1", "Director of Programs"), _posting("2", "Head of Delivery")]),
         FakeListing([_posting("1", "Director of Programs", url="https://jobs.example.test/1?src=board")]),
@@ -90,12 +91,13 @@ async def test_reads_keep_first_seen_mark_last_seen_close_and_reopen(js, fake):
         first = await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
         second = await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=1))
         rows = await _rows(session)
-        assert (first["new"], second["new"], second["closed"]) == (2, 0, 1)
-        assert rows["1"].first_seen == NIGHT and rows["1"].last_seen == NIGHT + timedelta(days=1)
-        assert rows["1"].links == ["https://jobs.example.test/1", "https://jobs.example.test/1?src=board"]
-        assert rows["2"].closed_at == NIGHT + timedelta(days=1)
+        assert (first["new"], second["new"], second["closed"]) == (2, 0, 0)
+        assert rows["1"].first_seen == NIGHT and rows["1"].last_seen == NIGHT, "a known posting is not stamped as seen"
+        # the sighting's `?src=board` only says where the visitor came from: it is the same link, not another one
+        assert rows["1"].links == ["https://jobs.example.test/1"]
+        assert rows["2"].closed_at is None, "a whole read that no longer lists it closes nothing (2026-11-24)"
         third = await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=2))
-        assert third["reopened"] == 1 and (await _rows(session))["2"].closed_at is None
+        assert third["reopened"] == 0 and (await _rows(session))["2"].closed_at is None
         assert rows["1"].match_key and rows["1"].company == "Acme" and str(rows["1"].posted) == "2026-10-01"
         acme = await employers.find(session, OWNER, "Acme")
         assert (acme.fetch_ok, acme.open_roles) == (True, 2)
@@ -165,9 +167,9 @@ async def test_every_failure_is_a_fault_on_the_employer(js, fake):
         assert empty["faults"][0]["employer"] == "Acme"
 
 
-async def test_one_empty_read_closes_nothing_and_keeps_the_baseline_and_a_second_one_in_a_row_closes_them(js, fake):
+async def test_one_empty_read_keeps_the_baseline_and_a_second_one_in_a_row_resets_it_and_closes_nothing(js, fake):
     """The empty read closed every posting before the empty check and reset the roles it had to 0, so the next
-    empty read looked healthy."""
+    empty read looked healthy. No read closes a posting now (the owner, 2026-11-24)."""
     fake.answers = [FakeListing([_posting("1", "A"), _posting("2", "B")]), FakeListing([]), FakeListing([]),
                     FakeListing([_posting("3", "C")])]
     async with db.session_factory()() as session:
@@ -178,11 +180,26 @@ async def test_one_empty_read_closes_nothing_and_keeps_the_baseline_and_a_second
         assert all(p.closed_at is None for p in (await _rows(session)).values())
         assert (acme.fetch_ok, acme.open_roles) == (False, 2), "the baseline is still what it was"
         second = await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=2))
-        assert (second["closed"], [f["kind"] for f in second["faults"]]) == (2, ["empty"])
-        assert all(p.closed_at is not None for p in (await _rows(session)).values())
+        assert (second["closed"], [f["kind"] for f in second["faults"]]) == (0, ["empty"])
+        assert all(p.closed_at is None for p in (await _rows(session)).values())
         assert acme.open_roles == 0
         third = await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=3))
         assert third["new"] == 1 and (acme.fetch_ok, acme.open_roles) == (True, 1), "a board that fills again is fine"
+
+
+async def test_a_board_that_stays_empty_after_its_roles_were_closed_is_still_a_fault_not_a_read(js, fake):
+    """Found when a board that listed 819 roles answered none for a third night: the closing read left no baseline, so
+    the next empty read looked like a healthy read of nothing (fetch_ok True, no fault)."""
+    fake.answers = [FakeListing([_posting("1", "A")]), FakeListing([]), FakeListing([]), FakeListing([])]
+    async with db.session_factory()() as session:
+        acme = await _acme(session)
+        await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
+        await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=1))
+        await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=2))
+        third = await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=3))
+        assert [f["kind"] for f in third["faults"]] == ["empty"]
+        assert (acme.fetch_ok, acme.fetch_kind) == (False, "empty")
+        assert acme.open_roles == 0
 
 
 async def test_an_adapter_that_fails_in_a_way_nobody_foresaw_fails_its_board_and_not_the_night(js, fake):
@@ -200,7 +217,7 @@ async def test_an_adapter_that_fails_in_a_way_nobody_foresaw_fails_its_board_and
 
 
 def test_a_failed_read_is_classed_by_what_it_says_about_the_site_not_by_its_first_digit():
-    """A 429 and a robots.txt that could not be read were `refused`, which retires a skill that works."""
+    """A 429 and a rest were `refused`, which retires a skill that works."""
     from app.jobsearch.fetch.polite import RobotsRefused
 
     kind = postings.fault_kind
@@ -211,9 +228,16 @@ def test_a_failed_read_is_classed_by_what_it_says_about_the_site_not_by_its_firs
     assert kind(adapters.AdapterError("x answered 404", 404)) == "gone"
     assert kind(adapters.AdapterError("x answered 403", 403)) == "refused"
     assert kind(adapters.AdapterError("x changed shape")) == "shape"
-    assert kind(RobotsRefused("robots.txt on x asks not to read /", unreachable=True)) == "network"
     assert kind(RobotsRefused("robots.txt on x asks not to read /")) == "refused"
     assert kind(Refused("x refused an earlier request in this run")) == "refused"
+
+
+def test_a_refusal_earlier_in_the_run_is_the_apps_own_turn_away_and_retires_no_skill():
+    """The fetcher turns away a scope that refused earlier in the run with `EarlierRefusal`: no answer of this board
+    (docs/PRD.md 28.5 and 29.4), so the kind is `network` where a plain `Refused` is `refused`."""
+    from app.jobsearch.fetch.polite import EarlierRefusal
+
+    assert postings.fault_kind(EarlierRefusal("x refused an earlier request in this run")) == "network"
 
 
 async def test_a_description_that_cannot_be_read_is_marked_tried_and_left_out_of_the_next_nights_list(js, fake):
@@ -236,7 +260,8 @@ async def test_a_description_that_cannot_be_read_is_marked_tried_and_left_out_of
         for row in rows.values():
             row.filtered_at = NIGHT
         assert await postings.fill_details(session, _fetch(), list(rows.values())) == 1
-        assert rows["1"].detail_at is not None and rows["1"].text is None, "tried, and marked as tried"
+        assert rows["1"].detail_at is not None, "tried, and marked as tried"
+        assert not await raw_copies.raw_text(session, rows["1"])
         waiting = await actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": 5})
         assert waiting == {"filled": 0, "left": 0}, "tonight it asks for nothing: the readable one is read"
         rows["1"].detail_at = datetime.now(UTC) - timedelta(days=postings.DETAIL_RETRY_DAYS + 1)
@@ -272,9 +297,10 @@ async def test_details_fill_the_text_a_list_left_out(js, fake):
         await _acme(session)
         await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
         row = (await _rows(session))["1"]
-        assert row.text is None
+        assert not await raw_copies.raw_text(session, row)
         assert await postings.fill_details(session, _fetch(), [row]) == 1
-        assert row.text == "The whole description." and str(row.posted) == "2026-09-30" and row.detail_at
+        assert await raw_copies.raw_text(session, row) == "The whole description."
+        assert str(row.posted) == "2026-09-30" and row.detail_at
 
 
 async def test_a_list_that_gives_only_a_count_of_places_does_not_take_the_places_a_page_named(js, fake):
@@ -320,16 +346,19 @@ def test_a_posting_wants_its_places_read_only_when_its_system_names_them_and_its
     assert not wants(EXAMPLE_SYSTEM, "26 Locations") and not wants("own_site", None) and not wants("pagesone", "")
 
 
-async def test_hiring_is_counted_from_the_employers_board(js, fake):
-    fake.answers = [FakeListing([_posting("1", "A"), _posting("2", "B")]), FakeListing([_posting("1", "A")])]
+async def test_hiring_counts_the_postings_first_seen_in_the_last_30_days_and_the_newest_day(js, fake):
+    fake.answers = [FakeListing([_posting("1", "A")]), FakeListing([_posting("1", "A"), _posting("2", "B")]),
+                    FakeListing([_posting("1", "A"), _posting("2", "B"), _posting("3", "C")])]
     async with db.session_factory()() as session:
         acme = await _acme(session)
         assert await employers.hiring(session, acme) is None, "nothing before its board is read"
         now = datetime.now(UTC)
         await postings.refresh(session, OWNER, _fetch(), now=now - timedelta(days=40))
+        assert await employers.hiring(session, acme) == {"found": 0, "newest": None, "days": 30}, "none in 30 days"
+        await postings.refresh(session, OWNER, _fetch(), now=now - timedelta(days=9))
         await postings.refresh(session, OWNER, _fetch(), now=now - timedelta(days=5))
         assert await employers.hiring(session, acme) == {
-            "open": 1, "opened": 0, "closed": 1, "days": 30, "since": (now - timedelta(days=40)).date().isoformat()}
+            "found": 2, "newest": (now - timedelta(days=5)).date().isoformat(), "days": 30}
 
 
 async def test_reading_many_boards_at_once_holds_one_connection_not_one_per_board(js, monkeypatch):
@@ -447,10 +476,12 @@ async def test_a_board_whose_save_raises_is_its_own_fault_and_the_other_boards_a
 
     async def store(session, owner, listing, **more):
         if more["company"] == "Acme":
-            await session.execute(text("SELECT * FROM no_such_table"))  # a database error
+            raise ValueError("a record this board's save cannot take")  # a fault of the board, not a database error
         return await real_store(session, owner, listing, **more)
 
-    fake.answers = [FakeListing([_posting("1", "A")]), FakeListing([_posting("2", "B")])]
+    # Both boards give the same posting: the boards are read in a drawn order (PRD 28.17), so which answer a board gets
+    # is not fixed, and the test says only that the board whose save raised kept nothing and the other board's kept.
+    fake.answers = [FakeListing([_posting("1", "A")]), FakeListing([_posting("1", "A")])]
     monkeypatch.setattr(postings, "store", store)
     async with db.session_factory()() as session:
         await _acme(session)
@@ -461,5 +492,44 @@ async def test_a_board_whose_save_raises_is_its_own_fault_and_the_other_boards_a
         assert (result["employers"], result["failed"], result["new"]) == (2, 1, 1)
         [fault] = result["faults"]
         assert fault["employer"] == "Acme" and fault["kind"] == "failed"
-        assert set(await _rows(session)) == {"2"}
+        assert set(await _rows(session)) == {"1"}
+        assert len(await _rows(session)) == 1
     assert "saving the board of Acme failed" in caplog.text
+
+
+async def test_a_board_is_judged_empty_by_the_roles_it_listed_not_by_roles_another_reader_counted(js, fake):
+    """An employer whose own site was read before carried that read's `open_roles` (7) into its job system's board, a
+    guessed account that never held a posting; the board's first empty answer was flagged "had 7 open roles"."""
+    fake.answers = [FakeListing([])]
+    async with db.session_factory()() as session:
+        acme = await _acme(session, open_roles=7)
+        result = await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
+        assert result["faults"] == []
+        assert (acme.fetch_ok, acme.fetch_kind, acme.open_roles) == (True, None, 0)
+
+
+async def test_an_unproven_guessed_board_that_answers_none_is_let_go_not_read_clean(js, fake, monkeypatch):
+    """A guessed account on a system that keeps empty accounts answered 0 postings each read as a clean read, so a wrong
+    job system label (found when a careers site on another system was recorded under the guess) stuck for good."""
+    from app.jobsearch.employers import resolve
+
+    monkeypatch.setattr(resolve, "_empty_accounts", lambda: {EXAMPLE_SYSTEM})
+    fake.answers = [FakeListing([])]
+    async with db.session_factory()() as session:
+        acme = await _acme(session, ats_found_by="probe")
+        result = await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
+        assert [f["kind"] for f in result["faults"]] == ["gone"] and result["failed"] == 1
+        assert (acme.ats, acme.board_url) == (None, None)
+        assert acme.board["gone"] == [{"ats": EXAMPLE_SYSTEM, "board": {"slug": "acme"}}]
+
+
+async def test_a_guessed_board_that_held_a_posting_stays_when_a_read_answers_none(js, fake, monkeypatch):
+    from app.jobsearch.employers import resolve
+
+    monkeypatch.setattr(resolve, "_empty_accounts", lambda: {EXAMPLE_SYSTEM})
+    fake.answers = [FakeListing([_posting("1", "A")]), FakeListing([])]
+    async with db.session_factory()() as session:
+        acme = await _acme(session, ats_found_by="probe")
+        await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
+        await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=1))
+        assert acme.ats == EXAMPLE_SYSTEM

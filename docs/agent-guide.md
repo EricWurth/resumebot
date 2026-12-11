@@ -102,7 +102,7 @@ The agents search on their schedule. When the person asks what is going on, or s
 2. **Look at Ready to Launch.** This is the day's batch: the best few roles, in the number the person set. Read a role with
    `role.state` (stage, fit, research, packets and latest activity) and tell the person why it is there.
 3. **Review the packets.** A packet is a tailored resume and cover letter built from the master resume. The person reads
-   each on the page, or in `Documents\resumebot`. If they want a change, `role.packet` asks the next version with their
+   each on the page, or in the folder named on Document Creation Rules. If they want a change, `role.packet` asks the next version with their
    feedback in their words.
 4. **Answer what is asked.** The Notifications screen holds the questions and notices the app raises. Read them to the
    person, or help them answer in their own words.

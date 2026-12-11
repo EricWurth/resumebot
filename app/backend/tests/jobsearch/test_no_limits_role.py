@@ -103,5 +103,5 @@ async def test_packet_feedback_is_kept_whole_and_the_composers_seat_is_handed_it
         packet = (await session.scalars(select(Packet).where(Packet.role_id == role_id))).one()
         taken = (await seats.take(session, OWNER, "s-1"))["seat"]
     assert packet.feedback == feedback and len(packet.feedback) == BIG
-    assert taken is not None and feedback in taken["system"], "the composer's seat is handed the ask whole"
+    assert taken is not None and feedback in taken["prompt"], "the composer's seat is handed the ask whole"
     assert (await _event("packet_asked")).detail == feedback, "the History's Show more holds the ask whole"

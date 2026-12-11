@@ -1,5 +1,5 @@
 <!-- Used by: the job-search app's parser, the recipe mode of the posting parser (the `resumebot-scout` runner, app/scout/scout.mjs, a Sonnet session of the `parser` kind), added after the posting parser's instructions in its system prompt.
-     Loaded: by the runner at the start of each parser session (app/scout/scout.mjs); the jobs are made when the app's own Chrome has recorded a site's listing page (backend/app/jobsearch/recipe_record.py). The shape of the answer is templates/jobsearch.parser.recipe.template.md, handed out with the text.
+     Loaded: by the runner at the start of each parser session (app/scout/scout.mjs); the jobs are made when the page browser has recorded a site's listing page (backend/app/jobsearch/recipe_record.py). The shape of the answer is templates/jobsearch.parser.recipe.template.md, handed out with the text.
      Placeholders: none. Context keys: none. -->
 # When the text is a site's recorded traffic
 

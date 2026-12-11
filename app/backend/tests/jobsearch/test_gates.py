@@ -468,3 +468,26 @@ def test_a_state_alone_names_no_town_so_the_place_is_unknown_not_a_fail(place):
     "place", ["Oakfield, OH", "Riverton, IN", "Lakeside, MA", "New York, NY", "Ohio, PA", "Oakfield, Ohio"])
 def test_a_town_with_its_state_still_names_a_town(place):
     assert g.names_a_town(place) is True
+
+
+# --- the worked ask must be believable -----------------------------------------------------------------------------
+
+
+def ask_gates():
+    return make_gates(comp_floor=100_000, comp_against="ask")
+
+
+def test_a_worked_ask_of_zero_is_unknown_not_a_fail():
+    assert g.pay_check(None, None, ask_gates(), 0) == ("unknown", None, "")
+
+
+def test_an_unbelievable_ask_falls_back_to_the_posted_band():
+    assert g.pay_check(120_000, 140_000, ask_gates(), 0) == ("pass", 130_000, "estimated ask")
+
+
+def test_a_believable_ask_under_the_floor_still_fails():
+    assert g.pay_check(None, None, ask_gates(), 95_000) == ("fail", 95_000, "estimated ask")
+
+
+def test_a_believable_ask_over_the_floor_passes():
+    assert g.pay_check(None, None, ask_gates(), 120_000) == ("pass", 120_000, "estimated ask")

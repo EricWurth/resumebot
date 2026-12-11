@@ -25,25 +25,28 @@ import contextlib
 import logging
 import os
 import sys
+import time
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import NoReturn
 
 from fastapi import FastAPI
 
-from app import db, instance_lock, program, stopping, turn_log, web
+from app import db, instance_lock, log_setup, night_log, program, stopping, turn_log, web
 from app.jobsearch.browser import code as browser_code
-from app.jobsearch.browser import tabs as tab_register
 from app.jobsearch.factory import build_app, session_managers
+from app.jobsearch.fetch import traffic
 from app.jobsearch.loops import schedule, startup
 from app.jobsearch.missions import asked as mission_asks  # noqa: F401  (registers the ask "mission.run")
 from app.jobsearch.missions import boards_night
 from app.jobsearch.owner_actions import runner as owner_actions_runner
 from app.jobsearch.pipeline import live, live_sink
 from app.jobsearch.pool import asked as pool_asks  # noqa: F401  (registers the asks "pool.run_all" and "pool.run_kind")
-from app.jobsearch.work import bell, door
+from app.jobsearch.research import keep_current
+from app.jobsearch.work import bell, door, resources
 from app.jobsearch.work.queue import loop as queue_loop
 from app.jobsearch.work.queue import topics as queue_topics
-from app.settings import settings
+from app.settings import VERSION, settings
 from app.sites import inbox_asks
 
 
@@ -59,7 +62,7 @@ def lifespan_for(role: str) -> Callable[[FastAPI], contextlib.AbstractAsyncConte
         every open response before it runs the shutdown below, so a stream left open would keep that shutdown from
         ever coming."""
         try:
-            with instance_lock.hold(db.database_url()), stopping.heard(lambda: live.broker.close()):
+            with instance_lock.hold(db.database_url()), stopping.heard(_on_stop):
                 async with _running(role):
                     yield
         except instance_lock.AlreadyRunning as refused:
@@ -71,12 +74,47 @@ def lifespan_for(role: str) -> Callable[[FastAPI], contextlib.AbstractAsyncConte
 lifespan = lifespan_for("all")
 
 
+def _on_stop() -> None:
+    """A request to stop: the page's streams end (so the server can finish) and the background re-gate ends at the slice
+    it is on, leaving what it committed."""
+    keep_current.request_stop()
+    live.broker.close()
+
+
 def _stop_refused(refused: instance_lock.AlreadyRunning) -> NoReturn:
     """A refused copy says why once, plainly, and ends non-zero. Raising out of the lifespan would make the server print
     the same text again as the last line of a traceback under 'Application startup failed', so the process ends here;
     nothing is open to close (the lock is taken before the database, and the system frees it)."""
     print(refused, file=sys.stderr, flush=True)
     os._exit(1)
+
+
+def _stamp_folder() -> Path | None:
+    """The folder the restart ledger leaves its stamp in (the data folder's logs), None with no data folder."""
+    from app.settings import data_dir
+
+    folder = data_dir()
+    return folder / "logs" if folder else None
+
+
+def _count(found: list[str] | int | None) -> int:
+    return len(found) if isinstance(found, list) else int(found or 0)
+
+
+def _in_flight() -> dict[str, list[str] | int]:
+    """What is running as a stop begins, by kind (`stopping.KINDS`): the queue's topics, the code-first turns (their
+    items go back untried), the board reads, the owner's action jobs, the code workers' tabs. Reads state already in
+    memory; never raises."""
+    found: dict[str, list[str] | int] = {}
+    try:
+        found["queue"] = [topic for d in queue_loop._running for topic in d.in_flight]
+        found["code"] = browser_code.turns_open()
+        found["reads"] = len(boards_night._tasks)
+        found["owner_jobs"] = len(owner_actions_runner._tasks)
+        found["tabs"] = browser_code.code_tabs_open()
+    except Exception:
+        pass
+    return found
 
 
 def _start_queue(role: str) -> asyncio.Task[None] | None:
@@ -97,26 +135,29 @@ async def _running(role: str = "all") -> AsyncIterator[None]:
     if role not in ("all", "engine"):
         raise ValueError(f"main._running starts the engine or the whole app, not {role!r}")
     startup.tune_gc_threshold()
+    keep_current.reset_stop()
     program.start(role)
     startup.configure_logging()
+    log_setup.install_loop_handler()  # a task that failed unawaited is named, with nothing of its message
     logging.getLogger(__name__).info(door.start_line(role))
+    night_log.emit(role, "start", program=role, version=VERSION, pid=os.getpid())
+    before_this = stopping.mark_started(_stamp_folder(), role)
     settings.check_timezone()
     if role != "engine":  # the engine serves no page
         web.log_page()
     db.configure()
     turn_log.install_from_environment()
+    resources.start(role)  # the night's resource ledger: its sampler and its write-turn counts (`work/resources.py`)
+    schema_began = time.monotonic()
     await db.init_schema()
+    night_log.emit(role, "schema_ready", program=role, version=VERSION,
+                   ms=int((time.monotonic() - schema_began) * 1000))
     # A site project's questions to the owner become Inbox tasks, and their answers go back to the round (step 5).
     inbox_asks.install()
     with db.background():  # the start's repairs: the background limits (`db.background`)
         async with db.session_factory()() as session:
-            await startup.run_startup_fixups(session, settings.owner)
+            await startup.run_startup_fixups(session, settings.owner, late=False)
             await session.commit()
-    # The lookups the work asks for (the owner's roles index, the classifier) are built now, on readers, before any
-    # door, loop or worker starts: the first pass of the night finds them kept and holds no turn while it builds them.
-    # Anything that makes their calculation cheaper (the helper pool) starts above this line.
-    with db.background():
-        await startup.build_lookups(settings.owner)
     async with contextlib.AsyncExitStack() as doors:
         if role == "engine":  # the page's bells (`work/bell.py`); the seam and `resumebot serve` hear none
             listening = await bell.start()
@@ -125,29 +166,44 @@ async def _running(role: str = "all") -> AsyncIterator[None]:
         for manager in session_managers(role):  # the doors this program mounts (`factory.MOUNTS`), in their order
             await doors.enter_async_context(manager.run())
         with db.background():  # the loops below are the app's own background work; their tasks inherit it
-            task = asyncio.create_task(schedule.schedule_loop()) if settings.run_schedule else None
+            with db.turn_for("schedule pass"):  # the task keeps the name: its turns are named in the long-hold line
+                task = asyncio.create_task(schedule.schedule_loop()) if settings.run_schedule else None
             # The work queue's dispatcher: the cheap filter, the making of roles, the read of descriptions, the small
             # housekeeping parts, the pipeline's turn itself, the pool's pull, the browser's queue and the runner
             # dispatcher's pass run from to-dos and two ticks.
-            dispatching = _start_queue(role)
+            with db.turn_for("work queue"):
+                dispatching = _start_queue(role)
             # The app's own code tries the browser's read and board-source items before any session (browser/code.py).
             code_tasks = await browser_code.start(settings.owner) if settings.run_schedule else []
-            # The tab register is what stays open: every other page of the app's own profile is closed (PRD 52.3).
-            if settings.run_schedule:
-                code_tasks.append(asyncio.create_task(tab_register.reconcile_at_app_start(settings.owner)))
+        # What a release left (stops under an older Hard pass, scores under an older Prioritization) is kept current now
+        # that the engine serves, never before: a task of its own, and a no-op that takes no turn when nothing is
+        # stale (docs/PRD.md 39.14).
+        keeping = keep_current.start_background(settings.owner)
+        # The steps that work every role out again and the lookups (the roles index, the classifier) are made now, on
+        # readers and in the background, so the engine answers in seconds also on a busy PC (`startup.LATE_STEPS`).
+        finishing = asyncio.create_task(startup.finish_after_serving(settings.owner))
         if role == "engine":  # the whole app in one process has no separate page to tell
             # Notices sent while this engine was down are gone; one resync makes every open browser read again.
             live_sink.tell_resync(settings.owner)
+        stopping.restart_line(role, before_this)
         try:
             yield
         finally:
+            ledger = _in_flight()
             browser_code.stop(settings.owner)
-            for t in [*code_tasks, *(t for t in (task, dispatching) if t)]:
+            for t in [*code_tasks, *(t for t in (task, dispatching, keeping, finishing) if t)]:
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await t
             await boards_night.stop_all()
             await owner_actions_runner.stop_all()
+            db.flush_refusals()
+            await traffic.stop_meter()  # the last window's lines, the resource ledger's too
+            await resources.stop()
+            await db.dispose()  # the pooled connections close cleanly, not at the process's exit
+            stopping.stop_ledger(role, ledger, _count(ledger.get("code")), not_serving=stopping.seconds_not_serving())
+            night_log.emit(role, "stop", program=role, version=VERSION, pid=os.getpid())
+            stopping.mark_stopped(_stamp_folder(), role)
 
 
 # The whole app in one process: the test seam (`tests/conftest.py` and most tests build from this `app`) and what

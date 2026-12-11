@@ -48,10 +48,10 @@ from app.jobsearch.browser.recipes import page_run as page_recipe
 from app.jobsearch.browser.recipes import record as recipe_record
 from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher, public_url, timeup
-from app.jobsearch.postings import closed_words
+from app.jobsearch.postings import closed_page, closed_words
+from app.jobsearch.profile.schema import SITE_READ_PAGES
 from app.sites import added, refusals, search_fill, skills
 from app.sites import html_select as hs
-from app.timeutil import owner_today
 
 log = logging.getLogger(__name__)
 
@@ -59,8 +59,8 @@ log = logging.getLogger(__name__)
 #: and the status such a stop is given, so the site rests as it does for any refusal.
 CHALLENGE_STATUSES = (202,)
 BLOCK_STATUS = 403
-#: The most result pages one read walks (a guard against a next link that never ends).
-PAGES_AT_MOST = 400
+#: The most result pages one read walks (a guard against a next link that never ends) is the owner's, Where to look
+#: (`Settings.site_read_pages`).
 #: The most pages of a fragment's search read for one title and place (the endpoint has no next link to end it).
 FRAGMENT_PAGES = 5
 #: The attributes that may hold a card's own id, in the order they are tried; the element's words come after them.
@@ -97,15 +97,17 @@ async def _list_page(fetch: Fetcher, guard: refusals.Guard, url: str) -> tuple[s
     rest (429, 503) slows the host and asks again, and a stop (401, 403) stops the host until the owner's next off
     hours; a bot check `checked` finds is a stop of the same kind."""
     reply = await fetch.get(url)
-    while await guard.status(reply.status_code) == refusals.REST:
+    final = refusals.final_url(reply)
+    while await guard.status(reply.status_code, reply.text, final) == refusals.REST:
         reply = await fetch.get(url)
+        final = refusals.final_url(reply)
     try:
         html, raw = checked(reply, url)
     except skills.SkillError as exc:
         if exc.status == BLOCK_STATUS:
-            raise await guard.halt(BLOCK_STATUS, str(exc)) from exc
+            raise await guard.halt(BLOCK_STATUS, str(exc), check=True, final=final) from exc
         raise
-    return html, raw, refusals.final_url(reply)
+    return html, raw, final
 
 
 def checked(reply, url: str) -> tuple[str, bytes]:
@@ -238,7 +240,7 @@ def start_of(recipe: skills.HtmlRecipe, phrase: str | None, place: str | None, s
 
 
 async def walk(fetch: Fetcher, recipe: skills.HtmlRecipe, *, enough: int | None = None, pages: int | None = None,
-               search: search_fill.Search | None = None) -> Walk:
+               search: search_fill.Search | None = None, most_pages: int = SITE_READ_PAGES) -> Walk:
     """Read the list pages from the start. `enough` stops it once that many postings are found (a recording's test needs
     no more), `pages` after that many pages in all. With `search` and a recipe that has a `search_url`, the pages of the
     search's results are read for each title (and place) in turn, the postings of all of them kept once."""
@@ -256,7 +258,7 @@ async def walk(fetch: Fetcher, recipe: skills.HtmlRecipe, *, enough: int | None 
         got.searched = got.searched or phrase is not None
         try:
             await _walk_pages(fetch, recipe, got, start_of(recipe, phrase, place, since), enough, pages,
-                              (phrase, place), guard, since)
+                              (phrase, place), guard, since, most_pages)
         except refusals.SkipSearch:
             continue  # the site sent this search to a sign-in page: the other searches are read
     if not got.found and (why := guard.skipped_all(len(wanted))):
@@ -278,9 +280,11 @@ def fragment_next(recipe: skills.HtmlRecipe, search: tuple[str | None, str | Non
 
 async def _walk_pages(fetch: Fetcher, recipe: skills.HtmlRecipe, got: Walk, first: str, enough: int | None,
                       pages: int | None, search: tuple[str | None, str | None] = (None, None),
-                      guard: refusals.Guard | None = None, since: str | None = None) -> None:
-    """The pages of one search, from its first address, added to `got`."""
+                      guard: refusals.Guard | None = None, since: str | None = None,
+                      most_pages: int = SITE_READ_PAGES) -> None:
+    """The pages of one search, from its first address, added to `got`, at most `most_pages` in all."""
     visited: set[str] = set()
+    mine: set[str] = set()  # what this search's own pages listed: a page repeats when it adds nothing to these (2.58.1)
     cards = 0
     url: str | None = first
     read = 0
@@ -294,11 +298,14 @@ async def _walk_pages(fetch: Fetcher, recipe: skills.HtmlRecipe, got: Walk, firs
         got.pages += 1
         read += 1
         root = hs.parse(html)
-        before = len(got.found)
+        grown_here = 0
         listed = 0
         for row in rows_of(root, url, recipe):
             listed += 1
-            got.found.setdefault(f"id:{row['job_id']}" if row.get("job_id") else row["href"], row)
+            key = f"id:{row['job_id']}" if row.get("job_id") else row["href"]
+            grown_here += key not in mine
+            mine.add(key)
+            got.found.setdefault(key, row)
         if guard is not None:
             await guard.page(html, final, url, listed, first=read == 1)
         cards += listed
@@ -312,14 +319,14 @@ async def _walk_pages(fetch: Fetcher, recipe: skills.HtmlRecipe, got: Walk, firs
             fragment_next(recipe, search, read, cards, visited, since) if listed else None)
         if url is None:
             break
-        if listed and len(got.found) == before:
+        if listed and not grown_here:
             got.stopped = stopped_at(len(got.found), PAGE_REPEATED)
             break
         if timeup(fetch):
             got.stopped = stopped_at(len(got.found), TIME_RAN_OUT)
             break
-        if read >= PAGES_AT_MOST:
-            got.stopped = stopped_at(len(got.found), f"{PAGES_AT_MOST} pages were read")
+        if read >= most_pages:
+            got.stopped = stopped_at(len(got.found), f"{most_pages} pages were read")
             break
 
 
@@ -373,14 +380,17 @@ def covers(recipe: skills.HtmlRecipe | skills.HtmlPostingRecipe, link: str) -> b
 
 def closed_note(link: str, html: str, root: hs.Node, inside: hs.Node | None) -> str | None:
     """What a page says when it says its posting is closed, or None: the posting's own `validThrough` that has passed
-    (as Go reads it, `go_checks._past`), or a closed phrase (`closed_words.py`, the one list) in the words of the page
-    outside the posting's own element `inside`, so the posting's words never end it. `root` is the page parsed, and is
-    changed here."""
+    (as Go reads it, `go_checks.ended_note`), or a closed phrase (`closed_words.py`, the one list) in the words of the
+    page outside the posting's own element `inside`, so the posting's words never end it (with no such element, in the
+    posting's own part of the page: `closed_page.py`). `root` is the page parsed, and is changed here."""
     from app.jobsearch.browser import go_checks  # it reads the whole job-search side
 
-    if day := go_checks._past((job_posting(html) or {}).get("validThrough"), owner_today()):
-        return f"{link}: the posting's own data says it took applications until {day:%d %B %Y}."
-    if inside is not None and inside.parent is not None:
+    if ended := go_checks.ended_note(link, job_posting(html)):
+        return ended
+    if inside is None:  # no posting element to leave out: only the posting's own part of the page says it
+        said = closed_page.closed_in_own_words(html)
+        return f'{link} says "{said}".' if said else None
+    if inside.parent is not None:
         inside.parent.children.remove(inside)
     said = closed_words.found(root.text())
     return f'{link} says "{said}".' if said else None
@@ -402,8 +412,8 @@ async def read_text(fetch: Fetcher, recipe: skills.HtmlRecipe | skills.HtmlPosti
     jsonld = isinstance(recipe, skills.HtmlPostingRecipe) and recipe.jsonld
     if not (recipe.text or jsonld) or not covers(recipe, link):
         return None
-    reply = await fetch.get(link)
-    if polite.gone(link, reply.status_code) is not None:
+    reply = await fetch.get(link, posting=True)  # a bare 403 on the posting's page is a removed posting
+    if polite.posting_gone(link, reply.status_code) is not None:
         return HtmlRead(reply.status_code, None, b"")
     html, raw = checked(reply, link)
     root = hs.parse(html)

@@ -30,9 +30,15 @@ from tests.jobsearch.test_gate_facts import GATES, hand, read, trail_of, world
 from tests.support import FIVE, OWNER, PROFILE, load_profile
 
 BD = dials.DIALS["business-development"]
-MUST_NO = {"id": "dial-business-development-must", "kind": "job_fact", "section": "posting", "fact": "leads_bd",
-           "op": "in", "value": "no"}
-MUST_YES = {**MUST_NO, "value": "yes"}
+#: The user's words (a gate's terms, PRD 30.12, 46.4): code holds none. These are made up and stand for the list
+#: migration 0174 wrote into each profile, whole words in any case.
+BD_TERMS = ["sales", "selling", "business development", "new business", "quota", "bookings", "revenue target",
+            "new clients", "closing deals", "close deals"]
+MUST_NO = {"id": "dial-business-development-must", "kind": "posting_terms", "part": "description", "fact": "leads_bd",
+           "terms": BD_TERMS, "claude_check": True}
+#: The one line of the old shape that stays: a Must that wants business development (it carries the terms too).
+MUST_YES = {"id": "dial-business-development-must", "kind": "job_fact", "section": "posting", "fact": "leads_bd",
+            "op": "in", "value": "yes", "terms": BD_TERMS}
 PREFER_YES = {"id": "dial-business-development", "section": "posting", "says": "A made-up line about selling",
               "points": 3, "checked_by": "app", "fact": "leads_bd", "op": "in", "value": "yes"}
 #: Gates with no place or pay, and the dial under test; or no dial at all.
@@ -63,7 +69,7 @@ PLAIN = posting("Plan and run the programs.", "Report to the board each quarter.
 
 @pytest.fixture
 def haiku_on(monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
 
 
 def answer(role_id, value: str, quote: str = "") -> dict:
@@ -93,10 +99,23 @@ async def stored_role(role_id) -> Opportunity:
 # --- the lines a read of "does it lead business development" is given ------------------------------------------------
 
 
-def test_the_lines_the_read_is_given_are_the_title_and_the_sentences_that_speak_of_selling():
+def bd_lines(text, title=None, terms=BD_TERMS):
+    return posting_facts.bd_lines(text, title, terms)
+
+
+def test_the_lines_the_read_is_given_are_the_sentences_that_hold_a_term():
+    # Edited 2026-11-18 (PRD 30.12): the read was always given the title first; it is given the matching sentences of
+    # the gate's part, and the title only when it holds a term (the next tests).
     text = posting(SELLS, "Plan and run the programs.", SUPPORTS, "We carry a quota for the whole team.")
-    lines = posting_facts.bd_lines(text, "Programs Lead").splitlines()
-    assert lines == ["Programs Lead", SELLS, SUPPORTS, "We carry a quota for the whole team."]
+    assert bd_lines(text, "Programs Lead").splitlines() == [SELLS, SUPPORTS, "We carry a quota for the whole team."]
+    assert bd_lines(text, "Sales Lead").splitlines()[0] == "Sales Lead"
+
+
+def test_no_terms_listed_means_no_candidate_and_no_read():
+    assert posting_facts.bd_candidates(posting(SELLS), "Business Development Lead", []) == []
+    assert posting_facts.bd_lines(posting(SELLS), None, ()) == ""
+    assert posting_facts.leads_bd_from_text(posting(SELLS), None, []) is None, "no list: not even a code no"
+    assert posting_facts.extract(PLAIN, "Fabrikam", "Programs Lead").leads_bd is None, "extract has no terms of its own"
 
 
 @pytest.mark.parametrize("sentence", [
@@ -108,36 +127,36 @@ def test_the_lines_the_read_is_given_are_the_title_and_the_sentences_that_speak_
     "Responsible for closing deals.",
 ])
 def test_each_wording_of_selling_makes_a_sentence_a_candidate(sentence):
-    assert sentence in posting_facts.bd_lines(posting(sentence), "Programs Lead")
+    assert sentence in bd_lines(posting(sentence), "Programs Lead")
 
 
 def test_a_title_that_speaks_of_selling_is_a_candidate_though_the_text_says_nothing_of_it():
-    held = posting_facts.bd_lines(PLAIN, "Business Development Manager")
+    held = bd_lines(PLAIN, "Business Development Manager")
     assert held.splitlines() == ["Business Development Manager"]
 
 
 def test_a_posting_that_speaks_of_no_selling_has_no_candidate_lines():
-    assert posting_facts.bd_lines(PLAIN, "Programs Lead") == ""
-    assert posting_facts.bd_lines("", "Programs Lead") == ""
+    assert bd_lines(PLAIN, "Programs Lead") == ""
+    assert bd_lines("", "Programs Lead") == ""
 
 
 def test_the_candidate_lines_are_held_to_a_cap_and_a_long_sentence_is_clipped():
     many = posting(*(f"Win new clients in territory {n}." for n in range(500)))
-    held = posting_facts.bd_lines(many, "Programs Lead")
+    held = bd_lines(many, "Programs Lead")
     assert 0 < len(held) <= posting_facts.BD_CHARS
     long_one = "Win new clients " + "and more " * 200
-    (line,) = posting_facts.bd_lines(posting(long_one), None).splitlines()
+    (line,) = bd_lines(posting(long_one), None).splitlines()
     assert len(line) <= posting_facts.BD_LINE_CHARS and long_one.startswith(line)
 
 
 def test_code_reads_no_where_there_are_no_candidate_lines_and_leaves_the_rest_to_the_reader():
-    plain = posting_facts.extract(PLAIN, "Fabrikam", "Programs Lead")
+    plain = posting_facts.extract(PLAIN, "Fabrikam", "Programs Lead", BD_TERMS)
     assert plain.leads_bd is not None
     assert plain.leads_bd.value == "no" and plain.leads_bd.by == posting_facts.CODE
     assert plain.facts()["leads_bd"] == {"value": "no", "quote": "", "by": "code"}
-    assert posting_facts.extract(LEADS, "Fabrikam", "Programs Lead").leads_bd is None
-    assert posting_facts.extract(PLAIN, "Fabrikam", "Business Development Manager").leads_bd is None
-    assert posting_facts.extract("", "Fabrikam", "Programs Lead").leads_bd is None, "no text: nothing to say"
+    assert posting_facts.extract(LEADS, "Fabrikam", "Programs Lead", BD_TERMS).leads_bd is None
+    assert posting_facts.extract(PLAIN, "Fabrikam", "Business Development Manager", BD_TERMS).leads_bd is None
+    assert posting_facts.extract("", "Fabrikam", "Programs Lead", BD_TERMS).leads_bd is None, "no text: nothing to say"
 
 
 # --- the dial: a Must stops only on the answer the user does not want ----------------------------------------------
@@ -197,7 +216,10 @@ def test_the_stop_says_what_the_posting_says_and_gives_the_sentence():
     s = subject(stored={"leads_bd": {"value": "yes", "quote": SELLS, "by": "haiku"}})
     stop = gating.check(s, rules_of(profile))
     assert stop is not None and stop.gate_id == MUST_NO["id"]
-    assert stop.says == "Whether the role leads business development is no."
+    # Edited 2026-11-18 (PRD 30.12, 46.4): the gate's own sentence says what it searches; the reason a role is stopped
+    # on is the dial's sentence and the quote, as before.
+    assert stop.says == pg.gate_says(pg.Gate.model_validate(MUST_NO))
+    assert stop.role_words.startswith("Whether the role leads business development is no (")
     assert SELLS in stop.fact and "leads business development" in stop.fact
 
 
@@ -224,7 +246,9 @@ def test_the_dial_is_a_pick_of_yes_and_no_for_a_must_or_a_prefer_that_passes_a_p
     assert BD.fact == "leads_bd" and BD.passes_unstated is True
     assert dials.is_dial("leads_bd", "in")
     gate = pg.Gate.model_validate(MUST_NO)
-    assert pg.gate_says(gate) == "Whether the role leads business development is no."
+    assert gate.dial_fact == "leads_bd" and gate.terms == BD_TERMS and gate.part == "description"
+    assert gate.claude_check is True
+    assert pg.gate_says(gate).startswith("Stop when the posting has any of: sales, selling, business development,")
     assert pg.who_checks(gate) == "app"
     assert pg.gate_says(pg.Gate.model_validate(MUST_YES)) == "Whether the role leads business development is yes."
 
@@ -259,7 +283,7 @@ async def test_with_the_dial_on_a_role_with_candidate_lines_is_asked_and_the_ite
     async with db.session_factory()() as session:
         (item,) = await hand(session)
     assert item["asks"] == ["leads_bd"] and item["kind"] == "facts"
-    assert item["bd_lines"].splitlines() == ["Programs Lead", SELLS, SUPPORTS]
+    assert item["bd_lines"].splitlines() == [SELLS, SUPPORTS], "only the sentences that hold a term"
     assert item["lines"] == "", "the header lines are not sent when only this is asked"
     assert "Plan and run the programs." not in str(item) and "About the job" not in str(item)
 
@@ -327,7 +351,7 @@ async def test_a_role_with_no_text_is_not_read_and_waits_for_none(js, haiku_on):
 
 
 async def test_with_the_reads_switched_off_a_role_is_not_asked_and_passes(js, monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", False)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: False)
     ids = await world(("Fabrikam", LEADS, {}), gates=ONLY_NO)
     outcome, role = await read(ids["Fabrikam"])
     assert outcome.state == gate_facts.CLEAR and role.status == stages.SECOND_IMPRESSION
@@ -351,7 +375,7 @@ async def test_a_yes_on_a_quote_of_the_posting_gates_the_role_out_with_the_quote
     # Edited 2026-11-05 (PRD 46.4, review of feat/bd-lead-dial): the history of a stop on this dial says what the read
     # was given (the title and the sentences about selling), not "header and condition lines", which it never saw.
     assert SELLS in line.detail
-    assert "Read by a short Haiku read of the posting's title and the sentences that speak of selling" in line.detail
+    assert "Read by a short Haiku read of the sentences of the posting that hold the gate's terms" in line.detail
     assert "header and condition lines" not in line.detail
 
 
@@ -373,7 +397,7 @@ async def test_a_stop_on_another_gate_of_a_role_also_asked_the_dial_keeps_the_he
     assert role.status == stages.GATED_OUT and role.screened_out_gate_id == "location"
     (line,) = await trail_of(ids["Initech"], "gate_facts_stopped")
     assert "Read by a short Haiku read of the posting's header and condition lines" in line.detail
-    assert "sentences that speak of selling" not in line.detail
+    assert "sentences of the posting that hold the gate's terms" not in line.detail
 
 
 async def test_a_yes_whose_quote_is_not_in_the_posting_is_dropped_and_gates_nothing(js, haiku_on):
@@ -419,9 +443,11 @@ async def test_a_no_is_kept_as_the_fact_and_a_must_that_wants_yes_stops_on_it(js
 
 
 async def test_a_prefer_asks_too_and_a_yes_is_kept_for_the_score(js, haiku_on):
+    # Edited 2026-11-18 (PRD 30.12, 46.4): the Prefer had no words of its own, so it was asked with the code's list; the
+    # words are a gate's now, so it is asked beside a Leads business development gate that lists them (the next test).
     ids = await world(("Fabrikam", LEADS, {}), gates=NO_DIAL)
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, scoring={"asks": [*FIVE["asks"], PREFER_YES]}, gates=NO_DIAL)
+        await load_profile(session, OWNER, scoring={"asks": [*FIVE["asks"], PREFER_YES]}, gates=ONLY_YES)
         await session.commit()
     outcome, role = await read(ids["Fabrikam"])
     assert outcome.state == gate_facts.WAITS and role.gate_facts["haiku"]["asks"] == [gate_facts.ASK_BD]
@@ -432,6 +458,35 @@ async def test_a_prefer_asks_too_and_a_yes_is_kept_for_the_score(js, haiku_on):
     known = prioritize.known_of(role, p.Profile.model_validate(
         {**copy.deepcopy(PROFILE), "scoring": {"asks": [PREFER_YES]}, "gates": NO_DIAL}), None)
     assert known["leads_bd"] == "yes"
+
+
+@pytest.mark.parametrize("gates, scoring_doc", [
+    ({**NO_DIAL, "other": [{**MUST_NO, "terms": []}]}, FIVE),
+    (NO_DIAL, {"asks": [*FIVE["asks"], PREFER_YES]}),
+], ids=["a gate with an empty list", "a prefer with no gate"])
+async def test_the_read_stays_off_until_a_list_exists(js, haiku_on, gates, scoring_doc):
+    """New installs list no terms (PRD 30.12): a Leads business development gate with an empty list, and a Prefer with
+    no gate, search nothing, ask nothing and store nothing."""
+    ids = await world(("Fabrikam", LEADS, {}), gates=gates)
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, scoring=scoring_doc, gates=gates)
+        await session.commit()
+    outcome, role = await read(ids["Fabrikam"])
+    assert outcome.state == gate_facts.CLEAR and role.gate_facts["haiku"]["asks"] == []
+    assert "leads_bd" not in role.gate_facts["facts"] and role.status == stages.SECOND_IMPRESSION
+
+
+def test_a_gate_with_no_terms_passes_whatever_an_earlier_list_left_stored():
+    line = gating.results(subject(stored=said("yes")), rules_of(profile_with(gates=[{**MUST_NO, "terms": []}])))
+    assert next(iter(line)).result == gating.PASS
+
+
+def test_the_terms_are_searched_as_whole_words_in_any_case_and_the_title_counts_only_when_it_holds_one():
+    terms = ["sales", "closing deals"]
+    assert posting_facts.bd_candidates("Lead SALES calls.\nSalesmanship is valued.", None, terms) == [
+        "Lead SALES calls."]
+    assert posting_facts.bd_candidates("Plan the programs.", "Sales Manager", terms) == ["Sales Manager"]
+    assert posting_facts.bd_candidates("Plan the programs.", "Programs Manager", terms) == []
 
 
 # --- a role the dial must not drop, and roles already in play ------------------------------------------------------
@@ -531,7 +586,7 @@ async def test_a_settled_role_that_had_asks_is_asked_only_the_dial_and_not_its_o
     async with db.session_factory()() as session:
         (item,) = await hand(session)
     assert item["asks"] == ["leads_bd"] and item["lines"] == ""
-    assert item["bd_lines"].splitlines() == ["Programs Lead", SELLS]
+    assert item["bd_lines"].splitlines() == [SELLS]
 
 
 async def test_a_researched_role_is_left_as_it_is(js, haiku_on):
@@ -561,9 +616,9 @@ async def test_saving_the_dial_gates_at_once_the_roles_that_hold_the_fact_and_le
 
 
 async def test_saving_a_must_on_yes_stops_no_role_on_a_no_that_code_wrote(js, haiku_on):
-    """The same probe through the re-gate: every role read with the dial off holds code's `no` where the posting has no
-    sentence the word list knows, and saving a Must on Yes must not gate them all out on it."""
-    ids = await world(("Fabrikam", posting(DUTY), {}), ("Initech", PLAIN, {}), gates=NO_DIAL)
+    """The same probe through the re-gate: every role read with the gate's terms holds code's `no` where the posting has
+    no sentence that holds one, and saving a Must on Yes must not gate them all out on it."""
+    ids = await world(("Fabrikam", posting(DUTY), {}), ("Initech", PLAIN, {}), gates=ONLY_NO)
     for role_id in ids.values():
         await read(role_id)
         assert (await stored_role(role_id)).gate_facts["facts"]["leads_bd"]["by"] == posting_facts.CODE

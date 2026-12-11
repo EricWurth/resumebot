@@ -487,6 +487,9 @@ async def test_a_score_is_the_number_the_lane_sorts_by(js):
         cards = (await role_row.columns(session, OWNER, _SECOND))[0]["cards"]
         lane = [c["title"] for c in cards]
     assert {slug: row["score"] for slug, row in rows.items()} == {slug: want for slug, (_, _, want) in cases.items()}
+    # Owner 1 (2026-11-28, B): a number that is Haiku's rank, not read by Sonnet, is marked an estimate.
+    assert {slug: row["score_estimate"] for slug, row in rows.items()} == {
+        slug: slug not in ("read", "unscored") for slug in cases}
     assert {slug: row["score"] for slug, row in rows.items()} == {
         slug: None if slug == "unscored" else points for slug, points in sorts_by.items()}, (
         "the card prints the number the lane sorts by")

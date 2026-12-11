@@ -16,16 +16,16 @@ from pydantic import Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import db
+from app import db, egress
 from app import settings as app_settings
-from app.errors import NotFound
+from app.errors import NotFound, Unprocessable
 from app.jobsearch import stages
 from app.jobsearch.actors import CLAUDE
 from app.jobsearch.browser import reader as br
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import record
 from app.jobsearch.models import Packet
-from app.jobsearch.owner_actions.registry import Args, Ctx, Outcome, register
+from app.jobsearch.owner_actions.registry import Args, Ctx, NoArgs, Outcome, register
 from app.jobsearch.pipeline import reanalysis
 from app.jobsearch.pool import cost_report
 from app.jobsearch.profile import store as profile_store
@@ -168,6 +168,33 @@ async def retire_recipe(ctx: Ctx, args: RetireArgs) -> Outcome:
                    f"retire nothing: {site.url} has no recipe in force")
 
 
+# --- stops.lift -------------------------------------------------------------------------------------------------------
+
+
+class LiftArgs(Args):
+    host: str
+    why: str = ""
+
+
+@register("stops.lift", "Lift the stop of one host (host is its host or address; why is the reason): its stop and its "
+          "count of refusals are cleared as a successful read clears them, and nothing else changes. stops.list shows "
+          "what is stopped.", LiftArgs, writes=True)
+async def lift_stop(ctx: Ctx, args: LiftArgs) -> Outcome:
+    from app.jobsearch.fetch import host_stops  # engine-side: loaded when called
+
+    # a job system's rest is lifted by its own key (`stops.list`'s `system`), or by any host the system is read at
+    asked = args.host.strip().lower()
+    key, was, counted = await host_stops.lift(
+        ctx.session, ctx.owner, asked if asked.startswith("system:") else br.host_of(args.host), dry_run=ctx.dry_run)
+    if not key:
+        raise Unprocessable(f"{args.host[:80]!r} is not a host or a web address")
+    result = {"host": key, "was_stopped": was is not None, "stopped_for": was, "refusals": counted,
+              "why": args.why[:300]}
+    if was is None:
+        return Outcome(result, did=f"found no stop on {key} to lift", would=f"lift nothing: {key} holds no stop")
+    return Outcome(result, did=f"lifted the stop of {key} ({was})", would=f"lift the stop of {key} ({was})")
+
+
 # --- cost.report ------------------------------------------------------------------------------------------------------
 
 
@@ -182,13 +209,12 @@ async def cost_report_night(ctx: Ctx, args: CostArgs) -> Outcome:
     data = app_settings.data_dir()
     if data is None or not (data / "claude").is_dir():
         raise NotFound("no lane transcripts here: the data folder has no claude folder")
-    start, end = await cost_report.settings_for(ctx.session, ctx.owner)
-    night_ = args.night or cost_report.last_finished_night(start, end)
+    night_ = args.night or cost_report.last_finished_night(await cost_report.settings_for(ctx.session, ctx.owner))
     report = await cost_report.report_night(ctx.session, ctx.owner, night_, data, store=not ctx.dry_run)
     if report is None:
-        return Outcome({"night": night_.isoformat(), "stored": False, "why": "no session started in its window"},
+        return Outcome({"night": night_.isoformat(), "stored": False, "why": "no session started in its day"},
                        did=f"found no session to cost on the night of {night_}",
-                       would=f"store nothing: no session started in the window of {night_}")
+                       would=f"store nothing: no session started on {night_}")
     return Outcome({"night": night_.isoformat(), "stored": not ctx.dry_run, "total_usd": report["total"]["usd"],
                     "sessions": report["total"]["sessions"], "summary": cost_report.summary(report)},
                    did=f"stored the cost of the night of {night_} (${report['total']['usd']:.2f})",
@@ -280,10 +306,16 @@ async def read_board_feed_now(ctx: Ctx, args: Args) -> Outcome:
     on = board.reading_on(profile)
     if ctx.dry_run:
         return Outcome({"setting_on": on, "searches": [{"keywords": k, "place": p} for k, p in searches],
-                        "most_requests": board.request_cap(searches)},
+                        "most_requests": board.request_cap(searches, profile.settings.board_searches_a_night)},
                        would=(f"read {_plural(len(searches), 'search', 'searches')} of a board's public job search"
                               if on and searches else "make no request: "
                               + ("read_robots_exempt is off" if not on else "there are no searches to make")))
+
+    # Reads leave from the country the owner chose or not at all (docs/PRD.md 28.14).
+    await missions.verify_egress(s, owner)
+    held = egress.blocked(profile.settings)
+    if held is not None:
+        return Outcome({"setting_on": on, "held": held}, did=f"read nothing: {held}")
 
     async def told(night_: Any, seen: int) -> None:
         await ctx.say(f"{night_.requests} requests made, {seen} postings seen")
@@ -374,6 +406,89 @@ async def regate_gates(ctx: Ctx, args: RegateArgs) -> Outcome:
     said = report.said.rstrip(".")
     return Outcome(result, did=f"ran the gate check again ({args.scope}): {said}", would=f"run the gate check again "
                                                                                        f"({args.scope}): {said}")
+
+
+# --- followup.title_screen ----------------------------------------------------------------------------------------
+
+
+@register("followup.title_screen", "Close the Followup needed roles whose title has none of the words of your target "
+          "titles, as Gated out with the title screen's reason (kept; the one-time pass of 2026-11-30). A dry run "
+          "says how many it would close and keep, with a sample to check.", NoArgs, writes=True,
+          long=True, refuses="the same pass is running", one_at_a_time=True)
+async def followup_title_screen(ctx: Ctx, args: NoArgs) -> Outcome:
+    from app.jobsearch.gating import followup_titles  # engine-side: loaded when called
+
+    result = await followup_titles.run(ctx.session, ctx.owner, dry_run=ctx.dry_run)
+    if ctx.dry_run:
+        said = f"{result['would_close']:,} would be closed and {result['keeps']:,} kept"
+        return Outcome(result, did=said, would=f"close the Followup needed roles the title screen stops: {said}")
+    said = f"{result['closed']:,} closed and {result['keeps']:,} kept"
+    return Outcome(result, did=f"ran the title screen over Followup needed: {said}", would=said)
+
+
+# --- followup.place_screen ----------------------------------------------------------------------------------------
+
+
+@register("followup.place_screen", "Close the Followup needed roles whose place (their own, else the one their link's "
+          "path names) your work location rule clearly rules out, as Gated out with the gate's own place reason "
+          "(kept; the one-time pass of 2026-12-02). Remote, several places and anything unclear are left as found. A "
+          "dry run says how many it would close and keep, with a sample to check, and the action never runs itself.",
+          NoArgs, writes=True, long=True, refuses="the same pass is running", one_at_a_time=True)
+async def followup_place_screen(ctx: Ctx, args: NoArgs) -> Outcome:
+    from app.jobsearch.gating import followup_places  # engine-side: loaded when called
+
+    result = await followup_places.run(ctx.session, ctx.owner, dry_run=ctx.dry_run)
+    if ctx.dry_run:
+        said = f"{result['would_close']:,} would be closed and {result['keeps']:,} kept"
+        return Outcome(result, did=said, would=f"close the Followup needed roles the place screen stops: {said}")
+    said = f"{result['closed']:,} closed and {result['keeps']:,} kept"
+    return Outcome(result, did=f"ran the place screen over Followup needed: {said}", would=said)
+
+
+# --- followup.merge_duplicates ------------------------------------------------------------------------------------
+
+
+@register("followup.merge_duplicates", "Close the Followup needed roles that share a posting (the same employer and "
+          "the same posting address) with another role, keeping the one with a text, else the starred, else the "
+          "oldest, as Gone Quiet with the reason Duplicate and a line naming the kept role (kept, never deleted; a "
+          "role you hold is never closed; at most 500 a call, with the rest counted). A dry run says how many it "
+          "would close, with up to five id pairs, and the action never runs itself.", NoArgs, writes=True,
+          long=True, refuses="the same pass is running", one_at_a_time=True)
+async def followup_merge_duplicates(ctx: Ctx, args: NoArgs) -> Outcome:
+    from app.jobsearch.postings import followup_merge  # engine-side: loaded when called
+
+    result = await followup_merge.run(ctx.session, ctx.owner, dry_run=ctx.dry_run)
+    if ctx.dry_run:
+        said = f"{result['would_close']:,} would be closed as duplicates, {result['held_by_owner']:,} held by you"
+        return Outcome(result, did=said, would=f"close the duplicate Followup needed roles: {said}")
+    said = f"{result['closed']:,} closed as duplicates, {result['remaining']:,} remaining"
+    return Outcome(result, did=f"merged duplicate Followup needed roles: {said}", would=said)
+
+
+# --- followup.reopen_unloaded -------------------------------------------------------------------------------------
+
+
+@register("followup.reopen_unloaded", "Put back the roles that were closed as Noise because their page could not be "
+          "loaded at all (a timeout or a network error: the owner, 2026-12-08, counts that like a site that is "
+          "down). A crashed tab, a bot check, a refusal and every other Noise closure stay closed, and so do the roles "
+          "you hold or closed yourself. Each goes back as a move back from Closed does, and its stuck item waits again "
+          "with no tries used; a gate that stops a role now closes it again with its own reason (a dry run cannot "
+          "say which; a real run counts them). At most 500 a call, with the rest counted. A dry run says how many it "
+          "would put back, with ids and hosts to check, and the action never runs itself.", NoArgs, writes=True,
+          long=True, refuses="the same pass is running", one_at_a_time=True)
+async def followup_reopen_unloaded(ctx: Ctx, args: NoArgs) -> Outcome:
+    from app.jobsearch.postings import noise  # engine-side: loaded when called
+
+    result = await noise.reopen_unloaded(ctx.session, ctx.owner, dry_run=ctx.dry_run)
+    if ctx.dry_run:
+        said = (f"{result['would_reopen']:,} would be put back, {result['left_by_rule']:,} left closed by the rule, "
+                f"{result['held_by_owner']:,} held by you")
+        return Outcome(result, did=said, would=f"put back the roles closed as Noise because their page could not "
+                                               f"load: {said}")
+    said = (f"{result['reopened']:,} put back ({result['closed_again']:,} closed again by a gate that stops them "
+            f"now), {result['remaining']:,} remaining")
+    return Outcome(result, did=f"put back the roles closed as Noise because their page could not load (the owner, "
+                               f"2026-12-08: that counts like a site that is down): {said}", would=said)
 
 
 # --- profile.restore --------------------------------------------------------------------------------------------------

@@ -21,16 +21,13 @@ from app.jobsearch.models import (
     posting_still_sought,
     source_next_marked,
 )
-from tests.core import test_sqlite_schema as schema
-
-template, lite = schema.template, schema.lite  # the file `init_schema` made once, and a copy of it for each test
 
 OWNER = "the-owner"
 SEEN = datetime(2026, 11, 4, 12, tzinfo=UTC)
 
 
 @pytest.fixture
-async def session(lite):
+async def session(lite_real_among):
     async with db.session_factory()() as s:
         yield s
 
@@ -75,27 +72,27 @@ def statements(engine):
 # --- C2: many ids, one argument -------------------------------------------------------------------------------------
 
 
-async def test_forty_thousand_ids_are_one_argument_of_one_statement(lite):
+async def test_forty_thousand_ids_are_one_argument_of_one_statement(lite_real_among):
     table = scratch(Column("ident", Uuid), Column("number", Integer), Column("name", String))
-    await make(lite, table)
+    await make(lite_real_among, table)
     digits = uuid.UUID("12345678-1234-5678-1234-567812345678")  # its hex is all digits: a number to a naive column
     mine = [digits, uuid.UUID(int=7), uuid.uuid4()]
-    async with lite.begin() as conn:
+    async with lite_real_among.begin() as conn:
         await conn.execute(insert(table), [{"ident": u, "number": i, "name": f"n{i}"} for i, u in enumerate(mine)])
         await conn.execute(insert(table), [{"ident": uuid.uuid4(), "number": 99, "name": "other"}])
     wanted = [*(uuid.uuid4() for _ in range(40_000)), *mine[:2]]
-    with statements(lite) as seen:
-        async with lite.connect() as conn:
+    with statements(lite_real_among) as seen:
+        async with lite_real_among.connect() as conn:
             found = set((await conn.execute(select(table.c.ident).where(db.among(table.c.ident, wanted)))).scalars())
     assert found == set(mine[:2])
     ours = [parameters for statement, parameters in seen if "json_each" in statement]
     assert len(ours) == 1 and len(ours[0]) == 1, "one argument, however many ids"
 
 
-async def test_among_matches_integers_and_text_and_an_empty_list_matches_nothing(lite):
+async def test_among_matches_integers_and_text_and_an_empty_list_matches_nothing(lite_real_among):
     table = scratch(Column("number", Integer), Column("name", String))
-    await make(lite, table)
-    async with lite.begin() as conn:
+    await make(lite_real_among, table)
+    async with lite_real_among.begin() as conn:
         await conn.execute(insert(table), [{"number": n, "name": f"n{n}"} for n in range(5)])
         numbers = (await conn.execute(select(table.c.number).where(db.among(table.c.number, [1, 3, 99])))).scalars()
         names = (await conn.execute(select(table.c.name).where(db.among(table.c.name, ("n0", "n4", "zz"))))).scalars()
@@ -105,11 +102,11 @@ async def test_among_matches_integers_and_text_and_an_empty_list_matches_nothing
         assert list(none) == []
 
 
-async def test_two_lists_of_ids_in_one_statement_keep_their_own_arguments(lite):
+async def test_two_lists_of_ids_in_one_statement_keep_their_own_arguments(lite_real_among):
     table = scratch(Column("ident", Uuid), Column("other", Uuid))
-    await make(lite, table)
+    await make(lite_real_among, table)
     a, b, c = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    async with lite.begin() as conn:
+    async with lite_real_among.begin() as conn:
         await conn.execute(insert(table), [{"ident": a, "other": b}, {"ident": b, "other": c},
                                            {"ident": c, "other": a}])
         rows = (await conn.execute(select(table.c.ident).where(
@@ -117,12 +114,12 @@ async def test_two_lists_of_ids_in_one_statement_keep_their_own_arguments(lite):
     assert rows == [b]
 
 
-async def test_ids_written_as_json_match_the_stored_ids_of_a_statement_of_text(lite):
+async def test_ids_written_as_json_match_the_stored_ids_of_a_statement_of_text(lite_real_among):
     table = scratch(Column("ident", Uuid))
-    await make(lite, table)
+    await make(lite_real_among, table)
     digits = uuid.UUID("12345678-1234-5678-1234-567812345678")
     plain = uuid.uuid4()
-    async with lite.begin() as conn:
+    async with lite_real_among.begin() as conn:
         await conn.execute(insert(table), [{"ident": digits}, {"ident": plain}, {"ident": uuid.uuid4()}])
         found = (await conn.execute(
             text(f"SELECT ident FROM {table.name} WHERE ident IN (SELECT value FROM json_each(:roles))"),
@@ -146,7 +143,7 @@ def test_the_gate_choices_for_roles_take_the_ids_as_one_json_argument():
 PENDING_INDEX = "ix_js_opportunities_owner_facts_pending"
 
 
-async def test_the_pending_read_is_written_as_the_partial_index_holds_it_so_the_index_can_serve_it(lite):
+async def test_the_pending_read_is_written_as_the_partial_index_holds_it_so_the_index_can_serve_it(lite_real_among):
     from sqlalchemy.exc import OperationalError
 
     from app.jobsearch.gating import gate_facts
@@ -155,7 +152,7 @@ async def test_the_pending_read_is_written_as_the_partial_index_holds_it_so_the_
     written = str(statement.compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}))
     assert "json_extract(js_opportunities.gate_facts, '$.state')" in written
     served = written.replace("FROM js_opportunities", f"FROM js_opportunities INDEXED BY {PENDING_INDEX}")
-    async with lite.connect() as conn:
+    async with lite_real_among.connect() as conn:
         assert (await conn.execute(text(served))).all() == []  # `INDEXED BY` refuses a statement the index cannot serve
         # the same read with the path as an argument (what SQLAlchemy's own accessor sends) is not served by it
         with pytest.raises(OperationalError, match="no query solution"):
@@ -164,12 +161,12 @@ async def test_the_pending_read_is_written_as_the_partial_index_holds_it_so_the_
                 "WHERE owner = 'o' AND json_extract(gate_facts, :path) = 'pending'"), {"path": "$.state"})
 
 
-async def test_a_json_key_reads_as_text_or_null(lite):
+async def test_a_json_key_reads_as_text_or_null(lite_real_among):
     table = scratch(Column("data", JSON))
-    await make(lite, table)
+    await make(lite_real_among, table)
     rows = {1: {"a": "x", "n": 5, "t": True, "f": False, "z": None, "o": {"k": 1}, "l": [], "odd key": "y"},
             2: {}, 3: {"a": ""}}
-    async with lite.begin() as conn:
+    async with lite_real_among.begin() as conn:
         for key, data in rows.items():
             await conn.execute(insert(table).values(id=key, data=data))
         read = {name: (await conn.execute(select(jsonsql.field(table.c.data, name)).where(table.c.id == 1))).scalar()
@@ -255,7 +252,7 @@ async def test_the_predicted_ask_of_a_role_is_read_from_the_research(session):
 async def test_the_roles_the_haiku_read_holds_back_are_the_pending_ones(session, monkeypatch):
     from app.jobsearch.gating import gate_facts
 
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     now = SEEN + timedelta(hours=1)
     pending = {"state": gate_facts.PENDING, "at": SEEN.isoformat()}
     held = role(1, analysis_state="waiting", gate_facts=pending)
@@ -400,7 +397,7 @@ async def test_the_browser_queue_adds_an_item_once_however_many_refreshes_add_it
     assert len((await session.scalars(select(BrowserItem))).all()) == 1
 
 
-async def test_a_rank_made_on_a_cut_text_is_replaced_in_its_row_and_any_other_stands(lite):
+async def test_a_rank_made_on_a_cut_text_is_replaced_in_its_row_and_any_other_stands(lite_real_among):
     """The statement of `rank.keep`. The rows it points at are not the matter, so the keys are not checked."""
     key = {"role_id": uuid.uuid4(), "cleansed_id": uuid.uuid4(), "profile_version": 3}
 
@@ -411,7 +408,7 @@ async def test_a_rank_made_on_a_cut_text_is_replaced_in_its_row_and_any_other_st
             index_elements=["role_id", "cleansed_id", "profile_version"],
             set_={"fit": made.excluded.fit, "text_cut": False}, where=RoleRank.text_cut.is_(True)))
 
-    async with lite.connect() as conn:
+    async with lite_real_among.connect() as conn:
         raw = await conn.get_raw_connection()
         # before the transaction: inside one the pragma does nothing
         await raw.driver_connection.execute("PRAGMA foreign_keys=OFF")

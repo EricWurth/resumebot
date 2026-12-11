@@ -3,7 +3,7 @@ model writes from what it records.
 
 **Record** (no model). A `record` item is for a site the owner or the app asked a recipe of (`request`, a
 `SiteRecording` row with no body). The app's own code takes it like any code-first item, under the domain's pace, loads
-the site's listing page in the app's own Chrome through the browser bridge with the Network domain on, and keeps what
+the site's listing page in a tab of the page browser (Camoufox) with the Network domain on, and keeps what
 the page's own data requests were answered (`capture_page`). It loads the address once, scrolls once, and then does the
 few bounded things a visitor does on a listing (`recipe_interact`: run the site's search, next page, one filter, open
 one job), because some sites call their search API only when a visitor interacts. It types nothing, except for the
@@ -48,12 +48,13 @@ from app.jobsearch.address import is_single_posting
 from app.jobsearch.browser import code as bc
 from app.jobsearch.browser import reader as br
 from app.jobsearch.browser.recipes import interact as recipe_interact
-from app.jobsearch.fetch.polite import Fetcher, public_url
-from app.jobsearch.models import ParseJob
+from app.jobsearch.browser.recipes import record_camoufox
+from app.jobsearch.fetch import bot_checks
+from app.jobsearch.fetch.polite import public_url
+from app.jobsearch.models import Employer, ParseJob
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.states import ParseKind, ParseState
-from app.settings import settings
-from app.sites import added, embedded, recipes, refusals, same_roles, search_fill, skills, where
+from app.sites import added, embedded, recipes, refusals, registry, same_roles, search_fill, skills, where
 from app.sites.models import SEARCH, Site, SiteRecipe, SiteRecording
 
 log = logging.getLogger(__name__)
@@ -148,6 +149,8 @@ async def sample_posting(session: AsyncSession, owner: str, host: str) -> str | 
     """A posting's page address on this host (a host, or `*.base.domain`) that a role of the owner's holds: the page the
     recording is made of. The newest role's, a single posting's address only. None when no role holds one."""
     from app.jobsearch.models import Opportunity
+    if feed_host(host):  # a job system with a feed reader: its postings are read from the feed, never recorded
+        return None
     base = host.strip().lower().removeprefix("*.")
     rows = (await session.execute(select(Opportunity.url, Opportunity.source_url).where(
         Opportunity.owner == owner,
@@ -158,6 +161,15 @@ async def sample_posting(session: AsyncSession, owner: str, host: str) -> str | 
             if link and skills.host_covers(host, br.host_of(link)) and is_single_posting(link):
                 return link.strip()
     return None
+
+
+def feed_host(host: str | None) -> bool:
+    """Whether the host belongs to a job system the app reads from a feed (a runbook with a plain-feed read): its
+    posting pages are not recorded (the owner, 2026-11-24)."""
+    from app.sites import feed_read  # it imports the fetcher, which imports this package
+
+    runbook = registry.for_host(host)
+    return runbook is not None and feed_read.of(runbook) is not None
 
 
 async def request_host(session: AsyncSession, owner: str, host: str, reason: str = "first",
@@ -181,31 +193,49 @@ async def request_host(session: AsyncSession, owner: str, host: str, reason: str
 
 #: The reasons a recording is the owner's request (taken at any hour): the first recording of a site, and a site's page
 #: recipe asked for by name (the `recipe.record` action, kind `page`). A repair is the app's own. So are the two links
-#: of the chain for a site the owner added, which is learned at once: `chain` (the page in the app's Chrome, after the
+#: of the chain for a site the owner added, which is learned at once: `chain` (the page in the page browser, after the
 #: page's own HTML could not be read without a browser) and `demote` (the page's own HTML, after the data request's
 #: first read gave nothing); see `live.first_read` and `html_record`.
 OWNER_ASKED = ("first", "page", "chain", "demote")
 
 
+def _owners_recording(rec: SiteRecording, site: Site) -> bool:
+    """Whether a recording of a site is the owner's (priority 0: first in the line and outside the nightly budget, but
+    held to the grid's hours like every recording, `takeable.map_held`; the owner, 2026-11-23: "if i add a site, or ask
+    you to add it, it waits until midnight"): the recording of a site the owner added, whatever the stage, or one the
+    owner asked for (`first`, `page`). The app's own follow-ons for a site it found (a `chain` or `demote` stage) and
+    a repair are priority 1 and also wait for room in the nightly budget. Run now and `browser.try_item` take any."""
+    return site.added_by == "owner" or rec.reason in ("first", "page")
+
+
 async def wanted(session: AsyncSession, owner: str) -> list[dict]:
     """The `record` items the requests call for: {site (the key), link, domain, priority}. A first recording is what the
-    owner asked for (priority 0, taken at any hour); a repair is the app's own (taken in the off hours). A site the
+    owner asked for (priority 0), and so is any recording of a site the owner added; a repair, and the next stage of
+    a site the app found, are the app's own (priority 1). All wait for the grid's hours (`takeable.map_held`), the
+    owner's with no need of room in the nightly budget. A site the
     owner added whose terms ask not to be read at this hour has no item until that hour is past (`added.avoids_now`)."""
     out = []
-    for rec, site in (await session.execute(
-            select(SiteRecording, Site).join(Site, Site.id == SiteRecording.site_id)
+    for rec, site, gated in (await session.execute(
+            select(SiteRecording, Site, Employer.gated).join(Site, Site.id == SiteRecording.site_id)
+            .outerjoin(Employer, Employer.id == Site.employer_id)
             .where(SiteRecording.owner == owner, SiteRecording.state == "requested")
             .order_by(SiteRecording.requested_at))).all():
+        if site.list_name != SEARCH or gated:  # a host the owner avoids, or a blocked employer's site: no recording
+            continue
         host = br.host_of(site.url)
         if added.avoids_now(host):  # its terms ask not to be read at this hour: the request waits for a later one
             continue
+        if registry.own_browser(host):  # a board only its own browser reads: its own code reads it
+            continue
         if host and public_url(site.url):
             out.append({"site": host, "link": site.url, "domain": br.domain(site.url),
-                        "priority": 0 if rec.reason in OWNER_ASKED else 1})
+                        "priority": 0 if _owners_recording(rec, site) else 1})
     for rec in (await session.scalars(select(SiteRecording).where(
             SiteRecording.owner == owner, SiteRecording.state == "requested", SiteRecording.site_id.is_(None),
             SiteRecording.host.is_not(None)).order_by(SiteRecording.requested_at))).all():
-        if rec.url and public_url(rec.url) and rec.host:  # a host's posting page: the key is the host asked for
+        if rec.url and public_url(rec.url) and rec.host and not feed_host(rec.host) and (
+                not registry.own_browser(rec.host)):
+            # a host's posting page: the key is the host asked for
             out.append({"site": rec.host, "link": rec.url, "domain": br.domain(rec.url),
                         "priority": 0 if rec.reason == "first" else 1})
     return out
@@ -318,11 +348,13 @@ def assemble(events: list[dict]) -> list[dict]:
 
 
 def blocked_status(requests: list[dict]) -> int | None:
-    """The status of the page itself when it is a stop (the first Document answered 401, 403 or 429)."""
+    """The status of the page itself when it is a stop: the last Document answered 401, 403 or 429. The last, because a
+    challenge that cleared is followed by the page's own document (the owner, 2026-11-24)."""
+    last = None
     for r in requests:
         if r["kind"] == "Document":
-            return r["status"] if r["status"] in BLOCKED_STATUSES else None
-    return None
+            last = r
+    return last["status"] if last is not None and last["status"] in BLOCKED_STATUSES else None
 
 
 def json_body(body: str) -> str | None:
@@ -464,7 +496,7 @@ def place_note(typed: dict | None, blanks: set[str]) -> str | None:
 
 async def capture_page(url: str, tools: Any = None, interact: bool = True, keyword: str | None = None,
                        search: search_fill.Search | None = None) -> tuple[list[dict], int | None]:
-    """Load `url` in a tab of the app's own Chrome with the Network domain on and return what its data requests were
+    """Load `url` in a tab of the page browser with the Network domain on and return what its data requests were
     answered (`[{method, url, post_data, status, content_type, body}]`) and, when the page or a later step was
     refused, that status. One load and one scroll, then (`interact`) the few things a visitor does on a listing, bounded
     and vetted (`recipe_interact`: search, next page, one filter, open one job); nothing else is clicked and nothing is
@@ -477,13 +509,13 @@ async def capture_page(url: str, tools: Any = None, interact: bool = True, keywo
     {place} where they were}` (`search_template`). Entries `{url, blob, body}` after the requests are the structured
     data blocks the page's HTML held (the fallback, `sites/embedded.py`); `recipes.sanitize` keeps them only when no
     data request carried the listing. Raises `browser_code.BrowserUnavailable`."""
-    tools = tools or bc._DevTools(settings.bridge_port(), "code:record")
+    if tools is None:
+        tools = record_camoufox.CamoufoxTools(host=br.host_of(url) or url)
     tools.events = []
     target = None
-    robots: list[Fetcher] = []
     try:
         await tools.open()
-        target, sid = await bc.open_own_tab(tools)
+        target, sid = await bc.open_tab(tools)
         await tools.call("Network.enable", {}, sid)
         await tools.call("Page.navigate", {"url": url}, sid)
         await _wait_loaded(tools, sid)
@@ -509,8 +541,8 @@ async def capture_page(url: str, tools: Any = None, interact: bool = True, keywo
                 tried.add(r["request_id"])
                 try:
                     got = await tools.call("Network.getResponseBody", {"requestId": r["request_id"]}, sid)
-                except bc.BrowserUnavailable:
-                    continue  # a body the browser no longer holds
+                except (bc.BrowserUnavailable, UnicodeDecodeError):
+                    continue  # a body the browser no longer holds, or one that is not text (a gzip or binary body)
                 body = got.get("body") or ""
                 if got.get("base64Encoded"):
                     body = base64.b64decode(body).decode("utf-8", "replace")
@@ -522,7 +554,7 @@ async def capture_page(url: str, tools: Any = None, interact: bool = True, keywo
                     try:
                         full = await tools.call("Network.getRequestPostData", {"requestId": r["request_id"]}, sid)
                         post = full.get("postData") or post
-                    except bc.BrowserUnavailable:
+                    except (bc.BrowserUnavailable, UnicodeDecodeError):  # a body that is not text stays unread
                         pass
                 if post is not None and len(post) > POST_MAX:
                     continue
@@ -533,6 +565,7 @@ async def capture_page(url: str, tools: Any = None, interact: bool = True, keywo
         if not kept:  # nothing the page asked for is data: a bot check is a stop, never gone around
             here = await recipe_interact.snapshot(tools, sid)
             if here is not None and looks_walled(here.html):
+                await bot_checks.record(urlsplit(here.url or url).hostname, bot_checks.RECIPE)
                 return [], BOT_WALL_STATUS
         if interact:
             reported: set[str] = set()
@@ -541,11 +574,6 @@ async def capture_page(url: str, tools: Any = None, interact: bool = True, keywo
                 fresh = [r for r in assemble(tools.events) if r["request_id"] not in reported]
                 reported.update(r["request_id"] for r in fresh if r["status"] is not None)
                 return fresh
-
-            async def allowed(address: str) -> bool:
-                if not robots:
-                    robots.append(Fetcher())
-                return await robots[0].allows(address)
 
             async def settle(seconds: float) -> None:
                 await _settle(tools, sid, seconds)
@@ -557,18 +585,19 @@ async def capture_page(url: str, tools: Any = None, interact: bool = True, keywo
                 # The employer's page may only point to the board the jobs load on: follow it, once.
                 here = await recipe_interact.snapshot(tools, sid)
                 hop = recipe_interact.board_link(here.html, here.url or url) if here else None
-                if hop is not None and await allowed(hop):
+                if hop is not None:
                     await tools.call("Page.navigate", {"url": hop}, sid)
                     await _wait_loaded(tools, sid)
                     await settle(SETTLE_SECONDS)
                     if (stop := blocked_status(assemble(tools.events)[len(seen):])) is not None:
                         return [], stop
                     worked = hop
-            outcome = await recipe_interact.work(tools, sid, worked, new_traffic=new_traffic, allowed=allowed,
+            outcome = await recipe_interact.work(tools, sid, worked, new_traffic=new_traffic,
                                                  settle=settle, keyword=keyword,
                                                  **({"phrases": search.phrases, "place": search.places[0]
                                                      if search.places else None,
-                                                     "more_places": search.places[1:search_fill.PLACES_MAX]}
+                                                     "more_places": search.places[1:search_fill.PLACES_MAX],
+                                                     "days": search.posted_within_days}
                                                     if search is not None else {}))
             if outcome.stop is not None:
                 return [], outcome.stop
@@ -592,16 +621,17 @@ async def capture_page(url: str, tools: Any = None, interact: bool = True, keywo
             out.extend({"url": page.url, **b} for b in embedded.find_blobs(page.html))
         return out, None
     except (OSError, asyncio.IncompleteReadError, KeyError, ValueError) as exc:
-        raise bc.BrowserUnavailable(str(exc) or type(exc).__name__) from exc
+        # a body that is not text (UnicodeDecodeError is a ValueError) is named as one, never as a bare codec message
+        # that reads as a crashed or absent browser (root-cause verdict, item 8)
+        said = "a body of the page was not text" if isinstance(exc, UnicodeDecodeError) else str(exc)
+        raise bc.BrowserUnavailable(said or type(exc).__name__) from exc
     finally:
         if target is not None:
             try:
                 await asyncio.shield(tools.call("Target.closeTarget", {"targetId": target}))
-            except Exception:  # the bridge closes the tab when the connection goes anyway
+            except Exception:  # the tab closes with the page browser's own context anyway
                 pass
         await tools.close()
-        for fetcher in robots:
-            await fetcher.close()
 
 
 def _visible_cards(pages: list) -> list[dict]:
@@ -686,6 +716,7 @@ async def record_by_code(owner: str, host: str) -> dict:
     async with db.session_factory()() as session:
         phrases = (await profile_store.current(session, owner)).criteria.search_phrases()
         asked = await session.get(SiteRecording, rec_id)
+        learn_site = asked.site_id if asked is not None and asked.reason == "first" else None
         posting_page = asked is not None and asked.site_id is None  # one posting's page, not a listing
         from app.jobsearch.browser.recipes import page_run as page_recipe  # it uses this module's neighbours
 
@@ -695,7 +726,11 @@ async def record_by_code(owner: str, host: str) -> dict:
         html_turn = asked is not None and asked.body is not None  # the data writer found no recipe in its capture
         by_steps = asked is not None and asked.site_id is not None and (
             asked.reason in ("page", "chain") or await page_recipe.is_page_site(session, asked.site_id))
-    # a site read by recorded steps in the app's Chrome (`browser/recipes/page_run.py`), not by a data request
+    if learn_site is not None and added_first:  # the owner's site: its terms and its test come with its first recording
+        from app.jobsearch.work import engine_asks  # the engine's asks read this module
+
+        await engine_asks.learn_first(owner, learn_site)
+    # a site read by recorded steps in the page browser (`browser/recipes/page_run.py`), not by a data request
     if by_steps:
         return await page_recipe.record_by_code(owner, rec_id)
     if html_turn:

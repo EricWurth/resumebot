@@ -100,10 +100,20 @@ async def roles(session: AsyncSession, rows: Iterable[Opportunity], *, cause: st
     return Settled(len(rows), moved, gated)
 
 
+#: The key of a researched role's analysis that says the method of this version found no ask to work out of its research
+#: (`old_asks`), so a start does not read the role again until the method changes.
+ASK_CHECKED = "ask_checked"
+
+
 def _is_old(analysis: object) -> bool:
-    """Whether research holds an ask an earlier method worked out, or none (`old_asks`)."""
+    """Whether research holds an ask an earlier method worked out, or none (`old_asks`). Research the current method
+    found no ask in (`ASK_CHECKED`) is not old."""
     research = analysis if isinstance(analysis, dict) else {}
-    return bool(research.get("required")) and (research.get("ask") or {}).get("method_version") != comp.METHOD_VERSION
+    if not research.get("required"):
+        return False
+    if not research.get("ask") and research.get(ASK_CHECKED) == comp.METHOD_VERSION:
+        return False
+    return (research.get("ask") or {}).get("method_version") != comp.METHOD_VERSION
 
 
 async def old_asks(session: AsyncSession, owner: str) -> int:
@@ -124,6 +134,8 @@ async def old_asks(session: AsyncSession, owner: str) -> int:
             # (a SQLite integer never equals text).
             func.json_extract(Opportunity.analysis, literal_column("'$.required'")).is_not(None),
             func.json_extract(Opportunity.analysis, literal_column("'$.ask.method_version'")).is_distinct_from(
+                comp.METHOD_VERSION),
+            func.json_extract(Opportunity.analysis, literal_column("'$.ask_checked'")).is_distinct_from(
                 comp.METHOD_VERSION)))).all()
     ids = [i for i, analysis in found if _is_old(analysis)]
     del found
@@ -138,6 +150,9 @@ async def old_asks(session: AsyncSession, owner: str) -> int:
         old = [r for r in old if _is_old(r.analysis)]
         counted += len(old)
         moved = [role for role in old if _ask(role, profile)]
+        for role in old:
+            if isinstance(role.analysis, dict) and not role.analysis.get("ask"):  # none to work out: not asked again
+                role.analysis = {**role.analysis, ASK_CHECKED: comp.METHOD_VERSION}
         if moved:
             await _score_and_gate(session, owner, moved, await gating.rules(session, owner, profile), METHOD_CHANGED,
                                   False)

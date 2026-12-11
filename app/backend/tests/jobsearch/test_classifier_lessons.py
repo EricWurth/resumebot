@@ -19,6 +19,7 @@ from app.jobsearch.profile import schema as p
 from app.jobsearch.profile import views as pv
 from app.jobsearch.states import StopGate
 from app.sites import avoid
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile, tracker_row, tracker_workbook
 
 NOW = datetime(2026, 10, 9, 5, 30, tzinfo=UTC)
@@ -185,9 +186,10 @@ def _posting(employer, ext_id, title, **more):
     if why:
         more.setdefault("judged_by", "titles" if why.startswith("not your kind") else
                         "classifier" if why.startswith("unlikely for you") else "gate")
-    return JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id, company=employer.name,
-                      title=title, first_seen=NOW, last_seen=NOW, links=[], location="Remote", work_mode="remote",
-                      **more)
+    text = more.pop("text", None)
+    return holding(JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id,
+                              company=employer.name, title=title, first_seen=NOW, last_seen=NOW, links=[],
+                              location="Remote", work_mode="remote", **more), text)
 
 
 async def test_the_postings_it_is_balanced_against_leave_out_the_ones_a_place_or_pay_gate_stopped(js):
@@ -203,7 +205,7 @@ async def test_the_postings_it_is_balanced_against_leave_out_the_ones_a_place_or
             _posting(acme, "employer", "Employer Posting", filtered_by=reasons["employer"]),
             # A stop the classifier made when it still made them: it never learns from its own.
             _posting(acme, "own", "Classifier Posting", filtered_by=reasons["unlikely"])])
-        await session.flush()
+        await enter_texts(session)
         background = await classifier.background(session, OWNER, 50.0, 0.0)
     assert sorted(t.split(".")[0] for t, _positive, _w in background) == ["Kind Of Job Posting", "Waiting Posting"]
     assert not any(positive for _t, positive, _w in background)

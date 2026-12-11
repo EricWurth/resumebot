@@ -193,6 +193,17 @@ async def test_a_recipe_with_no_blank_is_read_as_before_whatever_the_search():
 # --- the search, read once ----------------------------------------------------------------------------------
 
 
+def test_a_search_is_made_in_the_locations_to_search_and_never_the_work_location_gates_places():
+    profile = profile_schema.Profile.model_validate({
+        "criteria": {"search_locations": ["Remote", "Oakfield"],
+                     "target_roles": [{"id": "a", "titles": ["First"]}]},
+        "gates": {"location": {"remote": {"on": True, "locations": ["Canada"]},
+                               "hybrid": {"on": True, "locations": ["Riverton"]}}}})
+    assert search_fill.of_profile(profile).places == ("Remote", "Oakfield")
+    assert search_fill.of_profile(profile_schema.Profile.model_validate({"gates": profile.gates.model_dump()})
+                                  ).places == (), "no locations to search: no place"
+
+
 def test_the_search_is_read_from_the_profile_by_one_function_the_browser_shares():
     from app.jobsearch.browser import reader as br
 

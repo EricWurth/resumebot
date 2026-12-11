@@ -29,6 +29,12 @@ def quote_in(text: str | None, quote: str | None) -> bool:
     return len(wanted) >= 4 and wanted in _norm(text)
 
 
+def phrase_in(text: str | None, phrase: str | None) -> bool:
+    """Whether `phrase` is in `text`, compared as `quote_in` does but with no length floor (a one-word ask is short)."""
+    wanted = _norm(phrase).strip(" .\"'")
+    return bool(wanted) and wanted in _norm(text)
+
+
 SOURCES = (CODE, STRUCTURED, LISTING, HAIKU, SONNET)
 #: What a record can hold, one name each (both sides share them). Every one is the owner's data once filled; none is a
 #: value in code.

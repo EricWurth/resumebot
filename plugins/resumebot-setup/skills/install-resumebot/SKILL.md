@@ -76,6 +76,11 @@ Never use a Python from python.org, the Store or the system for the app: its SQL
 winget may raise a UAC prompt for Git and Node: tell the user to approve it. A program just installed may not be on this
 shell's PATH yet; call it by its full path (the script rebuilds its own PATH). ARM64 Windows is untested.
 
+Camoufox, the page browser, is not a prerequisite to install and is not packaged: `stack.py setup` (step 6 of `docs/install.md`)
+fetches its pinned build (`official/152.0.4-beta.31`, about 490 MB, sha256 checked) into `%LOCALAPPDATA%\camoufox`. Run it
+outside the Claude desktop app, and tell the user the download is large. Where it comes from and the manual way are in
+`docs/install.md`, "The Camoufox browser".
+
 ## 2. The name
 
 If the data folder has no `.env` (a fresh install), ask the user for their name now: one question. Pass it as `--owner`.

@@ -1,28 +1,29 @@
 """Page recipes (the owner, 2026-10-22): a site that draws its listings in the browser and has no data request a recipe
-can repeat is read by steps and selectors recorded once, then run every night by code over DevTools in the app's own
-Chrome, with no Claude session (`sites/skills.PageRecipe`).
+can repeat is read by steps and selectors recorded once, then run every night by code in a tab of the page browser
+(Camoufox), with no Claude session (`sites/skills.PageRecipe`).
 
-**Running** (`run`). The recipe's start page is loaded (robots.txt asked first) and, for each of the owner's target
+**Running** (`run`). The recipe's start page is loaded and, for each of the owner's target
 terms (`profile.search_phrases`), the term is typed in the recipe's search box, the search is run, and the result
 pages are walked by the recipe's next control, the posting anchors read from each. With no search box the page is
 read as
-it loads. About a request a second (`ACTION_GAP`), an honest agent (the app's own Chrome profile), a refusal (401, 403,
+it loads. About a request a second (`ACTION_GAP`), the page browser's own identity, a refusal (401, 403,
 429) or a bot check is a stop (`SkillError` with the status; `recipes.blocked` cools the site); a cookie banner is
-neither: it is declined and the page read on (`Tab.go`). Nothing is clicked but the recipe's own search and next
-controls and a cookie banner's control that refuses cookies, nothing typed but the term, and a link is kept only when
-it is a public address on the start page's own careers host (`on_careers_host`: the rest of the employer's site is not
-it) and no sign-in, account, application or consent. A listing found by searching terms is a partial view of the
-board, so it is marked truncated and closes nothing. The night's time limit bounds it (docs/PRD.md 28.17): the run is
-given the shorter of its own time and what is left of the night (`polite.READ_BY`), and a site whose turn at the one
-Chrome does not come before the night's time is out is not begun (`NotBegun`: left for the next read, like a board not
-begun).
+neither: it is accepted and the page read on (`Tab.go`). Nothing is clicked here but the recipe's own search and next
+controls and a cookie banner's control that accepts cookies (a listing's Apply is `apply_click`'s, PRD 32.3a; a role
+card's dismiss X, PRD 48.15, is the followed board's own reader's), nothing typed but the term, and a link is kept
+only when it is a public address on the start page's own careers host (`on_careers_host`: the rest of the employer's
+site is not it) and no sign-in, account, application or consent. A listing found by searching terms is a partial
+view of the board, so it is marked truncated and closes nothing. The night's time limit bounds it (docs/PRD.md 28.17):
+the run is given the shorter of its own time and what is left of the night (`polite.READ_BY`), and a site whose turn
+at the one browser does not come before the night's time is out is not begun (`NotBegun`: left for the next read, like a
+board not begun).
 
-**Reading a posting** (`read_posting`). The posting's page is opened in the app's Chrome (robots.txt asked first) and
+**Reading a posting** (`read_posting`). The posting's page is opened in the page browser and
 the
 recipe's text element read, the page's HTML kept as the raw copy. Used by the browser's read items on the recipe's site
 (`browser_code.read_by_code`): the posting is read by code, never by a session.
 
-**Recording** (`record`, from `recipe_record.record_by_code`). In the app's own Chrome, the same finders a visitor's
+**Recording** (`record`, from `recipe_record.record_by_code`). In the page browser, the same finders a visitor's
 steps
 use (`recipe_interact`: the search box, the next page control) are marked on the live page and each one's selector is
 worked out; the posting links are the group an attribute selector on one path word matches whose addresses look most
@@ -34,12 +35,14 @@ says is run: the scripts below read the page and click the recipe's controls. Se
 
 import asyncio
 import collections
+import contextlib
 import hashlib
 import json
 import logging
+import random
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -49,13 +52,16 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
-from app.jobsearch.adapters import Listing, _posting, stopped_at
+from app.jobsearch.adapters import TIME_RAN_OUT, Listing, _posting, stopped_at
+from app.jobsearch.browser import camoufox, use
 from app.jobsearch.browser import code as bc
 from app.jobsearch.browser.recipes import interact as recipe_interact
 from app.jobsearch.browser.recipes import record as recipe_record
+from app.jobsearch.browser.recipes import tab_backend
+from app.jobsearch.fetch import bot_checks, groups, host_stops, natural, polite, soft_limits, time_box
 from app.jobsearch.fetch.polite import Fetcher, Refused, public_url
 from app.jobsearch.profile import store as profile_store
-from app.settings import settings
+from app.jobsearch.profile.schema import SITE_READ_PAGES
 from app.sites import added, refusals, search_fill, skills, where
 from app.sites.models import Site, SiteRecipe, SiteRecording
 
@@ -64,46 +70,111 @@ log = logging.getLogger(__name__)
 #: A request a second: the pause between two actions on a site's page. The time a page is given to answer one. How long
 #: a page is looked at for the element a step needs before the step is called changed.
 ACTION_GAP = 1.0
+#: Why a read stopped at the site's own share of the night's time while the night itself had time left: not a cut by
+#: the night's end (`postings.mark_end`).
+SHARE_RAN_OUT = "the site's share of the read's time ran out"
+_look_rng = random.Random()  # draws each results page's look (`natural.RESULTS_LOOK_SECONDS`); a test swaps it
 SETTLE_SECONDS = 3.0
 FIND_SECONDS = 12.0
-#: The most seconds one site's run may take in all (it then stops, truncated, and says so), and the most result pages
-#: one
-#: term may walk (a guard against a next control that never ends; a page that repeats ends it sooner).
-RUN_SECONDS = 3600.0
-PAGES_AT_MOST = 400
+#: The most result pages one term may walk (a guard against a next control that never ends; a page that repeats ends it
+#: sooner) is the owner's, Where to look (`Settings.site_read_pages`): the run then stops, truncated, and says so. A
+#: run has no time of its own: it gets its share of the night left (`seconds`, `Night.seconds_for`).
 #: A recipe is kept only if the real run it is tested with reads at least this many postings.
 VERIFY_ROWS = skills.VERIFY_ROWS
 #: The least characters a posting's text must have to be a whole description rather than a stub.
 TEXT_MIN = 200
 #: What a document answered with that is a bot check and not a page (a WAF challenge answers 202 with no body).
 CHALLENGE_STATUSES = (202,)
-#: One Chrome, one tab at a time: the runs and the readings take turns.
+#: One browser, one tab at a time: the runs and the readings take turns.
 _one_tab = asyncio.Lock()
 
 
 class NotBegun(Exception):
-    """The night's time ran out before this run's turn at the app's one Chrome came: nothing was read, and the site
+    """The night's time ran out before this run's turn at the page browser came: nothing was read, and the site
     waits for the next read (`run`)."""
 
 
+#: The most seconds a run that lent its turn waits to take it back (2.54.4). Past it the run ends early (its
+#: rows so far are stored once, the rest kept as a read cut by its time keeps them), so a run with a tab open is never
+#: stuck behind another's long read. A property of the program.
+TURN_RETAKE_SECONDS = 600.0
+
+
+class _Turn:
+    """The run's hold on `_one_tab`. `give` lends it between two tabs of a visit, so a read of one posting that is
+    waiting for it (`read_posting`, the browser's READ items) has its turn while the visit goes on; `nap` lends it
+    through a natural-pace sleep between two pages (2.54.4). Both take it back within `TURN_RETAKE_SECONDS`; when it
+    does not come back, `lapsed` is set and the caller ends its run."""
+
+    def __init__(self) -> None:
+        self.held = True
+        self.lapsed = False
+
+    async def give(self, bound: float | None = None) -> bool:
+        """Lend the turn for an instant. False when it did not come back in `bound` seconds (default
+        `TURN_RETAKE_SECONDS`): the turn is then no longer held and the run must end."""
+        return await self._lent(asyncio.sleep(0), bound)
+
+    async def nap(self, seconds: float, bound: float | None = None) -> bool:
+        """Lend the turn through a pace sleep of `seconds`; False as `give`."""
+        return await self._lent(bc.sleep(seconds), bound)
+
+    async def _lent(self, during: Awaitable[Any], bound: float | None) -> bool:
+        if not self.held:  # the lock is another read's now (2.58.1): nothing is released, nothing is taken
+            close = getattr(during, "close", None)
+            if close is not None:
+                close()  # the coroutine that was to run while lent is never awaited
+            return False
+        self.held = False
+        _one_tab.release()
+        try:
+            await during
+        finally:
+            try:
+                await asyncio.wait_for(_one_tab.acquire(), TURN_RETAKE_SECONDS if bound is None else bound)
+            except TimeoutError:
+                self.lapsed = True
+            else:
+                self.held = True
+        return not self.lapsed
+
+
 @asynccontextmanager
-async def _turn_at_the_chrome(fetch: Fetcher) -> AsyncIterator[None]:
-    """The app's one Chrome (`_one_tab`), waited for no longer than the night's time: past `fetch.deadline` a run that
-    has not had its turn is `NotBegun`. A fetcher with no deadline waits for as long as the runs before it take."""
+async def one_tab_for(url: str) -> AsyncIterator[None]:
+    """`_one_tab` for one page read of a code worker, with the guards `_load_page` has: the connection and memory looks
+    first (no wait for a tab that would be held), the wait for the lock outside the item's work box (`time_box.waiting`,
+    so a long wait never expires the box and sends a read for a page code never loaded to a session), and the job
+    system's one-site-at-a-time page lease while the tab is open. A lease that does not come raises `LeaseHeld`."""
+    await bc.page_guards()
+    async with time_box.waiting("the page browser's one tab", "lease"):
+        await _one_tab.acquire()
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                await stack.enter_async_context(groups.page_turn_lease(urlsplit(url).hostname))
+            except groups.TurnTimeUp as late:
+                raise bc.LeaseHeld(f"the page could not be loaded now: {late}") from None
+            yield
+    finally:
+        _one_tab.release()
+
+
+@asynccontextmanager
+async def _turn_at_the_browser(fetch: Fetcher) -> AsyncIterator[_Turn]:
+    """The page browser's one tab at a time (`_one_tab`), waited for no longer than the night's time: past
+    `fetch.deadline` a run that has not had its turn is `NotBegun`. A fetcher with no deadline waits for as long as
+    the runs before it take."""
     left = None if fetch.deadline is None else max(fetch.deadline - time.monotonic(), 0.0)
     try:
         await asyncio.wait_for(_one_tab.acquire(), left)
     except TimeoutError:
         raise NotBegun("the night's time ran out before this site's turn at the browser") from None
+    turn = _Turn()
     try:
-        yield
+        yield turn
     finally:
-        _one_tab.release()
-
-
-def make_tools() -> Any:
-    """The app's Chrome over DevTools (tests replace this)."""
-    return bc._DevTools(settings.bridge_port(), "code:page")
+        if turn.held:
+            _one_tab.release()
 
 
 # --- the scripts ----------------------------------------------------------------------------------------------
@@ -144,6 +215,19 @@ _PLAIN_BOX = ("const said = [el.getAttribute('aria-label'), el.getAttribute('tit
               "return JSON.stringify({typed: false}); ")
 
 
+def password_shown() -> str:
+    """Whether the page shows a password field: a sign-in page, where nothing is typed (the recording's own guard,
+    kept at replay; R-BRW-01)."""
+    return _script("password", [], _SEEN + "return JSON.stringify({password: "
+                   "[...document.querySelectorAll('input[type=password]')].some(seen)});")
+
+
+async def shows_password(t: "Tab") -> bool:
+    """Whether the page the tab is on shows a password field."""
+    got = await t.value(password_shown())
+    return isinstance(got, dict) and got.get("password") is True
+
+
 def type_in(selector: str, word: str, vetted: bool = False, suggest: bool = False) -> str:
     """Type one word in a box, the way a visitor does (the page hears an input and a change). With `vetted` (the place
     box) the box is first held to what the recording held it to (`_PLAIN_BOX`): one that is not a text box of a search
@@ -178,7 +262,7 @@ def click(selector: str, box: str | None = None) -> str:
                    ".find((b) => /search|find|go|submit/i.test((b.innerText || '') + ' ' + "
                    "(b.getAttribute('aria-label') || '') + ' ' + (b.value || ''))); "
                    "if (near) near.click(); else if (form && form.requestSubmit) form.requestSubmit(); "
-                   "else { for (const t of ['keydown', 'keypress', 'keyup']) el.dispatchEvent(new KeyboardEvent(t, "
+                   "else { for (const t of ['keydown', 'keyup']) el.dispatchEvent(new KeyboardEvent(t, "
                    "{key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true})); } } else el.click(); "
                    "return JSON.stringify({clicked: true});")
 
@@ -187,7 +271,8 @@ def rows_of(links: str, row: str | None, location: str | None, company: str | No
             job_id: str | None = None, apply: str | None = None) -> str:
     """The posting anchors on the page: address, words and, inside the row, the place, the employer's name, the
     board's own id for the posting (the row itself when the selector names it) and the address of the role's own apply
-    or employer link (read from the element's attribute, never clicked)."""
+    or employer link (read from the element's attribute here; pressing Apply to see where it leads is
+    `apply_click`'s, a separate step)."""
     asked = [apply, list(skills.APPLY_ATTRS)] if apply else []  # the script reads A[5] and A[6] only when apply is set
     return _script("rows", [links, row, location, company, job_id, *asked],
                    "const out = []; for (const a of document.querySelectorAll(A[0])) { "
@@ -226,11 +311,16 @@ _HTML = ("/*rb:html*/ //[]\nJSON.stringify({url: location.href, "
 
 
 class Tab:
-    """One tab of the app's Chrome, with what the page asked for noted so a refusal is seen."""
+    """One tab of the page browser, with what the page asked for noted so a refusal is seen."""
 
-    def __init__(self, tools: Any, sid: str) -> None:
-        self.tools, self.sid = tools, sid
+    def __init__(self, backend: tab_backend.TabBackend) -> None:
+        #: The browser tab under this one (`tab_backend.CamoufoxBackend`); `tools` and `sid` are what the recipe code
+        #: speaks to it.
+        self.backend = backend
+        self.tools, self.sid = self.backend.tools, self.backend.sid
         self._reported: set[str] = set()
+        #: The address that refused or showed a bot check in the last look (after redirects), None when none did.
+        self.refused_at: str | None = None
         #: The statuses of a page that are a refusal (`sites/refusals.py`): the run's table widens them.
         self.statuses: tuple[int, ...] = recipe_interact.BLOCKED_STATUSES
 
@@ -246,31 +336,44 @@ class Tab:
 
     def stop(self, host: str) -> int | None:
         """The status of a refusal among the requests made since the last look (`recipe_interact.refused`)."""
-        fresh = [r for r in recipe_record.assemble(self.tools.events or []) if r["request_id"] not in self._reported]
+        fresh = [r for r in self.backend.requests() if r["request_id"] not in self._reported]
         self._reported.update(r["request_id"] for r in fresh if r["status"] is not None)
-        return recipe_interact.refused(fresh, host, self.statuses)
+        got = recipe_interact.refusal(fresh, host, self.statuses)
+        self.refused_at = (got[1] or None) if got else None
+        return got[0] if got else None
 
     async def settle(self, seconds: float | None = None) -> None:
-        await recipe_record._settle(self.tools, self.sid, SETTLE_SECONDS if seconds is None else seconds)
+        await self.backend.settle(SETTLE_SECONDS if seconds is None else seconds)
 
     async def go(self, url: str) -> int | None:
         """Load a page and let it draw; the status of a refusal or of a bot check, or None. A cookie banner the page
-        shows is no stop: its control that refuses cookies is clicked (`recipe_interact.decline_consent`), and the page
+        shows is no stop: its control that accepts cookies is clicked (`recipe_interact.accept_consent`), and the page
         is read on."""
-        await self.tools.call("Page.navigate", {"url": url}, self.sid)
-        await recipe_record._wait_loaded(self.tools, self.sid)
+        await self.backend.load(url)
+        return await self._looked_at(url)
+
+    async def look(self, url: str) -> int | None:
+        """`go` for a tab a control-click opened in the background (`tab_backend.CamoufoxBackend.arrive`): the load is
+        waited for, not started; the same look at what the page answered."""
+        await self.backend.arrive()
+        return await self._looked_at(url)
+
+    async def _looked_at(self, url: str) -> int | None:
         await self.settle()
-        if await recipe_interact.decline_consent(self.tools, self.sid):
+        if await self.backend.answer_consent():
             await self.settle()
         if (status := self.stop(urlsplit(url).hostname or "")) is not None:
             return status
-        return self.challenged()
+        if (status := self.challenged()) is not None:  # a bot check answered in place of the page: it is counted
+            await bot_checks.record(urlsplit(self.refused_at or url).hostname, bot_checks.RECIPE)
+        return status
 
     def challenged(self) -> int | None:
         """The status of a page the site answered with a bot check instead of its page (HTTP 202 for a document, as an
         AWS WAF challenge does): a stop like a refusal, never worked around (the owner: nothing solves a bot check)."""
-        for r in recipe_record.assemble(self.tools.events or []):
+        for r in self.backend.requests():
             if r.get("kind") == "Document" and r.get("status") in CHALLENGE_STATUSES:
+                self.refused_at = r.get("url") or None
                 return int(r["status"])
         return None
 
@@ -286,25 +389,33 @@ class Tab:
 
 
 @asynccontextmanager
-async def tab(tools: Any = None) -> AsyncIterator[Tab]:
-    """A fresh tab of the app's own Chrome, closed when done. Raises `browser_code.BrowserUnavailable`."""
-    tools = tools or make_tools()
-    tools.events = []
-    target = None
+async def tab(url: str | None = None) -> AsyncIterator[Tab]:
+    """A fresh tab of the page browser, closed when done (`url` names the host the tab is for). Raises
+    `browser_code.BrowserUnavailable`."""
+    async with _camoufox_tab((urlsplit(url).hostname if url else "") or url or "") as t:
+        yield t
+
+
+@asynccontextmanager
+async def _camoufox_tab(host: str = "") -> AsyncIterator[Tab]:
+    """A tab of the one shared page browser (`camoufox.shared()`), never a launch of its own: a read does not wait
+    behind the shared browser or fail because it holds the profile."""
+    # The wait for the browser's restart is bounded: a read holds `_one_tab` while it waits, and a visit that lent its
+    # turn is waiting to take it back with a tab still open, so an unbounded wait here is a deadlock (2026-12-02).
+    waited = camoufox.drain_wait.set(camoufox.DRAIN_WAIT_SECONDS)
     try:
-        await tools.open()
-        target, sid = await bc.open_own_tab(tools)
-        await tools.call("Network.enable", {}, sid)
-        yield Tab(tools, sid)
-    except (OSError, asyncio.IncompleteReadError, KeyError, ValueError) as exc:
-        raise bc.BrowserUnavailable(str(exc) or type(exc).__name__) from exc
+        with use.by("board_visit"):  # the page browser's use is counted as the board read's (`browser/use.py`)
+            async with camoufox.shared().tab(host) as (driver, page):
+                camoufox.drain_wait.reset(waited)
+                waited = None
+                backend = tab_backend.CamoufoxBackend(driver, page)
+                try:
+                    yield Tab(backend)
+                finally:
+                    backend.close()
     finally:
-        if target is not None:
-            try:
-                await asyncio.shield(tools.call("Target.closeTarget", {"targetId": target}))
-            except Exception:  # the bridge closes the tab when the connection goes anyway
-                pass
-        await tools.close()
+        if waited is not None:
+            camoufox.drain_wait.reset(waited)
 
 
 # --- running a recipe -------------------------------------------------------------------------------------------------
@@ -410,11 +521,12 @@ def _kept(row: dict, base: str) -> dict | None:
     return kept
 
 
-async def _refused(guard: refusals.Guard | None, host: str, status: int) -> Exception:
+async def _refused(guard: refusals.Guard | None, host: str, status: int, final: str | None = None) -> Exception:
     """The error for a page that answered a refusal's status in the middle of a search: a stop the table names stops the
     host until the owner's next off hours (`refusals.Guard.halt`); any other is a refusal that rests the site."""
     if guard is not None and guard.table.statuses.get(status) == refusals.STOP:
-        return await guard.halt(status, f"{host} answered {status}")
+        return await guard.halt(status, f"{urlsplit(final).hostname if final else host} answered {status}",
+                                final=final)
     return skills.SkillError(f"{host} answered {status}", status)
 
 
@@ -424,6 +536,21 @@ class NoEntry(Exception):
     def __init__(self, place: str) -> None:
         super().__init__(place)
         self.place = place
+
+
+def _refusal(exc: Exception) -> bool:
+    """Whether a run ended by `exc` met the site's refusal or rest (not a page of another shape): a `Refused` (or the
+    `Rested` under it), or the run's own error carrying a status."""
+    return isinstance(exc, Refused) or getattr(exc, "refused", False) or getattr(exc, "status", None) is not None
+
+
+async def _soft_sign(soft: soft_limits.Signs, kind: str, host: str) -> None:
+    """A soft-limit sign of the run (a blank posting tab, a search that listed nothing: `soft_limits`): two in a row
+    rest the host the way a refusal rests it, never for good, and end the read (`polite.Rested`)."""
+    if soft.sign(kind):
+        reason = soft.reason()
+        await host_stops.record_fetch_rest(host, reason)
+        raise polite.Rested(reason)
 
 
 async def pick_suggestion(t: Tab, selector: str, place: str) -> None:
@@ -444,16 +571,26 @@ async def pick_suggestion(t: Tab, selector: str, place: str) -> None:
 
 async def _terms_run(t: Tab, recipe: skills.PageRecipe, word: str | None, found: dict[str, dict], loop,
                      until: float, enough: int | None = None, place: str | None = None,
-                     guard: refusals.Guard | None = None) -> tuple[str | None, int]:
+                     guard: refusals.Guard | None = None, first_page: bool = False,
+                     most_pages: int = SITE_READ_PAGES,
+                     visit: Callable[[Tab, list[dict]], Awaitable[None]] | None = None,
+                     nap: Callable[[float], Awaitable[bool]] | None = None,
+                     lapsed: Callable[[], bool] | None = None,
+                     time_note: str = TIME_RAN_OUT) -> tuple[str | None, int, int]:
     """Search one term (or read the page as it loads) and walk its pages. With `place` and a recipe that has a place
     box, the place is typed in it after the title and the one search is run. Returns why it stopped early (or None) and
-    how many pages were read. With `enough`, it stops as soon as that many postings are found (a test of a recipe needs
-    no more). Raises SkillError on a refusal or a changed shape."""
+    how many pages were read, and how many rows the search listed (known ones too). With `visit`, the postings a page
+    newly lists are handed to it before the next page is
+    asked for (the one-visit read: the survivors of the page's titles are opened in tabs of their own, `visit.py`),
+    while the listing page stays where it is. With `enough`, it stops as soon as that many postings are found (a test of
+    a recipe needs no more). Raises SkillError on a refusal or a changed shape."""
     host = urlsplit(recipe.url).hostname or ""
     if recipe.search:
         if not await t.wait_for(recipe.search):
             raise skills.SkillError("the search box the recipe types in is not on the page any more")
         if word is not None:
+            if await shows_password(t):  # the page turned into a sign-in page since the recording: nothing is typed
+                raise skills.SkillError("the page shows a password field: a sign-in page, nothing is typed")
             if (await t.value(type_in(recipe.search, word))) != {"typed": True}:
                 raise skills.SkillError("the search box could not be typed in")
         if recipe.place and place is not None:
@@ -473,51 +610,81 @@ async def _terms_run(t: Tab, recipe: skills.PageRecipe, word: str | None, found:
             raise skills.SkillError("the search could not be run")
         await t.settle()
         if (status := t.stop(host)) is not None:
-            raise await _refused(guard, host, status)
+            raise await _refused(guard, host, status, t.refused_at)
     pages = 0
+    mine: set[str] = set()  # what this search's own pages listed: a page repeats when it adds nothing to these
     while True:
         pages += 1
+        loaded_at = loop.time()  # the page has loaded: its look runs from here, the visit's tabs included
         got = await t.value(rows_of(recipe.links, recipe.row, recipe.location, recipe.company, recipe.job_id,
                                        recipe.apply))
-        before = len(found)
+        grown_here = 0
         listed = 0
+        fresh: list[dict] = []
         for raw in got if isinstance(got, list) else []:
             row = _kept(raw, recipe.url)
             if row is None:
                 continue
             listed += 1
-            found.setdefault(f"id:{row['job_id']}" if row.get("job_id") else row["href"], row)
+            key = f"id:{row['job_id']}" if row.get("job_id") else row["href"]
+            grown_here += key not in mine
+            mine.add(key)
+            if key not in found:
+                fresh.append(row)
+            found.setdefault(key, row)
+        if visit is not None and fresh:
+            await visit(t, fresh)
+            if lapsed is not None and lapsed():  # the turn did not come back: no further page is loaded (2.58.1)
+                return stopped_at(len(found), "the browser's turn did not come back in time"), pages, len(mine)
         if enough is not None and len(found) >= enough:
-            return None, pages
+            return None, pages, len(mine)
+        if first_page:
+            return stopped_at(len(found), "only the first page was asked for"), pages, len(mine)
         if not recipe.next or not await t.value(has(recipe.next)):
-            return None, pages
-        if listed and len(found) == before:
-            return stopped_at(len(found), "a page repeated one already read"), pages
+            return None, pages, len(mine)
+        if listed and not grown_here:  # judged against this search's own pages, not an earlier search's (2.58.1)
+            return stopped_at(len(found), "a page repeated one already read"), pages, len(mine)
         if loop.time() >= until:
-            return stopped_at(len(found), "the time allowed for the read ran out"), pages
-        if pages >= PAGES_AT_MOST:
-            return stopped_at(len(found), f"{PAGES_AT_MOST} pages were read"), pages
-        await bc.sleep(ACTION_GAP)
+            return stopped_at(len(found), time_note), pages, len(mine)
+        if pages >= most_pages:
+            return stopped_at(len(found), f"{most_pages} pages were read"), pages, len(mine)
+        wait = loaded_at + _look_rng.uniform(*natural.RESULTS_LOOK_SECONDS) - loop.time()
+        if wait > 0:  # looked at as a person reads a board's titles; what the visit already took counts
+            if loop.time() + wait >= until:
+                return stopped_at(len(found), time_note), pages, len(mine)
+            # the browser's turn is lent through the look (2.54.4): a visit or a READ item waiting for it has its tab
+            if nap is not None and not await nap(wait):
+                return stopped_at(len(found), "the browser's turn did not come back in time"), pages, len(mine)
+            if nap is None:
+                await bc.sleep(wait)
         t.stop(host)
         clicked = await t.value(click(recipe.next))
         if not (isinstance(clicked, dict) and clicked.get("clicked")):
-            return None, pages
+            return None, pages, len(mine)
         await t.settle()
         if (status := t.stop(host)) is not None:
-            raise await _refused(guard, host, status)
+            raise await _refused(guard, host, status, t.refused_at)
 
 
-async def run(recipe: skills.PageRecipe, terms: list[str], *, seconds: float = RUN_SECONDS,
-              enough: int | None = None, places: list[str] | None = None) -> Listing:
+async def run(recipe: skills.PageRecipe, terms: list[str], *, seconds: Callable[[], float | None] | None = None,
+              enough: int | None = None, places: list[str] | None = None, first_page: bool = False,
+              most_pages: int = SITE_READ_PAGES, visit: Any = None) -> Listing:
     """Read the site by its page recipe: each term searched and its pages walked (or the page read as it loads when the
     recipe has no search box). A recipe with a `place` box types each of `places` (the owner's, from Search settings)
     after each term, one search for each pair; with no place, or no place box, the term is searched alone. Raises
-    `Refused` when robots.txt disallows the start, `SkillError` on a
-    refusal or a changed shape, `BrowserUnavailable` when the app's Chrome is not there, `NotBegun` when the night's
+    `SkillError` on a
+    refusal or a changed shape, `BrowserUnavailable` when the page browser is not there, `NotBegun` when the night's
     time (the
-    fetcher's deadline: `polite.READ_BY`) runs out before the run's turn at the Chrome comes. The run is given
-    `seconds`, or what is left of the night's time when that is less. With `enough`, the read stops once that many
-    postings are found (`verify`: a recording's test run must fit the code-first try's time)."""
+    fetcher's deadline: `polite.READ_BY`) runs out before the run's turn at the browser comes. The run is given
+    `seconds()` (asked once it has its turn: its share of what is left of the night), or what is left of the night's
+    time
+    when that is less; with neither it runs until the night's time is out; each
+    term walks at most `most_pages` pages. With `enough`, the read stops once that many
+    postings are found (`verify`: a recording's test run must fit the code-first try's time). With `first_page` (the
+    owner's `sites.try_read`: "at most its first page"), only the first search is run and only its first page read.
+    With `visit` (a `visit.Visit`, the one-visit read), the postings each results page lists are visited before the next
+    page: the survivors of its title screen, which the index holds no text of, are opened in tabs and read, and
+    their text goes on the postings."""
     words: list[str | None] = [w for w in (recipe_interact.clean_keyword(x) for x in terms) if w] \
         if recipe.search else [None]
     if recipe.search and not words:
@@ -527,44 +694,73 @@ async def run(recipe: skills.PageRecipe, terms: list[str], *, seconds: float = R
     if recipe.place and any(words):
         where = [p for p in (recipe_interact.clean_keyword(x) for x in places or []) if p]
     pairs: list[tuple[str | None, str | None]] = [(w, p) for w in words for p in (where or [None])]
-    fetch = Fetcher()
+    if first_page:
+        pairs = pairs[:1]
+    fetch = polite.make()
     where_host = urlsplit(recipe.url).hostname or ""
     guard = refusals.Guard(refusals.table_for(recipe.refusals, added.refusals_of(where_host)), where_host,
                            skills.SkillError)
+    soft = soft_limits.Signs(where_host)  # the signs of a site that quietly gives less (PRD 28.5a)
     try:
-        if not await fetch.allows(recipe.url):
-            raise Refused(f"robots.txt asks not to read {recipe.url}")
         found: dict[str, dict] = {}
         stopped: str | None = None
-        async with _turn_at_the_chrome(fetch):
+        refused_after = False  # a refusal ended the read after rows were listed (kept, not judged for its size)
+        requests = 0  # the pages read and the tabs opened, kept for the next night's plan (`Night.add`)
+        async with _turn_at_the_browser(fetch) as turn:
             loop = asyncio.get_running_loop()
-            left = seconds if fetch.deadline is None else min(seconds, fetch.deadline - time.monotonic())
-            until = loop.time() + left
-            async with tab() as t:
+            given = seconds() if seconds is not None else None
+            left = [x for x in (given, None if fetch.deadline is None else fetch.deadline - time.monotonic())
+                    if x is not None]
+            until = loop.time() + min(left) if left else float("inf")
+            # a stop at the site's own share, with the night still running, is no stop by the night's time (2.58.1)
+            time_note = TIME_RAN_OUT if given is None or (len(left) == 2 and left[1] <= given) else SHARE_RAN_OUT
+            async with tab(url=recipe.url) as t:
                 t.statuses = tuple(dict.fromkeys((*recipe_interact.BLOCKED_STATUSES, *guard.table.statuses)))
+                visiting: Callable[[Tab, list[dict]], Awaitable[None]] | None = None
+                if visit is not None and enough is None and not first_page:
+                    run_of = visit.run_of(guard=guard, statuses=t.statuses, turn=turn.give,
+                                          expired=lambda: turn.lapsed or loop.time() >= until or polite.timeup(fetch),
+                                          left=lambda: until - loop.time())
+
+                    async def visit_rows(listing_tab: Tab, rows: list[dict]) -> None:
+                        await visit.page(listing_tab, recipe, rows, run_of)
+
+                    visiting = visit_rows
                 for i, (word, place) in enumerate(pairs):
                     if i:
                         await bc.sleep(ACTION_GAP)
                     if enough is not None and len(found) >= enough:
                         break
+                    if place in unpicked:  # the site's list has no entry for this place: tried once, not for each term
+                        continue
+                    if turn.lapsed:
+                        stopped = stopped or stopped_at(len(found), "the browser's turn did not come back in time")
+                        break
                     if loop.time() >= until:
-                        stopped = stopped_at(len(found), "the time allowed for the read ran out")
+                        stopped = stopped_at(len(found), time_note)
                         break
                     try:
                         status = await t.go(recipe.url)
-                        while status is not None and await guard.status(status) == refusals.REST:
+                        while status is not None and await guard.status(status, final=t.refused_at) == refusals.REST:
                             await bc.sleep(refusals.wait_for(guard.rests.row, ACTION_GAP))  # rested: ask again
                             status = await t.go(recipe.url)
                         if status is not None:
                             raise skills.SkillError(f"{urlsplit(recipe.url).hostname} answered {status}", status)
                         grown = len(found)
-                        why, _pages = await _terms_run(t, recipe, word, found, loop, until, enough, place, guard)
+                        why, pages_read, listed_rows = await _terms_run(t, recipe, word, found, loop, until, enough,
+                                                                        place, guard, first_page, most_pages,
+                                                                        visiting, turn.nap, lambda: turn.lapsed,
+                                                                        time_note)
                         stopped = stopped or why
-                        if len(found) == grown:  # nothing new: the page says why (empty, sign-in, a bot check)
+                        requests += pages_read
+                        if len(found) == grown and not listed_rows:  # it listed nothing: why? (empty, sign-in)
                             here = await recipe_interact.snapshot(t.tools, t.sid)
                             if here is not None:
-                                await guard.page(here.html, here.url, recipe.url, 0)
+                                if await guard.page(here.html, here.url, recipe.url, 0) == refusals.OTHER:
+                                    # a search that listed nothing and says nothing of why: a sign, two rest the host
+                                    await _soft_sign(soft, soft_limits.EMPTY_SEARCH, where_host)
                         else:
+                            soft.good()
                             await guard.page("", None, None, len(found) - grown)
                     except refusals.SkipSearch:
                         continue  # the site sent this search to a sign-in page: the other searches are read
@@ -573,6 +769,28 @@ async def run(recipe: skills.PageRecipe, terms: list[str], *, seconds: float = R
                             unpicked.append(exc.place)
                 if not found and (why := guard.skipped_all(len(pairs))):
                     raise guard.fail(why, 401)  # a refusal that read nothing: the site rests, the recipe is not bad
+            if visit is not None:
+                requests += visit.tally.get("tabs", 0)  # the postings' tabs are requests of the site too (2.58.1)
+    except (Refused, skills.SkillError, NotBegun) as exc:
+        if not found or not _refusal(exc):
+            raise  # a refusal that read nothing, a changed page and a turn that never came mean something to the caller
+        # A refusal after postings were read (2.58.1; PRD 28.20, the owner, 2026-12-07): the stop is recorded already
+        # (`guard`, `host_stops`), the read ends here, and the postings and texts read before it are kept as a read
+        # stopped, so the same tabs are not loaded again after the pause.
+        log.warning("the page read of %s was refused after %d postings (%s)", where_host, len(found), exc)
+        stopped = stopped or stopped_at(len(found), f"the site refused it ({exc})"[:200])
+        refused_after = True
+        if visit is not None:
+            requests += visit.tally.get("tabs", 0)
+    except Exception as exc:
+        # Whatever else ends the run after rows were read (a step that times out, a tab or the turn that will not close
+        # while the browser restarts) ends it early: what was read, texts included, is kept as a read stopped
+        # (2.54.4, PRD 28.20). A run that read nothing fails as before, its reason naming the exception.
+        if not found:
+            raise
+        log.warning("the page read of %s ended early after %d postings (%s: %s)", where_host, len(found),
+                    type(exc).__name__, exc, exc_info=True)
+        stopped = stopped or stopped_at(len(found), f"it ended early ({type(exc).__name__}: {exc})"[:200])
     finally:
         await fetch.close()
     postings: list[dict] = []
@@ -582,6 +800,8 @@ async def run(recipe: skills.PageRecipe, terms: list[str], *, seconds: float = R
                            apply_url=row.get("apply") or row["href"])
         if row.get("company"):  # the employer the card names; the night's read files the role under it
             posting["company"] = row["company"]
+        if row.get("text"):  # the page its tab was read of (the one-visit read)
+            posting["text"] = row["text"]
         postings.append(posting)
     searched = [w for w in words if w]
     note = "; ".join(x for x in (stopped, f"read for {len(searched)} search terms: {', '.join(searched)}"[:300]
@@ -589,28 +809,29 @@ async def run(recipe: skills.PageRecipe, terms: list[str], *, seconds: float = R
                                  f"not searched, the site's own list of places has no entry for: {', '.join(unpicked)}"
                                  [:300] if unpicked else None) if x) or None
     return guard.answer(Listing(postings, truncated=bool(searched) or stopped is not None or bool(guard.skipped),
-                                note=note))
+                                note=note, requests=requests, refused=refused_after))
 
 
 async def read_posting(recipe: skills.PageRecipe, link: str, turn=None) -> dict | None:
-    """A posting's text by the recipe: the page opened in the app's Chrome and its text element read. {text, raw} (raw
-    is the page's HTML), or None when the recipe has no text element, the element is not there or holds too little.
-    Raises `Refused` when robots.txt disallows the page, `SkillError` on a refusal."""
+    """A posting's text by the recipe: the page opened in the page browser and its text element read. {text, raw} (raw
+    is the page's HTML), {gone} when a bare 403 (no bot check on the page) says the posting was taken down (the owner,
+    2026-11-23: a bare 403 on one posting's page is no refusal; `polite.posting_gone`), or None when the recipe has no
+    text element, the element is not there or holds too little. Raises
+    `SkillError` on a refusal."""
     if not recipe.text or not public_url(link) or not on_careers_host(link, recipe.url):
         return None  # a link that leaves the careers host is no posting of the recipe's site
-    fetch = Fetcher()
-    try:
-        if not await fetch.allows(link):
-            raise Refused(f"robots.txt asks not to read {link}")
-    finally:
-        await fetch.close()
     if turn is not None:
         await turn()
-    async with _one_tab, tab() as t:
+    async with one_tab_for(link), tab(url=link) as t:
         if (status := await t.go(link)) is not None:
+            if status == 403:  # a bare 403 on one posting's page is that posting gone, counted against no host
+                here = await recipe_interact.snapshot(t.tools, t.sid)
+                if gone := polite.posting_gone(link, status, here.html if here is not None else None):
+                    return {"gone": gone}
             raise skills.SkillError(f"{urlsplit(link).hostname} answered {status}", status)
         if not await t.wait_for(recipe.text):
             return None
+        await t.backend.scroll(bc.sleep)  # read as a person reads: scrolled down, no click
         got = await t.value(text_of(recipe.text))
         text = (got.get("text") if isinstance(got, dict) else "") or ""
         page = await t.value(_HTML)
@@ -787,7 +1008,7 @@ async def _selector(t: Tab) -> str | None:
 
 
 async def _sample(t: Tab, group: dict, base: str) -> tuple[bool, str | None, int | None]:
-    """Open a few of a group's links (robots.txt asked first, a request a second) and see each is a posting, not a page
+    """Open a few of a group's links (a request a second) and see each is a posting, not a page
     that lists jobs (`is_hub`). (are they postings, the posting text element found, the status of a refusal). A group
     with no posting-shaped link is no group of postings, and one whose links could not be opened is taken on its
     shape."""
@@ -796,13 +1017,6 @@ async def _sample(t: Tab, group: dict, base: str) -> tuple[bool, str | None, int
         return False, None, None
     text: str | None = None
     for link in links:
-        fetch = Fetcher()
-        try:
-            allowed = await fetch.allows(link)
-        finally:
-            await fetch.close()
-        if not allowed:
-            continue
         await bc.sleep(ACTION_GAP)
         if (status := await t.go(link)) is not None:
             return False, None, status
@@ -844,18 +1058,13 @@ async def propose(url: str, term: str | None, place: str | None = None,
     finders are a visitor's (`recipe_interact`), the page is loaded once and the search run once with `term` and, when
     the page has a plain place box and `place` is given (an added site's recording: the owner's first place), the place
     typed beside it."""
-    fetch = Fetcher()
-    try:
-        if not await fetch.allows(url):
-            return None, "robots.txt asks not to read the page", None
-    finally:
-        await fetch.close()
     recipe: dict[str, Any] = {"kind": "page", "url": url}
-    async with _one_tab, tab() as t:
+    async with one_tab_for(url), tab(url=url) as t:
         if (status := await t.go(url)) is not None:
             return None, None, status
         here = await recipe_interact.snapshot(t.tools, t.sid)
         if here is not None and recipe_record.looks_walled(here.html):
+            await bot_checks.record(urlsplit(here.url or url).hostname, bot_checks.RECIPE)
             return None, None, recipe_record.BOT_WALL_STATUS
         host = urlsplit(url).hostname or ""
         box = await _mark(t, "search")

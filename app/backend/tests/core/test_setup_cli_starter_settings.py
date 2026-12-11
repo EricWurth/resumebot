@@ -10,17 +10,27 @@ import sqlalchemy as sa
 from app import setup_cli
 from app.jobsearch.actors import BY_APP
 from app.jobsearch.models import ProfileVersion
-from app.jobsearch.profile.schema import Settings
+from app.jobsearch.profile.schema import Settings, default_run_hours
 from app.sites import registry
+from tests.core.conftest import copying_the_schema
 
 OWNER = "Sam Example"
 ZONE = "Asia/Tokyo"
 
 
 @pytest.fixture(autouse=True)
-def _no_real_documents(monkeypatch, tmp_path):
-    """The machine running the tests has a Documents folder of its own; no test reads it."""
-    monkeypatch.setattr(setup_cli, "documents_folder", lambda: tmp_path / "Docs")
+def _copy_the_schema(copy_schema):
+    """No test here builds a schema for real: init copies the shared one (conftest `copy_schema`)."""
+
+
+@pytest.fixture(scope="module")
+def new_install(tmp_path_factory, schema_template):
+    """One new install, made once, for the tests that only read what `init` wrote."""
+    folder = tmp_path_factory.mktemp("install") / "data"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(setup_cli, "create_database", copying_the_schema(schema_template))
+        assert setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)]) == 0
+    return folder
 
 
 def _settings_rows(folder):
@@ -34,9 +44,9 @@ def _settings_rows(folder):
         engine.dispose()
 
 
-def test_a_new_install_starts_with_a_light_spend_limit_the_robots_switch_off_and_the_denying_job_systems_off(tmp_path):
-    folder = tmp_path / "data"
-    assert setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)]) == 0
+def test_a_new_install_starts_with_a_light_spend_limit_the_robots_switch_off_and_the_denying_job_systems_off(
+        new_install):
+    folder = new_install
     [(owner, version, data, by)] = _settings_rows(folder)
     saved = Settings.model_validate(data)
     assert (owner, version, by) == (OWNER, 1, BY_APP)
@@ -47,9 +57,18 @@ def test_a_new_install_starts_with_a_light_spend_limit_the_robots_switch_off_and
                              job_systems_off=sorted(registry.starts_off()))  # nothing else was set
 
 
-def test_a_new_install_writes_no_browser_mode_so_the_apps_own_profile_stays_the_default(tmp_path):
-    folder = tmp_path / "data"
-    setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)])
+def test_a_new_install_writes_each_missions_grid_out_at_what_the_mission_does_today(new_install):
+    folder = new_install
+    [(_, _, data, _)] = _settings_rows(folder)
+    assert data["run_hours"] == default_run_hours(), "written out, not left to the default"
+    assert data["run_hours"]["read_boards"]["mon"] == [1, 2, 3, 4, 5, 6]
+    assert data["run_hours"]["read_mail"]["sun"] == [5, 17]
+    assert data["run_hours"]["open_apply_tabs"]["mon"] == [], "the apply tabs start off"
+    assert data["run_hours"]["followup"]["mon"] == [1, 2, 3, 4, 5, 6], "Follow up: 1 to 7 AM like the other readers"
+
+
+def test_a_new_install_writes_no_browser_mode_so_the_apps_own_profile_stays_the_default(new_install):
+    folder = new_install
     assert "SCOUT_BROWSER" not in setup_cli.read_env(folder / ".env")
 
 

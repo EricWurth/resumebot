@@ -23,7 +23,6 @@ class Settings(BaseSettings):
     instructions_path: Path = _CONTENT_ROOT / "instructions"
     templates_path: Path = _CONTENT_ROOT / "templates"
     # The harness's words and kinds of work (app.harness). This app ships none yet; the folders are optional.
-    vocab_path: Path = _CONTENT_ROOT / "vocab"
     kinds_path: Path = _CONTENT_ROOT / "kinds"
     process_path: Path = _CONTENT_ROOT / "playbooks" / "project.pdca.process.yaml"
 

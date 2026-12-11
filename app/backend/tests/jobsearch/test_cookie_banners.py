@@ -266,7 +266,8 @@ async def test_a_blocked_hand_back_that_names_a_real_check_behind_the_banner_sti
     reply = await hand_back(WORKER, got["item"]["item_id"], "blocked", now=NOW,
                             note="declined the cookie banner, then a CAPTCHA appeared")
     pace = await _pace(ONE)
-    assert pace.stopped_at == NOW and "CAPTCHA" in pace.stopped_for and "stopped" in reply["note"]
+    assert pace.stopped_at == NOW and "CAPTCHA" in pace.stopped_for and pace.refusals == 1
+    assert "paused" in reply["note"], "the first refusal pauses the host (the owner, 2026-11-19: two refusals)"
 
 
 async def test_an_unreadable_hand_back_that_names_a_cookie_banner_is_taken_as_the_honest_result(js):
@@ -302,23 +303,27 @@ async def test_the_refusal_of_a_cookie_banner_names_only_the_result_the_items_ow
 # --- what the sessions are told ---------------------------------------------------------------------------------------
 
 
-def test_both_sessions_are_told_to_decline_a_cookie_notice_and_that_it_is_never_a_block():
-    for name in ("browser.reader", "browser.learner"):
+def test_both_sessions_are_told_to_accept_a_cookie_notice_and_that_it_is_never_a_block():
+    """The owner, 2026-11-24: "accept cookes per night"; and 2026-11-29, "Go." to keeping them across nights: the app
+    keeps the cookies from day to day, so the sessions are told that and not that they are cleared (PRD 28.19)."""
+    for name in ("browser.reader.page", "browser.learner.page"):
         text = hi.read("instructions", name).lower()
-        for rule in ("cookie or consent notice", "reject all", "decline", "necessary only", "only essential",
-                     "close it or read past it", "never accept tracking"):
+        for rule in ("cookie or consent notice", "accept all", "i agree",
+                     "keeps the cookies from day to day", "close it or read past it", "click nothing else on it"):
             assert rule in text, (name, rule)
-    reader = hi.read("instructions", "browser.reader").lower()
+        for gone in ("reject all", "decline", "necessary only", "never accept tracking"):
+            assert gone not in text, (name, gone)
+    reader = hi.read("instructions", "browser.reader.page").lower()
     assert "never a block or a reason to hand an item back" in reader
     assert "except the text fields of the site's own job-search form" in reader, "the form rule allows it"
-    assert "a cookie notice's decline option" in reader, "the form rule allows it"
-    learner = hi.read("instructions", "browser.learner").lower()
+    assert "a cookie notice's accept option" in reader, "the form rule allows it"
+    learner = hi.read("instructions", "browser.learner.page").lower()
     assert "a cookie or consent notice is never a stop" in learner
-    assert "so is declining a cookie notice" in learner, "the form rule allows it"
+    assert "so is accepting a cookie notice" in learner, "the form rule allows it"
     # the real stops still stop
     assert "captcha" in reader and "`blocked`" in reader and "real stop" in learner
 
 
 def test_the_door_and_the_runbook_template_say_the_same():
-    assert "cookie notice is declined" in browser_mcp.INSTRUCTIONS and "never a block" in browser_mcp.INSTRUCTIONS
+    assert "cookie notice is accepted" in browser_mcp.INSTRUCTIONS and "never a block" in browser_mcp.INSTRUCTIONS
     assert "a cookie banner and the button that declines it" in hi.read("templates", "browser.pathfinder.runbook")

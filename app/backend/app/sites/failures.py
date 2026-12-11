@@ -30,8 +30,10 @@ from datetime import UTC, datetime
 from process_engine import live
 from process_engine.errors import ActionError, EngineError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.errors import Busy
 from app.jobsearch.fetch import polite
 from app.models.work import TASK_DONE, TASK_OPEN, Task
 from app.sites import round_process
@@ -109,6 +111,13 @@ def why_of(exc: BaseException) -> str:
     return GENERIC_WHY
 
 
+def apps_own(exc: BaseException) -> bool:
+    """Whether the round failed for the app's own passing reason (a busy database, a database error, the app's own
+    connection down) and not for anything the owner could answer: nothing to ask about, the next pass drives it
+    again."""
+    return isinstance(exc, Busy | SQLAlchemyError | polite.OwnConnectionDown)
+
+
 def _title(what: str, why: str) -> str:
     return f"resumebot couldn't {what}: {why}"[:300]
 
@@ -141,6 +150,9 @@ async def held(
 ) -> None:
     """`on_drive_failure`: the run is held. Record it in Activity and keep the one task for the project. Flushes; the
     caller commits."""
+    if apps_own(exc):  # no task: the run stays where it was and the project stays waiting, so the next pass drives it
+        log.warning("site process %s (%s) hit the app's own trouble, not held: %s", process, subject, exc)
+        return
     what_text, why = what_of(process, what), why_of(exc)
     title = _title(what_text, why)
     project_id = project_id_of(subject)

@@ -7,6 +7,7 @@ one back is in the history too). Services flush; the route or command that owns 
 import asyncio
 import contextlib
 import logging
+import pickle
 import re
 import uuid
 from collections.abc import AsyncIterator, Hashable
@@ -17,10 +18,11 @@ from sqlalchemy import Text, cast, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app import timeutil
 from app.errors import DomainError
 from app.jobsearch import as_read, judged, off_turn
-from app.jobsearch.actors import BY_APP
-from app.jobsearch.models import JobPosting, Opportunity, ProfileVersion
+from app.jobsearch.actors import BY_APP, BY_OWNER
+from app.jobsearch.models import JobPosting, Mission, Opportunity, ProfileVersion
 from app.jobsearch.profile import base as profile_base
 from app.jobsearch.profile import documents, schema
 from app.jobsearch.work import queue
@@ -108,6 +110,14 @@ def refuse_reader_lines(kind: str, data: dict | None) -> None:
             f"a pay amount, the analyst's classes); no reader judges a line: {', '.join(found[:10])}")
 
 
+GRADED_WEIGHTS = ("required_proven", "required_transferable", "required_unproven",
+                  "preferred_proven_or_transferable", "preferred_unproven")
+
+
+def _num(value) -> int | float | None:
+    return value if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
 def negative_lines(kind: str, data: dict | None, stored: dict | None = None) -> list[str]:
     """The ids of the asks and statements of Prioritization in `data` with negative points (docs/PRD.md 30.10:
     Prioritization only adds points). A line that is already in `stored`, the version in force, with the very same
@@ -130,6 +140,12 @@ def negative_lines(kind: str, data: dict | None, stored: dict | None = None) -> 
              if (points(line) or 0) < 0 and kept.get(str(line.get("id"))) != points(line)]
     found += [str(g.get("id")) for g in rows
               if (points(g) or 0) < 0 and kept.get(str(g.get("id"))) != points(g)]
+    # The five graded weights are weights too (the owner, 2026-11-17/18): one the save adds or changes cannot be
+    # negative; a stored negative stays as it is.
+    was, now = stored.get("grade_requirements") or {}, data.get("grade_requirements") or {}
+    found += [f"grade_requirements.{k}" for k in GRADED_WEIGHTS
+              if (_num(now.get(k)) or 0) < 0
+              and _num(was.get(k)) != _num(now.get(k))]
     return found
 
 
@@ -168,11 +184,37 @@ def _check_patterns(doc) -> None:
                                    f"regular expression ({exc})") from exc
 
 
+def _as_read(kind: str, data: dict | None) -> dict:
+    """A stored version as a save would read it, so a field added since it was stored (with its default) is not
+    listed as set: the history says what the owner changed, not what the app's newer shape filled in. A version that
+    no longer fits the model is compared as stored."""
+    if not data:
+        return data or {}
+    try:
+        return parse(kind, data).model_dump(mode="json")
+    except ValidationError:
+        return data
+
+
 async def _newest(session: AsyncSession, owner: str, kind: str) -> ProfileVersion | None:
     return await session.scalar(
         select(ProfileVersion).where(ProfileVersion.owner == owner, ProfileVersion.kind == kind)
         .order_by(ProfileVersion.version.desc()).limit(1)
     )
+
+
+def research_stages_now(session, owner: str) -> list[str]:
+    """The stages the owner has researched, read now from the newest settings version through a session that can run a
+    statement where it is (the work queue's hook, in the middle of a flush). A stored value that does not read gives
+    the schema's own default; so does an owner with no settings saved."""
+    with session.no_autoflush:
+        data = session.scalar(
+            select(ProfileVersion.data).where(ProfileVersion.owner == owner, ProfileVersion.kind == "settings")
+            .order_by(ProfileVersion.version.desc()).limit(1))
+    try:
+        return list(schema.Settings.model_validate(data or {}).research_stages)
+    except ValidationError:
+        return list(schema.RESEARCH_STAGES)
 
 
 async def newest_version(session: AsyncSession, owner: str, kind: str) -> int:
@@ -222,7 +264,10 @@ class InForce:
         return self.versions[profile_base.KINDS.index(kind)]
 
 
-_PROFILES: OwnerCache[schema.Profile] = OwnerCache()
+#: What is kept for a version: the profile (read for its time zone, never handed out) and its pickled form, which every
+#: call's copy is made from: the same copy as a deep copy, about four times quicker, and no deep copy of the profile on
+#: the engine loop at each call (3.0.0, PRD 2.2).
+_PROFILES: OwnerCache[tuple[schema.Profile, bytes]] = OwnerCache()
 
 
 async def in_force(session: AsyncSession, owner: str) -> InForce:
@@ -231,9 +276,10 @@ async def in_force(session: AsyncSession, owner: str) -> InForce:
     row = aliased(ProfileVersion)
     newest = (select(func.max(ProfileVersion.version))
               .where(ProfileVersion.owner == row.owner, ProfileVersion.kind == row.kind).scalar_subquery())
-    found = {kind: (i, version) for kind, i, version in (await session.execute(
-        select(row.kind, row.id, row.version).where(
-            row.owner == owner, row.kind.in_(profile_base.KINDS), row.version == newest))).all()}
+    async with off_turn.reading(session) as reader:  # a look: no writer's turn where `session` is free
+        found = {kind: (i, version) for kind, i, version in (await reader.execute(
+            select(row.kind, row.id, row.version).where(
+                row.owner == owner, row.kind.in_(profile_base.KINDS), row.version == newest))).all()}
     return InForce(tuple(found[k][0] if k in found else None for k in profile_base.KINDS),
                    tuple(found[k][1] if k in found else 0 for k in profile_base.KINDS))
 
@@ -253,7 +299,8 @@ async def _profile_of_rows(session: AsyncSession, held: InForce) -> schema.Profi
 
 async def profile_of(session: AsyncSession, owner: str, held: InForce) -> schema.Profile:
     """The four documents in force as `held` names them (`in_force`), the profile built for those very rows when this
-    process has built it already: a copy, so what a caller changes in it is its own."""
+    process has built it already: a copy (made from the form kept for those rows), so what a caller changes in it is its
+    own."""
     kept = _PROFILES.get(owner, held.ids)
     if kept is None:
         async with _PROFILES.building(owner):
@@ -262,8 +309,10 @@ async def profile_of(session: AsyncSession, owner: str, held: InForce) -> schema
                 kept = await _profile_of_rows(session, held)
                 if kept is None:
                     return await _current_from_newest(session, owner)
+                kept = (kept, pickle.dumps(kept, pickle.HIGHEST_PROTOCOL))
                 _PROFILES.put(owner, held.ids, kept)
-    return kept.model_copy(deep=True)
+    timeutil.choose_zone(kept[0].settings.timezone)
+    return pickle.loads(kept[1])
 
 
 async def _current_from_newest(session: AsyncSession, owner: str) -> schema.Profile:
@@ -371,7 +420,10 @@ async def save(session: AsyncSession, owner: str, kind: str, data: dict, *, by: 
         _check_patterns(doc)
     removed = await _removed_tabs(session, owner, doc) if kind == "criteria" else set()
     before = await current(session, owner) if kind in (*WORKS_OUT_AGAIN, *READS_EMPLOYER_FACTS) else None
+    tabs_were_off = kind == "settings" and not _ticks(await current(session, owner), "open_apply_tabs")
     version = await _write(session, owner, kind, doc.model_dump(mode="json"), by, why)
+    if tabs_were_off and version is not None and _ticks(doc, "open_apply_tabs"):
+        await _tabs_on(session, owner, by)
     if kind == "resume" and version is not None:
         await _read_master(session, owner)
     if kind in ("resume", "writing") and version is not None:
@@ -383,6 +435,13 @@ async def save(session: AsyncSession, owner: str, kind: str, data: dict, *, by: 
         if released and said is not None:  # the rows this save changed are all in its line (docs/PRD.md 39.16)
             posting, goes, role = ("posting", "goes", "a role") if released == 1 else ("postings", "go", "roles")
             said.append(f"{released:,} {posting} the deleted role had said yes to {goes} on to become {role}.")
+    if version is not None and kind in WORKS_OUT_AGAIN and by == BY_OWNER:
+        # The re-ranking the owner's own edit asks for is theirs: that step alone is handed out at any hour,
+        # not held by the analysis grid (docs/PRD.md 2.57.4); nothing else on the grid is started. Written in this
+        # transaction, so it is there when the version is.
+        from app.jobsearch.pool import core as pool  # the pool reads this store: imported here so the two never loop
+
+        await pool.owner_started_step(session, owner, "rank")
     if before is not None and version is not None:
         lines = []
         if kind in WORKS_OUT_AGAIN and not defer_works_out:
@@ -392,6 +451,23 @@ async def save(session: AsyncSession, owner: str, kind: str, data: dict, *, by: 
         if said is not None:
             said.extend(line for line in lines if line)
     return version
+
+
+def _ticks(profile, mission: str) -> bool:
+    """Whether the mission's grid in "When it runs" has a cell ticked (`Settings.run_hours`)."""
+    grid = getattr(getattr(profile, "settings", profile), "run_hours", {}).get(mission) or {}
+    return any(grid.values())
+
+
+async def _tabs_on(session: AsyncSession, owner: str, by: str) -> None:
+    """Ticking the first cell of the apply tabs' grid turns the mission on (docs/PRD.md 25.10: it is paused until the
+    owner schedules it; its grid starts empty). A mission the owner paused until a time, or turned off by hand while its
+    grid already had cells, is not this one: it is switched on only when it is paused with no time set."""
+    from app.jobsearch.missions import core as missions  # the missions read the profile; imported here
+
+    mission = await session.scalar(select(Mission).where(Mission.owner == owner, Mission.key == "open_apply_tabs"))
+    if mission is not None and mission.state == "paused" and mission.paused_until is None:
+        await missions.resume(session, mission, by=by, why="the owner ticked a cell of its grid")
 
 
 async def _read_master(session: AsyncSession, owner: str) -> None:
@@ -542,16 +618,23 @@ async def history(session: AsyncSession, owner: str, kind: str) -> list[dict]:
     )).all()
     out = []
     for i, row in enumerate(rows):
-        before = rows[i + 1].data if i + 1 < len(rows) else {}
+        before = _as_read(kind, rows[i + 1].data) if i + 1 < len(rows) else {}  # both sides as a save reads them
         out.append({
             "version": row.version, "saved_by": row.saved_by, "why": row.why, "saved_at": iso_or_none(row.saved_at),
-            "changed": changes(before, row.data),
+            "changed": changes(before, _as_read(kind, row.data) if before else row.data),
         })
     return out
 
 
+#: The highest version number the store can hold (a 32-bit integer): a number past it is no version, and is not asked of
+#: the database.
+MOST_VERSIONS = 2_147_483_647
+
+
 async def version(session: AsyncSession, owner: str, kind: str, number: int) -> dict:
     _check(kind, {})
+    if not 1 <= number <= MOST_VERSIONS:
+        raise NoSuchVersion(f"there is no version {number} of the {kind}")
     row = await session.scalar(select(ProfileVersion).where(
         ProfileVersion.owner == owner, ProfileVersion.kind == kind, ProfileVersion.version == number))
     if row is None:
@@ -583,8 +666,24 @@ async def restore(session: AsyncSession, owner: str, kind: str, number: int, *, 
     (`refuse_what_a_save_refuses`) is refused in the same words, with nothing stored."""
     old = await version(session, owner, kind, number)
     await refuse_what_a_save_refuses(session, owner, kind, old["data"])
+    if said is not None and (line := _dropped_line(kind, old["data"])):
+        said.append(line)
     return await save(session, owner, kind, old["data"], by=by, why=why or f"brought back version {number}", said=said,
                       defer_works_out=defer_works_out)
+
+
+def _dropped_line(kind: str, data: dict | None) -> str | None:
+    """What a restore of an old version says it left out: the notes and the positioning that version held, which a
+    profile no longer has."""
+    if kind not in profile_base.KINDS:
+        return None
+    notes, positioning = profile_base.count_gone_fields(data)
+    gone = [f"{notes:,} {'note' if notes == 1 else 'notes'}"] if notes else []
+    gone += ["the positioning"] if positioning else []
+    rules = data.get("rules") if kind == "settings" and isinstance(data, dict) else None
+    if isinstance(rules, list) and rules:
+        gone.append(f"{len(rules):,} operating {'rule' if len(rules) == 1 else 'rules'}")
+    return f"That version held {' and '.join(gone)}, which a profile no longer has: dropped." if gone else None
 
 
 async def restore_plan(session: AsyncSession, owner: str, kind: str, number: int) -> dict:
@@ -603,7 +702,8 @@ async def restore_plan(session: AsyncSession, owner: str, kind: str, number: int
     in_force = newest.version if newest else 0
     if newest is not None and newest.data == stored:
         return {"in_force": in_force, "version": None, "changes": []}
-    return {"in_force": in_force, "version": in_force + 1, "changes": changes(newest.data if newest else {}, stored)}
+    return {"in_force": in_force, "version": in_force + 1,
+            "changes": changes(_as_read(kind, newest.data) if newest else {}, stored)}
 
 
 async def counts(session: AsyncSession, owner: str) -> dict[str, int]:

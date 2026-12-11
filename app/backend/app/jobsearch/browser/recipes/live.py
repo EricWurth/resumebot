@@ -5,8 +5,9 @@ postings go into the index like any board's (`site_reads.py`). The browser no lo
 (`browser_reader.browser_sites`). This module is what keeps the recipe honest.
 
 **Details.** A recipe with a `detail` request has each posting's description read by it (`with_details`), for the
-postings the index holds no text of yet, at most `DETAILS_A_NIGHT` a night: every request goes through the night's
-polite fetcher (robots.txt, about one request a second a host, an honest agent, a refusal is a stop).
+postings the index holds no text of yet, at most the owner's details a night (Where to look): every request goes
+through the night's polite fetcher (robots.txt, about one request a second a host, an honest agent, a refusal is a
+stop).
 
 **Health, each night.** A night that failed, read no postings, read far fewer than the recent median, or no longer
 fills in the required fields is a bad night (`recipes.judge_night`); zero rows is a failure and never "nothing new".
@@ -29,7 +30,7 @@ pace. A page that
 holds postings leaves the recipe as it is. A 401 or 403, or no postings at all, means the recipe does not work on this
 site, so it is retired the same day (it is no bad night, and is never counted as one) and the next stage of the chain
 is asked for, cheapest first: a data request goes to the page's own HTML read by plain fetch (reason `demote`, with the
-capture it was made from), the HTML to a recording in the app's Chrome (reason `chain`, once a site). Any other failure
+capture it was made from), the HTML to a recording in the page browser (reason `chain`, once a site). Any other failure
 (a rate limit, the network) is left to tonight's read. An owner with two titles also has the second read: it must
 read roles and not the first title's list (`same_roles`, PRD 37.17), else the recipe is marked stale and a re-record
 is asked through the stale path. A page recipe was read for real when it was recorded
@@ -42,7 +43,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
@@ -50,34 +51,55 @@ from app.jobsearch.browser import reader as br
 from app.jobsearch.browser.recipes import record as recipe_record
 from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher, timeup
+from app.jobsearch.gating import employer_screen, title_screen
 from app.jobsearch.models import JobPosting
+from app.jobsearch.postings import text as posting_text
+from app.jobsearch.profile.schema import DETAILS_A_NIGHT
+from app.jobsearch.work import queue
 from app.sites import added, recipes, same_roles, search_fill, skills
 from app.sites.models import Site, SiteRecipe, SiteRecording
-from app.timeutil import owner_today
+from app.timeutil import owner_today, utc_now
 
 log = logging.getLogger(__name__)
 
-#: How many detail requests one site's night may make (the fetcher's own pace and the night's time apply too).
-DETAILS_A_NIGHT = 400
 
-
-async def with_details(session: AsyncSession, fetch: Fetcher, row: SiteRecipe, listing, source_id) -> int:
+async def with_details(session: AsyncSession, fetch: Fetcher, row: SiteRecipe, listing, source_id,
+                       details_a_night: int = DETAILS_A_NIGHT, title_words: frozenset[str] = frozenset(),
+                       screen: employer_screen.ReadEmployers | None = None) -> int:
     """Put on each posting of the listing that the index holds no text of the description its recipe's detail request
-    gives. Returns how many details were read. A posting's page failing is no reason to stop the site's night; a block
-    is."""
+    gives, at most `details_a_night` (the owner's, Where to look; the fetcher's own pace and the night's time apply
+    too; a posting whose title the title screen stops, `title_words`, is not read, nor is one of an employer whose own
+    board the night reads, `screen`, when the site is a job board: the employer screen). Returns how many details were
+    read. A posting's page failing is no reason to stop the site's night; a block
+    is. A posting whose detail was asked for and gave no text is stamped (`detail_at`) and left alone for
+    `postings.index.DETAIL_RETRY_DAYS` (2.58.1), the stamp the descriptions' own read keeps, so the few that cannot be
+    read do not take the night's details from the others every night."""
+    from app.jobsearch.postings import index as posting_index
+
+    DETAIL_RETRY_DAYS = posting_index.DETAIL_RETRY_DAYS
+
     recipe = skills.parse_recipe(row.recipe)
     if not isinstance(recipe, skills.RequestRecipe) or recipe.detail is None:
         return 0
     have = set((await session.scalars(select(JobPosting.ext_id).where(
         JobPosting.owner == row.owner, JobPosting.employer_id == source_id,
-        func.length(func.coalesce(JobPosting.text, "")) > 0))).all())
-    await db.release_if_free(session)  # up to 400 pages at the polite pace: none read inside a transaction
-    read, left = 0, DETAILS_A_NIGHT
+        posting_text.posting_has_text_sql()))).all())
+    now = utc_now()
+    tried = set((await session.scalars(select(JobPosting.ext_id).where(
+        JobPosting.owner == row.owner, JobPosting.employer_id == source_id,
+        JobPosting.detail_at > now - timedelta(days=DETAIL_RETRY_DAYS)))).all()) - have
+    await db.release_if_free(session)  # up to the night's details at the polite pace: none read inside a transaction
+    read, left = 0, details_a_night
+    untexted: list[str] = []
     for p in listing.postings:
         ext_id = p.get("ext_id")
         if left <= 0 or timeup(fetch):
             break
-        if not ext_id or ext_id in have:
+        if not ext_id or ext_id in have or ext_id in tried:
+            continue
+        if not title_screen.passes(p.get("title"), title_words):  # the title screen: its page is not opened
+            continue
+        if screen is not None and screen.covers(p.get("company")):  # an employer read: its page is not opened
             continue
         left -= 1
         try:
@@ -85,10 +107,20 @@ async def with_details(session: AsyncSession, fetch: Fetcher, row: SiteRecipe, l
         except Exception as exc:
             if recipes.blocked(exc):
                 break
+            untexted.append(ext_id)
             continue
         read += 1
         if got.text:
             p["text"] = got.text
+        else:
+            untexted.append(ext_id)
+    if untexted:  # tried and not read: stamped, so the next nights pass it over for the retry days
+        with queue.exempt("a text tried and not read moves no role: the retry to-do beside it is its only ask"):
+            await session.execute(update(JobPosting).where(
+                JobPosting.owner == row.owner, JobPosting.employer_id == source_id, JobPosting.ext_id.in_(untexted),
+                ~posting_text.posting_has_text_sql()).values(detail_at=now).execution_options(synchronize_session=False))
+        posting_index._retry_when_due(session, {row.owner})  # the to-do that tries them again when the days are up
+        await session.flush()
     return read
 
 
@@ -145,11 +177,13 @@ async def posting_recipe_for(session: AsyncSession, owner: str, link: str | None
 
 async def page_recipe_for(session: AsyncSession, owner: str, link: str | None) -> SiteRecipe | None:
     """The live page or HTML recipe of the site this posting address is on (the same site: the last two labels of the
-    host match), or None. Its text element reads the posting's page by code (`page_recipe.read_posting` in the app's
-    Chrome, `html_recipe.read_text` by plain fetch)."""
+    host match), or None. Its text element reads the posting's page by code (`page_recipe.read_posting` in the page
+    browser, `html_recipe.read_text` by plain fetch)."""
     host = br.host_of(link)
     if not host:
         return None
+
+    from app.jobsearch.browser.recipes import page_run  # here: it is imported by the recipes that import this module
 
     def site_of(h: str) -> str:
         return ".".join(h.split(".")[-2:])
@@ -159,7 +193,8 @@ async def page_recipe_for(session: AsyncSession, owner: str, link: str | None) -
         SiteRecipe.state == "live").order_by(SiteRecipe.created_at.desc()))).all()
         if (r.recipe or {}).get("kind") in ("page", "html") and (r.recipe or {}).get("text")
         and site_of(br.host_of(r.recipe.get("url")) or "") == site_of(host)]
-    return rows[0] if rows else None
+    # the newest recipe that covers the link: one whose careers host the link is not on is skipped for one that is
+    return next((r for r in rows if page_run.on_careers_host(str(link), str(r.recipe.get("url") or ""))), None)
 
 
 async def _ask_repair_host(session: AsyncSession, row: SiteRecipe, now: datetime) -> str | None:
@@ -246,7 +281,10 @@ _tasks: set[asyncio.Task] = set()
 
 async def _first_read_safely(owner: str, site_id) -> None:
     try:
-        await first_read(owner, site_id)
+        if await first_read(owner, site_id) not in ("skipped", "error"):  # it looked at the site: that is one done
+            from app.jobsearch.figures import silent  # late: the figures read this package's neighbours
+
+            silent.note("first_reads")
     except Exception:  # the first read is a courtesy to the night's: whatever it does, nothing else is lost
         log.warning("the first read of the site %s failed", site_id, exc_info=True)
 
@@ -275,7 +313,7 @@ async def after_kept(session: AsyncSession, owner: str, site_id) -> None:
 async def _demote(session: AsyncSession, owner: str, site: Site, row: SiteRecipe, why: str,
                   now: datetime) -> str | None:
     """Take a recipe that read nothing out of force, with no bad night, and ask for the chain's next stage: a data
-    request goes to the page's HTML (`demote`, with its capture), the HTML to the app's Chrome (`chain`, once a site).
+    request goes to the page's HTML (`demote`, with its capture), the HTML to the page browser (`chain`, once a site).
     Returns the stage asked for, or None when there is none (the site is read in the browser, as before)."""
     row.state, row.retired_at = "retired", now
     kind = (row.recipe or {}).get("kind")

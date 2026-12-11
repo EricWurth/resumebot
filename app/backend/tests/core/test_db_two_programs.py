@@ -139,8 +139,8 @@ async def test_a_reader_answers_while_the_other_program_holds_the_file(two_progr
         other.end()
 
 
-async def test_a_background_write_meeting_the_other_program_fails_busy_after_the_sqlite_wait(two_programs):
-    other = await two_programs(500, background_ms=3_000)
+async def test_a_background_write_meeting_the_other_program_fails_busy_after_the_background_wait(two_programs):
+    other = await two_programs(300, background_ms=1_000)
     other.hold()
     started = time.monotonic()
     with pytest.raises(OperationalError) as caught:
@@ -150,7 +150,7 @@ async def test_a_background_write_meeting_the_other_program_fails_busy_after_the
     waited = time.monotonic() - started
     other.end()
     assert db.is_busy(caught.value)
-    assert 0.4 <= waited < 1.5, "the connection's own wait (500 ms), not the background turn wait (3 s)"
+    assert 0.9 <= waited < 2.0, "the background wait (1 s) for the file, not the pool's own 300 ms (db-turn-02)"
     assert await notes_in_file() == 0
 
 

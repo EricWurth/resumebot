@@ -8,7 +8,8 @@ never mistakes an empty page for a bad night, nor a refusal for an empty page:
 
 - `statuses`: an HTTP status to one of three classes. `rest`: back off (the host's pace doubles, to
   `REST_CAP_SECONDS`) and ask again, and `REST_RUN_ENDS` rests in a row end the run. `skip`: leave this search, read the
-  others. `stop`: end the run and stop the host until the owner's next off hours (`host_stops.record_fetch_refusal`).
+  others. `stop`: end the run and stop the host for a day, then to the next ticked hour
+  (`host_stops.record_fetch_refusal`).
 - `signin`: the words of a sign-in page (and, by its address, a redirect to one). `challenge`: the words of a bot
   check. `empty`: the words of a results page that says there is nothing.
 
@@ -58,7 +59,8 @@ REST_RUN_ENDS = 3
 #: with nothing in it. A bot check is only looked for in a page shorter than `PAGE_LIMIT`.
 CHALLENGE_WORDS = ("captcha", "just a moment", "verify you are human", "verify that you are human",
                    "verify you are a human", "verify that you are a human", "are you a robot", "unusual traffic",
-                   "access denied", "px-captcha", "cf-chl", "attention required", "request blocked", "bot detection")
+                   "access denied", "px-captcha", "cf-chl", "attention required", "request blocked", "bot detection",
+                   "performing security verification", "verifying you are human", "checking your browser")
 SIGNIN_WORDS = ("sign in to continue", "log in to continue", "please sign in", "please log in", "sign in to view",
                 "log in to view", "sign in to see", "log in to see", "you must be signed in", "you must be logged in",
                 "you need to sign in", "you need to log in")
@@ -267,8 +269,8 @@ class Rests:
 
 
 def wait_for(rests: int, base: float) -> float:
-    """The seconds the nth rest in a row waits when the read has no pace of its own to double (a page in the app's own
-    Chrome): `base` doubled for each rest, to at most `REST_CAP_SECONDS`."""
+    """The seconds the nth rest in a row waits when the read has no pace of its own to double (a page in the page
+    browser): `base` doubled for each rest, to at most `REST_CAP_SECONDS`."""
     return min(max(base, 1.0) * 2 ** max(rests, 1), REST_CAP_SECONDS)
 
 
@@ -294,25 +296,46 @@ class Guard:
         exc.refused = True  # type: ignore[attr-defined]  # a refusal is a stop, never a bad night (`recipes.blocked`)
         return exc
 
-    async def halt(self, status: int | None, why: str) -> Exception:
-        """Stop the host until the owner's next off hours and end the run; the error to raise."""
-        if hasattr(self.fetch, "refused_hosts"):
-            self.fetch.refused_hosts.add(self.host)
-        from app.jobsearch.fetch import host_stops
+    def refuser(self, final: str | None = None) -> str:
+        """The host that refused: the one the page's final address (after redirects) names, else the host the read
+        started at. A board page that redirects to an employer's own site is refused by that site, not by the board."""
+        return (urlsplit(final).hostname if final else None) or self.host
 
-        await host_stops.record_fetch_refusal(self.host, status or 403)
+    async def halt(self, status: int | None, why: str, *, check: bool = False, final: str | None = None) -> Exception:
+        """Stop the host that refused for a day and end the run; the error to raise (`refuser`:
+        the host of `final`, the page's address after redirects, when it is known). `check`: the refusal was a bot
+        check, so it is recorded as one (`bot_checks`, seen by a recipe) and the stop says so, not "answered 403"."""
+        host = self.refuser(final)
+        from app.jobsearch.fetch import bot_checks, host_stops
+        from app.sites import registry
+
+        # The address, where the host is one many employers share (its board is told from it); else the host.
+        where = final if final and urlsplit(final).hostname and registry.stop_scope_of(host) else host
+        if hasattr(self.fetch, "refused_hosts"):
+            self.fetch.refused_hosts.add(host_stops.scope_key(where))
+
+        if check:
+            await host_stops.record_fetch_refusal(where, status or 403, f"{host} showed a bot check", bot_checks.RECIPE)
+        else:
+            await host_stops.record_fetch_refusal(where, status or 403)
         return self.fail(why, status or 403)
 
-    async def status(self, status: int | None) -> str | None:
+    async def status(self, status: int | None, text: str | None = None, final: str | None = None) -> str | None:
         """What to do with an answer's status. None: nothing for the table to say (the read goes on with it as it always
         did). `rest`: the host's pace was doubled and the same request is to be made again. Raises the run's error for
-        `stop` (the host is stopped) and for the rest that ends the run, and `SkipSearch` for `skip`."""
+        `stop` (the host is stopped) and for the rest that ends the run, and `SkipSearch` for `skip`.
+        `text`: the answer's page, so a 503 (or any status that rests) whose page shows the words of a bot check is
+        that check, a stop, not a rest: a site that is down does not ask the visitor to prove they are human. `final`:
+        the answer's address after redirects: the host that refused is its host (`refuser`)."""
         cls = self.table.statuses.get(status) if status is not None else None
         if cls is None:
             return None
-        why = f"{self.host} answered {status}"
+        if cls == REST and text is not None and challenged(text, self.table):
+            raise await self.halt(status, f"{self.refuser(final)} showed a bot check (answered {status})", check=True,
+                                  final=final)
+        why = f"{self.refuser(final)} answered {status}"
         if cls == STOP:
-            raise await self.halt(status, why)
+            raise await self.halt(status, why, final=final)
         if cls == SKIP:
             self.skipped.append(why)
             raise SkipSearch(why)
@@ -335,7 +358,7 @@ class Guard:
             self.rests.answered()
             return OK
         if challenged(text, self.table):
-            raise await self.halt(403, f"{self.host} showed a bot check")
+            raise await self.halt(403, f"{self.refuser(final)} showed a bot check", check=True, final=final)
         if signin_address(final, asked) or signin_words(text, self.table):
             why = f"{self.host} sent the search to a sign-in page"
             self.skipped.append(why)

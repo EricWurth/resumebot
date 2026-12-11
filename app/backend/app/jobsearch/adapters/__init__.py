@@ -34,7 +34,6 @@ from app.jobsearch.adapters._common import (
     AdapterError,
     Detailed,
     Listing,
-    Probed,
     _loose_date,
     _mode,
     _posting,
@@ -52,7 +51,7 @@ from app.jobsearch.adapters.unread import UNREAD
 from app.sites import registry
 
 __all__ = ["ADAPTERS", "ENOUGH_READ", "PAGE_REPEATED", "READERS", "SYSTEMS", "TIME_RAN_OUT", "UNREAD", "Adapter",
-           "AdapterError", "Address", "Ask", "Asked", "Detailed", "Listing", "POSTING_ONLY", "Probed", "System",
+           "AdapterError", "Address", "Ask", "Asked", "Detailed", "Listing", "POSTING_ONLY", "System",
            "Wanted",
            "_loose_date", "_mode", "_posting", "html_to_text", "id_like", "job_posting", "main_text", "page_facts",
            "page_text", "parse_comp", "stopped_at"]
@@ -66,13 +65,15 @@ def _in_order(readers: list[Adapter]) -> dict[str, Adapter]:
 
 
 _HOOKED, _HOOKED_POSTING_ONLY = _hooked()
+_FEEDS = _feeds()
 #: Every job system the app has a reader for, by its key, in the order `ats.parse` asks them (`ats.SYSTEMS`). The plain
 #: feeds are made from their runbooks (`feeds.py`), the rest from the hooks their runbooks name (`hooked.py`).
-ADAPTERS: dict[str, Adapter] = _in_order([*_HOOKED, *_feeds()])
+ADAPTERS: dict[str, Adapter] = _in_order([*_HOOKED, *(a for a in _FEEDS if not a.runbook.flags.posting_only)])
 #: A job system whose one posting is read by code but whose list is not (a list route its robots.txt disallows). It is
 #: NOT in `ADAPTERS`, which means "the night reads this system's board": it has a reader for `ats.parse` ->
 #: `Link.read` -> `postings.read_link` and nothing else. Its runbook says so (`flags.posting_only`).
-POSTING_ONLY: dict[str, Adapter] = {a.key: a for a in _HOOKED_POSTING_ONLY}
+POSTING_ONLY: dict[str, Adapter] = {
+    a.key: a for a in [*_HOOKED_POSTING_ONLY, *(a for a in _FEEDS if a.runbook.flags.posting_only)]}
 #: What `ats` asks, made once here when this package is imported and never rebound or changed: the readers alone, and
 #: every job system, readers first, in the order `ats.parse` asks them. `ats` loads them lazily, at the first question
 #: put to it, and that can come while a test has `ADAPTERS` stood in for, as many tests do for the code that reads a

@@ -593,3 +593,11 @@ async def test_what_an_agent_reads_of_a_role_says_whether_it_is_sourced_and_wher
     assert (sourced["sourced"], sourced["role"]["source_kind"]) == (True, "employer")
     assert sourced["role"]["source_url"] == "https://jobs.example.test/fabrikam"
     assert (bare["sourced"], bare["role"]["source_url"], bare["role"]["source_kind"]) == (False, None, None)
+
+
+@pytest.mark.parametrize("link", ["https://careers.ndlsolutions.test/jobs/4012", "https://careers.xndlx.test/jobs/4012"],
+                         ids=["initials starting a longer label", "initials inside a longer label"])
+def test_initials_inside_a_longer_label_of_the_host_do_not_make_it_the_employers_site(link):
+    employer = _employer(name="Northern Dynamic Logistics")
+    assert sourcing.learn_careers_page(employer, link) is False
+    assert employer.careers_url is None

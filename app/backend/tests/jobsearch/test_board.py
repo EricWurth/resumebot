@@ -13,7 +13,7 @@ from app.jobsearch.pipeline import board
 from app.jobsearch.pipeline import row as role_row
 from app.models.work import TrailEvent
 from tests.builders import counted, rank_roles
-from tests.support import OWNER, fake_go_window
+from tests.support import OWNER, fake_open_links
 
 
 def role(slug, fit=3, days_old=1, **extra):
@@ -142,7 +142,7 @@ async def test_go_refuses_a_request_that_is_not_from_this_machine(client, monkey
     from app.jobsearch.browser import go_status
 
     opened = []
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window(opened))
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links(opened))
     monkeypatch.setattr(go_status, "THIS_MACHINE", ("10.0.0.9",))
     reply = await client.post("/api/v1/apply/go")
     assert reply.status_code == 403 and opened == []
@@ -239,7 +239,7 @@ async def test_moving_a_role_changes_its_column_and_is_written_to_the_trail(clie
 
 
 async def test_moving_a_read_role_to_ready_to_launch_needs_no_packet(client):
-    await _add(role("nopacket", **counted()))
+    await _add(role("nopacket", apply_url="https://careers.example.test/open/nopacket", **counted()))
     role_id = await _id_of("nopacket")
     moved = await client.post(f"/api/v1/roles/{role_id}/move", json={"to": "ready_to_launch"})
     assert moved.status_code == 200 and moved.json()["status"] == "ready_to_launch" and moved.json()["packet"] is None
@@ -316,7 +316,8 @@ async def test_the_closed_column_read_by_a_reason_holds_only_the_roles_under_it(
 
 
 async def test_a_closed_role_moves_back_to_where_it_was_with_its_reason_and_its_gates_stop_gone(client):
-    await _add(role("g", status="landing_zone"), role("n", status="ready_to_launch", **counted()))
+    await _add(role("g", status="landing_zone"), role("n", status="ready_to_launch", apply_url="https://careers.example.test/open/n",
+                                              **counted()))
     gated, ended = await _id_of("g"), await _id_of("n")
     async with db.session_factory()() as session:
         row = await session.get(Opportunity, gated)

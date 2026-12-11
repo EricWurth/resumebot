@@ -27,7 +27,7 @@ from app.jobsearch.pipeline import dial_hold, placement
 from app.jobsearch.postings import cleansed, raw_copies
 from app.timeutil import owner_today
 from tests.builders import counted
-from tests.support import OWNER, load_profile
+from tests.support import NO_SCREEN, OWNER, PROFILE, load_profile
 
 NOW = datetime.now(UTC)
 SECOND = stages.SECOND_IMPRESSION
@@ -35,9 +35,13 @@ SECOND = stages.SECOND_IMPRESSION
 #: Oakfield passes as "hybrid or in person" and fails as in person, and one in Riverton is in none of the places.
 GATES = {"location": {"remote": {"on": True}, "hybrid": {"on": True, "locations": ["Oakfield"]},
                       "in_person": {"on": True, "locations": ["Fairview"]}}}
-#: A posting that states no way of working, whole enough to read.
+#: A posting that states no way of working, whole enough to read (`cleansed.MIN_TEXT` characters or more: a thin copy is
+#: no whole posting since the gate's `whole_copy` is `cleansed.whole`).
 SILENT = ("Programs Lead\n\nAbout the job\nLead the programs team and keep the books in order.\n"
-          "What the job needs\n- Five years of programs experience\n")
+          "What the job needs\n- Five years of programs experience\n"
+          "- Plain writing, steady habits and care with budgets and deadlines\n"
+          "- Patience with many small tasks that arrive together and must each be finished\n"
+          "What the team offers\n- A calm office, a fair schedule and a manager who answers questions\n")
 SAYS_REMOTE_IN_WORDS = SILENT + "This is a fully remote position.\n"
 #: What the gate-facts step leaves of a role it has read to the end: settled, with the mark that says no ask for the way
 #: of working was left outstanding and the posting's copy was whole and said nothing of one (`gate_facts.process`).
@@ -63,7 +67,7 @@ async def _world(slug: str, location: str | None, *, mode: str | None = None, te
             session.add(JobPosting(
                 owner=OWNER, employer_id=employer.id, ats="tenantone", ext_id=slug, company=role.company,
                 title=role.title, match_key=role.match_key, first_seen=NOW, last_seen=NOW, links=[], location="x",
-                url=f"https://jobs.example.test/{slug}", opportunity_id=role.id, text=text))
+                url=f"https://jobs.example.test/{slug}", opportunity_id=role.id))
             raw = RawPosting(owner=OWNER, source_id=employer.id, reader="legacy", kind="legacy", ext_id=slug,
                              fetched_at=NOW, body=b"x", body_sha256=slug.ljust(64, "0"), body_bytes=1, no_raw=True)
             session.add(raw)
@@ -168,10 +172,10 @@ async def test_a_listing_nobody_has_read_assumes_nothing(js):
     """A posting at a board read, or a report from a reader, is a listing: it has not been read, so nothing it does not
     say is assumed (the unknown passes, and the text is read later)."""
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, gates=copy.deepcopy(GATES))
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN}, gates=copy.deepcopy(GATES))
         rules = await gating.rules(session, OWNER)
         posting = JobPosting(owner=OWNER, ats="tenantone", ext_id="x", company="Firm", title="Lead",
-                             location="Riverton, OH", first_seen=NOW, last_seen=NOW, links=[], text=SILENT)
+                             location="Riverton, OH", first_seen=NOW, last_seen=NOW, links=[])
         assert gating.check(gating.posting_subject(posting, None), rules) is None
         assert gating.check(gating.report_subject({"company": "Firm", "location": "Riverton, OH", "title": "Lead"},
                                                   None, None), rules) is None
@@ -234,7 +238,7 @@ async def test_the_haiku_read_is_asked_for_the_way_before_the_assumption_stops_a
     """Old: the gate was undecided, so the way was asked and the role waited. Still so: the step does not stop the role
     on a way it has not finished looking for, whatever its stored state says; a Haiku answer that finds none ends the
     wait and the role is stopped on the assumption, and one that finds a way is judged on that way."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("role", "Riverton, OH", gate=None)
     await _world("found", "Riverton, OH", gate=None, text=SILENT + "Team members work from anywhere.\n")
     outcome, role = await _read()
@@ -262,7 +266,7 @@ async def test_the_haiku_read_is_asked_for_the_way_before_the_assumption_stops_a
 async def test_a_changed_text_is_asked_for_its_way_again_whatever_state_the_role_was_settled_in(js, monkeypatch):
     """A role the step settled earlier holds a settled state while its changed text is read once more: the ask is made
     on the place as the posting states it, never on the assumed on-site that its old state would have armed."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("role", "Riverton, OH", gate={"state": gate_facts.SETTLED, "fp": "an older text"})
     outcome, role = await _read()
     assert outcome.state == gate_facts.WAITS and role.status == SECOND
@@ -357,7 +361,7 @@ async def test_a_denial_of_remote_work_in_the_text_is_no_statement_of_a_way(js):
 
 
 async def test_the_haiku_read_goes_first_for_a_posting_that_says_hybrid_in_words_code_does_not_read(js, monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("role", "Riverton, OH", gate=None, text=HYBRID_POLICY)
     outcome, role = await _read()
     assert outcome.state == gate_facts.WAITS and role.status == SECOND
@@ -419,7 +423,7 @@ async def test_a_role_read_before_the_way_was_looked_for_is_asked_first_and_not_
     roles the assumption stopped on a large database) failed as on site with no read of the way ever made. New: a
     settled role with no `way` mark is due (`stale`), and the read puts it back to a Haiku read of the way before it is
     judged."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("role", "Riverton, OH", gate=None)
     await _earlier_read(haiku={"asks": ["pay"], "handed": 1, "answered": NOW.isoformat()})
     async with db.session_factory()() as session:
@@ -434,7 +438,7 @@ async def test_a_role_read_before_the_way_was_looked_for_is_asked_first_and_not_
 
 
 async def test_a_role_asked_the_way_before_is_not_asked_again_and_is_judged_once_marked(js, monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("role", "Riverton, OH", gate=None)
     await _earlier_read(haiku={"asks": ["place", "work_mode"], "handed": 1, "answered": NOW.isoformat()})
     outcome, role = await _read()
@@ -458,7 +462,7 @@ async def test_a_role_read_before_the_mark_is_marked_and_stopped_when_no_read_is
 async def test_a_role_stopped_for_another_gate_before_its_way_was_asked_is_asked_when_it_comes_back(js, monkeypatch):
     """A stop made before the asks (the role's state is `gated`) says nothing of the way: a role the re-gate releases
     carries no mark and is read again."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("role", "Riverton, OH", gate=None)
     await _earlier_read(state=gate_facts.GATED, stop="compensation")
     outcome, role = await _read()
@@ -481,7 +485,7 @@ async def test_the_re_gate_keeps_a_role_the_assumption_stopped_where_it_is(js):
 
 
 async def test_the_step_ends_a_read_with_the_mark_and_the_answers_end_theirs(js, monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("role", "Riverton, OH", gate=None, text=SILENT + "Team members work from anywhere.\n")
     await _world("fair", "Fairview, OH", gate=None)
     outcome, fair = await _read("fair")
@@ -507,7 +511,7 @@ async def test_a_role_that_passes_as_hybrid_or_in_person_and_fails_as_in_person_
     """Old: the Haiku read was asked the way only when the place was undecided as the posting states it, so a town in
     the owner's hybrid places (passing for want of a way) went from pass to fail with no ask. New: it is asked when the
     assumed verdict differs from the stated one; a town that passes either way is not."""
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
     await _world("hybrid", "Oakfield, OH", gate=None)
     await _world("fair", "Fairview, OH", gate=None)
     outcome, hybrid = await _read("hybrid")

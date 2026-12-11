@@ -19,11 +19,15 @@ said in plain words that hold neither the login nor anything the server answered
 
 from __future__ import annotations
 
+import functools
 import imaplib
 import re
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, timedelta
+
+from app import db
+from app.jobsearch.work import clock, functions, resources
 
 #: How much of each message's text is read, in bytes. A notice's markup can be most of its first few thousand bytes,
 #: and what the message says comes after it.
@@ -40,8 +44,6 @@ BODY_HEADER_FIELDS = f"{HEADER_FIELDS} CONTENT-TYPE CONTENT-TRANSFER-ENCODING"
 #: How the folders are searched: `terms` asks the server for the words in subject or body (any IMAP server);
 #: `x_gm_raw` asks in the server's own search language (`X-GM-RAW`; `providers.yaml`: `search: x_gm_raw`).
 TERMS, X_GM_RAW = "terms", "x_gm_raw"
-#: The bulk-mail tabs a server that files mail into them is asked to leave out (offers, notifications).
-LEAVE_OUT_TABS = ("promotions", "social", "forums")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _ALLOWED = frozenset({"CAPABILITY", "LOGIN", "LIST", "EXAMINE", "UID", "LOGOUT", "NOOP"})
 _ALLOWED_UID = frozenset({"SEARCH", "FETCH"})
@@ -51,11 +53,13 @@ _LIST_LINE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$
 _MESSAGE_ID = re.compile(rb"(?im)^message-id:[ \t]*(<[^>\r\n]+>)")
 _UID = re.compile(rb"\bUID (\d+)")
 #: What a SEARCH may say outside quotes: these words, parentheses and dates. Anything quoted is only text to look for.
-_SEARCH_KEYS = frozenset({"SINCE", "BEFORE", "ON", "OR", "NOT", "ALL", "SUBJECT", "BODY", "TEXT", "X-GM-RAW"})
+_SEARCH_KEYS = frozenset({"SINCE", "BEFORE", "ON", "OR", "NOT", "ALL", "SUBJECT", "BODY", "TEXT", "FROM", "X-GM-RAW"})
 _SEARCH_TOKEN = re.compile(r'\s*(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|\(|\)|[A-Za-z0-9-]+)')
 _SEARCH_DATE = re.compile(r"\d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{4}")
 #: A word a search may be asked for: letters, digits and a hyphen (the data file holds nothing else).
 _SEARCH_WORD = re.compile(r"[A-Za-z0-9-]+")
+#: A sender a search may be asked for: plain lower-case letters only (an employer's name squeezed of its spaces).
+_SENDER_WORD = re.compile(r"[a-z]+")
 
 
 class MailReadError(Exception):
@@ -98,12 +102,40 @@ def _check(name: str, args: tuple) -> None:
                 raise ReadOnlyViolation("a fetch must peek, so no message is marked seen")
 
 
+def _mail_work(fn):
+    """A step of the mail read is `mail` work: tagged, and in one time span of the night's ledger."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with functions.doing(functions.MAIL), clock.span(functions.MAIL):
+            return fn(*args, **kwargs)
+
+    return run
+
+
 class _Guard:
     """Mixed into the connection classes: refuse anything but the read-only commands before it is sent."""
 
     def _command(self, name, *args):  # imaplib's own signature
         _check(name, args)
         return super()._command(name, *args)
+
+    # The bytes the connection sends and reads, counted for the night's resources under `mail` (`work/resources.py`;
+    # the socket's own bytes as the protocol carried them, a count of sizes only).
+    def send(self, data):
+        resources.imap_bytes(0, len(data))
+        return super().send(data)  # pyright: ignore[reportAttributeAccessIssue]
+
+    def read(self, size):
+        with clock.wait("net"):
+            data = super().read(size)  # pyright: ignore[reportAttributeAccessIssue]
+        resources.imap_bytes(len(data), 0)
+        return data
+
+    def readline(self):
+        with clock.wait("net"):
+            line = super().readline()  # pyright: ignore[reportAttributeAccessIssue]
+        resources.imap_bytes(len(line), 0)
+        return line
 
 
 class _PlainIMAP(_Guard, imaplib.IMAP4):
@@ -171,6 +203,10 @@ def _term(word: str) -> str | None:
     return word if _SEARCH_WORD.fullmatch(word) else None
 
 
+def _sender(word: str) -> str | None:
+    return word if _SENDER_WORD.fullmatch(word) else None
+
+
 def _or_tree(keys: list[str]) -> str:
     """`keys` joined by IMAP's two-operand OR, as a balanced tree (a long chain is as deep as it is long, and servers
     differ in how deep they go)."""
@@ -181,21 +217,34 @@ def _or_tree(keys: list[str]) -> str:
     return f"OR {f'({left})' if left.startswith('OR ') else left} {f'({right})' if right.startswith('OR ') else right}"
 
 
-def terms_search(since: date, stems: list[str] | tuple[str, ...]) -> str:
+def terms_search(since: date, stems: list[str] | tuple[str, ...], senders: Sequence[str] = ()) -> str:
     """The SEARCH for any IMAP server: mail from `since` whose subject or body has any of the words (a server
-    matches a part of a word, so a stem finds its forms). Words that are not plain letters and digits are left out."""
+    matches a part of a word, so a stem finds its forms), or whose sender has one of `senders` (the employers of the
+    roles in play, docs/PRD.md 14.3). Words that are not plain letters and digits, and senders that are not plain
+    lower-case letters, are left out."""
     keys = [k for w in stems if _term(w) for k in (f'SUBJECT "{w}"', f'BODY "{w}"')]
+    keys += [f'FROM "{s}"' for s in senders if _sender(s)]
     if not keys:
         return f"SINCE {_imap_date(since)}"
     return f"SINCE {_imap_date(since)} {_or_tree(keys)}"
 
 
-def raw_search(since: date, words: list[str] | tuple[str, ...]) -> str:
+def raw_search(since: date, words: list[str] | tuple[str, ...], leave_out: Sequence[str] = (),
+               senders: Sequence[str] = ()) -> str:
     """The text of a search in the server's own language (`X-GM-RAW`, answered as the provider's search box would):
-    mail from `since` with any of the words, leaving out the promotions, social and forums tabs."""
-    terms = " OR ".join(w for w in words if _term(w))
-    leave_out = " ".join(f"-category:{tab}" for tab in LEAVE_OUT_TABS)
-    return f"after:{since:%Y/%m/%d} ({terms}) {leave_out}" if terms else f"after:{since:%Y/%m/%d} {leave_out}"
+    mail from `since` with any of the words, leaving out the tabs named in `leave_out` (the owner's,
+    `Settings.mail_leave_out_tabs`; plain words only). A provider's search matches whole words, so `words` are whole
+    words; each of `senders` (plain lower-case letters only) is asked as `from:`."""
+    terms = " OR ".join([*(w for w in words if _term(w)), *(f"from:{s}" for s in senders if _sender(s))])
+    left_out = " ".join(f"-category:{tab}" for tab in leave_out if _term(tab))
+    return f"after:{since:%Y/%m/%d} ({terms}) {left_out}" if terms else f"after:{since:%Y/%m/%d} {left_out}"
+
+
+def invite_search(since: date) -> str:
+    """The text of the second search a Gmail-style server (`X-GM-RAW`) is asked: mail from `since` with a calendar
+    invite attached (docs/PRD.md 14.3), whatever its subject or sender. A general IMAP server has no clean equivalent
+    (its search cannot see an attachment's name), so it asks nothing extra."""
+    return f"after:{since:%Y/%m/%d} filename:ics"
 
 
 def _uids(data) -> list[int]:
@@ -245,18 +294,23 @@ class Inbox:
        does the filtering, so nothing else is downloaded), then only the headers of what matched, in batches.
     2. `read_bodies`: a bounded slice of the text of the messages named, one by one.
 
-    `matched`, `headers` and `bodies` count messages for each step. Use it as a context manager."""
+    `matched`, `headers` and `bodies` count messages for each step, and `skipped` counts the answers the server gave
+    that were not OK (a folder that would not open, a search or a fetch it refused): such a read is `partial`, and so
+    is one whose search matched messages and fetched no header. Use it as a context manager."""
 
     def __init__(
         self, login, *, secure: bool = True, batch: int = BATCH, body_bytes: int = BODY_BYTES,
     ) -> None:
         self.batch, self.body_bytes = batch, body_bytes
-        self.matched = self.headers = self.bodies = 0
+        self.matched = self.headers = self.bodies = self.skipped = 0
         self._seen_ids: set[int] = set()
+        #: The (folder, uid) of mail found by the invite search; set before any header is handed over.
+        self.invites: set[Ref] = set()
         # A search over years of a big mailbox can answer with one line of every message's number: past imaplib's
         # 1,000,000-character limit, which reads as "the connection dropped". This runs
         # only in the reader's own process, so raising the limit touches nothing else.
         imaplib._MAXLINE = max(imaplib._MAXLINE, MAX_REPLY_LINE)
+        db.outside_transaction(f"an IMAP connection to {login.host}")
         try:
             if secure:
                 self.conn = _SecureIMAP(
@@ -281,6 +335,12 @@ class Inbox:
             self.close()
             raise
 
+    @property
+    def partial(self) -> bool:
+        """Whether what was read is not all the server holds for the search: an answer that was not OK was skipped, or
+        messages matched and no header came back (a server that went quiet looks like an empty mailbox otherwise)."""
+        return self.skipped > 0 or (self.matched > 0 and self.headers == 0)
+
     def __enter__(self) -> Inbox:
         return self
 
@@ -293,28 +353,44 @@ class Inbox:
         except Exception:  # closing a connection that is already gone
             pass
 
-    def _search(self, since: date, flavour: str, stems, words) -> list[int]:
+    def _search(self, since: date, flavour: str, stems, words, leave_out: Sequence[str] = (),
+                senders: Sequence[str] = ()) -> list[int]:
         """One `UID SEARCH` in the folder that is open. A server that doesn't know that search is asked the
         general way."""
         if flavour == X_GM_RAW:
             try:
-                typ, found = self.conn.uid("SEARCH", "X-GM-RAW", _quote(raw_search(since, words)))
+                typ, found = self.conn.uid("SEARCH", "X-GM-RAW", _quote(raw_search(since, words, leave_out, senders)))
             except imaplib.IMAP4.error:
                 typ, found = "NO", None
             if typ == "OK":
                 return _uids(found)
-        typ, found = self.conn.uid("SEARCH", terms_search(since, stems))
+        typ, found = self.conn.uid("SEARCH", terms_search(since, stems, senders))
+        if typ != "OK":
+            self.skipped += 1
+            return []
+        return _uids(found)
+
+    def _invite_ids(self, since: date) -> list[int]:
+        """The second search of a Gmail-style server: mail with a calendar invite attached. A refusal or an error
+        leaves the main read as it was."""
+        try:
+            typ, found = self.conn.uid("SEARCH", "X-GM-RAW", _quote(invite_search(since)))
+        except imaplib.IMAP4.error:
+            return []
         return _uids(found) if typ == "OK" else []
 
+    @_mail_work
     def read_headers(
         self, since: date, on_message: Callable[[bytes, Ref | None], None],
         on_progress: Callable[[int], None] | None = None, *, flavour: str = TERMS,
         stems: list[str] | tuple[str, ...] = (), words: list[str] | tuple[str, ...] = (),
+        leave_out: Sequence[str] = (), senders: Sequence[str] = (),
     ) -> int:
-        """Search the folders for `stems` (or, for `x_gm_raw`, `words`) from `since` and hand each match's header
-        block to `on_message` with its place. The inbox and the folders marked all mail or archive are searched; with
-        `x_gm_raw` the all-mail folder, which holds everything, is searched alone. A message found in two folders is
-        handed over once. Returns how many were.
+        """Search the folders for `stems` (or, for `x_gm_raw`, `words`), and mail from `senders` (the
+        employers in play), from `since` and hand each match's
+        header block to `on_message` with its place. The inbox and the folders marked all mail or archive are searched;
+        with `x_gm_raw` the all-mail folder, which holds everything, is searched alone. A message found in two folders
+        is handed over once. Returns how many were.
 
         The server's `SINCE` is the day it filed a message, by its own clock; the day the owner gives a message
         (`message.from_bytes`) can be the day after, so the search starts a day earlier than `since` and the caller
@@ -327,12 +403,18 @@ class Inbox:
             for name in names:
                 typ, _ = self.conn.select(_quote(name), readonly=True)  # EXAMINE: nothing can be changed
                 if typ != "OK":
+                    self.skipped += 1
                     continue
-                ids = self._search(since - timedelta(days=1), flavour, stems, words)
+                ids = self._search(since - timedelta(days=1), flavour, stems, words, leave_out, senders)
+                if flavour == X_GM_RAW:
+                    invites = self._invite_ids(since - timedelta(days=1))
+                    self.invites.update((name, n) for n in invites)
+                    ids = [*ids, *(n for n in invites if n not in set(ids))]
                 self.matched += len(ids)
                 for i in range(0, len(ids), self.batch):
                     typ, data = self.conn.uid("FETCH", ",".join(str(n) for n in ids[i : i + self.batch]), fetch)
                     if typ != "OK":
+                        self.skipped += 1
                         continue
                     for uid, raw in _messages(data):
                         key = _MESSAGE_ID.search(raw)
@@ -351,6 +433,7 @@ class Inbox:
             raise MailReadError("The connection to the inbox dropped before it was all read. Try again.") from None
         return self.headers
 
+    @_mail_work
     def read_bodies(self, wanted: dict[str, list[int]], on_message: Callable[[bytes, Ref | None], None]) -> int:
         """Fetch the first `body_bytes` of the text of each message in `wanted` (`{folder: [uid]}`), with the
         headers a reader needs, and hand each to `on_message`. Returns how many were."""
@@ -361,10 +444,12 @@ class Inbox:
                     continue
                 typ, _ = self.conn.select(_quote(name), readonly=True)
                 if typ != "OK":
+                    self.skipped += 1
                     continue
                 for i in range(0, len(uids), self.batch):
                     typ, data = self.conn.uid("FETCH", ",".join(str(n) for n in uids[i : i + self.batch]), fetch)
                     if typ != "OK":
+                        self.skipped += 1
                         continue
                     for uid, raw in _messages(data):
                         self.bodies += 1

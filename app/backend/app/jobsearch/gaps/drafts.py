@@ -74,6 +74,21 @@ async def late(session: AsyncSession, owner: str, draft: GapDraft, now: datetime
     return None
 
 
+def _old(owner: str, now: datetime):
+    """What makes a request one kept long enough: `expire` drops it, `owed_old` asks whether there is one."""
+    return (GapDraft.owner == owner, GapDraft.created_at < now - KEEP_FOR)
+
+
+async def owed_late(session: AsyncSession, owner: str) -> bool:
+    """Whether a request is open, the only kind `expire` can fail as late (a read)."""
+    return await job_queue.has_open(session, GapDraft, owner, working=WORKING, waiting=WAITING)
+
+
+async def owed_old(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire` has a request to drop (a read)."""
+    return await session.scalar(select(GapDraft.id).where(*_old(owner, now or datetime.now(UTC))).limit(1)) is not None
+
+
 async def expire(session: AsyncSession, owner: str, now: datetime | None = None, *, fail_late: bool = True,
                  drop_old: bool = True) -> None:
     """Fail the requests that took too long and drop the ones kept long enough. Run before any read of the requests. The
@@ -81,8 +96,7 @@ async def expire(session: AsyncSession, owner: str, now: datetime | None = None,
     now = now or datetime.now(UTC)
     if drop_old:
         with queue.exempt("requests kept long enough are only tidied: no loop reads them, the screen does"):
-            await session.execute(
-                delete(GapDraft).where(GapDraft.owner == owner, GapDraft.created_at < now - KEEP_FOR))
+            await session.execute(delete(GapDraft).where(*_old(owner, now)))
     if not fail_late:
         return
     open_drafts = (await session.scalars(

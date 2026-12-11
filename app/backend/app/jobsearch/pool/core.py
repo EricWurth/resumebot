@@ -3,18 +3,20 @@
 A session of the pool (`session_kinds.py`) used to be handed only what was already queued: research when the
 nightly mission had run, packets when 3 AM came. Now, when one checks in and nothing is queued, the app's own pass
 (`session_kinds.pull`) picks the next job on a reader and takes the writer's turn only to start it
-(`pull.start_next`), in the pool's order: a packet for a Needs Drafted role
-with none, research for a sourced role not yet researched, an employer to look up, a search. Every job is started
-by the starter the mission uses (`packets.start`, `analysis.start`, `employer_research.start`,
+(`pull.start_next`), in the pool's order: research for a sourced role not yet researched, an employer to look up, a
+search. Packets are not started here: they are built when the owner presses Go or Build now, never ahead of time
+(`queue_kind` counts only what is already asked for). Every job is started
+by the starter the mission uses (`analysis.start`, `employer_research.start`,
 `scout.start_search`), so it runs exactly as the mission's would. The missions keep their schedules as a safety net.
 
 Every limit stays: peak hours, the global pause and Claude's usage limit are `availability.barred`; the claims are
 inside each starter (a job is never queued twice); one session per site is the claims' own rule; a paused kind is
-skipped. The per-night counts the owner set still bind: the packets a night (Forge's `count`, over the last 24 hours),
-the roles researched a night (Analyse's `target`) and the employers researched a night (Research's `target`), counted
-from the start of the owner's off-hours window (`_night_began`), and a search is started only when none has begun
-since it. Site learning is never started here (the Scout mission's night
-and the owner's switches do): what is queued is handed out first.
+skipped. The per-night counts the owner set still bind: the roles researched a night (Analyse's `target`) and the
+employers researched a night (Research's `target`), counted
+from the start of the owner's calendar day (`_day_began`), and a search is started only when none has begun
+since it. Site learning is started here only by the owner's Run now
+(`queue_kind(manual=True)`, `run_kind`); a pull never starts it, and the Scout mission's night and the owner's switches
+do: what is queued is handed out first.
 
 A kind is `learner` (site learning), `researcher` (research of roles and employers), `writer` (packets),
 `title_checker` (the tagging of roles and the header-line reads), `search`, and the browser's two: `browser_reader`, the
@@ -27,18 +29,19 @@ flush; the route commits."""
 
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import egress
 from app.agents import roster
 from app.jobsearch import facts, limits, off_turn
 from app.jobsearch.actors import BY_OWNER, CODE_CHECKER
 from app.jobsearch.browser import pace as browser_pace
 from app.jobsearch.browser import queue as browser_queue
-from app.jobsearch.fetch import polite
+from app.jobsearch.fetch import light_check, polite
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import Employer, Opportunity, Packet, SearchRun
@@ -49,7 +52,7 @@ from app.jobsearch.postings import sourced as sourcing
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis, line, rank
 from app.jobsearch.research import employer as employer_research
-from app.jobsearch.work import availability, queue
+from app.jobsearch.work import availability, heartbeat, queue
 from app.jobsearch.work import hours as night
 from app.jobsearch.work.session_kinds import (
     AGENT_KINDS,
@@ -87,11 +90,15 @@ ASKED = "asked:"
 #: of a kind only for `ASK_STANDS` after (`owner_running`). Unlike the ask above, a hand-out does not use it up. A row
 #: too (the fact `owner_asked:<kind>`, whose text is when), written in the transaction of the owner's click.
 OWNER_ASKED = "owner_asked:"
-#: Why the browser jobs cannot run now (the user's everyday Chrome is closed, remote debugging is off, or Chrome's
-#: prompt was not allowed), as the runners last said it (`note_browser`), in the one line Wake up and Run show. It is a
-#: row (the fact of this key, `facts.py`): the engine is told and the page says it. It stays until a runner says the
-#: browser is back, through a restart of either program too.
-BROWSER_DOWN = "browser_down"
+#: The two ways an owner's start is kept beside `owner_asked:<group>`, so a group shared by several missions (the
+#: researcher group: the mail, the coach, the analysis, the employer research) is lifted whole only by an ask for the
+#: kind itself: `owner_kind:<kind>` (Run now on the kind) and `owner_mission:<key>` (Run now on one mission, which
+#: lifts the grids of that mission's own work alone: `Ctx.started_for`). Each is when, as `owner_asked` is.
+OWNER_KIND = "owner_kind:"
+OWNER_MISSION = "owner_mission:"
+#: The owner's own save of a profile asks for one step of the pull alone (`owner_step:<step>`, when, as `owner_asked`
+#: is): the re-ranking it asks for is handed out at any hour, and nothing else on that grid is (docs/PRD.md 2.57.4).
+OWNER_STEP = "owner_step:"
 
 
 class NoSuchKind(Exception):
@@ -115,12 +122,14 @@ async def pause(session: AsyncSession, owner: str, kind: str) -> None:
     if check_kind(kind) not in await paused_kinds(session, owner):
         session.add(AgentKindPause(owner=owner, kind=kind))
         await session.flush()
+        heartbeat.say("pool.pause", kind=kind)
     # A paused browser kind's sessions finish the item each holds; the door then tells them to stop.
 
 
 async def resume(session: AsyncSession, owner: str, kind: str) -> None:
     await session.execute(delete(AgentKindPause).where(AgentKindPause.owner == owner,
                                                        AgentKindPause.kind == check_kind(kind)))
+    heartbeat.say("pool.resume", kind=kind)
     # Resuming a kind makes the work queued for it ready for a session again.
     queue.post_all(session, owner, [(queue.POOL_OWED, [""]),
                                     *((queue.ready(k.name), [""]) for k in SESSION_KINDS if k.group == kind)],
@@ -131,6 +140,8 @@ async def resume(session: AsyncSession, owner: str, kind: str) -> None:
 async def set_global_pause(session: AsyncSession, owner: str, paused: bool) -> None:
     """Pause or resume every kind at once: the scout connection's pause, the one the Agents page already has."""
     conn = await roster.connection_by_slug(session, owner, roster.SCOUT) or await roster.ensure_roster(session, owner)
+    if conn.paused != paused:
+        heartbeat.say("pool.global_pause", on=paused)
     conn.paused = paused
     await session.flush()
     # Browser workers finish the item each holds; the door then tells them to stop.
@@ -171,30 +182,29 @@ async def set_active_sessions(session: AsyncSession, owner: str, count: int | No
         budget_words = "no limit" if nightly is None else f"${nightly:,.0f}"
         why = f"set how many sessions may work at once: {count}; nightly budget: {budget_words}"
         await profile_store.save(session, owner, "settings", saved, by=BY_OWNER, why=why)
+        heartbeat.say("pool.limits", sessions=count, budget_usd=nightly)
     return count
 
 
 # --- what is waiting, and the night's counts ------------------------------------------------------------------------
 
 
-async def _night_began(session: AsyncSession, owner: str) -> datetime:
-    """Where the night's quotas count from: the start of the owner's off-hours window they are in, or the last that
-    began (so a day's work counts to the night it belongs to), not a rolling 24 hours, which would count last night's
-    late work against tonight's start. A window of every hour has no start: the last 24 hours."""
-    now = utc_now()
-    return night.off_hours_began((await profile_store.current(session, owner)).settings, now) or now - DAY
+async def _day_began(session: AsyncSession, owner: str) -> datetime:
+    """Where the night's quotas count from: the start of the owner's calendar day (a night is one calendar day, the
+    owner, 2026-11-28), not a rolling 24 hours, which would count yesterday's late work against today's start."""
+    return night.day_start(night.day_of(utc_now()))
 
 
 async def _research_room(session: AsyncSession, owner: str) -> int:
     used = int(await session.scalar(select(func.count(Opportunity.id)).where(
-        Opportunity.owner == owner, Opportunity.analysis_asked_at >= await _night_began(session, owner),
+        Opportunity.owner == owner, Opportunity.analysis_asked_at >= await _day_began(session, owner),
         line.not_owners())) or 0)
     return limits.left(int((await missions.standing(session, owner, missions.ANALYSE)).settings["target"]), used)
 
 
 async def _employers_room(session: AsyncSession, owner: str) -> int:
     used = int(await session.scalar(select(func.count(Employer.id)).where(
-        Employer.owner == owner, Employer.research_asked_at >= await _night_began(session, owner))) or 0)
+        Employer.owner == owner, Employer.research_asked_at >= await _day_began(session, owner))) or 0)
     return limits.left(int((await missions.standing(session, owner, missions.RESEARCH)).settings["target"]), used)
 
 
@@ -211,20 +221,19 @@ async def _employers_to_research(session: AsyncSession, owner: str) -> list[Empl
 
 async def _search_in_the_day(session: AsyncSession, owner: str) -> bool:
     return await session.scalar(select(SearchRun.id).where(
-        SearchRun.owner == owner, SearchRun.started_at >= await _night_began(session, owner)).limit(1)) is not None
-
-
-#: How long an idle pool leaves between searches for new roles (a round for titles or reads waiting is never held)
-#: when the Scout mission has no "every N hours" schedule.
-IDLE_ROUND_GAP = timedelta(hours=4)
+        SearchRun.owner == owner, SearchRun.started_at >= await _day_began(session, owner)).limit(1)) is not None
 
 
 async def _idle_gap(session: AsyncSession, owner: str) -> timedelta:
     """The least time between the end of one round and an idle pool starting the next: the Scout mission's "every N
-    hours" when it has one, else `IDLE_ROUND_GAP`."""
+    hours" when it has one, else the owner's "Gap between searches with no schedule" (Missions, Scout; a round for
+    titles
+    or reads waiting is never held)."""
     schedule = (await missions.standing(session, owner, missions.SCOUT)).schedule
     hours = schedule.get("hours") if schedule.get("kind") == "every" else None
-    return timedelta(hours=float(hours)) if hours else IDLE_ROUND_GAP
+    if hours:
+        return timedelta(hours=float(hours))
+    return timedelta(hours=(await profile_store.current(session, owner)).settings.idle_search_gap_hours)
 
 
 async def _round_can_start(session: AsyncSession, owner: str, *, idle: bool = True) -> bool:
@@ -307,7 +316,8 @@ async def _employer_queued_untaken(session: AsyncSession, owner: str) -> bool:
 
 #: How many postings one pull reads the description of, and the seconds it may take (code only, at the polite pace).
 DETAILS_PER_PULL, DETAILS_SECONDS = 60, 90
-#: The same for the read the pipeline's own turn makes (`schedule.pipeline_pass`): short, so a turn stays short, and
+#: The same for the read of the whole turn that tests and tools run (`schedule.pipeline_pass`,
+#: the whole turn for tests and tools; the app's own turn is `queued_turn`): short, so a turn stays short, and
 #: every 30 seconds, so a morning's few hundred roles that have no text have it within minutes.
 DETAILS_PER_TURN, DETAILS_TURN_SECONDS = 40, 40
 
@@ -373,24 +383,24 @@ async def run_kind(session: AsyncSession, owner: str, kind: str) -> dict:
     """The owner's Run now for one kind: its waiting work is queued, unless a limit holds everything
     (`availability.barred`) or the kind is paused."""
     check_kind(kind)
-    _counts.pop(owner, None)
     if (stop := await availability.barred(session, owner, availability.Question.POOL)) is not None:
+        heartbeat.say("pool.run_kind", kind=kind, queued=0, held="barred")
         return {"kind": kind, "queued": 0, "held": stop.words}
     paused = await paused_kinds(session, owner)
     if kind in paused:
+        heartbeat.say("pool.run_kind", kind=kind, queued=0, held="paused")
         return {"kind": kind, "queued": 0, "held": "this kind is paused"}
-    if kind in (BROWSER_READER, PATHFINDER) and (down := await browser_down(session, owner)) is not None:
-        await ask_browser(session, owner, kind)  # tried again at once: the owner may have just opened Chrome
-        return {"kind": kind, "queued": 0, "held": down}
     # The owner's own: it runs outside the off hours too (`owner_running`).
-    await facts.put(session, owner, OWNER_ASKED + kind, utc_now().isoformat())
+    at = utc_now().isoformat()
+    await facts.put(session, owner, OWNER_ASKED + kind, at)
+    await facts.put(session, owner, OWNER_KIND + kind, at)
     queued = await queue_kind(session, owner, kind, manual=True)
     # What holds the stage back may be the browser's to do: then the browser read is asked for too, and said.
     started = await browser_unblocks(session, owner, kind, paused)
     out = {"kind": kind, "queued": queued, "held": None}
+    heartbeat.say("pool.run_kind", kind=kind, queued=queued, browser_started=bool(started))
     if queued == 0 and (why := await blocked(session, owner, kind)) is not None:
-        down = await browser_down(session, owner) if started else None
-        out["blocked"] = f"{why}: {down}" if down else f"{why}: browser read started" if started else why
+        out["blocked"] = f"{why}: browser read started" if started else why
     return out
 
 
@@ -429,23 +439,6 @@ async def _rank_plan(session: AsyncSession, owner: str) -> rank.Batch | None:
 # --- the browser ------------------------------------------------------------------------------------------------------
 
 
-async def note_browser(session: AsyncSession, owner: str, why: str) -> None:
-    """A runner said whether the browser jobs can run (its idle word, or a browser session's end): `why` is the one
-    line that says what stops them, "" when nothing does. Kept as the fact `BROWSER_DOWN` in the caller's transaction,
-    and written only when it differs from what is kept: a runner says it every few minutes."""
-    why = " ".join(str(why or "").split())[:200]
-    kept = await facts.get(session, owner, BROWSER_DOWN)
-    if why and why != kept:
-        await facts.put(session, owner, BROWSER_DOWN, why)
-    elif not why and kept is not None:
-        await facts.drop(session, owner, BROWSER_DOWN)
-
-
-async def browser_down(session: AsyncSession, owner: str) -> str | None:
-    """Why the browser jobs cannot run now, or None when nothing a runner said stops them. It only reads."""
-    return await facts.get(session, owner, BROWSER_DOWN)
-
-
 async def ask_browser(session: AsyncSession, owner: str, kind: str, now: datetime | None = None) -> None:
     """The owner asked for a browser job (Run now, a Wake up): the next free session takes it when there is anything to
     do, without waiting for the read interval or the Pathfinder's pause between tries. The ask is the fact
@@ -462,7 +455,22 @@ async def owner_started_mission(session: AsyncSession, owner: str, key: str, now
     it is rolled back with it."""
     mission_kind = missions.kind_of(key)
     if mission_kind is not None and mission_kind.group is not None:
-        await facts.put(session, owner, OWNER_ASKED + mission_kind.group, (now or utc_now()).isoformat())
+        at = (now or utc_now()).isoformat()
+        await facts.put(session, owner, OWNER_ASKED + mission_kind.group, at)
+        await facts.put(session, owner, OWNER_MISSION + key, at)
+
+
+async def owner_started_step(session: AsyncSession, owner: str, step: str, now: datetime | None = None) -> None:
+    """The owner's own edit asked for one step of the pull (the rank, after a save of the profile): that step
+    alone is handed out at any hour for `ASK_STANDS`. No kind, mission or group is started. Written in the caller's
+    transaction."""
+    await facts.put(session, owner, OWNER_STEP + step, (now or utc_now()).isoformat())
+
+
+async def owner_step_running(session: AsyncSession, owner: str, step: str, now: datetime | None = None) -> bool:
+    """Whether `owner_started_step` stands for this step now. It only reads."""
+    at = _when(await facts.get(session, owner, OWNER_STEP + step))
+    return at is not None and _stands(at, now or utc_now())
 
 
 async def owner_started_at(session: AsyncSession, owner: str, kind: str) -> datetime | None:
@@ -474,7 +482,7 @@ async def owner_running(session: AsyncSession, owner: str, kind: str, now: datet
     """Whether the owner started work of this kind lately (Run now, Wake up, Go: `ASK_STANDS`), so the pool hands it
     out outside the owner's off hours too. It only reads."""
     at = await owner_started_at(session, owner, kind)
-    return at is not None and (now or utc_now()) - at < ASK_STANDS
+    return at is not None and _stands(at, now or utc_now())
 
 
 async def owners_running(session: AsyncSession, owner: str, now: datetime | None = None) -> set[str]:
@@ -482,7 +490,26 @@ async def owners_running(session: AsyncSession, owner: str, now: datetime | None
     now = now or utc_now()
     asked = await facts.get_many(session, owner, OWNER_ASKED)
     return {key[len(OWNER_ASKED):] for key, text in asked.items()
-            if (at := _when(text)) is not None and now - at < ASK_STANDS}
+            if (at := _when(text)) is not None and _stands(at, now)}
+
+
+async def owner_starts(session: AsyncSession, owner: str, now: datetime | None = None) -> tuple[set[str], set[str]]:
+    """What the owner started lately, as the pool's walk tells the kinds of start apart: the kinds asked for themselves
+    (Run now on the kind: `OWNER_KIND`) and the missions started by hand (`OWNER_MISSION`, by the mission's key). A
+    mission's start lifts the grids of its own work, not of every mission that shares its group. One read."""
+    now = now or utc_now()
+
+    async def lately(prefix: str) -> set[str]:
+        return {key[len(prefix):] for key, text in (await facts.get_many(session, owner, prefix)).items()
+                if (at := _when(text)) is not None and _stands(at, now)}
+
+    return await lately(OWNER_KIND), await lately(OWNER_MISSION)
+
+
+def _stands(at: datetime, now: datetime) -> bool:
+    """Whether an ask made at `at` still stands at `now`: made before it, within `ASK_STANDS`. An ask made after `now`
+    (a session's start is asked about, and the owner pressed Run now once it was running) is not its ask."""
+    return timedelta(0) <= now - at < ASK_STANDS
 
 
 def _when(text: str | None) -> datetime | None:
@@ -510,14 +537,29 @@ async def browser_asked(session: AsyncSession, owner: str, now: datetime | None 
     return False
 
 
-async def browser_held(session: AsyncSession, owner: str, kind: str, now: datetime | None = None) -> bool:
-    """Whether no session is handed a browser job of this kind (`browser_reader` or `pathfinder`) now: the owner's own
-    Chrome cannot be had (`note_browser`), so none is started only to fail at its start, unless the owner asked for the
-    job (Run now, Wake up), which tries again. The walk's gate for the browser kinds (`session_kinds._scope`); what is
-    waiting for a session is `browser_queue.free`, as for every other kind."""
-    if await browser_down(session, owner) is None:
+async def automatic_browser_held(session: AsyncSession, owner: str, kind: str, now: datetime | None = None) -> bool:
+    """Whether the pool's own start of a browser session of this kind is held: reading is paused because this app's
+    own connection looks down (`light_check.paused`, PRD 28.5e), and the owner has not started the kind lately (Run now,
+    Wake up, Launch, a door run: `owner_running`, or an ask no session has taken, `browser_asked`). A session started
+    then is told at once to stop, so none is started (found 2026-11-30: 1,537 of them in two hours). It only reads."""
+    if not (light_check.paused() or await _egress_unfit(session, owner)):
         return False
-    return not await _asked_lately(session, owner, kind, now or utc_now())
+    now = now or utc_now()
+    return not (await owner_running(session, owner, kind, now) or await _asked_lately(session, owner, kind, now))
+
+
+async def _egress_unfit(session: AsyncSession, owner: str) -> bool:
+    """Whether reading cannot start because of the tunnel (docs/PRD.md 28.14): a VPN is wanted and none is up
+    (`egress.down`), or the last check of the exit found it in the wrong country or not answering. A check that is
+    only old (`egress.blocked` words it as not checked) holds nothing: the session started for it makes the check
+    again at its first call (`items._verify_egress`), so a verdict can never hold itself in place."""
+    if egress.down():
+        return True
+    settings = (await profile_store.current(session, owner)).settings
+    last = egress._verdict
+    return (egress.blocked(settings) is not None and last is not None and last.reason is not None
+            and last.config == settings.wireguard_config and last.country == settings.search_from
+            and egress.clock() - last.at <= egress.FRESH_SECONDS)
 
 
 async def use_up_browser_ask(session: AsyncSession, owner: str, kind: str) -> None:
@@ -586,16 +628,30 @@ async def waiting_counts(session: AsyncSession, owner: str) -> dict[str, int]:
 #: How long the page's waiting counts are kept (working them out is slow, and the Pipeline asks
 #: every minute). Run now and a pause or resume start them afresh. The tests set it to 0.
 COUNTS_FOR = timedelta(seconds=30)
-_counts: dict[str, tuple[float, dict[str, int]]] = {}  # kept at `time.monotonic()`: a clock change cannot keep them
+#: Kept at `time.monotonic()` (a clock change cannot keep them) with the wall time they were worked out at.
+_counts: dict[str, tuple[float, datetime, dict[str, int]]] = {}
+
+
+async def _latest_ask(session: AsyncSession, owner: str) -> datetime | None:
+    """When the owner last pressed Run now or started a mission (the rows `owner_asked:<kind>`, which the engine writes
+    in another program than the page's), so the page's kept counts can tell they are older than it."""
+    whens = [at for text in (await facts.get_many(session, owner, OWNER_ASKED)).values() if (at := _when(text))]
+    return max(whens, default=None)
 
 
 async def _page_counts(session: AsyncSession, owner: str) -> dict[str, int]:
+    """The waiting counts for the page, kept for `COUNTS_FOR` unless the owner asked for work since they were worked
+    out: Run now is done in the engine and the counts are kept in the page, so the ask's row is what tells them
+    apart, not a cache the engine could clear."""
     now = time.monotonic()
     kept = _counts.get(owner)
     if kept is not None and now - kept[0] < COUNTS_FOR.total_seconds():
-        return kept[1]
+        asked = await _latest_ask(session, owner)
+        if asked is None or asked <= kept[1]:
+            return kept[2]
+    worked = utc_now()
     counts = await waiting_counts(session, owner)
-    _counts[owner] = (now, counts)
+    _counts[owner] = (now, worked, counts)
     return counts
 
 
@@ -606,38 +662,83 @@ async def _page_counts(session: AsyncSession, owner: str) -> dict[str, int]:
 #: "line": the spend line}`.
 NIGHT_LEFT = "night_left"
 NIGHT_SPEND = "night_spend"
-#: Whether the schedule's last look found the owner inside the off hours: the engine's own memory, never shown.
-_in_window: dict[str, bool] = {}
+#: What the schedule's last look found for the owner: the owner's day and whether it was inside a ticked hour (of the
+#: grids of the missions that read the network). The engine's own memory, never shown.
+_in_window: dict[str, tuple[date, bool]] = {}
 
 
 async def note_window(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
-    """The schedule's look at the owner's off hours (every pass): when the window has just ended, what each kind left
-    undone is taken (`night_left`) with the night's spend line, and both are written as facts (`NIGHT_LEFT`,
-    `NIGHT_SPEND`) for the page to read. Returns whether they were taken now: the caller commits when they were.
+    """The schedule's look at the owner's ticked hours (every pass): when the day's last ticked block has just ended
+    (the owner, 2026-11-28: "the end of the last block of the day. Even if thats midnight"), what each kind left undone
+    is taken (`night_left`) with the day's spend line, and both are written as facts (`NIGHT_LEFT`, `NIGHT_SPEND`) for
+    the page to read. Returns whether they were taken now: the caller commits when they were.
+
+    The last block ends when the look is outside the ticked hours with none left in the owner's day, or when the day
+    changed while it was inside one (a block that ran up to midnight ended there).
 
     The look and the taking read on a reader (`off_turn.reading`), so a look that finds nothing to take asks for no
     writer's turn; `session` takes the turn only for the two facts."""
     now = now or utc_now()
     async with off_turn.reading(session) as reader:
-        inside = night.in_off_hours((await profile_store.current(reader, owner)).settings, now)
-        was = _in_window.get(owner)
-        _in_window[owner] = inside
-        if inside or not was:
+        settings = (await profile_store.current(reader, owner)).settings
+        inside = night.in_ticked(settings, night.DAY, now)
+        today = night.day_of(now)
+        due = await _lines_due(reader, owner, settings, now, _in_window.get(owner), today, inside)
+        if due is None:
+            _in_window[owner] = (today, inside)
             return False
-        left = await night_left(reader, owner, now)
-        spend = budget.line(await budget.state(reader, owner, now), left)
-    day = owner_today(now)
-    await facts.put(session, owner, NIGHT_LEFT, json.dumps({"day": day.isoformat(), "left": left}), now=now)
-    await facts.put(session, owner, NIGHT_SPEND, json.dumps({"day": day.isoformat(), "line": spend}), now=now)
+        report, at = due
+        left = await night_left(reader, owner, at)
+        spend = budget.line(await budget.state(reader, owner, at), left)
+    await facts.put(session, owner, NIGHT_LEFT, json.dumps({"day": report.isoformat(), "left": left}), now=now)
+    await facts.put(session, owner, NIGHT_SPEND, json.dumps({"day": report.isoformat(), "line": spend}), now=now)
+    # What the look found is remembered once the lines are committed, not before: a write that fails or is rolled back
+    # leaves the memory as it was, so the next look takes the lines again.
+    event.listen(session.sync_session, "after_commit", lambda _s: _in_window.__setitem__(owner, (today, inside)),
+                 once=True)
     return True
 
 
+async def _lines_due(reader: AsyncSession, owner: str, settings, now: datetime, was: tuple[date, bool] | None,
+                     today: date, inside: bool) -> tuple[date, datetime] | None:
+    """The day the end-of-day lines are due for and the instant they are taken at, or None when none are due now."""
+    if inside and was is not None and was[0] == today:
+        return None
+    if was is not None and was[0] != today:
+        # The day changed since the last look: that day is over, whatever the new day's grid holds. A look that was
+        # outside its blocks then has already taken its end.
+        if not was[1]:
+            return None
+        return was[0], night.day_end(was[0]) - timedelta(seconds=1)
+    if not inside and night.ticked_left_today(settings, night.DAY, now) > 0:
+        return None  # a later block of the day is still to come
+    if was is None:
+        # The engine's memory is empty (it restarted inside the day's last block, or since): the day's own fact says
+        # whether the end was already taken. A look inside a block takes nothing.
+        if inside:
+            return None
+        kept = await facts.get(reader, owner, NIGHT_SPEND)
+        kept_day = json.loads(kept).get("day") if kept else None
+        if kept_day is None:
+            return (today, now) if night.last_block_end(settings, night.DAY, today) is not None else None
+        # The newest day whose last block has ended (today's, when it had one and it is over; else the day a block last
+        # ran on): its lines are due unless the kept ones are already of that day or a later one.
+        days = (today - timedelta(days=back) for back in range(8))
+        newest = next((d for d in days if night.last_block_end(settings, night.DAY, d) is not None), None)
+        if newest is None or kept_day >= newest.isoformat():
+            return None
+        return (newest, now) if newest == today else (newest, night.day_end(newest) - timedelta(seconds=1))
+    return None if not was[1] else (today, now)
+
+
 async def _kept(session: AsyncSession, owner: str, key: str) -> dict[str, Any]:
-    """What the window's end wrote under `key` (`note_window`), when it wrote it on the owner's day today; else empty.
-    A read only: a reader's session will do."""
+    """What the window's end wrote under `key` (`note_window`), for the newest finished day: today's, or yesterday's (a
+    block that ends at midnight is taken just after it, labelled with the day that ended); else empty. A read only: a
+    reader's session will do."""
     text = await facts.get(session, owner, key)
     kept: dict[str, Any] = json.loads(text) if text else {}
-    return kept if kept.get("day") == owner_today().isoformat() else {}
+    today = owner_today()
+    return kept if kept.get("day") in (today.isoformat(), (today - timedelta(days=1)).isoformat()) else {}
 
 
 async def spend_line(session: AsyncSession, owner: str) -> str | None:

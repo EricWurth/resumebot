@@ -25,8 +25,8 @@ The reading and the moving are code and never held for peak hours; only the mode
 the mailbox. The login is `mail_login.find` (the saved one, else the install's `.env`); it goes to the mail reader and
 nowhere else: not to a model, a log, a run or a reply.
 
-The window: the first read looks back `FIRST_DAYS`; later ones look back the owner's days (`email_lookback_days`,
-`DEFAULT_DAYS` when blank) or to the last good read, whichever is further, and never past `MOST_DAYS`. A night the
+The window: every read looks back the owner's days (`email_lookback_days`, set on Notifications; the first read too) or
+to the last good read, whichever is further. No other number limits it. A night the
 reader did not answer
 in time (`MODEL_WAIT`) drops what it had not read, to be read again, and the next window reaches back to it.
 
@@ -41,6 +41,8 @@ import logging
 import re
 import uuid
 from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from process_engine.engine import Engine
@@ -58,8 +60,8 @@ from app.jobsearch.mail import kinds as mail_kinds
 from app.jobsearch.mail import login as mail_login
 from app.jobsearch.mail import match as mail_match
 from app.jobsearch.mail import reader as go_mail
-from app.jobsearch.missions import record
-from app.jobsearch.models import MailMessage, MissionRun
+from app.jobsearch.missions import busy, record
+from app.jobsearch.models import MailMessage, MissionRun, Opportunity
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import checkpoint, engine_calls, stuck
 from app.mailmine import imap, message
@@ -68,12 +70,15 @@ from app.timeutil import aware, owner_today, owner_zone
 
 log = logging.getLogger(__name__)
 
-#: How far back the first read goes, the owner's days when they have set none, and the furthest any read reaches.
-FIRST_DAYS, DEFAULT_DAYS, MOST_DAYS = 14, 3, 60
 #: How long the night's process waits for the mail reader before it goes on without it.
 MODEL_WAIT = timedelta(hours=12)
-#: The words the server is asked for (a server matches part of a word, so a stem finds its forms).
-STEMS = ("applying", "application", "applied", "interview", "candidate", "offer", "recruit", "opportunity", "position")
+#: The words the server is asked for, whole words: a provider's search (`X-GM-RAW`) matches whole words, so a stem
+#: ("recruit") would miss its forms ("recruiter"); a server that matches part of a word finds them as well. They cover
+#: the job words of `kinds._JOB_SUBJECT` that are one plain word (docs/PRD.md 14.3).
+STEMS = (
+    "applying", "applied", "application", "applications", "apply", "interview", "interviews", "candidate",
+    "candidacy", "offer", "opportunity", "opportunities", "recruit", "recruiter", "recruiting", "position",
+    "positions", "role", "roles", "hiring", "resume")
 #: The most messages whose text is read in one run, and the longest the mailbox may take (seconds).
 MOST_MESSAGES = 400
 READ_SECONDS = 240.0
@@ -92,20 +97,15 @@ def message_key(seen: Seen) -> str:
 async def window_start(session: AsyncSession, owner: str, mission_id: uuid.UUID, today: date) -> date:
     """The first day the next read looks at (see the module's docstring)."""
     profile = await profile_store.current(session, owner)
-    asked = profile.settings.email_lookback_days
-    lookback = min(asked, MOST_DAYS) if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 \
-        else DEFAULT_DAYS
+    lookback = profile.settings.email_lookback_days
     last = (await session.scalars(select(MissionRun).where(
         MissionRun.mission_id == mission_id, MissionRun.outcome == "done").order_by(MissionRun.started_at.desc())
         .limit(1))).first()
     read = _day((last.started or {}).get("read_day")) if last is not None else None
-    if read is None:
-        days = FIRST_DAYS
-    else:
-        days = max(lookback, (today - read).days + 1)
-    since = today - timedelta(days=min(days, MOST_DAYS))
+    days = lookback if read is None else max(lookback, (today - read).days + 1)
+    since = today - timedelta(days=days)
     retry = _day((last.started or {}).get("retry_from")) if last is not None else None
-    return min(since, retry) if retry is not None and retry >= today - timedelta(days=MOST_DAYS) else since
+    return min(since, retry) if retry is not None else since
 
 
 def _day(raw: object) -> date | None:
@@ -118,10 +118,25 @@ def _day(raw: object) -> date | None:
 # --- reading the mailbox (blocking) ---------------------------------------------------------------------------------
 
 
-def read_new(who: go_mail.Login, since: date, handled: set[str], employer_keys: list[str]) -> list[Seen]:
+class Found(list[Seen]):
+    """The messages a read of the mailbox brought, with the counters of the read: how many the server's search matched,
+    how many headers came back and how many answers it gave that were not OK (`imap.Inbox`). A read that skipped an
+    answer, or matched messages and fetched no header, is `partial`: not a clean look at the mailbox, even when it
+    found nothing."""
+
+    matched = headers = skipped = 0
+
+    @property
+    def partial(self) -> bool:
+        return self.skipped > 0 or (self.matched > 0 and self.headers == 0)
+
+
+def read_new(who: go_mail.Login, since: date, handled: set[str], employer_keys: list[str],
+             leave_out: Sequence[str] = ()) -> Found:
     """The job mail in the mailbox since `since` that was not handled: the headers are searched and filtered, then the
     start of the text of what is worth reading is fetched. Blocking (run it in a thread); raises `imap.MailReadError` in
-    plain words. Read-only: the reader sends only the commands its guard allows."""
+    plain words. Read-only: the reader sends only the commands its guard allows. `leave_out` is the owner's mail tabs
+    to skip (`Settings.mail_leave_out_tabs`), asked of a server that files mail into tabs."""
     wanted: dict[str, list[int]] = {}
     keys: set[str] = set()
     count = 0
@@ -131,8 +146,11 @@ def read_new(who: go_mail.Login, since: date, handled: set[str], employer_keys: 
         seen = message.from_bytes(raw)
         if seen is None or ref is None or seen.day < since or count >= MOST_MESSAGES:
             return
+        if _is_own(seen, who):  # the owner's own sent mail (an all-mail folder holds it) is never job mail
+            return
         key = message_key(seen)
-        if key in handled or key in keys or not mail_kinds.worth_reading(seen, employer_keys):
+        if key in handled or key in keys or not mail_kinds.worth_reading(
+                seen, employer_keys, invite=ref in getattr(inbox, "invites", ())):
             return
         keys.add(key)
         wanted.setdefault(ref[0], []).append(ref[1])
@@ -146,18 +164,32 @@ def read_new(who: go_mail.Login, since: date, handled: set[str], employer_keys: 
             out.setdefault(message_key(seen), seen)
 
     with go_mail.open_inbox(who) as inbox:
-        inbox.read_headers(since, header, stems=STEMS)
+        asked = go_mail.search_of(who, STEMS, go_mail.sender_terms(employer_keys))
+        inbox.read_headers(since, header, stems=STEMS, leave_out=leave_out, **asked)
         if wanted:
             inbox.read_bodies(wanted, body)
-    return list(out.values())
+        found = Found(out.values())
+        found.matched, found.headers = int(getattr(inbox, "matched", 0)), int(getattr(inbox, "headers", 0))
+        found.skipped = int(getattr(inbox, "skipped", 0))
+    return found
 
 
 # --- the process's steps (playbooks/jobsearch/read_mail.bpmn) ---------------------------------------------------------
 
 
+def _is_own(seen: Seen, who: go_mail.Login) -> bool:
+    """Whether the message was sent from the mailbox's own login address (docs/PRD.md 14: the owner's own mail is no
+    mail about a job)."""
+    return bool(seen.address) and seen.address == who.username.strip().lower()
+
+
+_REPLY = re.compile(r"^METHOD:\s*REPLY", re.IGNORECASE | re.MULTILINE)
+
+
 def _row(owner: str, seen: Seen, who: go_mail.Login) -> MailMessage:
+    # an invite's answer (METHOD:REPLY: someone accepting or declining) is no interview to add
     invite = mail_kinds.parse_invite(seen.calendar, owner_zone(), exclude=frozenset({who.username.lower()})) \
-        if seen.calendar else None
+        if seen.calendar and not _REPLY.search(seen.calendar) else None
     return MailMessage(
         owner=owner, message_key=message_key(seen), sender=seen.sender_name[:200], sender_key=seen.sender_key[:320],
         subject=seen.subject[:mail_kinds.SUBJECT_CHARS], day=seen.day, state="read",
@@ -165,32 +197,78 @@ def _row(owner: str, seen: Seen, who: go_mail.Login) -> MailMessage:
         details=mail_kinds.invite_view(invite) if invite is not None else None)
 
 
-async def action_read(session: AsyncSession, instance: ProcInstance, data: dict) -> dict:
-    """Read the mailbox, read-only, and keep one row for each new job message (its sender, subject, day and the start of
-    its text, which is dropped once the message is acted on)."""
-    owner = data["owner"]
-    # the login, the handled keys and the roles in play are only read, and used only for the mailbox read: in a reader's
-    # session where this one holds nothing, so the writer's turn is not taken for them
-    async with off_turn.reading(session) as reader:
+#: The plain words for how a poll failed, by kind, for the night log: no server text and no address (docs/PRD.md 14.3).
+LOGIN_REFUSED, UNREACHABLE, DROPPED, TIMED_OUT, NO_LOGIN = (
+    "login refused", "unreachable", "connection dropped", "timeout", "no mailbox")
+
+
+def failure_kind(text: str) -> str:
+    """Which way a mailbox read failed, from the plain sentence `imap.MailReadError` carries."""
+    if text.startswith("The inbox didn't accept"):
+        return LOGIN_REFUSED
+    if text.startswith("Couldn't reach"):
+        return UNREACHABLE
+    return DROPPED
+
+
+@dataclass
+class Poll:
+    """What one look at the mailbox brought, held in memory: nothing of it is written until it holds mail worth a row.
+    `failure` is the owner's sentence when the mailbox could not be read (`kind` says how, for the log); `found` is the
+    new job mail, `partial` whether the look was not a clean one (`Found.partial`)."""
+
+    who: go_mail.Login | None = None
+    found: list[Seen] = field(default_factory=list[Seen])
+    partial: bool = False
+    failure: str | None = None
+    kind: str = ""
+
+
+async def poll(owner: str, since: date, session: AsyncSession | None = None) -> Poll:
+    """Look at the mailbox for new job mail and write nothing: the login, the handled keys and the roles in play are
+    read on a reader, the mailbox is read with no transaction held, and what comes back (or why it didn't) is returned.
+    A failure is returned as a sentence, not raised, and is not tried again here (docs/PRD.md 14.3). A caller that is
+    inside a transaction of its own (`session`) has the reads made there where it holds a write."""
+    async with (off_turn.reading(session) if session is not None else db.read_session_factory()()) as reader:
         who = await mail_login.find(reader, owner)
         if who is None:
-            raise ActionError("no_mailbox", NO_MAILBOX)
-        since = _day(data.get("since")) or owner_today() - timedelta(days=DEFAULT_DAYS)
+            return Poll(failure=NO_MAILBOX, kind=NO_LOGIN)
+        settings = (await profile_store.current(reader, owner)).settings
         handled = set((await reader.scalars(select(MailMessage.message_key).where(
             MailMessage.owner == owner))).all())
         keys = mail_match.all_keys(await mail_match.candidates_of(reader, owner))
-    await db.release_if_free(session)  # the mailbox may take minutes: no transaction is held while it answers
+    if session is not None:
+        await db.release_if_free(session)  # the mailbox may take minutes: no transaction is held while it answers
     try:
         async with asyncio.timeout(READ_SECONDS):
-            found = await asyncio.to_thread(read_new, who, since, handled, keys)
+            found = await asyncio.to_thread(read_new, who, since, handled, keys, settings.mail_leave_out_tabs)
     except imap.MailReadError as exc:
-        raise ActionError("mail_unreadable", str(exc)) from None
+        return Poll(who, failure=str(exc), kind=failure_kind(str(exc)))
     except TimeoutError:
-        raise ActionError("mail_slow", "The mailbox took too long to answer. It is read again next time.") from None
-    for seen in found:
-        session.add(_row(owner, seen, who))
+        return Poll(who, failure="The mailbox took too long to answer. It is read again next time.", kind=TIMED_OUT)
+    return Poll(who, found, bool(getattr(found, "partial", False)))
+
+
+async def action_read(session: AsyncSession, instance: ProcInstance, data: dict) -> dict:
+    """Keep one row for each new job message the poll found (its sender, subject, day and the start of its text, which
+    is dropped once the message is acted on). A process that began with the poll already made (`polled`: the rows are
+    in, `drive`) has nothing to read; one that began without it looks at the mailbox here."""
+    if "polled" in data:
+        return {"new": int(data["polled"])}
+    owner = data["owner"]
+    since = _day(data.get("since"))
+    if since is None:
+        async with off_turn.reading(session) as reader:
+            lookback = (await profile_store.current(reader, owner)).settings.email_lookback_days
+        since = owner_today() - timedelta(days=lookback)
+    polled = await poll(owner, since, session)
+    if polled.failure is not None:
+        raise ActionError("no_mailbox" if polled.who is None else "mail_unreadable", polled.failure)
+    assert polled.who is not None
+    for seen in polled.found:
+        session.add(_row(owner, seen, polled.who))
     await session.flush()
-    return {"new": len(found)}
+    return {"new": len(polled.found)}
 
 
 async def settle_rows(session: AsyncSession, owner: str) -> tuple[int, int]:
@@ -221,27 +299,95 @@ async def action_settle(session: AsyncSession, instance: ProcInstance, data: dic
 async def match_rows(session: AsyncSession, owner: str) -> dict:
     """Match each classed message to a role: the role when exactly one is meant (`row.role_id`), else the roles that fit
     equally (`row.details["candidates"]`), or the roles a message from neither their employer nor a job system names
-    (the same, marked `row.details["unverified"]`: the owner decides, nothing moves). A confirmation or a rejection that
-    names no job title is matched only to a role it may act on (`mail_match.can_take`). Returns the counts."""
-    rows = (await session.scalars(select(MailMessage).where(
-        MailMessage.owner == owner, MailMessage.state == "classed", MailMessage.outcome.is_(None)))).all()
-    candidates = await mail_match.candidates_of(session, owner)
+    (the same, marked `row.details["unverified"]`): nothing moves and nobody is asked, the act step writes one line in
+    Activity (docs/PRD.md 14.5). A confirmation or a rejection that
+    names no job title is matched only to a role it may act on (`mail_match.can_take`). Returns the counts.
+
+    The rows and every role are read on a reader and decided in memory, with no writer's turn; the turn is taken for the
+    writes alone (docs/PRD.md 14)."""
     counts: Counter[str] = Counter()
-    for row in rows:
-        if row.kind in (mail_kinds.OTHER, mail_kinds.OUTREACH):
+    decided: list[tuple[uuid.UUID, uuid.UUID | None, list[str], bool]] = []
+    async with off_turn.reading(session) as reader:
+        rows = (await reader.scalars(select(MailMessage).where(
+            MailMessage.owner == owner, MailMessage.state == "classed", MailMessage.outcome.is_(None)))).all()
+        candidates = await mail_match.candidates_of(reader, owner)
+        for count, row in enumerate(rows):
+            if count % 25 == 24:
+                await asyncio.sleep(0)  # each mail is matched against every role: the loop is given back between them
+            if row.kind in (mail_kinds.OTHER, mail_kinds.OUTREACH):
+                continue
+            found = mail_match.match(mail_act.seen_of(row), candidates, row.kind, employer_said=row.employer_said,
+                                     title_said=row.title_said)
+            if found.role is not None:
+                decided.append((row.id, found.role.id, [], False))
+                counts["matched"] += 1
+            elif found.candidates:
+                decided.append((row.id, None, [str(r.id) for r in found.candidates], found.unverified))
+                counts["asked"] += 1
+            else:
+                counts["unmatched"] += 1
+        reopened = bool(await reader.scalar(select(func.count()).where(
+            MailMessage.owner == owner, MailMessage.state == "acted", MailMessage.outcome == mail_act.ASKED)))
+    by_id = {r.id: r for r in await _rows_by_id(session, [d[0] for d in decided])}
+    for row_id, role_id, asked, unverified in decided:
+        row = by_id.get(row_id)
+        if row is None:
             continue
-        found = mail_match.match(mail_act.seen_of(row), candidates, row.kind)
-        if found.role is not None:
-            row.role_id = found.role.id
-            counts["matched"] += 1
-        elif found.candidates:
-            row.details = {**(row.details or {}), "candidates": [str(r.id) for r in found.candidates],
-                           **({"unverified": True} if found.unverified else {})}
-            counts["asked"] += 1
+        if role_id is not None:
+            row.role_id = role_id
         else:
-            counts["unmatched"] += 1
+            row.details = {**(row.details or {}), "candidates": asked, **({"unverified": True} if unverified else {})}
+    if reopened:  # carrying a mail out changes its role, so the roles it works on are the writer's own
+        counts["rematched"] = await rematch_asked(session, owner, candidates)
     await session.flush()
-    return dict(counts)
+    return {k: v for k, v in counts.items() if v}
+
+
+async def _rows_by_id(session: AsyncSession, ids: Sequence[uuid.UUID]) -> list[MailMessage]:
+    """The messages with these ids, in the session, a slice of ids at a time."""
+    out: list[MailMessage] = []
+    for start in range(0, len(ids), off_turn.SLICE):
+        out += (await session.scalars(select(MailMessage).where(
+            MailMessage.id.in_(ids[start:start + off_turn.SLICE])))).all()
+    return out
+
+
+async def rematch_asked(session: AsyncSession, owner: str, candidates: list[mail_match.Candidate]) -> int:
+    """Match again the mails whose Inbox decision is still open (docs/PRD.md 14.5), against the roles in play now: a
+    role added since, or one that left play, changes what a mail may be about. When the roles that fit changed, the open
+    decision's options and the row's candidates are replaced; when exactly one role is now meant (the match itself
+    names it only for mail from that employer or a job system) it is carried out as a fresh match would be; from anyone
+    else the owner still decides; when none is left the decision closes as "None of these" would, moving nothing. A
+    decision the owner answered is never touched. Returns how many mails changed."""
+    rows = (await session.scalars(select(MailMessage).where(
+        MailMessage.owner == owner, MailMessage.state == "acted", MailMessage.outcome == mail_act.ASKED))).all()
+
+    async def own(found: mail_match.Match) -> mail_match.Match:
+        """The roles a match names, as this session's own (`candidates` may come from a reader, which the writes below
+        must not touch): the one role, or the few that fit, never every role again."""
+        async def mine(role: Opportunity) -> Opportunity:
+            return await session.get(Opportunity, role.id) or role
+        return mail_match.Match(await mine(found.role) if found.role is not None else None,
+                                [await mine(r) for r in found.candidates], found.unverified)
+
+    changed = 0
+    for row in rows:
+        if row.kind in (mail_kinds.OTHER, mail_kinds.OUTREACH, mail_kinds.AMBIGUOUS):
+            continue
+        task = await mail_act.open_decision(session, owner, row)
+        if task is None:
+            continue
+        found = await own(mail_match.match(mail_act.seen_of(row), candidates, row.kind,
+                                           employer_said=row.employer_said, title_said=row.title_said))
+        if found.role is not None:
+            await mail_act.carry_out(session, owner, row, task, found.role)
+            changed += 1
+        elif found.candidates:
+            changed += await mail_act.reask(session, owner, row, task, found.candidates, unverified=found.unverified)
+        elif row.employer_said or row.title_said:  # a mail with nothing of its text left cannot say it names no one
+            mail_act.close_unanswered(row, task)
+            changed += 1
+    return changed
 
 
 async def action_match(session: AsyncSession, instance: ProcInstance, data: dict) -> dict:
@@ -252,7 +398,8 @@ async def action_match(session: AsyncSession, instance: ProcInstance, data: dict
 
 async def act_rows(session: AsyncSession, owner: str) -> dict:
     """Carry each classed, matched message out and drop what was kept of its text. Returns what the report says: the
-    interview requests and offers (with the times), the roles moved or added, and the decisions asked."""
+    interview requests and offers (with the times), the roles moved or added, and the mail of an old decision still open
+    (`asked`: this path no longer raises one)."""
     rows = (await session.scalars(select(MailMessage).where(
         MailMessage.owner == owner, MailMessage.state == "classed", MailMessage.outcome.is_(None))
         .order_by(MailMessage.day, MailMessage.read_at))).all()
@@ -277,15 +424,17 @@ async def act_rows(session: AsyncSession, owner: str) -> dict:
 async def _said(session: AsyncSession, row: MailMessage, outcome: str,
                 role_id: uuid.UUID | None) -> tuple[str, str] | None:
     """Which line of the report a message earns, and its words."""
-    from app.jobsearch.models import Opportunity
-
     role = await session.get(Opportunity, row.role_id or role_id) if (row.role_id or role_id) else None
     named = f"{role.title} at {role.company}" if role is not None else row.subject
-    if outcome == mail_act.ASKED:
+    if outcome == mail_act.ASKED:  # only a mail with a decision waiting in the Inbox is "waiting for your call"
+        if await mail_act.open_decision(session, row.owner, row) is None:
+            return None
         return "asked", f"{row.sender}: {row.subject}"
-    if outcome == mail_act.ADDED:
+    made = outcome == mail_act.CREATED  # a role the mail made (docs/PRD.md path 57)
+    if outcome == mail_act.ADDED or (made and row.kind not in (mail_kinds.INTERVIEW, mail_kinds.OFFER)):
         return "added", named
-    if row.kind == mail_kinds.INTERVIEW and outcome in (mail_act.MOVED, mail_act.TOLD) and role is not None:
+    if row.kind == mail_kinds.INTERVIEW and outcome in (mail_act.MOVED, mail_act.TOLD, mail_act.CREATED) and (
+            role is not None):
         _, said = mail_act._when(row)  # pyright: ignore[reportPrivateUsage]
         when = f": {said}" if said else ""
         return "needs_you", f"Interview request from {role.company}{when} ({role.title})"
@@ -303,8 +452,8 @@ async def action_act(session: AsyncSession, instance: ProcInstance, data: dict) 
 
 def report_of(said: dict) -> str:
     """The run's report (docs/PRD.md 14.8): what needs the owner first (interview requests and offers, with dates), then
-    the roles moved, the roles added and the mail waiting for a call. No count of mail read; a run with nothing to say
-    says so in one line."""
+    the roles moved, the roles added and, for an old decision still open, the mail waiting for a call. No count of
+    mail read; a run with nothing to say says so in one line."""
     lines: list[str] = list(said.get("needs_you") or [])
     for kind, words in (("moved", "Moved"), ("added", "Added")):
         lines += [f"{words}: {w}." for w in said.get(kind) or []]
@@ -343,7 +492,9 @@ def _register() -> None:
         description="Matches each classed message to a role by employer name or alias and title, only when it came "
                     "from that employer's own address or a known job system; two roles that fit equally, a "
                     "confirmation or rejection that names no job title and fits no single role it may act on, or mail "
-                    "from anyone else that names the employer, are never guessed: the owner decides.", source=source)
+                    "from anyone else that names the employer, are never guessed: nothing moves and Activity says "
+                    "what the mail named. A mail about the owner's application that names the employer and one "
+                    "role's whole title is that role, from any sender and in any stage.", source=source)
     registry.register(
         "mail.act", action_act, inputs=["owner"], outputs=["needs_you", "moved", "added", "asked"],
         description="Carries each message out: an application confirmation moves its role to Applied, a rejection to "
@@ -380,18 +531,23 @@ async def end_unfinished(session: AsyncSession, owner: str, why: str) -> int:
 async def _run_step(engine: Engine, instance_id: uuid.UUID) -> str:
     """Do the step the process waits at, in a session of its own, and commit it with the move to the next. `ran`;
     `waits` when it is at the mail reader's step (nobody here runs it); `ended` when the process is over."""
-    step = None
-    try:
+    seen: list[str] = []  # the step the process waits at, once known, for the failure's record
+
+    async def attempt() -> str:
         async with db.session_factory()() as session:
-            where = await engine.where_is(session, instance_id)
-            if where["status"] not in (RUNNING, WAITING):
-                return "ended"
-            waits = [w for w in where["waiting_for"] if w["kind"] == "deferred"]
-            if not waits:
-                return "waits"
-            step = waits[0]["step"]
-            action = engine.registry.get(waits[0]["payload"]["action"])
-            instance = await session.get(ProcInstance, instance_id)
+            # the look at the process, and the instance the step is given, are read on a reader: the turn is taken for
+            # what the step writes (a step that reads takes it for its own writes, `match_rows`)
+            async with off_turn.reading(session) as reader:
+                where = await engine.where_is(reader, instance_id)
+                if where["status"] not in (RUNNING, WAITING):
+                    return "ended"
+                waits = [w for w in where["waiting_for"] if w["kind"] == "deferred"]
+                if not waits:
+                    return "waits"
+                seen[:] = [waits[0]["step"]]
+                step = seen[0]
+                action = engine.registry.get(waits[0]["payload"]["action"])
+                instance = await reader.get(ProcInstance, instance_id)
             if action is None or instance is None:
                 raise RuntimeError(f"the mail read's step '{step}' has no action to run")
             try:
@@ -404,11 +560,14 @@ async def _run_step(engine: Engine, instance_id: uuid.UUID) -> str:
                 await engine.complete(session, instance_id, step, result)
             await session.commit()
             return "ran"
+
+    try:
+        return await busy.retrying("the mail read's step", attempt)  # a busy database is waited out (PRD 28.17)
     except Exception as exc:
-        if step is not None:
+        if seen:
             try:
                 async with db.session_factory()() as session:
-                    await engine.complete(session, instance_id, step, error="step_failed",
+                    await engine.complete(session, instance_id, seen[0], error="step_failed",
                                           error_message=f"{type(exc).__name__}: {exc}"[:300])
                     await session.commit()
             except Exception:
@@ -416,17 +575,85 @@ async def _run_step(engine: Engine, instance_id: uuid.UUID) -> str:
         raise
 
 
-async def drive(owner: str, since: date, entry_id: uuid.UUID | None = None) -> uuid.UUID:
-    """Start the process and run its steps until it waits for the mail reader or ends. Returns the instance's id."""
+#: The owners whose last poll that failed was written on its run with its sentence, and so is not written as a first
+#: failure again until a poll gets through (the engine's own memory: after a restart the first failure is written
+#: again). Set only after that write succeeded, so a busy database leaves it to the next poll.
+_failing: set[str] = set()
+#: How many polls in a row were not clean (`Found.partial`), by owner.
+_partial_streak: dict[str, int] = {}
+PARTIAL_NOTE = "Part of the mailbox could not be read: it is read again next time."
+#: A streak of this many polls that were not clean is said once in the log.
+PARTIAL_LOGGED_AT = 3
+NO_NEW_MAIL = "No mail needed anything."
+#: The end of a run whose poll failed again after a failure that was already written (the first one says why).
+STILL_FAILING = "The mail still couldn't be read: the last failed read says why."
+
+
+async def _end_quiet(entry_id: uuid.UUID | None, outcome: str, summary: str, started: dict | None = None) -> bool:
+    """End a poll's run with one small update, as well as it can: a database that is busy is logged and the run is left
+    to the sweep of stuck runs, never raised (nothing was found that this write protects). True when it was written."""
+    if entry_id is None:
+        return True
+    try:
+        async with db.session_factory()() as session:
+            entry = await session.get(MissionRun, entry_id)
+            if entry is not None and entry.outcome == "running":
+                if started:
+                    entry.started = {**(entry.started or {}), **started}
+                record.end(entry, outcome, summary)
+                await session.commit()
+        return True
+    except Exception as exc:
+        log.warning("the mail poll's end was not written (%s): the sweep of stuck runs closes it", type(exc).__name__)
+        return False
+
+
+def _note_clean(owner: str, polled: Poll) -> None:
+    """The poll got through: a failure after it is a first failure again, and a streak of polls that were not clean is
+    counted (one line in the log when it reaches `PARTIAL_LOGGED_AT`)."""
+    _failing.discard(owner)
+    if not polled.partial:
+        _partial_streak.pop(owner, None)
+        return
+    _partial_streak[owner] = streak = _partial_streak.get(owner, 0) + 1
+    if streak == PARTIAL_LOGGED_AT:
+        log.warning("mail poll partial: %s polls in a row did not read all the mailbox", streak)
+
+
+async def drive(owner: str, since: date, entry_id: uuid.UUID | None = None) -> uuid.UUID | None:
+    """One poll of the mailbox, and the process that handles what it brought. The mailbox is looked at first, in memory,
+    with no transaction held (`poll`). Nothing new that is worth reading, or a mailbox that cannot be read, writes only
+    the end of the run (its row was written when it began) and returns None: no process, no step rows. New mail is
+    written in one short transaction, its rows and the process together, and the steps run until the process waits for
+    the mail reader or ends. Returns the process's id (docs/PRD.md 14.3)."""
+    polled = await poll(owner, since)
+    if polled.failure is not None:
+        log.warning("mail poll failed: %s", polled.kind)  # the kind alone: never the server's words or an address
+        if owner in _failing:  # a later failure of a streak: its line is logged, and the run only ends,
+            await _end_quiet(entry_id, "failed", STILL_FAILING)  # as failed: a dead login must not look healthy
+        elif await _end_quiet(entry_id, "failed", f"The mail couldn't be read: {polled.failure}"[:500]):
+            _failing.add(owner)
+        return None
+    _note_clean(owner, polled)
+    retry = {"retry_from": since.isoformat()} if polled.partial else None
+    if not polled.found:
+        await _end_quiet(entry_id, "done", PARTIAL_NOTE if polled.partial else NO_NEW_MAIL, retry)
+        return None
+    assert polled.who is not None
     engine = process.stepped_engine()
     async with db.session_factory()() as session:
         await end_unfinished(session, owner, "a later read of the mail began")
-        instance = await engine.start(session, process.READ_MAIL, {"owner": owner, "since": since.isoformat()},
-                                      subject=_subject(owner))
+        for seen in polled.found:
+            session.add(_row(owner, seen, polled.who))
+        instance = await engine.start(
+            session, process.READ_MAIL,
+            {"owner": owner, "since": since.isoformat(), "polled": len(polled.found), "partial": polled.partial},
+            subject=_subject(owner))
         if entry_id is not None:
             run = await session.get(MissionRun, entry_id)
             if run is not None:
-                run.started = {**(run.started or {}), "instance": str(instance.id), "instances": [str(instance.id)]}
+                run.started = {**(run.started or {}), "instance": str(instance.id), "instances": [str(instance.id)],
+                               **(retry or {})}
         await session.commit()
         instance_id = instance.id
     while await _run_step(engine, instance_id) == "ran":
@@ -462,20 +689,74 @@ async def settle_run(session: AsyncSession, entry: MissionRun) -> bool:
     return False
 
 
-async def give_up_waiting(session: AsyncSession, entry: MissionRun, now: datetime) -> bool:
+async def give_up_waiting(session: AsyncSession, entry: MissionRun, now: datetime, *, force: bool = False) -> bool:
     """The mail reader had `MODEL_WAIT` and did not finish: drop what it had not read (read again next time, the next
     window reaches back to it) and mark the run, so that `tend` lets the process go on with what is settled. Database
-    work only (the schedule pass calls it inside a savepoint). True when it did."""
+    work only (the schedule pass calls it inside a savepoint). True when it did. `force` gives up before `MODEL_WAIT`
+    (`wind_down`: the run's block ended, or a restart cut it)."""
     began = aware(entry.started_at)
     started = dict(entry.started or {})
-    if not started.get("instance") or started.get("gave_up") or began is None or now - began < MODEL_WAIT:
+    if not started.get("instance") or started.get("gave_up") or began is None or (
+            not force and now - began < MODEL_WAIT):
         return False
     oldest = await session.scalar(select(func.min(MailMessage.day)).where(
         MailMessage.owner == entry.owner, MailMessage.state == "waiting"))
     dropped = await mail_haiku.drop_waiting(session, entry.owner)
-    entry.started = {**started, "gave_up": True,
-                     **({"retry_from": oldest.isoformat()} if dropped and oldest is not None else {})}
+    earlier = _day(started.get("retry_from"))  # a partial read's own reach-back is kept when it is the earlier
+    reach = min((d for d in (oldest if dropped else None, earlier) if d is not None), default=None)
+    entry.started = {**started, "gave_up": True, **({"retry_from": reach.isoformat()} if reach is not None else {})}
     return True
+
+
+#: How long a run whose block ended waits for an answer a reader is writing (a batch it took within `CLAIM_LEASE`)
+#: before the run gives up on the rest.
+ANSWER_GRACE = timedelta(minutes=20)
+
+
+async def wind_down(session: AsyncSession, entry: MissionRun, now: datetime, *, restarted: bool = False) -> bool:
+    """End a mail run that must not go on: its block of ticked hours is over, search activity is paused, or the app
+    restarted and cut it (docs/PRD.md 14.10, found 2026-12-05). The messages the reader had not answered are dropped
+    the way `give_up_waiting` drops them, with `retry_from` set, so the next read reaches back to the oldest of them
+    and no mail is skipped; the process then goes on from its step with what is settled and the run closes as done
+    (`_close`). A reader that holds a fresh batch is let answer for `ANSWER_GRACE` first (never after a restart: its
+    session went with it). A run cut in a step of code is taken up again (`resume_if_cut`) and wound down at its
+    reader's step. A run that never made its process is failed: nothing was read that a later window would skip.
+    True when the run was dealt with (it may still be closing)."""
+    if entry.outcome != "running":
+        return False
+    started = dict(entry.started or {})
+    if not started.get("instance"):
+        if _tasks and not restarted:
+            return True
+        await end_unfinished(session, entry.owner, "the read of the mail was wound down before it began its process")
+        record.end(entry, "failed", "The read of the mail was cut short before it read anything; the next read "
+                   "starts from the same day.")
+        return True
+    if not started.get("gave_up"):
+        where = await process.stepped_engine().where_is(session, uuid.UUID(started["instance"]))
+        if where["status"] not in (RUNNING, WAITING):
+            return False  # over: the mission's refresh settles it
+        if where.get("step") != process.MAIL_STEP:
+            await resume_if_cut(session, entry)
+            return True
+        if not restarted:
+            asked = _day_time(started.get("stop_asked"))
+            if asked is None:
+                asked = now
+                entry.started = {**started, "stop_asked": now.isoformat()}
+            if now - asked < ANSWER_GRACE and await mail_haiku.answering(session, entry.owner, now):
+                return True
+        await give_up_waiting(session, entry, now, force=True)
+    if not _tasks:
+        record.after_commit(session, lambda: start_close_in_background(entry.id, entry.owner))
+    return True
+
+
+def _day_time(raw: object) -> datetime | None:
+    try:
+        return aware(datetime.fromisoformat(str(raw))) if raw else None
+    except ValueError:
+        return None
 
 
 async def tend(session: AsyncSession, entry: MissionRun) -> bool:

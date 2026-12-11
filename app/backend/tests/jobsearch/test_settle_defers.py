@@ -5,7 +5,7 @@ Made-up data."""
 
 from datetime import date
 
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 
 from app import db
 from app.jobsearch import stages
@@ -74,16 +74,20 @@ async def test_the_stage_settle_does_not_load_the_three_columns_it_never_reads(j
 
 
 async def test_the_employer_limit_settle_does_not_load_the_three_columns_it_never_reads(js):
-    ids = await _seed(("a", stages.FIRST_IMPRESSION), ("b", stages.APPLIED))
+    # The deck's roles are read only at an employer whose places are full (2A): one employer with two applications.
+    ids = await _seed(("a", stages.FIRST_IMPRESSION), ("b", stages.APPLIED), ("c", stages.APPLIED))
+    async with db.session_factory()() as session:
+        await session.execute(update(Opportunity).values(company="Fabrikam"))
+        await session.commit()
     async with db.session_factory()() as session:
         with _Statements() as watch:
             done = await employer_limit.settle(session, OWNER)
         await session.commit()
     read = watch.roles_select("screened_out_reason")
     assert all(f"js_opportunities.{c}" not in read for c in UNREAD), read
-    assert (done.held, done.returned) == (0, 0)
+    assert (done.held, done.returned) == (1, 0)
     async with db.session_factory()() as session:
-        assert (await session.get(Opportunity, ids["a"])).status == stages.FIRST_IMPRESSION
+        assert (await session.get(Opportunity, ids["a"])).status == stages.GATED_OUT
 
 
 async def test_the_employer_limit_settle_in_a_session_holding_changes_leaves_a_loaded_roles_columns_readable(js):

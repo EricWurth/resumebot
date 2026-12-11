@@ -5,8 +5,9 @@
   how it is going and, when done, what it found. A small Claude session judges, woken by the request
   (`wake.CHECK_ASKED`); whether an agent can take it now is `GET /agent/ready`.
 - `GET /profile/fits-none` counts and lists the roles the owner pursued that fit none of their target roles and the
-  postings found this week that fit none (`fits_none.py`, counted from the database); a role or posting can be marked
-  fine as it is, and a draft target role can be made from one (not saved).
+  postings found this week that fit none (`fits_none.py`, counted from the database); a role or posting's title can
+  be gated (`POST /profile/fits-none/{id}/gate`: Title words of Hard pass), and a draft target role can be made from
+  one (not saved).
 """
 
 from typing import Annotated
@@ -14,14 +15,20 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
+from app import db
 from app.db import ReadSession, Session
 from app.errors import NotFound
+from app.jobsearch.actors import BY_OWNER
 from app.jobsearch.jobs import check as role_check
 from app.jobsearch.jobs import fits_none
+from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import engine_calls
 from app.settings import settings
 
 router = APIRouter(prefix="/api/v1/profile")
+
+#: How long the page waits for the engine's answer to the check a gate asks for (as a save of Hard pass does).
+ASK_WAIT_S = 20.0
 
 
 class CheckBody(BaseModel):
@@ -71,14 +78,42 @@ async def fits_none_read(
     return await fits_none.view(session, settings.owner, pursued_offset, this_week_offset, limit)
 
 
-@router.post("/fits-none/{subject_id}/dismiss")
-async def fits_none_dismiss(subject_id: str, session: Session, reader: ReadSession) -> dict:
-    """Mark a role (or a posting from this week's list) fine as it is: it is kept out of what fits none of the owner's
-    roles. Answers with the new counts."""
-    done = await fits_none.dismiss(session, settings.owner, subject_id)
-    await session.commit()
-    # The new counts are read on a reader once the mark is committed: the writer's turn is for writing.
-    return {**done, **await fits_none.counts(reader, settings.owner)}
+@router.post("/fits-none/{subject_id}/gate")
+async def fits_none_gate(subject_id: str, session: Session, reader: ReadSession) -> dict:
+    """Gate this role: the row's title, as one whole phrase, is added to the owner's Title words line of Hard pass (made
+    when there is none) and saved as a new Hard pass version whose reason names the title; a title already in the line
+    adds nothing. The engine then checks the gates again (`profile.after_save`, as any save of Hard pass; for a title
+    already there, the one role, `role.regate`), so an open role the line now stops moves to Gated out with it as its
+    reason, and an ended role stays ended. The row leaves the list either way (`fits_none.leave_list`). Answers `{id,
+    kind, title, added, gated}`, the new counts and, when the engine answered in time, `said`: its line about the check.
+    `gated` is false when the Title words line is switched off: the phrase is added all the same, nothing is gated."""
+    plan = await fits_none.gate_plan(reader, settings.owner, subject_id)
+    said: list[str] = []
+    version = None
+    if plan["data"] is not None:
+        await profile_store.refuse_what_a_save_refuses(reader, settings.owner, "gates", plan["data"])
+        version = await profile_store.save(
+            session, settings.owner, "gates", plan["data"], by=BY_OWNER,
+            why=f"Gate this role: {plan['title']}", said=said, defer_works_out=True)
+    await fits_none.leave_list(session, settings.owner, subject_id)
+    if version is not None:
+        answer = await engine_calls.ask(
+            session, settings.owner, "profile.after_save",
+            {"kind": "gates", "version": version, "how": "was saved"}, ASK_WAIT_S)
+    elif plan["role_id"] is not None:
+        answer = await engine_calls.ask(
+            session, settings.owner, "role.regate", {"role_id": str(plan["role_id"])}, ASK_WAIT_S)
+    else:
+        await session.commit()
+        answer = None
+    line = answer.get("said") if isinstance(answer, dict) else None
+    if line:
+        said.insert(0, line)
+    await session.commit()  # asking commits when the engine is another program; in one process it ran here
+    async with db.read_session_factory()() as after:  # the plan's reader began before the commit: it would count old
+        counts = await fits_none.counts(after, settings.owner)
+    return {"id": plan["id"], "kind": plan["kind"], "title": plan["title"], "added": version is not None,
+            "gated": not plan["line_off"], **({"said": " ".join(said)} if said else {}), **counts}
 
 
 @router.post("/roles/from-role/{subject_id}")

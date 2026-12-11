@@ -1,7 +1,7 @@
 """The search words a request recipe is filled with, and how code finds where they go. Pure: no network, no database.
 
 **The search.** `Search` is what Search settings hold that a site's search can be typed with: the owner's titles
-(`phrases`, one search each) and the places (`places`, which already hold "Remote" when remote work counts). It is read
+(`phrases`, one search each) and the places (`places`, the owner's "Locations to search"). It is read
 once from the profile (`of_profile`, `read`) and handed to the recipe's run; nothing of it is stored in a recipe, so a
 changed title is used the next night.
 
@@ -14,7 +14,8 @@ held the place when the title alone had not is where `{place}` goes. With one ti
 exactly the typed words. Nothing is guessed: a site where the diff shows no such field has no template.
 
 **The date window.** A third blank, `{since}`, is the board's own recency filter, filled from when the board was last
-read well (`Search.since`, less `SINCE_MARGIN`, so a missed night is not lost; no setting). A recording changes the
+read well (`Search.since`): it reaches back to that read or to the owner's "Posted within"
+(`Search.posted_within_days`), whichever is further, so a missed night is not lost. A recording changes the
 filter of the site's own search form once (`interact`), and `blank_places` finds the field of the request that
 moved with it.
 What is learned of the filter's values is data (`clean_since`): a fixed list of choices (each with the seconds it
@@ -34,6 +35,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
+from app.jobsearch.profile.schema import POSTED_WITHIN_DAYS
+
 #: The three blanks a request recipe may hold: the owner's title, the owner's place, and the date window.
 BLANKS = ("phrase", "place", "since")
 #: The most places a recording picks from a board's own list of suggestions (the first is `place`, the rest are
@@ -51,8 +54,6 @@ PLACE_VALUE_MAX = 200
 SINCE_FORMATS = ("choices", "seconds", "days", "date")
 #: The most choices a recency filter's list keeps.
 SINCE_CHOICES_MAX = 20
-#: Added to the time since the last good read, so a night that was missed is not lost.
-SINCE_MARGIN = timedelta(hours=24)
 #: The longest word typed that is kept.
 LITERAL_MAX = 80
 _BLANK = re.compile(r"\{(phrase|place|since)\}")
@@ -74,21 +75,22 @@ class Search:
     now: datetime | None = None
     #: A recording's replay fills `{since}` with exactly this text.
     since_literal: str | None = None
+    #: The owner's "Posted within" (What to look for), in days: how far back every search reaches at the least. The
+    #: padding of a day the look-back once added to the time since the last read is this, now the owner's.
+    posted_within_days: int = POSTED_WITHIN_DAYS
 
 
 def places_of(profile: Any) -> list[str]:
-    """The places to type into a site's location box: the locations the owner would work from (hybrid or in person),
-    and Remote when remote work counts, or there is no work location gate, and no place says it."""
-    loc = profile.gates.location
-    places = list(dict.fromkeys([*loc.hybrid.locations, *loc.in_person.locations]))
-    if (loc.remote.on or not profile.gates.checks_location()) and not any("remote" in p.lower() for p in places):
-        places.append("Remote")
-    return places
+    """The places every typed search is made in: the owner's "Locations to search" (What to look for), and only those.
+    Empty: the titles are searched with no place. The work location gate decides which roles pass, never where to
+    search."""
+    return list(profile.criteria.search_locations)
 
 
 def of_profile(profile: Any) -> Search:
     """The search the owner's profile asks for."""
-    return Search(tuple(profile.criteria.search_phrases()), tuple(places_of(profile)))
+    return Search(tuple(profile.criteria.search_phrases()), tuple(places_of(profile)),
+                  posted_within_days=profile.criteria.posted_within_days)
 
 
 async def read(session: Any, owner: str) -> Search:
@@ -220,13 +222,13 @@ def last_good_read(health: Any) -> datetime | None:
 
 
 def window_seconds(search: "Search | None") -> int | None:
-    """How far back the search must reach: the time since the last good read plus `SINCE_MARGIN`, in whole seconds
-    (at least one); None for a first read."""
+    """How far back the search must reach: the time since the last good read, or the owner's days of "Posted within"
+    when that is further (so a night that was missed is not lost), in whole seconds; None for a first read."""
     if search is None or search.since is None:
         return None
     now = search.now or datetime.now(UTC)
     since = search.since if search.since.tzinfo else search.since.replace(tzinfo=UTC)
-    return max(1, math.ceil((now - (since - SINCE_MARGIN)).total_seconds()))
+    return max(1, math.ceil(max((now - since).total_seconds(), search.posted_within_days * 86400)))
 
 
 def since_value(spec: Any, search: "Search | None") -> str | None:

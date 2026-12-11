@@ -37,6 +37,7 @@ from app.jobsearch.postings import index as postings
 from app.jobsearch.research import analysis
 from tests.builders import PAGE, WHOLE, analysis_setup, counted, mission_of
 from tests.jobsearch import test_employer_research as er
+from tests.jobsearch.text_layers import raw_text_of
 from tests.support import EXAMPLE_SYSTEM, OWNER, load_profile
 
 #: A careers page that holds a whole posting.
@@ -140,7 +141,7 @@ async def test_health_and_the_heartbeat_answer_while_every_shared_connection_is_
 
 
 class _LockNotGranted(Exception):
-    sqlstate = "55P03"
+    sqlite_errorcode = 5
 
 
 def _busy_error() -> OperationalError:
@@ -151,10 +152,10 @@ def test_a_lock_wait_or_a_statement_past_its_limit_or_a_full_pool_is_busy_and_no
     from sqlalchemy.exc import TimeoutError as PoolTimeout
 
     class Cancelled(Exception):
-        sqlstate = "57014"
+        sqlite_errorcode = 9
 
     class Unique(Exception):
-        sqlstate = "23505"
+        sqlite_errorcode = 19
 
     assert db.is_busy(_busy_error())
     assert db.is_busy(OperationalError("SELECT", {}, Cancelled()))
@@ -243,6 +244,36 @@ async def test_a_page_read_inside_an_open_transaction_is_caught(js, monkeypatch)
         assert await db.read_fetch_write(read, fetch_it, write) == 3
     finally:
         await fetch.close()
+
+
+async def test_every_network_door_refuses_to_begin_inside_an_open_transaction(js, monkeypatch, tmp_path):
+    """R-ARC-07: the owner's search engine, the mail reader and the page browser each refuse to begin a network call
+    while this task holds a database transaction. The far side of each is faked: nothing is reached."""
+    from app.jobsearch.browser import camoufox as cf
+    from app.jobsearch.fetch import engine_search
+    from app.mailmine import imap
+    from tests.jobsearch.test_camoufox_page_driver import FakePage
+
+    monkeypatch.setattr(db, "strict_io", True)
+    far_side = httpx.MockTransport(lambda request: httpx.Response(200, json={"results": []}))
+    driver = cf.PageDriver(tmp_path / cf.PROFILE_FOLDER)
+    login = SimpleNamespace(host="mail.example.test", port=993, username="a", password="b")
+    doors = {
+        "search": lambda: engine_search.search("https://search.example.test", "a title", transport=far_side),
+        "imap": lambda: asyncio.to_thread(imap.Inbox, login),
+        "page": lambda: driver.navigate(FakePage(labels=[], status=200), "https://jobs.example.test/start"),
+    }
+    try:
+        async with db.session_factory()() as session:
+            await session.execute(text("select 1"))
+            for name, door in doors.items():
+                with pytest.raises(db.IoInTransaction):
+                    await door()
+                assert len(db.io_caught) == 1, f"the {name} door did not refuse inside the transaction"
+                db.io_caught.clear()  # made on purpose
+            await session.commit()
+    finally:
+        db.io_caught.clear()
 
 
 async def test_the_read_of_read_fetch_write_takes_no_turn_of_the_writer(js):
@@ -399,8 +430,9 @@ async def test_the_pipelines_turn_holds_no_transaction_while_its_pages_are_read(
         await session.commit()
     assert await schedule.pipeline_pass(OWNER) is True
     async with db.session_factory()() as session:
-        texts = (await session.scalars(select(JobPosting.text).where(JobPosting.owner == OWNER))).all()
-    assert all(t and "The whole posting" in t for t in texts)
+        texts = [await raw_text_of(session, p)
+                 for p in (await session.scalars(select(JobPosting).where(JobPosting.owner == OWNER))).all()]
+    assert len(texts) == 3 and all("The whole posting" in t for t in texts)
     assert pages.loaded == 3, "every posting's page was read, none inside a transaction"
 
 
@@ -445,13 +477,16 @@ async def test_asking_for_research_reads_the_posting_before_the_analysis_process
 
 async def test_a_tool_call_that_reads_the_web_holds_no_transaction_while_it_reads(js, monkeypatch, pages):
     """The researcher's report (`jobs.employer_report`): the step after it looks for the employer's job system in its
-    pages and the open feeds, outside the engine's call (`process.run_deferred`)."""
+    careers page, outside the engine's call (`process.run_deferred`). (The guess on the open feeds, which this read
+    before, was removed in 2.54.2, docs/PRD.md 32.3e1; the careers page is the plain read the step still makes.)"""
     await er._world()
     employer = await er._employer("Acme")
     await er._send(employer.id)
     seen = _slow_web(monkeypatch, pages)
-    reply = await er._report(employer.id)
-    assert reply["ok"] is True and seen.pages, "the open feeds were asked"
+    careers = "https://www.acme-corp.test/careers"
+    reply = await er._report(employer.id, facts={**er.FOUND, "careers_url": careers},
+                             sources={**er.SOURCES, "careers_url": "https://about.example.test/careers_url"})
+    assert reply["ok"] is True and careers in seen.pages, "its careers page was read"
     _read_with_none_held(pages)
 
 
@@ -537,3 +572,38 @@ async def test_hand_outs_waiting_on_the_mission_lock_hold_no_pooled_connection_s
         done = await asyncio.wait_for(asyncio.gather(*work, return_exceptions=True), 15)
         await small.dispose()
     assert all(d in ("took", "busy") for d in done), done
+
+
+async def test_ping_answers_within_its_timeout_when_a_lifeline_connection_is_stuck(monkeypatch):
+    """The probe's cleanup waits on a connection thread; a stuck one kept /health past its 3 s timeout (2026-12-03)."""
+    import threading
+
+    release = threading.Event()
+
+    class StuckSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            fut = asyncio.ensure_future(asyncio.to_thread(release.wait, 10))
+            while not fut.done():  # like a close that shields itself from the cancel
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    pass
+
+        async def execute(self, *a, **k):
+            return None
+
+    async def no_read_only(_session):
+        return None
+
+    monkeypatch.setattr(db, "lifeline_session_factory", lambda: StuckSession)
+    monkeypatch.setattr(db, "read_only", no_read_only)
+    try:
+        started = time.monotonic()
+        assert await db.ping(0.2) is False
+        assert time.monotonic() - started < 1
+    finally:
+        release.set()
+        await asyncio.sleep(0.05)

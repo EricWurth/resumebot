@@ -52,6 +52,10 @@ TOOLS_NEEDED_MAX = 10
 TOOL_FIELD_MAX_CHARS = 200
 ACT_GUIDANCE_MAX_CHARS = 6000
 CHECK_DIFFERENCE_MAX_CHARS = 2000
+#: The cause a check's finding carries when the site did not answer (a timeout, a closed connection, a 5xx): not the
+#: plan's fault, so its round is no round (`autostart.rounds_before`) and the project rests to the next night
+#: (`plan_check.resting_projects`; PRD 29.2).
+SITE_DOWN = "site_down"
 PLAN_CHECK_POSITION_BASE = 10**9 + 1_000
 
 PLAN_TEMPLATE_NAME = "projects.plan.response"  # templates/projects.plan.response.template.md

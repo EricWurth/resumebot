@@ -170,6 +170,24 @@ def load_layout(name: str, folder: Path | None = None) -> Layout:
     return parse_layout(name, text, str(path))
 
 
+def apply_look(layout: Layout, look: Any) -> Layout:
+    """`layout` as the owner's look sets it (`profile.documents.DocumentLook`): the font and sizes, the spaces under the
+    headings, the lines and the bullets, and the sections named and put in the owner's order. What the look does not
+    say (margins, the shape of each block) stays the layout's. With the look's defaults the result is `layout` itself,
+    value for value: they are the layout file's own."""
+    page = {**layout.page, "font": look.font, "size": look.size, "after": look.line_after}
+    heading = {**layout.heading, "size": look.heading_size, "before": look.heading_before,
+               "after": look.heading_after}
+    sizes = {"name": look.name_size, "contact": look.contact_size, "headline": look.headline_size}
+    blocks = [{**b, "size": sizes[b["field"]]} if b["kind"] == "line" and b.get("field") in sizes else dict(b)
+              for b in layout.blocks]
+    by_field = {b["field"]: b for b in blocks if b["kind"] == "section"}
+    ordered = [{**by_field[s.key], "heading": s.name} for s in look.sections if s.key in by_field]
+    slots = iter(ordered)
+    blocks = [next(slots, b) if b["kind"] == "section" else b for b in blocks]
+    return Layout(layout.name, page, heading, {**layout.bullet, "after": look.bullet_after}, blocks)
+
+
 # --- the walk ---------------------------------------------------------------------------------------------------------
 
 _LINE_KEYS = ("size", "align", "before", "after", "keep", "rule")

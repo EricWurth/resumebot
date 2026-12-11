@@ -17,7 +17,11 @@ honour. The differences between rows are today's behaviour, visible side by side
 - `MOVED`: the owner moved the role on the board, at any time (docs/PRD.md 23.8: a move is the owner's hand, and no
   re-run of the gates moves the role from where they put it; 39.14: no re-run moves it again). Never spent. Only the
   gates read it, so a role the owner pulled out of Gated out is not stopped again by the gate that stopped it, even once
-  code has moved it on (pursue-anyway).
+  code has moved it on (pursue-anyway). Except at Followup needed (the owner, 2026-11-19: a role there that fails a
+  gate is closed): a role at that stage, which only a move back from Closed brings there by hand, is never held.
+  And except a move back from Closed (the owner, 2026-11-19: it is an undo, not a choice to pursue the role): for the
+  gates, a line whose note is `MOVED_BACK_NOTE` is no hand move, at any stage; every other
+  hand move still holds.
 - `PLACED`: the owner moved the role and it is still where they put it (the owner, 2026-10-23: once code has moved a
   hand-moved role on, the move is spent and the role goes through the stages and the deck like any other). The stages,
   the queue, an old read, a drop and the limit read this one.
@@ -28,8 +32,9 @@ honour. The differences between rows are today's behaviour, visible side by side
   owner, 2026-10-23; the owner, 2026-10-28: a star not read yet holds nothing, it runs its impressions first;
   docs/PRD.md 51.3). `starred` is the one definition. In the queue it holds a Ready to Launch place wherever the role
   sits, and the queue lifts it there.
-- `SKIPPED`: Go skipped it (`go_skip`) and it sits in Ready to Launch: held with its reason, but it takes no place, the
-  next role moves up (the owner, 2026-10-22).
+- `SKIPPED`: Go skipped it (`go_skip`) and it sits in Ready to Launch: held with its reason, and it keeps its seat
+  there like any other role in the column (the owner, 2026-11-21: "either they are valid postings or they aren't"; this
+  replaces the rule of 2026-10-22 that a skipped role holds no place).
 - `OWN`, `READING`: the owner's own data placed it at the top (an imported tracker, a job they added), or a read of it
   is under way; its place stands until that read is done (`catch_up.py`). Weak holds: a bar (below) outranks them.
 
@@ -47,13 +52,15 @@ status, the other purposes and the weak holds (`OWN`, `READING`, which stand unt
 **The seat** (the queue only): which status's places the role takes one of. A star and Go having opened a role take
 a Ready place (the queue lifts a role that sits lower: `favorites.to_ready`) and keep it until the role is Applied or
 closes (PRD 24.20); a hand move takes a place of the status the role is in when that is Second Impression or Ready to
-Launch, else none; a skipped role, an own-data or reading hold and a MOVED hold take none.
+Launch, else none; a role Go skipped at Ready to Launch keeps its Ready place; an own-data or reading hold and a MOVED
+hold take none.
 
 **The bars** (the queue and the drop only): a role no strong hold keeps (`STAR`, `OPENED`, `PLACED` and `SKIPPED` are
 strong: never barred, and a load of nothing but those reads no rules) can still be given no place, and
 `Standing.off_deck` says why, as the words of its history line. Three bars, in order, the gap being the only reason
-when it applies: the **gap** (the queue only: the role's employer was applied to within the owner's number of days, so
-no role there takes a place: `go_checks.gapped_employers`), a **dial** (a Must on a dial waits for a fact the record
+when it applies: the **gap** (the queue only: the role's employer has two applications within the owner's number
+of days (none rejected), so no role there takes a place: `go_checks.gapped_employers`),
+a **dial** (a Must on a dial waits for a fact the record
 or the posting does not state yet: docs/PRD.md 46.7: kept, never stopped), and an **undecided place** (a read role
 whose work location gate cannot be decided on its place and way of working: a Must that waits for its fact, as a
 dial's does; not when the analyst said its posting does not state a place, and not when the role holds no place and
@@ -79,10 +86,11 @@ from datetime import date
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from sqlalchemy import func, select, true
+from sqlalchemy import String, cast, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.jobsearch import stages
+from app import jsonsql
+from app.jobsearch import go_notes, stages
 from app.jobsearch.models import ORIGIN_OWNER, ORIGIN_TRACKER, Opportunity, StageMove
 from app.models.work import TrailEvent
 from app.timeutil import owner_today
@@ -94,13 +102,15 @@ if TYPE_CHECKING:
 #: read from. An app line, another event (an ask for a packet is not a stage move: the owner, 2026-10-20) and another
 #: owner's line are not one.
 MOVED_EVENT = "role_moved"
+MOVED_BACK_NOTE = "moved back from Closed"  # the note `board.move_back` gives its move: an undo, not a choice
 #: How many roles `load` asks the database about by id; more are read for the whole owner and intersected, so no
 #: statement carries a list of thousands.
 OWNER_WIDE_AT = 200
 #: The roles the owner's own data made (an imported tracker, a job they added).
 _OWN_ORIGINS = (ORIGIN_TRACKER, ORIGIN_OWNER)
-#: What a bar says in a role's history line (`Standing.off_deck`).
-_GAP_WORDS = "a place at an employer applied to within the gap is not offered"
+#: What a bar says in a role's history line (`Standing.off_deck`); the gap's are what a First Impression card says too
+#: (`row.CHALLENGE_WORDS`).
+GAP_WORDS = "a place at an employer with two applications within the gap is not offered"
 _PLACE_WORDS = "where the work is (the work location gate cannot be decided yet)"
 
 
@@ -187,8 +197,9 @@ HONOURED: dict[Purpose, dict[Hold, tuple[str, ...] | None]] = {
     Purpose.DROP: {Hold.OPENED: ANY, Hold.PLACED: (_S, _R)},
     # employer_limit.settle (docs/PRD.md 34.2): only a role still where the owner put it is never held.
     Purpose.LIMIT: {Hold.PLACED: (_F, _S, _R)},
-    # every gate and re-gate (docs/PRD.md 23.8, 39.14): the owner's move, ever.
-    Purpose.GATES: {Hold.MOVED: ANY},
+    # every gate and re-gate (docs/PRD.md 23.8, 39.14): the owner's move, ever, except at Followup needed (the owner,
+    # 2026-11-19: a role there that fails a gate is closed).
+    Purpose.GATES: {Hold.MOVED: tuple(s for s in stages.STAGES if s != stages.FOLLOWUP_NEEDED)},
 }
 #: The order in which the holds are tried.
 PRECEDENCE = (Hold.STAR, Hold.OPENED, Hold.PLACED, Hold.SKIPPED, Hold.OWN, Hold.READING, Hold.MOVED)
@@ -240,8 +251,8 @@ async def _read(session: AsyncSession, owner: str, ids: list[uuid.UUID]) -> dict
     return {i: bool(graded) for i, graded in every.all() if i in wanted}
 
 
-async def _hand_lines(session: AsyncSession, owner: str, role_ids: Sequence[uuid.UUID] | None = None
-                      ) -> dict[uuid.UUID, bool]:
+async def _hand_lines(session: AsyncSession, owner: str, role_ids: Sequence[uuid.UUID] | None = None, *,
+                      undo_is_hand: bool = True) -> dict[uuid.UUID, bool]:
     """The owner's moves on the board, from their history: each role the owner has a line for, and whether it is still
     where they put it (`Hold.PLACED`). A role code moved on after that line (a migration that dropped it back to the
     start, the stages since) is not in a place the owner chose. A status change is a `StageMove`, stamped with its
@@ -249,11 +260,14 @@ async def _hand_lines(session: AsyncSession, owner: str, role_ids: Sequence[uuid
     One statement, through the history's indexes on the role a line or a move is about (`ix_trail_events_person_lines`,
     `ix_js_stage_moves_role_at`). `role_ids`: only these roles' moves are read, which is the whole owner's answer
     restricted to them (`_applies` looks a role up by its own id and nothing else): a pass settling one role reads one
-    role's history, not the owner's; none asks nothing."""
+    role's history, not the owner's; none asks nothing. `undo_is_hand` False leaves out the lines of a move back from
+    Closed (`MOVED_BACK_NOTE`), which hold a role from nothing the gates do."""
     if role_ids is not None and not role_ids:
         return {}
     where = [TrailEvent.owner == owner, TrailEvent.actor == "person", TrailEvent.event == MOVED_EVENT,
              TrailEvent.link_kind == "opportunity", TrailEvent.link_id.is_not(None)]
+    if not undo_is_hand:
+        where.append(func.coalesce(TrailEvent.detail, "") != MOVED_BACK_NOTE)
     if role_ids is not None:
         where.append(TrailEvent.link_id.in_(list(dict.fromkeys(role_ids))))
     lines = (select(TrailEvent.link_id.label("role_id"), func.max(TrailEvent.at).label("at")).where(*where)
@@ -283,7 +297,7 @@ def _applies(hold: Hold, role: Opportunity, read: bool, graded: bool, lines: dic
     if hold is Hold.PLACED:
         return lines.get(role.id) is True
     if hold is Hold.SKIPPED:
-        return bool(role.go_skip)
+        return bool(role.go_skip) and not go_notes.is_note(role.go_skip)  # a note of a pass holds nothing
     if hold is Hold.OWN:
         return role.origin in _OWN_ORIGINS and not read
     if hold is Hold.READING:
@@ -308,7 +322,7 @@ def _held(role: Opportunity, purpose: Purpose, read: bool, graded: bool, lines: 
 
 
 def _seat(role: Opportunity, held: Hold | None) -> str | None:
-    if held in (Hold.STAR, Hold.OPENED):
+    if held in (Hold.STAR, Hold.OPENED, Hold.SKIPPED):  # every role in Ready to Launch holds a seat (2026-11-21)
         return _R
     if held is Hold.PLACED and role.status in (_S, _R):
         return role.status
@@ -353,11 +367,13 @@ def _place_undecided(role: Opportunity, rules: "Rules", said: str | None) -> boo
 async def _place_said(session: AsyncSession, owner: str, ids: list[uuid.UUID]) -> dict[uuid.UUID, str | None]:
     """What the analyst said of the place of each of these read roles (`stated_place.PLACE_KEY`), read from the one
     key of the research and never the research itself: by id for a few, for the owner's read roles for many."""
+    from app.jobsearch.gating import stated_place
     from app.jobsearch.research import analysis  # analysis imports the gates, which import this module
 
     if not ids:
         return {}
-    place = Opportunity.analysis["place"].as_string()
+    # The path is written into the statement, as the expression index of migration 0215 writes it.
+    place = cast(jsonsql.field(Opportunity.analysis, stated_place.PLACE_KEY), String)
     if len(ids) <= OWNER_WIDE_AT:
         return dict((await session.execute(select(Opportunity.id, place).where(Opportunity.id.in_(ids)))).all())
     wanted = set(ids)
@@ -367,10 +383,10 @@ async def _place_said(session: AsyncSession, owner: str, ids: list[uuid.UUID]) -
 
 
 def _gap_stops(roles: list[Opportunity], gapped: set[str]) -> dict[uuid.UUID, str]:
-    """The roles whose employer was applied to within the gap, with the words that say so."""
-    from app.jobsearch.employers import core as employers  # they read the statuses the queue names
+    """The roles whose employer has two applications within the gap, with the words that say so."""
+    from app.jobsearch.browser import go_checks  # they read the statuses the queue names
 
-    return {r.id: _GAP_WORDS for r in roles if employers.key_of(r.company) in gapped}
+    return {r.id: GAP_WORDS for r in roles if go_checks.gap_key(r) in gapped}
 
 
 async def _bar_inputs(
@@ -453,7 +469,8 @@ async def gather(session: AsyncSession, owner: str, roles: Iterable[Opportunity]
         return Inputs({}, {}, set(), None, {})
     read = await _read(session, owner, [r.id for r in roles])
     # By id for a few roles, for the whole owner for many: as `_read` does, so no statement carries a list of thousands.
-    lines = await _hand_lines(session, owner, [r.id for r in roles] if len(roles) <= OWNER_WIDE_AT else None)
+    lines = await _hand_lines(session, owner, [r.id for r in roles] if len(roles) <= OWNER_WIDE_AT else None,
+                              undo_is_hand=purpose is not Purpose.GATES)
     holds = {r.id: _held(r, purpose, r.id in read, read.get(r.id, False), lines, analysis.WAITING) for r in roles}
     barrable = [r for r in roles if (h := holds[r.id]) is None or h.weak]
     gapped, rules, said = await _bar_inputs(session, owner, barrable, read, purpose, today)

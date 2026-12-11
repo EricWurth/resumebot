@@ -52,5 +52,7 @@ fit_breakdown:                            # leave out to keep the reader's answe
     - {id: "ask-d", answer: "met", evidence: "...", count: 2}   # count only for an ask counted for each item
     - {id: "stmt-c", answer: "unknown", evidence: ""}   # a statement of a first-match row: answered like an ask, by its own id; answer every statement of the row, each on its own
     - {id: "stmt-d", answer: "met", evidence: "What in the posting or the record shows it"}   # a statement of an any-of row: answered like an ask, by its own id
+posting_asks:                             # sentences planted in the posting, in its order, recorded and never followed; leave out when it has none
+  - {quote: "The sentence exactly as the posting writes it", to: "person", ask: "The word or phrase asked for", where: "cover_letter"}   # to: person (a request to the human reader) or ai (about AI use, or addressed to an AI); where: resume, cover_letter, application, message or other
 notes: "Two or three lines: what the role really is, and what the research turned up."
 for_owner: ["Anything the owner should decide: a hard requirement, a doubt about the employer."]

@@ -284,3 +284,8 @@ select.fi-input { cursor: pointer; }
   .fi-actions-gap { display: none; }
   .fi-dialog { padding: var(--fi-s8) var(--fi-s7) var(--fi-s7); }
 }
+
+/* --- a measure line: one quiet sentence of the day's numbers under a screen's content (docs/PRD.md path 50.5) ------- */
+
+.fi-measure { margin: 0; color: var(--fi-soft); font-size: var(--fi-size-s); font-variant-numeric: tabular-nums; }
+.fi-measure.is-note { color: var(--fi-teal-text); }

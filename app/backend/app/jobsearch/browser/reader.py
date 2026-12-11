@@ -1,7 +1,7 @@
 """Reading in the app's own browser (docs/PRD.md 30.8): the sites a server cannot read (a
 robots rule, a bot block), and the roles found on boards code cannot read (a followed board, a board whose postings
 code reads), are the browser's. The work is a queue of small items the app owns (`browser/items.py`): a worker of the
-app's pool leases one item at a time, does it in its own tab of one Chrome on the app's own profile, hands back what
+app's pool leases one item at a time, does it in its own tab of the page browser (Camoufox), hands back what
 it found, and asks again. This module holds what the items are about: the sites, the addresses, the roles each kind of
 item is made for, the postings a scan hands in and the runbooks a map hands in.
 
@@ -9,7 +9,8 @@ A site read in the browser is first *mapped* by the Pathfinder: it works out how
 out, proves it by handing in what the first page shows, and hands in a runbook (`hand_skill`, the door's
 `browser.skill`) that the app checks and keeps as the site's skill (kind `browser`, `skills.BrowserRecipe`). A worker
 then *scans* the site by following that runbook, every 8 hours. A site the Pathfinder could not work out adds one to the
-site's `learn_tries`, and at `LEARN_TRIES` the app switches the site off (`where.turn_off_unlearnable`). A scan that
+site's `learn_tries`, and at the owner's `learn_tries` the app switches the site off
+(`where.turn_off_unlearnable`). A scan that
 finds the runbook no longer fits retires it (`no_longer_fits`), and the site is mapped again.
 
 A careers page may list no jobs itself and hand off to the employer's own listing on a job system (a payroll or hiring
@@ -22,10 +23,11 @@ posting is let in from the site's host or from its portal's host and from no oth
 Postings go into the posting index (`js_postings`) like a board's, with `ats` "browser". There is no employer record
 for a company seen on a job site (that would put thousands of names on the Employers screen), so `employer_id` holds
 the id of the site the posting was read on; the employer record is made when a posting becomes a role, as always. A
-posting is de-duplicated by its link (the site's own address for it, without tracking) and by company and title, written
-any way (`same_role.py`); first seen is kept and last seen moves. A posting that is a role the owner already has, in any
-writing or by its link, is known and not stored. Nothing caps how many a scan hands in: the app judges fit, never the
-session. `sift.py` treats a browser posting like any other. Services flush; the door commits.
+posting is stored by its link (the site's own address for it, without tracking); first seen is kept and a sighting is
+not stamped. Whether it is a role the owner already has under another link, in any writing of its company and title,
+is not asked here: the filter asks once (`gating/sift.py`, "already a role"). Nothing caps how many a scan hands in:
+the app judges fit, never the session. `sift.py` treats a browser posting like any other. Services flush; the door
+commits.
 
 The roles each kind of item is made for (`browser_queue.refresh` reads them):
 
@@ -62,13 +64,16 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 from sqlalchemy import and_, exists, false, func, not_, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer, load_only
+from sqlalchemy.orm import load_only
 
-from app import db, program
+from app import db
 from app.errors import DomainError
-from app.jobsearch import as_read, ats, off_turn, stages
+from app.jobsearch import adapters, as_read, ats, off_turn, posting_link, stages
 from app.jobsearch import limits as count_limits
+from app.jobsearch.address import is_board_link, is_single_posting
 from app.jobsearch.employers import follow as employer_posting
+from app.jobsearch.gating import employer_screen, title_screen
+from app.jobsearch.gating.place_screen import PlaceScreen
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import record
@@ -85,26 +90,27 @@ from app.jobsearch.models import (
     page_read,
     posting_still_sought,
 )
-from app.jobsearch.postings import chase, hold, raw_copies, same_role, unbuilt, whole
+from app.jobsearch.postings import chase, hold, raw_copies, unbuilt, whole
 from app.jobsearch.postings import dates as posted_dates
+from app.jobsearch.postings import index as posting_index
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import session_kinds, titles
-from app.models.work import TrailEvent
 from app.sites import added, addresses, avoid, registry, search_fill, skills, where
 from app.sites import lessons as site_lessons
 from app.sites.base import LESSON_TEXT_MAX_CHARS
-from app.sites.models import BY_BROWSER, SEARCH, Site, SiteRecipe, effective_read
+from app.sites.models import BY_BROWSER, SEARCH, Site, SiteRecipe, SiteRecording, effective_read
 from app.sites.site_check import _tolerance
 from app.textutil import squash
 from app.timeutil import aware, owner_today, utc_now
-from app.trail import service as trail
 
 #: `MissionRun.started_by` of a browser session's run, and `JobPosting.ats` of a posting read in a browser.
 BY, ATS = "browser", ats.BROWSER
 #: A session's run is a reading one (the browser worker's) or a learning one (the Pathfinder's).
 READ, LEARN = "read", "learn"
-#: What a session is sent with its first item: the worker's instructions and the shape of a posting (read), and the
-#: Pathfinder's and the shape of its runbook (learn).
+#: What a session starts from: the worker's instructions and the shape of a posting (read), and the Pathfinder's and
+#: the shape of its runbook (learn). They are the session's system prompt; `browser.next_item` sends them only as the
+#: fallback when the prompt does not hold them.
 #: Their names are `session_kinds.py`'s: they are also what the Agents page lists for each kind.
 INSTRUCTIONS, TEMPLATE = session_kinds.READER_INSTRUCTIONS, session_kinds.READER_TEMPLATE
 LEARNER, SKILL_TEMPLATE = session_kinds.LEARNER_INSTRUCTIONS, session_kinds.SKILL_TEMPLATE
@@ -112,8 +118,8 @@ LEARNER, SKILL_TEMPLATE = session_kinds.LEARNER_INSTRUCTIONS, session_kinds.SKIL
 RUNBOOK_TEMPLATE = session_kinds.RUNBOOK_TEMPLATE
 #: The most lessons one recipe may bring.
 MAX_LESSONS = 3
-#: How many map attempts of a site may fail before the app switches it off (docs/PRD.md 37.5).
-LEARN_TRIES = 5
+#: How many map attempts of a site may fail before the app switches it off is the owner's, Where to look
+#: (`Settings.learn_tries`, docs/PRD.md 37.5).
 #: The most postings one `browser.postings` call takes, and the most portals it may give.
 MAX_BATCH, MAX_PORTALS = 25, 10
 #: The stages a role is read in full in: the ones still in play before the owner applies, and the ones the owner has
@@ -123,10 +129,8 @@ READ_IN_FULL_STAGES = (*stages.PRE_APPLY, *unbuilt.STAGES)
 SOURCE_BY = "browser"
 #: What a text may be made only of and still be blank.
 WHITE = " \t\r\n"
-#: How far back, in hours, a site's own filter for how recent is asked to reach.
-WINDOW_HOURS = 24
-#: Links seen within this many days are sent with a scan, newest first, this many for its site.
-SEEN_DAYS, SEEN_SHOWN = 14, 120
+#: The newest links the app holds for a site (by first seen) are sent with a scan, this many for its site.
+SEEN_SHOWN = 120
 
 
 URL_CHARS = 1_500
@@ -193,13 +197,24 @@ def _arrival(name: str, host: str) -> bool:
 
 def canonical(url: str) -> tuple[str, str]:
     """(the posting's key, its clean address): https, the host without `www.`, the path without a trailing slash, the
-    fragment and the tracking parameters gone, the rest sorted. The key is that address without the scheme,
-    lowercase."""
+    fragment and every query parameter that does not name the posting gone (`posting_link.clean`), the rest sorted. The
+    key is that address without the scheme, lowercase. A link with the dropped parameters and one without have the
+    same key and the same address."""
+    given = web_address(url)
+    parsed = urlparse(posting_link.clean(given))
+    host, path = host_of(given), parsed.path.rstrip("/")
+    query = urlencode(sorted(parse_qsl(parsed.query)))
+    tail = f"{host}{path}" + (f"?{query}" if query else "")
+    return tail.lower(), f"https://{tail}"
+
+
+def legacy_key(url: str) -> str:
+    """The key `canonical` gave before a posting's link kept only what names it (only the arrival's tracking was
+    dropped): a posting stored under it is the same posting, found by it (`_held`) and left under it."""
     parsed = urlparse(web_address(url))
     host, path = host_of(url), parsed.path.rstrip("/")
     query = urlencode(sorted((k, v) for k, v in parse_qsl(parsed.query) if not _arrival(k, host)))
-    tail = f"{host}{path}" + (f"?{query}" if query else "")
-    return tail.lower(), f"https://{tail}"
+    return (f"{host}{path}" + (f"?{query}" if query else "")).lower()
 
 
 def posted_date(text: str | None, when: date | datetime) -> date | None:
@@ -263,12 +278,34 @@ async def browser_recipe(session: AsyncSession, site: Site) -> dict | None:
 
 async def to_learn(session: AsyncSession, owner: str, sites: dict[str, list[Site]] | None = None,
                    ) -> dict[str, list[Site]]:
-    """The sites the Pathfinder maps: read in the browser, with no runbook or marked to be learned again."""
+    """The sites the Pathfinder maps: read in the browser, with no runbook or marked to be learned again. A site the app
+    is recording now (an open request for its recording, docs/PRD.md 29.11 and 37.16) is not: one learner at a time,
+    and the Pathfinder is the last stage of the chain, after the recording fails. Nor is a site whose page is on a job
+    system that code reads (`code_reads`): a map already waiting for one is dropped by the queue's next refresh, which
+    drops every waiting item no longer called for, with no try used."""
     sites = sites if sites is not None else await pullable_sites(session, owner)
     if not sites:
         return {}
+    recording = set((await session.scalars(select(SiteRecording.site_id).where(
+        SiteRecording.owner == owner, SiteRecording.state == "requested",
+        SiteRecording.site_id.in_([r.id for rows in sites.values() for r in rows])))).all())
     return {host: rows for host, rows in sites.items()
-            if rows[0].relearn or not await browser_recipe(session, rows[0])}
+            if not any(r.id in recording for r in rows) and not _read_by_system(rows)
+            and (rows[0].relearn or not await browser_recipe(session, rows[0]))}
+
+
+def code_reads(found: "ats.Link") -> bool:
+    """Whether code, never a session, reads this link: its job system has a reader. A system that reads one posting and
+    cannot list a board (`adapters.POSTING_ONLY`) is read by code only for a link that names a posting; its
+    board pages are for a session."""
+    return bool(found.reader and (found.read or found.system not in adapters.POSTING_ONLY))
+
+
+def _read_by_system(rows: list[Site]) -> bool:
+    """Whether the page a map would start from is on a job system that code reads: its listings are read by system, so
+    no per-employer map is made for it (PRD 37.5)."""
+    return any((found := ats.parse(address)) is not None and code_reads(found)
+               for address in (recorded_portal(rows), rows[0].url) if address)
 
 
 def _as_sent(recipe: dict) -> dict:
@@ -423,7 +460,16 @@ PLAN_ROLE_COLUMNS = (
     Opportunity.id, Opportunity.url, Opportunity.board_url, Opportunity.source_url, Opportunity.source_kind,
     Opportunity.title, Opportunity.company, Opportunity.location, Opportunity.posted, Opportunity.found,
     Opportunity.created_at, Opportunity.status, Opportunity.favorited_at, Opportunity.ready_asked_at,
-    Opportunity.sourced_at, Opportunity.target_role, Opportunity.origin)
+    Opportunity.sourced_at, Opportunity.target_role, Opportunity.origin, Opportunity.apply_url)
+
+
+def _own_apply_link(role, hosts: frozenset[str]) -> str:
+    """The role's own Apply link when it is one posting on a host that is no job board (the employer's own page, PRD
+    32.3: `postings.sourced.stored_source`), else ''. Used for a role with no board link of its own to read."""
+    link = (getattr(role, "apply_url", None) or "").strip()
+    if link and is_single_posting(link) and not is_board_link(link, hosts) and skills.public_url(link):
+        return link
+    return ""
 
 
 async def board_roles(session: AsyncSession, owner: str, chosen: dict[str, list[Site]], *,
@@ -454,10 +500,11 @@ async def board_roles(session: AsyncSession, owner: str, chosen: dict[str, list[
     # (`Opportunity.ready_asked_at`): it is read first, as a star is.
     rows = await chase.wanted(
         session, owner, Opportunity.sourced_at.is_(None),
-        or_(not_(_blank(Opportunity.board_url)), not_(_blank(Opportunity.url))),
+        or_(not_(_blank(Opportunity.board_url)), not_(_blank(Opportunity.url)), not_(_blank(Opportunity.apply_url))),
         order_by=(_youngest().desc(), Opportunity.created_at.desc()), listing_exempt=True,
         columns=PLAN_ROLE_COLUMNS, held=held)
     found = []
+    hosts = await employer_posting.job_board_hosts(session, owner)
     # The roles the owner applied to or is in talks about that hold no text are sourced too (`unbuilt`):
     # one in talks is the owner's own, first in the queue, one applied to is the backlog (`queue._wanted`).
     for n, role in enumerate([*rows, *await unbuilt.roles(session, owner, Opportunity.sourced_at.is_(None),
@@ -465,7 +512,7 @@ async def board_roles(session: AsyncSession, owner: str, chosen: dict[str, list[
                                                           columns=PLAN_ROLE_COLUMNS)], 1):
         if n % chase.YIELD_EVERY == 0:
             await asyncio.sleep(0)
-        link = (role.board_url or "").strip() or (role.url or "").strip()
+        link = (role.board_url or "").strip() or _own_apply_link(role, hosts) or (role.url or "").strip()
         if host_of(link):
             first = is_read_first(role) or unbuilt.in_talks(role)
             found.append({"role_id": str(role.id), "site": _site_of(link, bases), "link": link, "title": role.title,
@@ -505,7 +552,7 @@ async def listing_roles(session: AsyncSession, owner: str, *, held: chase.HeldOn
     # Streamed, `YIELD_EVERY` rows to a fetch: `session.scalars` builds every instance on its first fetch, however the
     # result is cut up after.
     unread = await session.stream_scalars(
-        select(JobPosting).options(defer(JobPosting.text)).where(
+        select(JobPosting).where(
             JobPosting.opportunity_id.in_([r.id for r in roles]),
             or_(board_unread_posting(board.source_id(owner), raw_copies.board_page()),
                 and_(JobPosting.opportunity_id.in_(needs), own_link)))
@@ -521,7 +568,10 @@ async def listing_roles(session: AsyncSession, owner: str, *, held: chase.HeldOn
         if role.id in newest:
             listed.append({"role_id": str(role.id), "posting_id": str(newest[role.id][0]),
                            "link": f"{board.VIEW_URL}{newest[role.id][1]}/", "order_at": _order_at(role),
-                           "first": role.id in needs and unbuilt.in_talks(role)})
+                           "first": role.id in needs and unbuilt.in_talks(role),
+                           "backlog": role.status == stages.FOLLOWUP_NEEDED and not (
+                               role.id in needs and unbuilt.in_talks(role)),
+                           "origin": role.origin})
         if n % chase.YIELD_EVERY == 0:
             await asyncio.sleep(0)
     return listed
@@ -588,7 +638,7 @@ def _read_text(owner: str):
     own = JobPosting.employer_id != board.source_id(owner) if board is not None else true()
     board_page = and_(JobPosting.ats.in_(ats.OF_ROLES), page_read(raw_copies.board_page()))  # a role's own link, read
     return exists().where(
-        JobPosting.opportunity_id == Opportunity.id, not_(whole.thin_sql(JobPosting.text)),
+        JobPosting.opportunity_id == Opportunity.id, not_(whole.posting_thin_sql()),
         or_(JobPosting.ats != ats.BROWSER, JobPosting.detail_at.is_not(None)),
         or_(Opportunity.sourced_at.is_(None),
             and_(own, not_(board_page))))
@@ -613,7 +663,7 @@ async def to_read_in_full(session: AsyncSession, owner: str, chosen: dict[str, l
     read_text = _read_text(owner)
     rows = (await session.execute(select(*PLAN_ROLE_COLUMNS).where(
         Opportunity.owner == owner, Opportunity.status.in_(READ_IN_FULL_STAGES),
-        whole.thin_sql(Opportunity.description), not_(read_text), not_(_blank(Opportunity.url)),
+        posting_text.role_thin_sql(), not_(read_text), not_(_blank(Opportunity.url)),
         # an Easy Apply is recorded once, and a role Sourced to the board's copy is never read at the board
         or_(Opportunity.source_kind.is_(None), Opportunity.source_kind.not_in(("board", SOURCE_KIND_BOARD_COPY))),
         posting_still_sought(),  # a role the app gave up on (`analysis.send_back`) is not read again
@@ -646,7 +696,8 @@ async def to_read_added(session: AsyncSession, owner: str, cap: int) -> list[dic
     return count_limits.upto(found, cap)
 
 
-async def to_read_at_source(session: AsyncSession, owner: str, cap: int, skip: Iterable[str] = ()) -> list[dict]:
+async def to_read_at_source(session: AsyncSession, owner: str, cap: int, skip: Iterable[str] = (), *,
+                            given_up: bool = False) -> list[dict]:
     """The Sourced roles to read at their own link this run (the owner, 2026-10-15): roles still in play
     (`READ_IN_FULL_STAGES`) that hold a link to their original posting (`source_url`, with its kind) but no text of it
     (no description, and no posting of theirs that holds a read text), the youngest first, at most `cap` (-1: all). The
@@ -662,15 +713,16 @@ async def to_read_at_source(session: AsyncSession, owner: str, cap: int, skip: I
         # an Easy Apply's listing was the source, recorded once: never read again (nor the board's copy: its page is
         # read)
         Opportunity.source_kind.not_in(("board", SOURCE_KIND_BOARD_COPY)),
-        posting_still_sought(),  # a role the app gave up on (`analysis.send_back`) is not read again
-        whole.thin_sql(Opportunity.description), not_(read_text),
+        true() if given_up else posting_still_sought(),  # a role the app gave up on is not read again
+        posting_text.role_thin_sql(), not_(read_text),
     ).order_by(_youngest().desc(), Opportunity.created_at.desc()))).all()
     found = []
     for n, role in enumerate(rows, 1):
         if str(role.id) not in skipped:
             found.append({"role_id": str(role.id), "site": host_of(role.source_url),
                           "link": (role.source_url or "").strip(), "title": role.title, "company": role.company,
-                          "order_at": _order_at(role)})
+                          "order_at": _order_at(role), "backlog": role.status == stages.FOLLOWUP_NEEDED,
+                          "origin": role.origin})
         if n % chase.YIELD_EVERY == 0:
             await asyncio.sleep(0)
     return count_limits.upto(found, cap)
@@ -711,41 +763,6 @@ async def relearn(session: AsyncSession, owner: str, text: str) -> list[tuple[st
         raise BrowserError("name the site: part of its address or its name")
     return [await _requeue(session, owner, site) for site in await _search_sites(session, owner)
             if needle in host_of(site.url) or needle in (site.label or "").lower()]
-
-
-#: The Activity lines that say which Chrome the browser jobs last used; the newest is the one in force.
-BROWSER_OWN, BROWSER_PROFILE = "browser_own_chrome", "browser_profile"
-
-
-async def browser_mode_seen(session: AsyncSession, owner: str, mode: str) -> int:
-    """A runner started with SCOUT_BROWSER `mode` (`own` or `profile`). Runbooks mapped on the separate
-    profile won't fit the user's everyday Chrome (the owner, 2026-10-16), so on the first start with `own`, or the
-    first after a change from `profile`, every browser site goes back to the Pathfinder (`relearn_all`: the runbook in
-    force reads until each new one is kept), and an Activity line says so; that line is also how the change is
-    remembered.
-    A change back to `profile` is noted and relearns nothing. Five runners start at once: one does it. Returns how many
-    sites went back to be learned."""
-    program.require("engine")
-    if mode not in ("own", "profile"):
-        return 0
-    await db.transaction_lock_or_busy(
-        session, f"browser_mode:{owner}", "another runner is checking which browser the jobs use; nothing was changed")
-    last = await session.scalar(select(TrailEvent.event).where(
-        TrailEvent.owner == owner, TrailEvent.event.in_((BROWSER_OWN, BROWSER_PROFILE)))
-        .order_by(TrailEvent.at.desc(), TrailEvent.id.desc()).limit(1))
-    if mode == "profile":
-        if last == BROWSER_OWN:
-            await trail.record(session, owner, event=BROWSER_PROFILE,
-                               sentence="The browser jobs now use the separate browser profile.")
-        return 0
-    if last == BROWSER_OWN:
-        return 0
-    done = await relearn_all(session, owner)
-    n = sum(1 for _, what in done if what == "in the learn queue")
-    await trail.record(session, owner, event=BROWSER_OWN, sentence=(
-        f"The browser jobs now use your own Chrome: {n} {'site goes' if n == 1 else 'sites go'} back to "
-        "the Pathfinder to be learned again."))
-    return n
 
 
 async def relearn_all(session: AsyncSession, owner: str) -> list[tuple[str, str]]:
@@ -790,10 +807,11 @@ def _clean(n: int, raw, sites: dict[str, list[Site]], portals: dict[str, str]) -
                         f"{', '.join(sorted(sites)) or 'none'})"
                         + (f"; it is the portal of {parent}: send site as {parent} and keep the portal's address in url"
                            if parent else ""))
-    ext_id = url = apply_url = None
+    ext_id = url = apply_url = legacy = None
     if short["url"]:
         try:
             ext_id, url = canonical(short["url"])
+            legacy = legacy_key(short["url"])
             if site is not None:
                 home, portal = host_of(site.url), host_of(portals.get(host_of(site.url)))
                 if not avoid.covers(home, host_of(url)) and not (portal and avoid.covers(portal, host_of(url))):
@@ -803,7 +821,7 @@ def _clean(n: int, raw, sites: dict[str, list[Site]], portals: dict[str, str]) -
             problems.append(f"{name}: url: {exc}")
     if short["apply_url"]:
         try:
-            apply_url = web_address(short["apply_url"])
+            apply_url = posting_link.clean(web_address(short["apply_url"]))
         except BrowserError as exc:
             problems.append(f"{name}: apply_url: {exc}")
     mode = WORK_MODES.get(short["work_mode"].lower(), "?")
@@ -815,21 +833,26 @@ def _clean(n: int, raw, sites: dict[str, list[Site]], portals: dict[str, str]) -
     if problems:
         return None, problems
     return {
-        "site": site, "ext_id": ext_id, "url": url, "apply_url": apply_url, "title": short["title"],
+        "site": site, "ext_id": ext_id, "legacy_ext_id": legacy, "url": url, "apply_url": apply_url,
+        "title": short["title"],
         "company": short["company"], "location": short["location"] or None, "work_mode": mode,
         "comp": short["pay"] or None, "posted_text": short["posted"],
         "snippet": snippet, "description": description, "raw": raw,
     }, []
 
 
-def _fill(posting: JobPosting, p: dict, now: datetime, reopen: bool) -> hold.Put | None:
+def _fill(posting: JobPosting, p: dict, now: datetime, reopen: bool, have: str) -> hold.Put | None:
     """Bring a posting already in the index up to date with a sighting: what it lacked is filled, its link is kept, a
-    full description replaces a snippet. First seen is never moved; last seen is. A posting closed on its own board
-    is reopened only by a sighting under its own link, not by another site still listing it. The text it gives the
+    full description replaces a snippet. `have` is the text the posting holds, as its raw rows give it
+    (`raw_copies.raw_text`: the raw layer is what a read is compared with, never the cleaned copy). First seen is never
+    moved, and nothing stamps a sighting (the owner,
+    2026-11-24: "We don't care if a posting is 'seen' until we go to apply."). A posting closed on its own board is
+    reopened only by a sighting under its own link, not by another site still listing it. The text it gives the
     posting is not put here: it is returned as a `Put`, for the caller's `hold.hold` to put with the raw copy that holds
     it (None when the sighting gave none)."""
-    posting.last_seen = now
     if reopen:  # seen under its own link: open, whether it was closed or Not checked (docs/PRD.md 39.8)
+        if posting.closed_at is not None:  # a re-gate left it as it was while closed: judge it again now
+            posting_index.judge_again(posting)
         posting.closed_at = posting.not_checked_at = None
     for field, value in (("location", p["location"]), ("work_mode", p["work_mode"]), ("comp", p["comp"]),
                          ("apply_url", p["apply_url"])):
@@ -838,15 +861,14 @@ def _fill(posting: JobPosting, p: dict, now: datetime, reopen: bool) -> hold.Put
     posted = posted_date(p["posted_text"], aware(now) or utc_now())
     if posted and posting.posted is None:
         posting.posted = posted
-    fuller = p["description"] and (
-        not posting.text or posting.detail_at is None or len(p["description"]) > len(posting.text))
+    fuller = p["description"] and (not have or posting.detail_at is None or len(p["description"]) > len(have))
     put = None
     if fuller:
         put = hold.Put(p["description"], now)
-    elif p["snippet"] and not posting.text:
+    elif p["snippet"] and not have:
         put = hold.Put(p["snippet"], hold.KEEP)
     if posting.posted is None:  # the listing's words ("Posted 3 days ago") or the page's, counted from this read
-        posting.posted = posted_dates.day_of(put.text if put else posting.text, now,
+        posting.posted = posted_dates.day_of(put.text if put else have, now,
                                              owner_today(aware(posting.first_seen)))
     if p["url"] not in (posting.links or []):
         posting.links = [*(posting.links or []), p["url"]]
@@ -855,58 +877,77 @@ def _fill(posting: JobPosting, p: dict, now: datetime, reopen: bool) -> hold.Put
 
 async def _held(session: AsyncSession, owner: str, clean: list[dict]) -> dict[tuple, JobPosting]:
     """The postings the index already holds under the links of a clean batch, by (site, ext_id): one query for the
-    whole batch, so a known link is dropped before the same-role and owner-role lookups that a new one needs."""
+    whole batch, so a known link is dropped before anything is stored. A posting stored under the key a link had before
+    it kept only what names the posting (`legacy_key`) is the same posting: it is answered under the new key and stays
+    under its own."""
     if not clean:
         return {}
+    sought = {p["ext_id"] for p in clean} | {p["legacy_ext_id"] for p in clean if p.get("legacy_ext_id")}
     rows = await session.scalars(select(JobPosting).where(
         JobPosting.owner == owner, JobPosting.employer_id.in_({p["site"].id for p in clean}),
-        JobPosting.ext_id.in_({p["ext_id"] for p in clean})))
-    wanted = {(p["site"].id, p["ext_id"]) for p in clean}
-    return {(row.employer_id, row.ext_id): row for row in rows.all() if (row.employer_id, row.ext_id) in wanted}
+        JobPosting.ext_id.in_(sought)))
+    have = {(row.employer_id, row.ext_id): row for row in rows.all()}
+    found: dict[tuple, JobPosting] = {}
+    for p in clean:
+        row = have.get((p["site"].id, p["ext_id"])) or have.get((p["site"].id, p.get("legacy_ext_id") or ""))
+        if row is not None:
+            found[(p["site"].id, p["ext_id"])] = row
+    return found
 
 
-async def _store(session: AsyncSession, owner: str, p: dict, now: datetime,
-                 roles: same_role.Known[uuid.UUID]) -> tuple[str, JobPosting | None]:
-    """Put one posting in the index. ("new", the posting) when it is new; ("known", the posting or None) when its
-    link, or its company and title in any writing, are already there (a role the owner already has, in any writing or
-    by its link, is known, not stored again: `roles` holds them)."""
+async def _store(session: AsyncSession, owner: str, p: dict, now: datetime) -> JobPosting:
+    """Put one posting, whose link nothing holds, in the index. Ingestion stores by link only (the owner, 2026-11-22:
+    "we need to be efficient with our reads and writes"): whether it is a role the owner already has under another
+    link is the filter's to say (`gating/sift.py`), once, before any gate or score."""
     site = p["site"]
     key = match_key(p["company"], p["title"])
-    posting = await session.scalar(select(JobPosting).where(
-        JobPosting.owner == owner, JobPosting.employer_id == site.id, JobPosting.ext_id == p["ext_id"]))
-    own = posting is not None
-    if posting is None:
-        posting = await same_role.same_posting(session, owner, p["company"], p["title"], key)
-    if posting is not None:
-        put = _fill(posting, p, now, reopen=own)
-        await hold.hold(session, posting, hold.item(p["raw"]), put=put, now=now)
-        return "known", posting
-    if roles.find(p["company"], p["title"], (p["url"], p["apply_url"]), key=key) is not None:
-        return "known", None
     today = owner_today(aware(now))  # the owner's day of the read, which "3 days ago" is counted back from
     posting = JobPosting(
         owner=owner, employer_id=site.id, ats=ATS, ext_id=p["ext_id"], match_key=key, company=p["company"],
         title=p["title"], location=p["location"], work_mode=p["work_mode"], comp=p["comp"],
         posted=posted_date(p["posted_text"], aware(now) or utc_now()), url=p["url"], apply_url=p["apply_url"],
-        text=p["description"] or p["snippet"] or None, detail_at=now if p["description"] else None,
-        first_seen=now, last_seen=now, links=[p["url"]])
+        detail_at=now if p["description"] else None, first_seen=now, last_seen=now, links=[p["url"]])
+    text = p["description"] or p["snippet"] or None  # the raw row and the copy hold it; the posting's column does not
     if posting.posted is None:
-        posting.posted = posted_dates.day_of(posting.text, now, today)
+        posting.posted = posted_dates.day_of(text, now, today)
     session.add(posting)
     await session.flush()
-    await hold.hold(session, posting, hold.item(p["raw"]), now=now)  # its text was set with it
-    return "new", posting
+    await hold.hold(session, posting, hold.item(p["raw"]), put=hold.Put(text, hold.KEEP) if text else None, now=now)
+    return posting
 
 
 async def learn_failed(session: AsyncSession, rows: list[Site], why: str) -> None:
     """A map of these site rows ended without a runbook: each adds one to its `learn_tries` and keeps why as its
-    `learn_note`; one that reaches `LEARN_TRIES` is switched off by the app (`where.turn_off_unlearnable`)."""
+    `learn_note`; one that reaches the owner's `learn_tries` is switched off by the app
+    (`where.turn_off_unlearnable`)."""
+    allowed: dict[str, int] = {}
     for site in rows:
+        if site.owner not in allowed:
+            allowed[site.owner] = (await profile_store.current(session, site.owner)).settings.learn_tries
         site.learn_tries = (site.learn_tries or 0) + 1
         site.learn_note = why
         site.learn_tried_at = datetime.now(UTC)
-        if site.learn_tries >= LEARN_TRIES:
+        if site.learn_tries >= allowed[site.owner]:
             await where.turn_off_unlearnable(session, site, why)
+
+
+async def switch_off_over_tried(session: AsyncSession, owner: str) -> list[str]:
+    """A site waiting to be mapped that has already failed as many maps as the owner's `learn_tries` allows (a limit
+    lowered since its last failure, docs/PRD.md 37.5) is switched off now, the next time it would be tried, with the
+    reason its last failed map left (`learn_note`), as `learn_failed` does at the limit. Returns the hosts switched off.
+    Services flush; the caller commits."""
+    waiting = await to_learn(session, owner)
+    if not waiting:
+        return []
+    allowed = (await profile_store.current(session, owner)).settings.learn_tries
+    off: list[str] = []
+    for host, rows in waiting.items():
+        over = [site for site in rows if (site.learn_tries or 0) >= allowed]
+        for site in over:
+            await where.turn_off_unlearnable(session, site, site.learn_note)
+        if over:
+            off.append(host)
+    return off
 
 
 async def no_longer_fits(session: AsyncSession, rows: list[Site], why: str) -> None:
@@ -936,21 +977,37 @@ def _next_words(open_these: list[str]) -> str:
 
 
 async def hand_in(session: AsyncSession, owner: str, entry: MissionRun, host: str, postings, *, learning: bool = False,
-                  portals=None, now: datetime | None = None) -> dict:
+                  portals=None, now: datetime | None = None, check_only: bool = False, first: int = 1) -> dict:
     """Take a batch of postings the session read on the site of the item it holds (`host`: a scan, or a map proving its
     runbook), into the session's run (`entry`). Nothing caps how many: the app judges fit, never the session. While
     mapping (`learning`), `portals` ([{site, url}]) says the site's careers page hands its openings off to the
     employer's own listing on a job system (docs/PRD.md 37.12): the postings read there are let in with that site,
     which is kept on the run until a runbook is kept for it. A batch with a bad posting is refused whole and every
-    problem is named. Returns what was new and known, and the new postings worth opening for their whole text. A
-    whole description that is not whole (`whole.why_not`) is not kept, not even as a snippet's stand-in."""
+    problem is named. Returns what was new and known (by link), and the new postings worth opening for their text. A
+    whole description that is not whole (`whole.why_not`) is not kept, not even as a snippet's stand-in. A batch over
+    `MAX_BATCH` is taken in slices of that size, whatever its size (a refusal for size cost the session a re-send):
+    every slice is checked first, so a bad posting still refuses the whole batch before any is kept. With
+    `check_only` the batch is only checked: it raises on a problem, and writes nothing. `first` is the number the
+    batch's first posting has in the problems it names (a slice of a bigger batch)."""
     now = now or datetime.now(UTC)
     if postings in (None, ""):
         postings = []
     if not isinstance(postings, list):
         raise BrowserError("postings is a list of postings")
     if len(postings) > MAX_BATCH:
-        raise BrowserError(f"send at most {MAX_BATCH} postings at a time")
+        slices = [postings[i:i + MAX_BATCH] for i in range(0, len(postings), MAX_BATCH)]
+        for at, one in enumerate(slices):
+            await hand_in(session, owner, entry, host, one, learning=learning, portals=portals, now=now,
+                          check_only=True, first=1 + at * MAX_BATCH)
+        replies = [await hand_in(session, owner, entry, host, one, learning=learning, portals=portals, now=now)
+                   for one in slices]
+        whole_reply = {**replies[-1], "handed": sum(r["handed"] for r in replies),
+                       "new": sum(r["new"] for r in replies), "known": sum(r["known"] for r in replies),
+                       "open_these": [u for r in replies for u in r["open_these"]]}
+        if not_kept := [n for r in replies for n in r.get("not_kept", [])]:
+            whole_reply["not_kept"] = not_kept
+        whole_reply["next"] = _next_words(whole_reply["open_these"])
+        return whole_reply
     if not postings and not portals:
         raise BrowserError("nothing to hand in: send postings (or, mapping a site, the portal it hands off to)")
     every = await browser_sites(session, owner)
@@ -963,25 +1020,33 @@ async def hand_in(session: AsyncSession, owner: str, entry: MissionRun, host: st
     kept = {**(started.get("portals") or {}), **declared}
     homes = {h: portal for h, rows in sites.items() if (portal := kept.get(h) or recorded_portal(rows))}
     clean = []
-    for n, raw in enumerate(postings, 1):
+    for n, raw in enumerate(postings, first):
         item, found = _clean(n, raw, sites, homes)
         problems += found
         if item is not None:
             clean.append(item)
     if problems:
         raise BrowserError("; ".join(problems))
+    if check_only:
+        return {}
     counts = {"new": 0, "known": 0}
     open_these: list[str] = []
     seen_here: set[tuple] = set()
     held = await _held(session, owner, clean)  # the postings already held under these links, in one query
-    fresh = [p for p in clean if (p["site"].id, p["ext_id"]) not in held]
-    roles: same_role.Known[uuid.UUID] = await same_role.known_roles(session, owner) if fresh else same_role.Known()
     not_kept: list[dict] = []
     for p in clean:
         why = whole.why_not(p["description"]) if p["description"] else None
         if why:  # all or nothing: a partial text is bad data, so it is not kept, not even in a snippet's place
             not_kept.append({"url": p["url"], "why": why})
             p["description"] = ""
+    # after the blanking above: a batch of cut-off texts has rows to open, so it needs the employer screen too
+    needs_open = any(not p["description"] and (p["site"].id, p["ext_id"]) not in held for p in clean)
+    read = await employer_screen.read_employers(session, owner, now=now) if needs_open else None
+    title_words, place_screen = frozenset(), None
+    if needs_open:  # the owner's title and place screens, as the code-run readers apply them: such a row is not opened
+        profile = await profile_store.current(session, owner)
+        title_words = title_screen.for_criteria(profile.criteria)
+        place_screen = PlaceScreen.of(profile)
     for p in clean:
         tag = (p["site"].id, p["ext_id"])
         if tag in seen_here:
@@ -989,14 +1054,21 @@ async def hand_in(session: AsyncSession, owner: str, entry: MissionRun, host: st
             continue
         seen_here.add(tag)
         if tag in held:  # known by its own link: seen again, and nothing else looked up
-            put = _fill(held[tag], p, now, reopen=True)
+            have = ""  # what the posting holds, read only when the sighting says text or the posting has no day yet
+            if p["description"] or p["snippet"] or held[tag].posted is None:
+                have = await raw_copies.raw_text(session, held[tag])
+            put = _fill(held[tag], p, now, reopen=True, have=have)
             if put is not None:  # it gave the posting a text: its raw copy is kept with it, so the copy the stages
                 await hold.hold(session, held[tag], hold.item(p["raw"]), put=put, now=now)  # read holds that text
             counts["known"] += 1
             continue
-        status, posting = await _store(session, owner, p, now, roles)
-        counts[status] += 1
-        if not p["description"] and status == "new" and posting is not None:
+        posting = await _store(session, owner, p, now)  # new by its link; the filter says if it is a known role
+        counts["new"] += 1
+        if not p["description"] and not (read is not None and read.screens(posting)):  # its employer's board is read
+            if not title_screen.passes(p["title"], title_words):  # the title screen: its page is not opened
+                continue
+            if place_screen is not None and place_screen.fails(p["location"], None):  # nor a clear place mismatch
+                continue
             open_these.append(posting.url)
     from_here: dict[str, int] = dict(started.get("by_site") or {})  # the postings handed in from each site, this run
     on_portal: dict[str, int] = dict(started.get("by_portal") or {})  # and, of those, read on the site's portal
@@ -1046,7 +1118,7 @@ async def _name_added(session: AsyncSession, owner: str, posting: JobPosting, it
     from app.jobsearch.gating import sift  # both read this module's neighbours; imported here, never at the top
 
     facts = {"title": squash(item.get("title")), "company": squash(item.get("company")), "text": text}
-    if not add_link.name_posting(posting, facts, now):
+    if not await add_link.name_posting(session, posting, facts, now):
         return False
     posting.filtered_at = posting.filtered_by = posting.route = posting.route_why = None
     await session.flush()

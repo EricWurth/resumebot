@@ -12,6 +12,7 @@ A write that bypasses the session's change tracking (a Core `update`, `insert` o
 import contextlib
 import logging
 import sys
+from collections import Counter
 from collections.abc import Collection, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -136,8 +137,8 @@ def post_new_roles(session: Any, owner: str, rows: Iterable[dict], *, cause: str
     from app.jobsearch.work.queue import watch
 
     entry = watch.WATCH[Opportunity]
-    base = {"description": None, "employer_id": None, "analysis_state": None, "analysis_claimed_at": None,
-            "gate_facts": {}, "status": None}
+    base = {"description": None, "text_posting_id": None, "employer_id": None, "analysis_state": None,
+            "analysis_claimed_at": None, "gate_facts": {}, "status": None}
     count = 0
     for row in rows:
         obj = SimpleNamespace(**{**base, **row})
@@ -316,6 +317,8 @@ class Group:
     parts: tuple[tuple[str, int], ...] = ()
     #: The one key a group of a `PER_KEY` topic is for (an ask's id); empty for a group of the whole topic.
     unit: str = ""
+    #: How many of the to-dos each cause posted, for debug mode's `handler.run` line (empty for a group made by hand).
+    cause_counts: tuple[tuple[str, int], ...] = ()
 
     @property
     def flight(self) -> str:
@@ -333,6 +336,14 @@ class Group:
         return self.parts or ((self.topic, len(self.ids)),)
 
 
+def _added_up(counts: Iterable[tuple[tuple[str, int], ...]]) -> tuple[tuple[str, int], ...]:
+    total: Counter[str] = Counter()
+    for each in counts:
+        for cause, n in each:
+            total[cause] += n
+    return tuple(sorted(total.items()))
+
+
 def merged(topic: str, groups: Iterable[Group]) -> Group:
     """One group of the groups of the several topics one handler takes: the keys and ids of all, under the handler's own
     topic. The handler runs once for all of them and deletes exactly these ids."""
@@ -342,7 +353,8 @@ def merged(topic: str, groups: Iterable[Group]) -> Group:
         owner=first.owner, topic=topic, keys=tuple(dict.fromkeys(k for g in found for k in g.keys)),
         ids=tuple(sorted(i for g in found for i in g.ids)), causes=frozenset(c for g in found for c in g.causes),
         attempts=max(g.attempts for g in found), waiting_since=min(g.waiting_since for g in found),
-        parts=tuple((g.topic, len(g.ids)) for g in found))
+        parts=tuple((g.topic, len(g.ids)) for g in found),
+        cause_counts=_added_up(g.cause_counts for g in found))
 
 
 #: The topics whose to-dos each run apart, one run for each key: a page's ask (key = the ask's id) may take minutes (a
@@ -414,7 +426,8 @@ async def due(session: Any, owner: str, now: datetime, topics: Collection[str]) 
                 owner=owner, topic=topic, keys=tuple(dict.fromkeys(r.key for r in rows_of)),
                 ids=tuple(r.id for r in rows_of), causes=frozenset(r.cause for r in rows_of),
                 attempts=max(r.attempts for r in rows_of),
-                waiting_since=min(max(r.posted_at, r.not_before) for r in rows_of), unit=unit))
+                waiting_since=min(max(r.posted_at, r.not_before) for r in rows_of), unit=unit,
+                cause_counts=tuple(sorted(Counter(r.cause for r in rows_of).items()))))
     groups.sort(key=lambda g: g.ids[0])
     return groups, await session.scalar(next_due_statement(owner, now, topics))
 

@@ -6,14 +6,12 @@ is a recorded fake. Every name, zone and token is made up."""
 import os
 import re
 import shlex
-import shutil
 import struct
 import subprocess
 import sys
 import time
 import zlib
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -32,18 +30,11 @@ def _no_ambient_folder(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_documents(monkeypatch, tmp_path):
-    """The machine running the tests has a Documents folder of its own; no test reads it."""
-    monkeypatch.setattr(setup_cli, "documents_folder", lambda: tmp_path / "Docs")
-
-
-@pytest.fixture(autouse=True)
 def _a_safe_sqlite(monkeypatch):
     """The machine running the tests may carry any SQLite; the doctor's line about it has its own tests."""
     monkeypatch.setattr(setup_cli, "sqlite_version", lambda: "3.53.1")
 
 
-REAL_DOCUMENTS_FOLDER = setup_cli.documents_folder
 REAL_CLAUDE_RUNS = setup_cli._claude_runs
 REAL_SHORTCUT_PROBLEM = setup_cli._shortcut_problem
 REAL_CLAUDE_LOCATIONS = setup_cli._claude_locations
@@ -96,26 +87,10 @@ REAL_CREATE_DATABASE = setup_cli.create_database
 windows_zone_only = pytest.mark.skipif(sys.platform != "win32", reason="the machine tells its own zone first")
 
 
-@pytest.fixture(scope="module")
-def schema_file(tmp_path_factory):
-    """A database file made once, for real, that the tests copy instead of each building a schema (about 3 s each)."""
-    url = setup_cli.database_url(tmp_path_factory.mktemp("schema"))
-    assert REAL_CREATE_DATABASE(url) is True
-    return setup_cli.database_file(url)
-
-
 @pytest.fixture(autouse=True)
-def _copy_the_schema(monkeypatch, schema_file):
-    """init makes its database by copying the one made once; a test that needs the real build asks for real_database."""
-    def copy(url):
-        path = setup_cli.database_file(url)
-        if path is None or path.exists():
-            return False
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(schema_file, path)
-        return True
-
-    monkeypatch.setattr(setup_cli, "create_database", copy)
+def _copy_the_schema(copy_schema):
+    """init makes its database by copying the shared schema (conftest `copy_schema`); a test that needs the real build
+    asks for real_database."""
 
 
 @pytest.fixture
@@ -170,80 +145,16 @@ def test_init_makes_the_folder_the_settings_file_and_each_secret(tmp_path, capsy
     assert setup_cli.init(["--owner", f"  {OWNER} ", "--timezone", ZONE, "--data", str(folder)]) == 0
     assert setup_cli.read_env(folder / ".env") == {
         "JOBSEARCH_OWNER": OWNER, "JOBSEARCH_TIMEZONE": ZONE,
-        "JOBSEARCH_DATABASE_URL": setup_cli.database_url(folder),
-        "RESUMEBOT_PACKET_DIR": str(tmp_path / "Docs" / "resumebot")}
+        "JOBSEARCH_DATABASE_URL": setup_cli.database_url(folder)}
     for name in setup_cli.SECRET_FILES:
         assert len((folder / "secrets" / name).read_text(encoding="utf-8")) == 64
     assert "secrets: 4 made, 0 kept" in capsys.readouterr().out
 
 
-def test_init_on_a_new_install_names_the_documents_resumebot_folder_as_the_packet_folder(tmp_path):
-    folder = tmp_path / "data"
-    assert setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)]) == 0
-    named = setup_cli.read_env(folder / ".env")["RESUMEBOT_PACKET_DIR"]
-    assert Path(named) == tmp_path / "Docs" / "resumebot"
-    assert not Path(named).exists()
-
-
-def test_init_adds_no_packet_folder_to_settings_made_before_it_did(tmp_path):
-    folder = tmp_path / "data"
-    folder.mkdir()
-    old = f"JOBSEARCH_OWNER={OWNER}\nJOBSEARCH_TIMEZONE={ZONE}\n"
-    (folder / ".env").write_bytes(old.encode("utf-8"))
-    assert setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)]) == 0
-    assert "RESUMEBOT_PACKET_DIR" not in setup_cli.read_env(folder / ".env")
-
-
-def test_init_names_no_packet_folder_when_the_documents_path_would_break_the_settings_file(
-        tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(setup_cli, "documents_folder", lambda: tmp_path / "My #Docs")
+def test_init_writes_no_packet_folder_into_the_settings_file(tmp_path):
     folder = tmp_path / "data"
     assert setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)]) == 0
     assert "RESUMEBOT_PACKET_DIR" not in setup_cli.read_env(folder / ".env")
-    assert "packet folder: not set" in capsys.readouterr().out
-
-
-def test_init_keeps_a_documents_path_whose_name_holds_a_hash_without_a_space(tmp_path, monkeypatch):
-    monkeypatch.setattr(setup_cli, "documents_folder", lambda: tmp_path / "C#dev")
-    folder = tmp_path / "data"
-    assert setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)]) == 0
-    assert Path(setup_cli.read_env(folder / ".env")["RESUMEBOT_PACKET_DIR"]) == tmp_path / "C#dev" / "resumebot"
-
-
-def test_init_leaves_a_packet_folder_the_settings_already_name_alone(tmp_path):
-    folder = tmp_path / "data"
-    folder.mkdir()
-    old = (f"JOBSEARCH_OWNER={OWNER}\nJOBSEARCH_TIMEZONE={ZONE}\n"
-           f"JOBSEARCH_DATABASE_URL={setup_cli.database_url(folder)}\nRESUMEBOT_PACKET_DIR=D:/mine\n")
-    (folder / ".env").write_bytes(old.encode("utf-8"))
-    assert setup_cli.init(["--owner", OWNER, "--timezone", ZONE, "--data", str(folder)]) == 0
-    assert (folder / ".env").read_bytes() == old.encode("utf-8")
-
-
-def test_documents_folder_falls_back_to_home_documents_when_the_windows_call_fails(monkeypatch, tmp_path):
-    monkeypatch.setattr(setup_cli.sys, "platform", "win32")
-    monkeypatch.setattr(setup_cli.Path, "home", classmethod(lambda cls: tmp_path))
-
-    def refuse(*_a, **_k):
-        raise OSError("no such folder")
-
-    monkeypatch.setattr("ctypes.windll", SimpleNamespace(shell32=SimpleNamespace(SHGetKnownFolderPath=refuse),
-                                                         ole32=SimpleNamespace(CoTaskMemFree=refuse)), raising=False)
-    assert REAL_DOCUMENTS_FOLDER() == tmp_path / "Documents"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="the known-folder call is Windows only")
-def test_documents_folder_on_windows_is_an_absolute_path():
-    import winreg
-    found = REAL_DOCUMENTS_FOLDER()
-    assert found.is_absolute()
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
-            personal = os.path.expandvars(winreg.QueryValueEx(key, "Personal")[0])
-    except OSError:
-        return
-    assert os.path.normcase(str(found)) == os.path.normcase(personal)
 
 
 def test_init_says_the_data_folder_variable_is_optional_and_asks_for_nothing_more(tmp_path, monkeypatch, capsys):

@@ -18,8 +18,21 @@ from app.jobsearch.missions import catch_up, record
 from app.jobsearch.missions.kinds.base import Batch, Seed, Start, by_words, finish, is_limit, limit
 from app.jobsearch.missions.record import ANALYSE, SCOUT
 from app.jobsearch.models import Mission, MissionRun, Opportunity
+from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis, line
+from app.jobsearch.work import day_tally, hours
 from app.jobsearch.work.session_kinds import RESEARCHER
+from app.timeutil import utc_now
+
+#: The day's tally set of the hours Analyse the finds worked without a mission run (`missions/measures.py` counts them
+#: as ran hours, as it does Research employers' `ran:research_employers`): a role the pool hands to a session.
+RAN_ANALYSE = f"ran:{ANALYSE}"
+
+
+def tally_hour(now: datetime | None = None) -> None:
+    """Mark the hour cell of `now` as an hour Analyse the finds worked. In memory only, never raises, no database."""
+    now = now or utc_now()
+    day_tally.member(hours.day_of(now), RAN_ANALYSE, hours.cell_start(now).isoformat())
 
 
 async def release(session: AsyncSession, entry: MissionRun, why: str) -> None:
@@ -31,6 +44,37 @@ async def release(session: AsyncSession, entry: MissionRun, why: str) -> None:
             await line.leave(session, role, line.SWEEP, why=why)  # the owner's ask stays in line
 
 
+#: Why a held challenger is held, in one line's words (`pipeline.Why`; the card's longer ones: `row.CHALLENGE_WORDS`).
+HELD_WORDS = {
+    "board_stopped": "its job board is stopped",
+    "employer_gap": "its employer has two applications within the gap",
+    "waiting_for_fact": "waiting for a fact it needs",
+    "waiting_for_ranking": "waiting for the other roles to be ranked", "given_up": "its posting could not be found",
+    "no_item": "waiting to be given its work",
+}
+
+
+async def held_words(session: AsyncSession, owner: str) -> str:
+    """The night's challengers that were held and why, in one line (the diagnosis's F7): "Held 3 challengers: 2 waiting
+    for the ranking, 1 its employer has two applications within the gap." A challenger is an unread First Impression
+    role above the bar (docs/PRD.md 24.15b) that holds the text of its posting (24.24: a role with none has no number
+    and is no challenger); it is held when the deck can do nothing with it now (`pipeline.HELD`)."""
+    from app.jobsearch.browser import takeable  # the browser's queue reads the deck too
+    from app.jobsearch.pipeline import deck
+
+    size = (await profile_store.current(session, owner)).settings.second_impression_size
+    ledger = await deck.ledger_of_stored(session, owner, await takeable.challengers(session, owner, size))
+    why: dict[str, int] = {}
+    for c in ledger.values():
+        if c.code in deck.HELD:
+            why[c.code.value] = why.get(c.code.value, 0) + 1
+    if not why:
+        return "No challenger was held."
+    total = sum(why.values())
+    return (f"Held {total} challenger{'' if total == 1 else 's'}: "
+            + ", ".join(f"{n} {HELD_WORDS[k]}" for k, n in sorted(why.items(), key=lambda kv: (-kv[1], kv[0]))) + ".")
+
+
 class AnalyseFinds(Batch):
     key = ANALYSE
     name = "Analyse the finds"
@@ -38,7 +82,7 @@ class AnalyseFinds(Batch):
     needs_claude = True
     agent = "analyst"
     group = RESEARCHER
-    defaults = {"target": limits.NO_LIMIT, "finish_by": "06:45"}
+    defaults = {"target": limits.NO_LIMIT, "finish_by": None}
 
     def first(self, last_search: datetime | None) -> Seed:
         # Paused everywhere at first: each research is a session on the owner's Claude subscription, so the owner turns
@@ -90,7 +134,8 @@ class AnalyseFinds(Batch):
                     if r.analysis_state == analysis.NO_TEXT else stages.LABELS.get(r.status, r.status))
             counts[word] = counts.get(word, 0) + 1
         record.end(entry, "failed" if rows and all(r.analysis_state == "failed" for r in rows) else "done",
-                   "Researched: " + ", ".join(f"{n} {word}" for word, n in sorted(counts.items())) + ".",
+                   "Researched: " + ", ".join(f"{n} {word}" for word, n in sorted(counts.items())) + ". "
+                   + await held_words(session, entry.owner),
                    record.stop_for(started, len(rows)),
                    at=max((r.analysed_at for r in rows if r.analysed_at is not None), default=None))
 

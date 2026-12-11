@@ -18,6 +18,7 @@ from app.jobsearch.employers.core import find_or_make
 from app.jobsearch.fetch import host_stops
 from app.jobsearch.loops import schedule
 from app.jobsearch.models import (
+    POSTING_NOT_FOUND,
     SOURCE_NEXT,
     BrowserDomain,
     CleansedPosting,
@@ -38,7 +39,7 @@ from app.timeutil import owner_today
 from app.trail import service as trail
 from tests.builders import GATE_ZERO, counted, rank_roles
 from tests.jobsearch.made_up_sites_b import made_up_boards  # noqa: F401 (used through pytestmark)
-from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
+from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS, PROFILE, load_profile
 
 pytestmark = pytest.mark.usefixtures("made_up_boards")
 
@@ -179,7 +180,7 @@ async def _sizes(**settings) -> tuple[int, int]:
 
 async def test_each_stage_size_is_the_owners_else_fifteen(js):
     """Second Impression and Ready to Launch each have a size of their own (the owner, 2026-10-28)."""
-    assert await _sizes() == (pipeline.DAILY_DEFAULT, pipeline.DAILY_DEFAULT) == (15, 15)
+    assert await _sizes() == (15, 15)
     assert await _sizes(second_impression_size=4, ready_to_launch_size=9) == (4, 9)
     assert await _sizes(second_impression_size=4) == (4, 15), "one set, the other stays at fifteen"
     assert await _sizes(second_impression_size=0, ready_to_launch_size=-3) == (15, 15), "no size is none"
@@ -293,7 +294,7 @@ async def test_a_newly_read_role_that_beats_the_weakest_ready_role_takes_its_pla
 
 async def test_a_read_roles_sonnet_fit_is_its_score_and_outranks_a_higher_rank(js):
     await _world(
-        1, _role("high-rank", stages.SECOND_IMPRESSION, **counted()),
+        1, _role("high-rank", stages.SECOND_IMPRESSION, description=POSTING_WORDS, **counted()),
         _role("high-fit", stages.SECOND_IMPRESSION, **counted(), **_fit(95)), ranks={"high-rank": 90, "high-fit": 40})
     async with db.session_factory()() as session:
         await _balance(session)
@@ -343,7 +344,7 @@ async def test_a_role_at_an_employer_applied_to_within_the_gap_takes_no_deck_or_
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, settings=gap)
         session.add_all([
-            _role("done", stages.APPLIED, company="Acme"),
+            _role("done", stages.APPLIED, company="Acme"), _role("done2", stages.APPLIED, company="Acme"),
             _role("ready", stages.READY_TO_LAUNCH, company="Acme", **counted(), **_fit(95)),
             _role("deck", stages.SECOND_IMPRESSION, company="Acme", **counted(), **_fit(90)),
             _role("unread", stages.FIRST_IMPRESSION, company="Acme"),
@@ -356,7 +357,8 @@ async def test_a_role_at_an_employer_applied_to_within_the_gap_takes_no_deck_or_
         await _balance(session)
         await session.commit()
     assert await _statuses() == {
-        "done": stages.APPLIED, "ready": stages.FIRST_IMPRESSION, "deck": stages.FIRST_IMPRESSION,
+        "done": stages.APPLIED, "done2": stages.APPLIED, "ready": stages.FIRST_IMPRESSION,
+        "deck": stages.FIRST_IMPRESSION,
         "unread": stages.FIRST_IMPRESSION, "other": stages.READY_TO_LAUNCH}
     assert await _marked() == set(), "an unread role at that employer is not read either"
 
@@ -384,7 +386,8 @@ async def test_reads_waiting_in_second_impression_fill_free_ready_places_and_bea
 
 async def test_a_role_with_an_older_full_analysis_in_the_reading_line_is_marked_and_takes_no_idle_slot(js):
     await _world(
-        2, _role("old1", stages.FIRST_IMPRESSION, **_OLD), _role("old2", stages.FIRST_IMPRESSION, **_OLD),
+        2, _role("old1", stages.FIRST_IMPRESSION, description=POSTING_WORDS, **_OLD),
+        _role("old2", stages.FIRST_IMPRESSION, description=POSTING_WORDS, **_OLD),
         _role("fresh", stages.FIRST_IMPRESSION), ranks={"old1": 90, "old2": 80, "fresh": 70})
     async with db.session_factory()() as session:
         await _balance(session)
@@ -402,7 +405,8 @@ async def test_research_made_under_an_older_master_does_not_count_and_is_read_ag
         return ["the master changed"] if role.slug == "old" else []
 
     monkeypatch.setattr(staleness, "analysis_reasons", reasons)
-    await _world(2, _role("old", stages.SECOND_IMPRESSION, sourced_at=datetime.now(UTC), **counted(), **_fit(99)),
+    await _world(2, _role("old", stages.SECOND_IMPRESSION, sourced_at=datetime.now(UTC),
+                          url="https://careers.example.test/jobs/old", **counted(), **_fit(99)),
                  _role("new", stages.SECOND_IMPRESSION, **counted(), **_fit(50)))
     async with db.session_factory()() as session:
         assert await _balance(session) == 2, "a read made under older inputs still stands on its fit"
@@ -578,6 +582,26 @@ def test_the_owners_golden_hours_and_bonus_decide_the_first_hours_boost():
     assert pipeline.points(today, 50, None, False, TODAY, now, rules=off) == 50, "no hours: no boost"
 
 
+def test_an_unticked_queue_row_counts_zero_in_the_order_and_keeps_its_stored_numbers():
+    """docs/PRD.md 30.12 (the owner, 2026-11-18): the two age rows of Prioritization each have a tick, on for every
+    saved version without it; off, the boost or the penalty counts zero and the stored numbers stay."""
+    now = datetime.now(UTC)
+    fresh, old = _aged("fresh", 0), _aged("old", pipeline.STALE_DAYS + 1)
+    old_version = {k: v for k, v in Settings().model_dump().items() if k not in ("stale_on", "golden_on")}
+    assert Settings(**old_version).stale_on and Settings(**old_version).golden_on, "a saved version reads as on"
+    assert pipeline.queue_rules_of(Settings(**old_version)) == pipeline.QueueRules()
+    no_boost = Settings(golden_on=False)
+    assert (no_boost.golden_hours, no_boost.golden_bonus) == (72, 20), "the numbers are kept"
+    rules = pipeline.queue_rules_of(no_boost)
+    assert (rules.golden_hours, rules.golden_bonus, rules.stale_penalty) == (0, 0, 21)
+    assert pipeline.points(fresh, 50, None, False, TODAY, now, rules=rules) == 50
+    assert pipeline.points(old, 50, None, False, TODAY, now, rules=rules) == 29, "the penalty still counts"
+    no_penalty = pipeline.queue_rules_of(Settings(stale_on=False))
+    assert (no_penalty.stale_penalty, no_penalty.stale_days) == (0, 30)
+    assert pipeline.points(old, 50, None, False, TODAY, now, rules=no_penalty) == 50
+    assert pipeline.points(fresh, 50, None, False, TODAY, now, rules=no_penalty) == 70, "the boost still counts"
+
+
 def test_the_number_a_card_shows_is_the_number_the_list_sorts_by():
     """The owner, 2026-11-06 (docs/PRD.md 24.15): the card shows the order's number with the first hours' bonus in it
     (from 2026-11-03 it showed the score alone), so a new role scored 70 shows 90. Old (the first build): the card kept
@@ -654,8 +678,9 @@ async def test_an_unread_roles_number_is_its_newest_haiku_rank_as_written_not_a_
 
 
 async def test_ready_and_second_impression_hold_read_roles_only_though_unread_roles_top_the_list(js):
-    """Two unread roles at 95 and 90 are the top of the list; the read roles at 50, 40 and 30 hold the places, and the
-    best unread role is picked for its read."""
+    """Two unread roles at 95 and 90 are the top of the list; the read roles at 50, 40 and 30 hold the places, and every
+    unread role that beats the weakest on deck is picked for its read, with no cap on how many at once (the owner,
+    2026-11-28, docs/PRD.md 24.15b; before, one read started at a time and u2 waited)."""
     await _world(None, _role("u1", stages.FIRST_IMPRESSION), _role("u2", stages.FIRST_IMPRESSION),
                  _read_at("r1", stages.FIRST_IMPRESSION, 50), _read_at("r2", stages.FIRST_IMPRESSION, 40),
                  _read_at("r3", stages.FIRST_IMPRESSION, 30), second_impression_size=1, ready_to_launch_size=2,
@@ -666,7 +691,7 @@ async def test_ready_and_second_impression_hold_read_roles_only_though_unread_ro
     assert await _statuses() == {"u1": stages.FIRST_IMPRESSION, "u2": stages.FIRST_IMPRESSION,
                                  "r1": stages.READY_TO_LAUNCH, "r2": stages.READY_TO_LAUNCH,
                                  "r3": stages.SECOND_IMPRESSION}
-    assert await _marked() == {"u1"}, "the best unread role beats the weakest on deck, and one read starts at a time"
+    assert await _marked() == {"u1", "u2"}, "both unread roles beat the weakest on deck (30): both are read"
 
 
 async def _first_impression_with_two_ranked_and_one_unranked(**settings) -> set[str]:
@@ -935,7 +960,7 @@ async def test_a_hand_move_that_code_has_moved_on_from_no_longer_pins_the_role(j
 
 
 async def test_the_roles_move_on_by_code_at_any_hour_and_only_model_work_waits_for_the_off_hours(js, monkeypatch):
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)  # by day
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)  # by day
     await _world(5, _role("one", stages.FOLLOWUP_NEEDED), _role("two", stages.FOLLOWUP_NEEDED),
                  ranks={"one": 90, "two": 80})
     assert await schedule.pipeline_pass(OWNER) is True, "the pipeline's own turn, at any hour"
@@ -1310,6 +1335,22 @@ async def _sourced(slug: str) -> None:
         await session.commit()
 
 
+def _bar_roles(n: int = 1) -> list[Opportunity]:
+    """`n` read roles in Ready to Launch and `n` on deck at 30, for a world whose sizes are `n`: Second Impression is
+    full, so its weakest number, 30, is the bar every challenger beats (docs/PRD.md 24.15b)."""
+    return [*(_read_at(f"top{i}", stages.READY_TO_LAUNCH, 99) for i in range(n)),
+            *(_read_at(f"held{i}", stages.SECOND_IMPRESSION, 30) for i in range(n))]
+
+
+async def _ledger() -> dict[str, tuple[pipeline.Why, datetime | None]]:
+    """What the walk says of every challenger: its reason and the time the hold ends, by slug."""
+    async with db.session_factory()() as session:
+        snap = await pipeline._snapshot(session, OWNER)
+        assert snap is not None
+        by_id = {r.id: r.slug for r in snap.roles}
+        return {by_id[c.role_id]: (c.code, c.until) for c in pipeline.ledger(snap)}
+
+
 async def _one_turn() -> int:
     async with db.session_factory()() as session:
         moved = await _balance(session)
@@ -1318,7 +1359,8 @@ async def _one_turn() -> int:
 
 
 async def test_an_unsourced_boardone_role_at_the_top_is_looked_up_first_and_the_read_goes_to_the_role_below(js):
-    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), ranks={"li": 90, "below": 60})
+    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), *_bar_roles(),
+                 ranks={"li": 90, "below": 60})
     assert await _one_turn() >= 1
     assert await _looked_up() == {"li"}, "its employer's posting is looked up first"
     assert await _marked() == {"below"}, "no read slot waits on a role with no employer posting to read"
@@ -1336,16 +1378,18 @@ async def test_a_role_once_sourced_competes_like_any_other_and_its_lookup_mark_g
     assert "read_next" in await _events("li")
 
 
-async def test_at_most_the_decks_size_of_roles_are_looked_up_and_a_sourced_one_stops_counting(js):
+async def test_every_challenger_is_looked_up_with_no_cap_and_a_sourced_one_is_read(js):
+    """Edited on purpose (docs/PRD.md 24.15b; the owner, 2026-11-28): the lookups were capped at the deck's size (the
+    best two of four were looked up); every challenger above the bar is marked now, so all four are."""
     await _world(2, *(_on_boardone(f"li{i}") for i in range(1, 5)), _role("plain", stages.FIRST_IMPRESSION),
-                 ranks={"li1": 90, "li2": 80, "li3": 70, "li4": 60, "plain": 50})
+                 *_bar_roles(2), ranks={"li1": 90, "li2": 80, "li3": 70, "li4": 60, "plain": 50})
     await _one_turn()
-    assert await _looked_up() == {"li1", "li2"}, "the deck's size, the best two"
+    assert await _looked_up() == {"li1", "li2", "li3", "li4"}, "no cap: the 3rd and 4th are marked too"
     assert await _marked() == {"plain"}
     await _sourced("li1")
     await _one_turn()
     assert await _marked() == {"li1", "plain"}
-    assert await _looked_up() == {"li2", "li3"}, "a found role is no carrier: the third lookup starts"
+    assert await _looked_up() == {"li2", "li3", "li4"}, "a found role is read, not looked up"
 
 
 async def test_a_role_that_loses_its_place_loses_its_lookup_mark(js):
@@ -1362,25 +1406,31 @@ async def test_a_role_that_loses_its_place_loses_its_lookup_mark(js):
 
 async def test_a_role_the_browser_gave_up_on_is_neither_looked_up_nor_counted_and_rejoins_when_the_note_clears(js):
     ids = await _world(1, _on_boardone("gave-up", analysis={SOURCE_NEXT: True}, browser_note="no posting found"),
-                       _on_boardone("next"), _role("plain", stages.FIRST_IMPRESSION),
+                       _on_boardone("next"), _role("plain", stages.FIRST_IMPRESSION), *_bar_roles(),
                        ranks={"gave-up": 90, "next": 80, "plain": 60})
     await _one_turn()
     assert await _looked_up() == {"gave-up", "next"}, (
-        "the next role is looked up though the deck's one place would be the given-up role's; its mark stays, so its "
+        "the next role is looked up though the given-up role is above it; its mark stays, so its "
         "stuck item and its note do (dropping it would drop the note and the role would be tried again for ever)")
     assert await _marked() == {"plain"}
+    assert (await _ledger())["gave-up"][0] is pipeline.Why.GIVEN_UP, "its note is its reason"
     async with db.session_factory()() as session:
         (await session.get(Opportunity, ids["gave-up"])).browser_note = None
         await session.commit()
     await _one_turn()
-    assert await _looked_up() == {"gave-up"}, "the note is gone: it is the best estimate again and takes the place"
+    assert await _looked_up() == {"gave-up", "next"}, "the note is gone: it is a lookup like the others"
+    assert (await _ledger())["gave-up"][0] is pipeline.Why.LOOKUP_NEXT
 
 
-async def test_no_lookup_starts_while_boardone_is_stopped_and_the_slot_goes_to_the_role_below(js, monkeypatch):
+async def test_a_lookup_is_marked_while_boardone_is_stopped_and_the_role_below_is_read(js, monkeypatch):
+    """Edited on purpose (docs/PRD.md 24.15b, 4; the owner, 2026-11-28): no lookup mark went on while the board was
+    stopped, so the 16th role was never marked; a mark costs no request, so it goes on and the role's reason says the
+    board is stopped. The role below is read: a held role never stops the next one."""
     monkeypatch.setattr(host_stops, "_stopped", {"boardone.test": "www.boardone.test answered 403"})
-    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), ranks={"li": 90, "below": 60})
+    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), *_bar_roles(),
+                 ranks={"li": 90, "below": 60})
     await _one_turn()
-    assert await _looked_up() == set()
+    assert await _looked_up() == {"li"}
     assert await _marked() == {"below"}
 
 
@@ -1389,12 +1439,13 @@ async def test_a_lookup_starts_again_once_linkedins_stop_has_run_out(js, monkeyp
     fetcher does, so the lookup it held goes ahead by itself."""
     monkeypatch.setattr(host_stops, "_stopped", {"boardone.test": "a security check"})
     monkeypatch.setattr(host_stops, "_ends", {"boardone.test": datetime.now(UTC) + timedelta(hours=5)})
-    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), ranks={"li": 90, "below": 60})
+    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), *_bar_roles(),
+                 ranks={"li": 90, "below": 60})
     await _one_turn()
-    assert await _looked_up() == set() and await _marked() == {"below"}, "while it is in force"
+    assert await _looked_up() == {"li"} and await _marked() == {"below"}, "marked while it is in force (24.15b)"
     monkeypatch.setitem(host_stops._ends, "boardone.test", datetime.now(UTC) - timedelta(minutes=1))
     await _one_turn()
-    assert await _looked_up() == {"li"}, "once it has run out"
+    assert await _looked_up() == {"li"}, "and still once it has run out"
 
 
 async def test_a_stop_another_process_made_holds_the_lookups_too(js, monkeypatch):
@@ -1402,14 +1453,17 @@ async def test_a_stop_another_process_made_holds_the_lookups_too(js, monkeypatch
     stop (another process, written to the record only) did not hold it until a restart. It asks the record each turn."""
     monkeypatch.setattr(host_stops, "_stopped", {})  # loaded at the start: nothing was stopped then
     monkeypatch.setattr(host_stops, "_ends", {})
-    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), ranks={"li": 90, "below": 60})
+    await _world(1, _on_boardone("li"), _role("below", stages.FIRST_IMPRESSION), *_bar_roles(),
+                 ranks={"li": 90, "below": 60})
+    until = datetime.now(UTC) + timedelta(hours=5)
     async with db.session_factory()() as session:
         session.add(BrowserDomain(owner=OWNER, domain="boardone.test", stopped_at=datetime.now(UTC),
-                                  stopped_until=datetime.now(UTC) + timedelta(hours=5),
-                                  stopped_for="www.boardone.test answered 403"))
+                                  stopped_until=until, stopped_for="www.boardone.test answered 403"))
         await session.commit()
     await _one_turn()
-    assert await _looked_up() == set() and await _marked() == {"below"}, "held by the record's stop"
+    assert await _looked_up() == {"li"} and await _marked() == {"below"}, "marked though the record's stop holds it"
+    code, ends = (await _ledger())["li"]
+    assert code is pipeline.Why.BOARD_STOPPED and abs((ends - until).total_seconds()) < 1, "its reason and its time"
     async with db.session_factory()() as session:
         row = await session.scalar(select(BrowserDomain).where(BrowserDomain.domain == "boardone.test"))
         row.stopped_until = datetime.now(UTC) - timedelta(minutes=1)
@@ -1449,7 +1503,7 @@ async def test_a_role_not_on_boardone_is_marked_to_be_read_as_before(js, link):
 
 async def test_a_boardone_role_that_holds_the_read_mark_loses_it_and_is_marked_for_its_lookup(js):
     await _world(1, _on_boardone("li", analysis={line.READ_NEXT: True}), _role("below", stages.FIRST_IMPRESSION),
-                 ranks={"li": 90, "below": 60})
+                 *_bar_roles(), ranks={"li": 90, "below": 60})
     assert await _marked() == {"li"}
     await _one_turn()
     assert await _marked() == {"below"}
@@ -1485,6 +1539,51 @@ async def test_a_lookup_mark_that_is_already_on_writes_nothing_on_the_next_turn(
     transactions.clear()
     assert await _one_turn() == 0
     assert transactions.ended and not any(transactions.writes(t) for t in transactions.ended), "a settled queue reads"
+
+
+# --- the loop: every challenger is worked, best number first, each with one reason (docs/PRD.md 24.15b) -------------
+# The owner, 2026-11-28: "i would expect first impression to continue to send roles to try to land in second
+# impression until there are none left to challenge it".
+
+
+async def test_a_gap_held_role_appears_with_its_reason_and_is_not_marked_and_a_role_with_no_text_is_no_challenger(js):
+    """Was: a role waiting for text and a given-up role were challengers with a reason (PRD 24.15b). New (PRD 24.24, the
+    owner, 2026-11-30): a role with no text of its posting has no number and no place in First Impression, so it is no
+    challenger and has no ledger line; a gap-held role keeps its reason and takes no mark, and the role below it is
+    read."""
+    await _world(
+        1, _role("done", stages.APPLIED, company="Acme"), _role("done2", stages.APPLIED, company="Acme"),
+        _role("gap", stages.FIRST_IMPRESSION, company="Acme", description=POSTING_WORDS),
+        _role("notext", stages.FIRST_IMPRESSION, analysis_state=analysis.NO_TEXT),
+        _role("stuck", stages.FIRST_IMPRESSION, analysis_state=analysis.NO_TEXT, analysis={POSTING_NOT_FOUND: True}),
+        _role("below", stages.FIRST_IMPRESSION, description=POSTING_WORDS), *_bar_roles(),
+        days_between_employer_applications=14, ranks={"gap": 95, "notext": 90, "stuck": 85, "below": 60})
+    await _one_turn()
+    got = await _ledger()
+    assert got["gap"][0] is pipeline.Why.EMPLOYER_GAP
+    assert "notext" not in got and "stuck" not in got, "no text, no number, no challenge"
+    assert got["below"][0] is pipeline.Why.READ_NEXT
+    assert await _marked() == {"below"}, "a held role takes no place and stops nobody: the next one is read"
+
+
+async def test_every_lookup_is_marked_past_the_old_cap_of_the_decks_size_and_a_held_one_does_not_stop_the_next(js):
+    """The lookups stopped at the deck's size (the 16th board role was never marked, found 2026-11-28): a challenger
+    above the bar is marked whatever its place in line."""
+    slugs = [f"li{i:02d}" for i in range(20)]
+    await _world(1, *(_on_boardone(slug) for slug in slugs), *_bar_roles(),
+                 ranks={slug: 90 - i for i, slug in enumerate(slugs)})
+    await _one_turn()
+    assert await _looked_up() == set(slugs), "all twenty, not the best one"
+
+
+async def test_with_open_seats_only_as_many_of_the_best_unread_roles_as_there_are_seats_are_marked(js):
+    """No bar while Second Impression has open seats (docs/PRD.md 24.15b, 1): a new install does not read everything.
+    Three seats are open, so the best three of five are challengers and read."""
+    await _world(3, *(_role(f"r{i}", stages.FIRST_IMPRESSION) for i in range(5)),
+                 ranks={f"r{i}": 90 - 10 * i for i in range(5)})
+    await _one_turn()
+    assert await _marked() == {"r0", "r1", "r2"}
+    assert set(await _ledger()) == {"r0", "r1", "r2"}
 
 
 def test_the_first_hours_bonus_is_what_the_number_has_of_them():
@@ -1666,3 +1765,123 @@ async def test_the_places_postings_name_are_written_a_batch_to_a_transaction_bef
     async with db.session_factory()() as session:
         places = {r.slug: r.location for r in await session.scalars(select(Opportunity))}
     assert places == {"a": "Anytown, ST", "b": "Anytown, ST", "c": "Anytown, ST"}
+
+
+# --- deep review 2 (2.58.1), items 48 to 51: one definition of a deck seat and of the roles the walk works ----------
+
+
+async def _hand_placed_on_deck(slug: str, status: str = stages.SECOND_IMPRESSION) -> None:
+    async with db.session_factory()() as session:
+        role = await session.scalar(select(Opportunity).where(Opportunity.slug == slug))
+        role.status = status
+        await trail.record(session, OWNER, event="role_moved", sentence="You moved it.", actor="person",
+                           link=("opportunity", role.id))
+        await session.commit()
+
+
+async def _store_numbers() -> None:
+    """The stored numbers the page and the challengers read (`stored_order.settle`)."""
+    from app.jobsearch.pipeline import stored_order
+
+    async with db.session_factory()() as session:
+        await stored_order.settle(session, OWNER)
+        await session.commit()
+
+
+async def test_an_unscored_deck_role_takes_no_seat_in_any_bar(js):
+    """Deep review 2, item 48: a role the owner placed on deck with no number holds no seat (PRD 24.15b, 2): the walk,
+    the card's bar and the challengers' window all read the same bar, one seat open."""
+    from app.jobsearch.browser import takeable
+
+    await _world(2, _read_at("top0", stages.READY_TO_LAUNCH, 99), _read_at("held", stages.SECOND_IMPRESSION, 50),
+                 _role("blank", stages.FIRST_IMPRESSION),
+                 *(_role(n, stages.FIRST_IMPRESSION) for n in ("top", "mid", "low")),
+                 ranks={"top": 90, "mid": 80, "low": 70}, ready_to_launch_size=1)
+    await _hand_placed_on_deck("blank")
+    await _store_numbers()
+    async with db.session_factory()() as session:
+        snap = await pipeline._snapshot(session, OWNER)
+        assert snap is not None
+        by_id = {r.id: r.slug for r in snap.roles}
+        walk, card = pipeline.bar(snap), await pipeline.bar_for(session, OWNER)
+        window = {by_id.get(i) for i in await takeable.challengers(session, OWNER, 2)}
+    assert walk == card == pipeline.Bar(None, 1), "one numbered role on deck of two seats"
+    assert window == {"top"}, "the one open seat has one challenger, the best"
+
+
+async def test_a_role_with_no_number_left_after_a_stale_penalty_is_not_marked_to_be_read(js):
+    """Deep review 2, item 49: the walk marked a number-0 role while seats were open, the challengers excluded it."""
+    await _world(2, _role("stale", stages.FIRST_IMPRESSION, posted=TODAY - timedelta(days=200)),
+                 _role("fine", stages.FIRST_IMPRESSION), ranks={"stale": 1, "fine": 60})
+    await _one_turn()
+    assert await _marked() == {"fine"}
+    assert set(await _ledger()) == {"fine"}
+
+
+async def test_gap_held_roles_do_not_crowd_unread_challengers(js):
+    """Deep review 2, item 50: the open seats' window was filled by roles the walk does not work (an employer gap, a
+    read role), so the unread roles it marked lost their number: two seats, a gap role and a read role above two
+    unread roles (the held and the read roles stay in the answer, as the card of a held role needs them)."""
+    from app.jobsearch.browser import takeable
+
+    await _world(
+        2, _role("done", stages.APPLIED, company="Acme"), _role("done2", stages.APPLIED, company="Acme"),
+        _role("gap", stages.FIRST_IMPRESSION, company="Acme"),
+        _read_at("reader", stages.FIRST_IMPRESSION, 99, description=POSTING_WORDS),
+        _role("one", stages.FIRST_IMPRESSION), _role("two", stages.FIRST_IMPRESSION),
+        _role("three", stages.FIRST_IMPRESSION),
+        days_between_employer_applications=14, ranks={"gap": 95, "one": 60, "two": 50, "three": 40})
+    await _store_numbers()
+    async with db.session_factory()() as session:
+        by_id = {r.id: r.slug for r in await session.scalars(select(Opportunity))}
+        window = {by_id[i] for i in await takeable.challengers(session, OWNER, 2)}
+    assert {"one", "two"} <= window, "both unread roles the walk works keep their number"
+    assert "three" not in window, "two seats, two roles the walk works"
+
+
+async def test_passing_copy_place_takes_no_writer_turn(js, monkeypatch):
+    """Deep review 2, item 51: a Ready role whose copy names another place that passes was locked on every turn and
+    nothing was written."""
+    from app.jobsearch import as_read
+    from app.jobsearch.gating import check as gating_check  # noqa: F401 (the module the gate runs through)
+
+    where = {"remote": {"on": False}, "hybrid": {"on": False}, "in_person": {"on": True, "locations": ["Oakfield"]}}
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates={**PROFILE["gates"], "location": where})
+        role = _read_at("ready", stages.READY_TO_LAUNCH, 80, location="Oakfield", move_type="onsite")
+        session.add(role)
+        await session.flush()
+        await _with_copy(session, role, work_mode="onsite")
+        await session.execute(update(CleansedPosting).values(locations=["Oakfield", "Riverton"]))
+        await session.commit()
+    locked: list = []
+    real = as_read.lock
+
+    async def spy(session, model, rows, **kw):
+        locked.append([getattr(r, "slug", r) for r in rows])
+        return await real(session, model, rows, **kw)
+
+    monkeypatch.setattr(pipeline.as_read, "lock", spy)
+    async with db.session_factory()() as session:
+        assert await pipeline.gate(session, OWNER) == 0
+        await session.commit()
+    assert locked == [], "nothing to close and nothing to move: no row is locked"
+
+
+async def test_a_role_with_no_copy_and_no_raw_copy_takes_no_writer_batch_in_settle(js, monkeypatch):
+    """Deep review 2, item 52: `settle` batched on the writer's session for every role with no copy, even one whose
+    posting holds no raw copy to make one from; the roles with a raw copy are found on a reader first."""
+    from app.jobsearch.pipeline import lifecycle
+
+    await _world(1, _role("bare", stages.FIRST_IMPRESSION, description=POSTING_WORDS), ranks={"bare": 60})
+    batches: list[list] = []
+
+    async def counted_batches(session, ids, make):
+        batches.append(list(ids))
+        return 0
+
+    monkeypatch.setattr(lifecycle, "_in_batches", counted_batches)
+    async with db.session_factory()() as session:
+        await lifecycle.settle(session, OWNER, set())
+        await session.commit()
+    assert batches == [], "no raw copy to make a copy from: no batch, no writer's turn"

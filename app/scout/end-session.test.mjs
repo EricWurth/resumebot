@@ -44,6 +44,14 @@ describe("which replies finish a session", () => {
     assert.equal(finishedBy(call(tool, { ok: true, wait_seconds: 9 })), null);
   });
 
+  it("ends the stronger agent's review of a site project when act.complete says the session ends, and no ordinary Act", () => {
+    const tool = "mcp__jobsearch__act_complete";
+    assert.equal(finishedBy(call(tool, { ok: true, next: "plan_ready", end_session: true })), tool);
+    assert.equal(finishedBy(call(tool, { ok: true, next: "plan_ready", next_task_id: "t-1" })), null);
+    assert.equal(finishedBy(call(tool, { ok: true, end_session: false })), null);
+    assert.equal(finishedBy(call(tool, { ok: false, reason: "refused" })), null);
+  });
+
   it("ends no other tool, and nothing it cannot read", () => {
     assert.equal(finishedBy(call("mcp__jobsearch__jobs_analysis", { ok: true, taken: true })), null, "a read is not a submission");
     assert.equal(finishedBy(call("Bash", { taken: true })), null);

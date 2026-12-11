@@ -92,7 +92,7 @@ each now. Written for this app.
   that is the one thing that does, besides its job system's board being gone). Its row says
   "Off: can't be read (<why>)" and stays on the page even for an employer's site: that is where the owner finds it and
   its reason. The owner is told (a notification linked to the site, never a decision) only when there is something they
-  could do, a site that asks for a sign-in they could add in the app's Chrome (`needs_sign_in`), and only once for a
+  could do, a site that asks for a sign-in (`needs_sign_in`), and only once for a
   site. A robots.txt refusal, a bot check, a 403, a maintenance page or no listings of its own is nothing they can act
   on: no notification. The app looks again at such a site about monthly (`read_probe.recheck_unreadable`) and switches
   it on if it is readable. Every mission skips it, as it does any switched-off site. The owner switching it on again
@@ -103,7 +103,7 @@ each now. Written for this app.
   (`jobsearch/browser/items.py`); a block rests the site's domain and the item is tried again, and a stall is raised by
   the queue itself.
 - **A site the browser sessions could not learn** (`turn_off_unlearnable`, docs/PRD.md 37.5): each failed learn run adds
-  one to the site's `learn_tries` and keeps what it found as `learn_note`; at five the app switches the site off as it
+  one to the site's `learn_tries` and keeps what it found as `learn_note`; at two the app switches the site off as it
   does an unreadable one, with `off_note` "couldn't learn how to read it in your browser (<why>)" and one notification.
   The owner switching it on clears both. A learn plan takes the sites never tried first (`learn_tried_at`, dated when a
   plan names the site), so sites that keep failing do not keep the rest from a turn (docs/PRD.md 37.13).
@@ -113,7 +113,7 @@ import asyncio
 import logging
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -123,9 +123,10 @@ from app import db
 from app.errors import DomainError
 from app.inbox import service as inbox
 from app.jobsearch import adapters, ats, off_turn
+from app.jobsearch.fetch import host_stops
 from app.jobsearch.models import Employer
 from app.models.work import Notification
-from app.sites import addresses, avoid, skills, watch_record
+from app.sites import addresses, avoid, records, robots_refused, skills, watch_record
 from app.sites.models import (
     AUTO,
     AVOID,
@@ -139,6 +140,7 @@ from app.sites.models import (
     SITE_LISTS,
     Project,
     Site,
+    SiteRecording,
     SiteSkill,
     effective_read,
     read_is,
@@ -172,7 +174,7 @@ NOTICE_KIND, SITE_LINK = "read_in_browser", "site"
 #: site, `SITE_LINK`), and the longest a site's name and the reason ("one plain clause") run in it.
 OFF_NOTE_KIND = "site_turned_off"
 OFF_NAME_MAX, OFF_REASON_MAX = 80, 120
-#: A reason the owner could do something about: the site asks for a sign-in they could add in the app's Chrome. Any
+#: A reason the owner could do something about: the site asks for a sign-in. Any
 #: other reason (robots.txt, a bot check, a 403, a maintenance page, no listings of its own) is nothing they can act on,
 #: so the site is listed on Where to look with its reason and the owner is not notified.
 _SIGN_IN = re.compile(r"sign[\s-]?in|log[\s-]?in|logon|password|members only|account (is )?required", re.I)
@@ -207,14 +209,23 @@ class OnTheOtherList(WhereError):
 def employer_address(employer: Employer) -> str | None:
     """Where the app looks for an employer's roles: its careers page, else its job board (a public address)."""
     for url in (employer.careers_url, employer.board_url):
-        if url and skills.public_url(url.strip()):
+        if url and skills.public_url(url.strip()) and not bare_system_page(url.strip()):
             return url.strip()
     return None
 
 
-def _adapter_recipe(employer: Employer) -> dict | None:
-    """The employer's known job system as a skill recipe, when its board is whole."""
-    if not employer.ats or not ats.complete(employer.ats, employer.board):
+def bare_system_page(url: str) -> bool:
+    """Whether an address is a job system's own front page, or any page of its host that names no company's board: it is
+    nobody's site, so the app makes no site there (PRD 29.2; found 2026-11-26: a site made at a system's bare front page
+    left the scout asking "which company's board?", which nobody could answer). A board of one company is not."""
+    found = ats.parse(url)
+    return bool(found and found.system and not (found.board and ats.own(found.board.system, found.board.parts)))
+
+
+def _adapter_recipe(employer: Employer, refused: Collection[str] = ()) -> dict | None:
+    """The employer's known job system as a skill recipe, when its board is whole and the system's read route is not one
+    robots.txt refused (`refused`: `robots_refused.systems`), whose boards go to the employer's own page instead."""
+    if not employer.ats or employer.ats in refused or not ats.complete(employer.ats, employer.board):
         return None
     board = {k: v for k, v in (employer.board or {}).items() if k != "gone"}  # what the board keeps for itself
     return {"kind": "adapter", "ats": employer.ats, "board": board}
@@ -237,6 +248,7 @@ async def _plan_seed(reader: AsyncSession, owner: str) -> list[uuid.UUID]:
     sites = await off_turn.rows_in_slices(reader, select(Site.id, Site.url, Site.employer_id).where(
         Site.owner == owner, Site.list_name == SEARCH))
     avoided = await avoid.hosts(reader, owner)
+    refused = await robots_refused.systems(reader, owner)
     by_employer: dict[uuid.UUID, object] = {s.employer_id: s.id for s in sites if s.employer_id is not None}
     by_url: dict[str, tuple[object, uuid.UUID | None]] = {s.url: (s.id, s.employer_id) for s in sites}
     skilled = set((await reader.scalars(select(SiteSkill.site_id).where(SiteSkill.owner == owner))).all())
@@ -261,7 +273,7 @@ async def _plan_seed(reader: AsyncSession, owner: str) -> list[uuid.UUID]:
                 by_url[url] = (site_id, employer.id)
             by_employer[employer.id] = site_id
             acts = True
-        recipe = _adapter_recipe(employer)
+        recipe = _adapter_recipe(employer, refused)
         if recipe is not None and (site_id is _PLANNED or site_id not in skilled):
             try:
                 skills.parse_recipe(recipe)
@@ -274,24 +286,104 @@ async def _plan_seed(reader: AsyncSession, owner: str) -> list[uuid.UUID]:
     return todo
 
 
-async def seed_employer_sites(session: AsyncSession, owner: str) -> dict:
+async def seed_employer_sites(session: AsyncSession, owner: str, *, keep_off: Collection[uuid.UUID] = ()) -> dict:
     """A site for each employer with an address, and the known-system ones their adapter skill. Returns how many sites
     and skills were made. Idempotent. An employer that is gated gets no site (its roles are never read). It ends by
     settling "Watch the job board of every employer with a role in play" (`settle_watch`).
 
     The plan is made in a reader (`off_turn.reading`) and the writer's turn is taken only when it is not empty: then the
     planned employers are loaded again and decided again from what is true now, so an employer that changed or was
-    gated meanwhile gets what it is owed now."""
+    gated meanwhile gets what it is owed now. `keep_off`: employers whose site is left as it is when their reader is
+    saved (a waiting role's employer, PRD 32.3e: finding its job system starts no nightly watch)."""
+    await _settle_stale_sites(session, owner)
     async with off_turn.reading(session) as reader:
         planned = await _plan_seed(reader, owner)
     made = learned = 0
     if planned:
-        made, learned = await _write_seed(session, owner, planned)
+        made, learned = await _write_seed(session, owner, planned, frozenset(keep_off))
     await settle_watch(session, owner)
     return {"sites": made, "skills": learned}
 
 
-async def _write_seed(session: AsyncSession, owner: str, planned: list[uuid.UUID]) -> tuple[int, int]:
+#: Why the app switched off the site it made for an employer whose board was cleared or forgotten (2.54.4). The site is
+#: kept, with this on its row, and comes back when the employer has an address again (`_settle_stale_sites`).
+RETIRED_NOTE = "its employer's board was cleared"
+
+
+def _pages(careers_url: str | None, board_url: str | None) -> set[str]:
+    return {u.strip() for u in (careers_url, board_url) if u and u.strip()}
+
+
+async def _stale_sites(reader: AsyncSession, owner: str) -> list[uuid.UUID]:
+    """The sites the app made for an employer (never one the owner added) that no longer sit on a page the employer has:
+    its board was cleared, forgotten or changed since the site was made; and the ones retired for that
+    (`RETIRED_NOTE`) whose employer has a page again."""
+    rows = await off_turn.rows_in_slices(reader, select(
+        Site.id, Site.url, Site.on, Site.off_note, Employer.careers_url, Employer.board_url).join(
+        Employer, Employer.id == Site.employer_id).where(
+        Site.owner == owner, Site.list_name == SEARCH, Site.kind == "employer", Site.added_by == APP_ADDED,
+        Employer.gated.is_(False)))
+    out: list[uuid.UUID] = []
+    for r in rows:
+        pages, url = _pages(r.careers_url, r.board_url), (r.url or "").strip()
+        if not pages:
+            stale = r.on  # a site already retired, or off for its own reason, has nothing left to settle
+        elif url not in pages:
+            stale = True
+        else:
+            stale = r.off_note == RETIRED_NOTE
+        if stale and await _can_be_settled(reader, owner, r.id, bool(pages), url in pages):
+            out.append(r.id)
+    return out
+
+
+async def _can_be_settled(reader: AsyncSession, owner: str, site_id: uuid.UUID, has_pages: bool,
+                          on_a_page: bool) -> bool:
+    """Whether `_settle_stale_sites` would change this stale site (deep review 2, item 80): a site that moved is
+    changed only when it is plain (`reaim_sites` leaves one with a skill of its own or a project alone), and one
+    that comes back on only when its host is not on the list to avoid; otherwise it would be listed on every seed."""
+    site = await reader.get(Site, site_id)
+    if site is None:
+        return False
+    if has_pages and not on_a_page:
+        return await is_plain(reader, site)
+    if has_pages and not site.on:
+        return await _clash(reader, owner, avoid.host_of(site.url) or "", SEARCH) is None
+    return True
+
+
+async def _settle_stale_sites(session: AsyncSession, owner: str) -> None:
+    """A site the app made for an employer follows the employer's board (docs/PRD.md 32.3, 2.54.4): when the board is
+    cleared or forgotten and the employer has no page left, the site is switched off and kept, with its reason, never
+    deleted, so nothing keeps reading a board nobody holds; when the board changed to another page, the site moves to
+    it as `reaim_sites` does, and a site this switched off comes back on. A site the owner added is never touched. The
+    stale ones are found in a reader; a start with none takes no turn."""
+    async with off_turn.reading(session) as reader:
+        ids = await _stale_sites(reader, owner)
+    for site_id in ids:
+        site = await session.get(Site, site_id)
+        employer = await session.get(Employer, site.employer_id) if site and site.employer_id else None
+        if site is None or employer is None or site.added_by != APP_ADDED or employer.gated:
+            continue
+        address = employer_address(employer)
+        if address is None:
+            if site.on and (site.url or "").strip() not in _pages(employer.careers_url, employer.board_url):
+                await switch(session, owner, site.id, False, by=BY_RUNBOOK)
+                site.off_by, site.off_note, site.off_at = OFF_BY_APP, RETIRED_NOTE, utc_now()
+            continue
+        if site.url.strip() not in _pages(employer.careers_url, employer.board_url):
+            await reaim_sites(session, owner, [(employer, {site.url})])
+        if site.off_note == RETIRED_NOTE and site.url.strip() in _pages(employer.careers_url, employer.board_url):
+            try:
+                await switch(session, owner, site.id, True, by=BY_RUNBOOK)
+            except OnTheOtherList:  # its host is on the list to avoid now: it stays off, and kept as it is
+                continue
+            site.off_by = site.off_note = site.off_at = None
+    await session.flush()
+
+
+async def _write_seed(session: AsyncSession, owner: str, planned: list[uuid.UUID],
+                      keep_off: frozenset[uuid.UUID] = frozenset()) -> tuple[int, int]:
     """Make what the plan named, from the planned employers as they are now (in name order)."""
     employers = list((await session.scalars(
         select(Employer).where(Employer.owner == owner, Employer.gated.is_(False), Employer.id.in_(planned))
@@ -303,6 +395,7 @@ async def _write_seed(session: AsyncSession, owner: str, planned: list[uuid.UUID
         or_(Site.employer_id.in_([e.id for e in employers]), Site.url.in_(addresses)),
     ))).all())
     avoided = await avoid.hosts(session, owner)
+    refused = await robots_refused.systems(session, owner)
     by_employer = {s.employer_id: s for s in sites if s.employer_id is not None}
     by_url = {s.url: s for s in sites}
     skilled = set((await session.scalars(
@@ -334,10 +427,10 @@ async def _write_seed(session: AsyncSession, owner: str, planned: list[uuid.UUID
                 by_url[url] = site
                 made += 1
             by_employer[employer.id] = site
-        recipe = _adapter_recipe(employer)
+        recipe = _adapter_recipe(employer, refused)
         if recipe is not None and site.id not in skilled:
             try:
-                await skills.save_skill(session, owner, site.id, recipe, None)
+                await skills.save_skill(session, owner, site.id, recipe, None, watch=employer.id not in keep_off)
             except ValueError:  # a system the app cannot read yet: this site is learned by a project
                 continue
             skilled.add(site.id)
@@ -382,7 +475,7 @@ async def reaim_sites(session: AsyncSession, owner: str, moved: Iterable[tuple[E
                         select(Site.id).where(Site.owner == owner, Site.url == address)) is not None:
                     continue
                 site.url = address
-            recipe = _adapter_recipe(employer)
+            recipe = _adapter_recipe(employer, await robots_refused.systems(session, owner))
             kept = None
             if recipe is not None:
                 try:
@@ -430,22 +523,39 @@ async def watched_employers(session: AsyncSession, owner: str) -> list[Employer]
 
 async def retire_broken(session: AsyncSession, owner: str, faults: list[dict]) -> list[str]:
     """The night's read said these sites' skills no longer fit (a fault of kind `refused`, `shape` or `empty`,
-    `postings.BREAKS`): retire each one's version in force. The site is then marked by that alone: it has no skill and
-    its last project, if any, ended before the version was retired, so the next night's Scout mission starts a new
-    project for it (`autostart.ensure_projects`, at most the owner's sites to learn a night; never now). A fault of any
-    other kind (the site is unreachable tonight, or its board was gone and its job system is looked for again,
-    `resolve.forget`) leaves the skill alone. A fault names its site (`site_id`: a read by the site's own skill,
-    `jobsearch/postings/site_reads.py`, which may be a job board's, with no employer) or its employer (`employer_id`).
+    `postings.BREAKS`): retire each one's version in force, except that a refusal retires it only when it left the
+    site stopped for good (the second refusal); a first refusal is a pause of a day and the skill stays. The site is
+    then marked by that alone: it has no skill and its last project, if any, ended before the version was retired, so
+    the next night's Scout mission starts a new project for it (`autostart.ensure_projects`, at most the owner's sites
+    to learn a night; never now). A fault of any other kind (the site is unreachable tonight, or its board was gone and
+    its job system is looked for again, `resolve.forget`) leaves the skill alone. A fault names its site (`site_id`: a
+    read by the site's own skill, `jobsearch/postings/site_reads.py`, which may be a job board's, with no employer) or
+    its employer (`employer_id`).
     Returns
     the names of the employers (or sites) that lost their skill."""
-    from app.jobsearch.postings.index import BREAKS  # imported here so the two never import in a loop
+    from app.jobsearch.fetch.fault import BREAKS
 
     broke = [f for f in faults if f.get("kind") in BREAKS]
+    stops = await host_stops.stops_in_force(session, owner)
     employer_ids = [uuid.UUID(f["employer_id"]) for f in broke if f.get("employer_id")]
     site_ids = [uuid.UUID(f["site_id"]) for f in broke if f.get("site_id")]
     retired: list[str] = []
+    paused = sum(1 for f in faults if _own_connection(f))
     if not employer_ids and not site_ids:
+        if faults:
+            records.say("skill.retire_pass", faults=len(faults), broke=0, retired=0, spared=0, own_connection=paused)
         return retired
+    # what failed, for each: the exception's class when the fault carries it (`exc`), else its kind
+    cause_of = {f["employer_id"]: f.get("exc") or f.get("kind") for f in broke if f.get("employer_id")} | {
+        f["site_id"]: f.get("exc") or f.get("kind") for f in broke if f.get("site_id")}
+    kind_of = {f["employer_id"]: f.get("kind") for f in broke if f.get("employer_id")} | {
+        f["site_id"]: f.get("kind") for f in broke if f.get("site_id")}
+    whose_of = {f["employer_id"]: f.get("whose") for f in broke if f.get("employer_id")} | {
+        f["site_id"]: f.get("whose") for f in broke if f.get("site_id")}
+    faults_by = {f["employer_id"]: f for f in broke if f.get("employer_id")} | {
+        f["site_id"]: f for f in broke if f.get("site_id")}
+    breaking: list[tuple[SiteSkill, str, str | None, str | None]] = []
+    paused_only: set[uuid.UUID] = set()  # refused once: the board is paused for a day, its skill stays
     for site, employer in (await session.execute(
         select(Site, Employer).outerjoin(Employer, Site.employer_id == Employer.id)
         .where(Site.owner == owner, Site.on.is_(True), or_(Employer.id.in_(employer_ids), Site.id.in_(site_ids)))
@@ -453,8 +563,90 @@ async def retire_broken(session: AsyncSession, owner: str, faults: list[dict]) -
     )).all():
         skill = await skills.current_skill(session, site.id)
         if skill is not None:
-            await skills.retire_skill(session, skill)
-            retired.append(employer.name if employer is not None else site.label or _host(site.url))
+            cause = cause_of.get(str(site.id)) or (cause_of.get(str(employer.id)) if employer is not None else None)
+            whose = whose_of.get(str(site.id)) or (whose_of.get(str(employer.id)) if employer is not None else None)
+            kind = kind_of.get(str(site.id)) or (kind_of.get(str(employer.id)) if employer is not None else None)
+            if kind == "refused" and not _stopped_for_good(site, stops) and not _cannot_read(faults_by.get(
+                    str(site.id)) or faults_by.get(str(employer.id) if employer is not None else "")):
+                paused_only.add(skill.id)
+            breaking.append((skill, employer.name if employer is not None else site.label or _host(site.url), cause,
+                             whose))
+    spared = await _whole_systems(session, owner, [skill for skill, _, _, _ in breaking])
+    for skill, name, cause, whose in breaking:
+        if skill.id in spared or skill.id in paused_only:
+            continue
+        await skills.retire_skill(session, skill, reason="broke", cause=cause, whose=whose)
+        retired.append(name)
+    records.say("skill.retire_pass", warn=len(retired) >= 5, faults=len(faults), broke=len(broke),
+                retired=len(retired), spared=len(spared), own_connection=paused)
+    return retired
+
+
+def _stopped_for_good(site: Site, stops: dict) -> bool:
+    """Whether the stop in force on this site's address has no end (the second refusal, `host_stops.stop`). A pause that
+    ends, or no stop at all, is not (docs/PRD.md 29.4)."""
+    held = host_stops.stop_of(site.url, stops)
+    return held is not None and held[1] is None
+
+
+def _cannot_read(fault: dict | None) -> bool:
+    """Whether a refused fault says the page can never be read this way (robots.txt disallows it, or its address is not
+    on the public internet), not that the site refused tonight: its skill is retired and relearned, with no stop needed
+    (docs/PRD.md 29.4, 2.57.4)."""
+    if fault is None:
+        return False
+    return fault.get("exc") in ("RobotsRefused", "NotPublic")
+
+
+def _own_connection(fault: dict) -> bool:
+    """Whether a fault says our own connection was down (`polite.OwnConnectionDown`: nothing read, no refusal)."""
+    return fault.get("exc") == "OwnConnectionDown" or "own connection" in str(fault.get("why") or "").lower()
+
+
+async def _whole_systems(session: AsyncSession, owner: str, breaking: list[SiteSkill]) -> set[uuid.UUID]:
+    """The ids of the skills that stay though the read said they broke: when one pass would retire every skill in
+    force of one job system's reader (two or more), that is the pass's or the system's trouble, never each site's own
+    change (docs/PRD.md 29.4; found 2026-11-24: 55 skills of one system retired in one second). They are tried again
+    tomorrow; a site that really changed keeps failing alone once the others read."""
+    by_system: dict[str, list[SiteSkill]] = {}
+    for skill in breaking:
+        recipe = skill.recipe or {}
+        if recipe.get("kind") == "adapter" and recipe.get("ats"):
+            by_system.setdefault(recipe["ats"], []).append(skill)
+    spared: set[uuid.UUID] = set()
+    if not any(len(group) > 1 for group in by_system.values()):
+        return spared
+    in_force: dict[str, int] = {}
+    # only the skills of sites the pass could read count: a switched-off site or one read in the owner's own browser
+    # was not read, so it is no share of the system the pass failed on (found 2026-12-01, site-learning-10)
+    for skill in (await session.scalars(
+            select(SiteSkill).join(Site, Site.id == SiteSkill.site_id)
+            .where(SiteSkill.owner == owner, SiteSkill.retired_at.is_(None), Site.on.is_(True),
+                   read_is(BY_APP)))).all():
+        recipe = skill.recipe or {}
+        if recipe.get("kind") == "adapter" and recipe.get("ats") in by_system:
+            in_force[recipe["ats"]] = in_force.get(recipe["ats"], 0) + 1
+    for system, group in by_system.items():
+        if len(group) > 1 and len(group) >= in_force.get(system, 0):
+            spared |= {skill.id for skill in group}
+    return spared
+
+
+async def retire_unread_adapters(session: AsyncSession, owner: str, refused: Collection[str] = ()) -> list[str]:
+    """A site whose skill in force is a job system's built-in reader, for a system the night does not read (it has no
+    reader of its board, or robots.txt refuses its read route: `refused`, `robots_refused.systems`), loses that skill,
+    so its employer's own page is learned instead of its board being asked for every night and never read. Returns the
+    names of the sites that lost it. Services flush; the caller commits."""
+    unread = set(refused) | {key for key in ats.SYSTEMS if key not in adapters.ADAPTERS}
+    retired: list[str] = []
+    for skill in (await session.scalars(select(SiteSkill).where(
+            SiteSkill.owner == owner, SiteSkill.retired_at.is_(None)))).all():
+        recipe = skill.recipe or {}
+        if recipe.get("kind") == "adapter" and recipe.get("ats") in unread:
+            site = await session.get(Site, skill.site_id)
+            await skills.retire_skill(session, skill, reason="unread_system", cause=recipe.get("ats"))
+            if site is not None:
+                retired.append(site.label or _host(site.url))
     return retired
 
 
@@ -517,11 +709,63 @@ async def _clash(session: AsyncSession, owner: str, host: str, list_name: str) -
     return None
 
 
+async def clash_of(session: AsyncSession, owner: str, site: Site) -> Site | None:
+    """The site on the owner's list to avoid that this site's host is, is under or has under it, if any: such a site
+    cannot be switched on (`OnTheOtherList`)."""
+    return await _clash(session, owner, avoid.host_of(site.url) or "", SEARCH)
+
+
 def _clash_words(site: Site) -> str:
     host = avoid.host_of(site.url) or site.url
     if site.list_name == AVOID:
         return f"{host} is on your list of sites to avoid. Take it off that list first."
     return f"{host} is on your list of sites to search. Switch it off there first."
+
+
+def _board_key(system: str | None, parts: dict | None) -> tuple | None:
+    """A whole board as a value to compare: its system and its parts, lower-cased; None when it is not a whole one."""
+    if not system or not parts or not ats.complete(system, parts):
+        return None
+    return system, tuple(sorted((k, str(v).lower()) for k, v in parts.items() if v))
+
+
+def _address_boards(address: str) -> set[tuple]:
+    """The whole board a job system's address names, as `_board_key`, read with and without a leading language part
+    (`/en-US/`) of its path: a page opened in a language names the same board as the plain one."""
+    from urllib.parse import urlsplit
+
+    from app.jobsearch.adapters._address import LOCALE
+
+    found: set[tuple] = set()
+    split = urlsplit(address)
+    parts = [p for p in split.path.split("/") if p]
+    plain = "/" + "/".join(p for p in parts if not LOCALE.match(p))
+    for path in {split.path, plain}:
+        link = ats.parse(split._replace(path=path, fragment="").geturl())
+        key = _board_key(link.board.system, link.board.parts) if link and link.board else None
+        if key is not None:
+            found.add(key)
+    return found
+
+
+async def _watched_board(session: AsyncSession, owner: str, address: str) -> Site | None:
+    """The owner's site that already watches the board a job system's address names, or None (the address is no whole
+    board of a job system, or no site of the owner's holds that board). A site holds a board by its own address or by
+    its employer's recorded board, whichever way the address was written (a language part, a different path after the
+    board's name). Adding the address then switches that site on, not a second row for the same board."""
+    wanted = _address_boards(address)
+    if not wanted:
+        return None
+    sites = (await session.scalars(
+        select(Site).where(Site.owner == owner, Site.list_name == SEARCH).order_by(Site.created_at))).all()
+    for site in sites:
+        if _address_boards(site.url) & wanted:
+            return site
+        if site.employer_id is not None:
+            employer = await session.get(Employer, site.employer_id)
+            if employer is not None and _board_key(employer.ats, employer.board) in wanted:
+                return site
+    return None
 
 
 async def add(
@@ -561,6 +805,8 @@ async def add(
         await session.flush()
         return site
     site = await session.scalar(select(Site).where(Site.owner == owner, Site.url == address))
+    if site is None:
+        site = await _watched_board(session, owner, address)
     if site is not None:
         return await switch(session, owner, site.id, True)
     site = Site(
@@ -610,10 +856,20 @@ async def switch(
             if by != BY_RUNBOOK:  # nobody's word: the app must not read it later as the owner's or a role's
                 watch_record.note(employer, by)
     if changed:
+        if not on:  # a recording asked for a site that is off is not made (deep review 2, item 17)
+            await _close_recordings(session, site)
         await _follow_switch(session, site, on, by)
         await not_checked.settle(session, owner)  # a site switched off is not read: its postings are Not checked
     await session.flush()
     return site
+
+
+async def _close_recordings(session: AsyncSession, site: Site) -> None:
+    """The open requests for a recording of a site that has just been switched off end as failed, with why: nothing
+    hands them out for a site that is off. A later request, such as the owner's own "try it", asks again."""
+    for rec in (await session.scalars(select(SiteRecording).where(
+            SiteRecording.site_id == site.id, SiteRecording.state == "requested"))).all():
+        rec.state, rec.note = "failed", "the site was switched off"
 
 
 async def runbook_saved(session: AsyncSession, site_id: uuid.UUID | None) -> bool:
@@ -668,7 +924,8 @@ async def scout_found_board(session: AsyncSession, employer: Employer) -> bool:
     again and the scout asked again for the same board. Whether such a site should be read by the app instead is the
     owner's to say (docs/PRD.md 28.3). Records one line on the trail for each site switched on and returns whether
     there was one. Services flush; the caller commits."""
-    recipe = None if employer.gated else _adapter_recipe(employer)
+    refused = await robots_refused.systems(session, employer.owner)
+    recipe = None if employer.gated else _adapter_recipe(employer, refused)
     if recipe is None:
         return False
     sites = (await session.scalars(select(Site).where(
@@ -806,15 +1063,17 @@ def needs_sign_in(reason: str | None) -> bool:
 
 def sign_in_words(name: str) -> str:
     """The notification the owner gets when the app switches a site off because it needs a sign-in."""
-    return (f"{one_line(name, OFF_NAME_MAX)} needs a sign-in to be read, so resumebot turned it off. Sign in to it in "
-            "the app's Chrome, then turn it back on under Where to look.")
+    return (f"{one_line(name, OFF_NAME_MAX)} needs a sign-in to be read, so resumebot turned it off. Turn it back on "
+            "under Where to look when it no longer needs one.")
 
 
 async def _switch_off(session: AsyncSession, site: Site, off_note: str) -> Notification | None:
     """The app switches a site's `on` off itself (the one way it is done): records why and that it was the app
     (`off_by`, `off_note`), switches the company's watch off with it, hands its employer to the scout again
     (`ask_scout_again`: the app gave up on its page, so the scout may find another way to its jobs), and tells the owner
-    once, in a notification that links to the site, titled `words(name)`. None when there was nothing to switch off (a
+    once, in a notification that links to the site, titled `words(name)`, only when the owner added the site and the
+    reason is a sign-in (a site the app found is switched off with its reason on Where to look and no notification: he
+    can do nothing with it, PRD 29.2, 2026-11-26). None when there was nothing to switch off (a
     site that is off already, or one to avoid)."""
     from app.jobsearch.employers import not_checked  # imported here so the two never import in a loop
     from app.jobsearch.employers.core import ask_scout_again  # (as above)
@@ -829,14 +1088,16 @@ async def _switch_off(session: AsyncSession, site: Site, off_note: str) -> Notif
             employer.check_directly = False
             ask_scout_again(employer)  # no means can read its page: the scout looks for another way (docs/PRD.md 28.3)
     note = None
-    if needs_sign_in(off_note) and await session.scalar(
+    if site.added_by == OWNER_ADDED and needs_sign_in(off_note) and await session.scalar(
         select(Notification.id).where(Notification.owner == site.owner, Notification.kind == OFF_NOTE_KIND,
                                       Notification.link_kind == SITE_LINK, Notification.link_id == site.id).limit(1)
-    ) is None:  # told once for a site, and only of what the owner could do
+    ) is None:  # told once for a site, and only of what the owner could do on a site he added
         note = await inbox.notify(
             session, site.owner, key=f"site-off-{site.id}", kind=OFF_NOTE_KIND,
             title=sign_in_words(await _name(session, site)), level="attention", link=(SITE_LINK, site.id))
     await session.flush()
+    records.say("site.switch_off", host=records.host_of(site.url), reason=records.reason_text(off_note),
+                notified=note is not None)
     await not_checked.settle(session, site.owner)  # nothing reads the site now: its postings are Not checked
     return note
 
@@ -844,18 +1105,20 @@ async def _switch_off(session: AsyncSession, site: Site, off_note: str) -> Notif
 async def turn_off_unreadable(session: AsyncSession, site: Site, reason: str | None) -> Notification | None:
     """The site cannot be read by any means the app has (the browser reader reported it blocked after the server could
     not read it either, or the scout, or a plan, said so: `sites/unreadable.py`). The app switches its `on` off itself,
-    records why and that it was the app (`off_by`, `off_note`), and tells the owner once, in a notification that links
-    to the site: "Turned off <site>: it can't be read (<why>). Turn it back on under Where to look when that changes."
-    No decision is asked and no task is opened. A company's watch switch goes off with it, so every mission skips it as
-    it does any switched-off site. Returns the notification, or None when there was nothing to switch off (a site that
-    is off already, or one to avoid): one notification for each switch-off. Services flush; the route commits."""
+    records why and that it was the app (`off_by`, `off_note`). It tells the owner, once and with a notification that
+    links to the site, only when the owner added the site and the reason is one he could act on (a sign-in:
+    `needs_sign_in`); any other reason, and any site the app found, shows on Where to look and nothing more (PRD 29.2,
+    2026-11-26). No decision is asked and no task is opened. A company's watch switch goes off with it, so every
+    mission skips it as it does any switched-off site. Returns the notification, or None when there was nothing to
+    switch off (a site that is off already, or one to avoid): at most one notification for each switch-off. Services
+    flush; the route commits."""
     note = clause_of(reason)
     return await _switch_off(session, site, note)
 
 
 async def turn_off_unlearnable(session: AsyncSession, site: Site, reason: str | None) -> Notification | None:
     """Learning how to read the site in the owner's browser failed as many times as the app tries
-    (`browser_reader.LEARN_TRIES`, docs/PRD.md 37.5). The app switches the site off as `turn_off_unreadable` does, with
+    (the owner's `learn_tries`, docs/PRD.md 37.5). The app switches the site off as `turn_off_unreadable` does, with
     `off_note` "couldn't learn how to read it in your browser (<why>)" and one notification, no task. The owner
     switching it on again clears the count and the next learn run tries again."""
     why = clause_of(reason)
@@ -872,6 +1135,25 @@ async def adapter_system(session: AsyncSession, site: Site) -> str | None:
         employer = await session.get(Employer, site.employer_id)
         key = employer.ats if employer is not None else None
     return key if key in adapters.ADAPTERS else None
+
+
+async def adapter_skill(session: AsyncSession, site: Site) -> SiteSkill | None:
+    """A site the owner added whose own address is a board of a job system the app reads (`adapter_system`) has no
+    employer to make its reader from, as `seed_employer_sites` does for an employer's: make it here, as version 1 of
+    its skill (`{"kind": "adapter", "ats", "board"}`), so the night's read reads it (`site_reads.plan` runs a site
+    that is not an employer's by its skill, an adapter's included). None when the site belongs to an employer, holds a
+    skill already, or its address is not a whole board of a system with a reader. Services flush; the caller commits."""
+    if site.employer_id is not None or await skills.current_skill(session, site.id) is not None:
+        return None
+    found = ats.parse(site.url)
+    board = found.board if found else None
+    if board is None or board.system not in adapters.ADAPTERS or not ats.complete(board.system, board.parts):
+        return None
+    try:
+        return await skills.save_skill(
+            session, site.owner, site.id, {"kind": "adapter", "ats": board.system, "board": dict(board.parts)}, None)
+    except ValueError:  # a board its system's reader cannot read: the site stays as it was
+        return None
 
 
 async def hand_to_browser(session: AsyncSession, site: Site, reason: str | None) -> bool:
@@ -894,6 +1176,7 @@ async def hand_to_browser(session: AsyncSession, site: Site, reason: str | None)
         await set_read_by(session, site.owner, site.id, BY_BROWSER)
         site.read_note = note  # `set_read_by` starts over: the owner's own choice has no note, this one has its reason
         await session.flush()
+    records.say("site.to_browser", host=records.host_of(site.url), reason=records.reason_text(note))
     return True
 
 

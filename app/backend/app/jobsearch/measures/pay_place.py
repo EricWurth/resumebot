@@ -14,6 +14,7 @@ Order, cheapest first: excluded employer, location, pay, staleness.
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date
+from functools import cache
 
 from app.jobsearch.measures.countries import abroad
 from app.jobsearch.measures.places import match as place_match
@@ -21,6 +22,13 @@ from app.jobsearch.measures.places import match as place_match
 #: What a new pay gate compares its amount with when the owner has not chosen: the posted maximum, so a band that
 #: reaches the amount is kept whatever its bottom is. (An install that chose "ask" has it stored: migration 0044.)
 PAY_AGAINST_DEFAULT = "maximum"
+#: What a new install assumes of a posting that states no way of working (`ASSUMED_WAYS`) and the currency its pay
+#: is read in (`CURRENCIES`): the owner changes both on Hard pass (docs/PRD.md 30.4).
+ASSUMED_WAY_DEFAULT = "onsite"
+CURRENCY_DEFAULT = "USD"
+#: The ways a posting that states none may be taken as: a way of working the gate judges it as, or "unknown", which
+#: holds the place with a note to check it (never a pass or a fail).
+ASSUMED_WAYS = ("onsite", "hybrid", "remote", "unknown")
 
 WORK_MODES = ("remote", "hybrid", "onsite", "restricted_remote", "unknown")
 
@@ -41,6 +49,10 @@ class Gates:
     comp_floor: int = 0
     comp_against: str = PAY_AGAINST_DEFAULT
     comp_wide_band_ratio: float = 1.5
+    #: The currency pay is read in (`CURRENCIES`), and what a posting that states no way of working is judged as
+    #: (`ASSUMED_WAYS`): Hard pass's own settings, filled whether or not a gate is on.
+    pay_currency: str = CURRENCY_DEFAULT
+    assumed_way: str = ASSUMED_WAY_DEFAULT
     excluded_employers: list[str] = field(default_factory=list)
     #: False: the owner has no work location gate, so every place is fine.
     places_gated: bool = False
@@ -87,16 +99,84 @@ MONTHLY_CEILING = 30_000
 
 
 _NUMBER = r"(\d[\d,]*(?:\.\d+)?)\s*([kK])?"
-#: A figure with a currency mark ("$" or "USD") and, in a range, the second figure after a dash or "to" without one
-#: ("USD 40 - 50"). A bare number with no mark anywhere in its range ("5 days", "401k") is never a figure.
-_FIGURE = re.compile(
-    r"(?:\$|\bUSD)\s?" + _NUMBER
-    + r"(?:\s*(?:-|–|—|\bto\b)\s*(?!\$|USD)" + _NUMBER + r"(?![\d%]))?", re.I)
 
 
-def _figures(text: str):
+@dataclass(frozen=True)
+class Currency:
+    """A currency pay is read in: its `sign` (what a card shows before a figure), the `marks` that name it in a pay
+    line ("C$", "CAD": a regular expression) and whether a plain "$" is its own (a dollar of the owner's country)."""
+
+    code: str
+    sign: str
+    marks: str
+
+
+#: The currencies pay can be read in, in the order the page lists them (US dollars, today's reading, first).
+CURRENCIES: dict[str, Currency] = {c.code: c for c in (
+    Currency("USD", "$", r"\bUS\$|\bUSD"),
+    Currency("CAD", "C$", r"\bC\$|\bCA\$|\bCAD"),
+    Currency("AUD", "A$", r"\bA\$|\bAU\$|\bAUD"),
+    Currency("NZD", "NZ$", r"\bNZ\$|\bNZD"),
+    Currency("SGD", "S$", r"\bS\$|\bSGD"),
+    Currency("EUR", "€", r"€|\bEUR"),
+    Currency("GBP", "£", r"£|\bGBP"),
+    Currency("CHF", "CHF ", r"\bCHF"),
+)}
+#: Marks of money the app does not read at all (a pay in them is never judged, whichever currency is chosen).
+_UNREAD_MONEY = r"\b(?:SEK|NOK|DKK|INR|JPY|CNY|RMB|MXN|BRL)\b|[¥₹]|\bMX\$|\bR\$"
+
+
+def currency_of(code: str | None) -> Currency:
+    """The currency a code names; anything unknown is the default (an older document holds none)."""
+    return CURRENCIES.get((code or "").strip().upper()) or CURRENCIES[CURRENCY_DEFAULT]
+
+
+def sign_of(code: str | None) -> str:
+    """What a card shows before a figure in this currency ("$", "€", "£", "C$" ...)."""
+    return currency_of(code).sign
+
+
+def _own_mark(cur: Currency) -> str:
+    """What marks a figure as this currency's: its own marks and a plain "$" where that is its own (US dollars read it
+    wherever it stands, as before; another dollar currency reads it where no letters stand before it)."""
+    if cur.code == CURRENCY_DEFAULT:
+        return rf"\$|{cur.marks}"
+    return rf"{cur.marks}|(?<![A-Za-z])\$" if cur.sign.endswith("$") else cur.marks
+
+
+@cache
+def _figure_of(code: str) -> re.Pattern[str]:
+    """A figure with a currency mark and, in a range, the second figure after a dash or "to" without one ("USD 40 -
+    50"). A bare number with no mark anywhere in its range ("5 days", "401k") is never a figure."""
+    mark = _own_mark(currency_of(code))
+    return re.compile(
+        rf"(?:{mark})\s?" + _NUMBER
+        + rf"(?:\s*(?:-|–|—|\bto\b)\s*(?!{mark})" + _NUMBER + r"(?![\d%]))?", re.I)
+
+
+@cache
+def _elsewhere_of(code: str) -> re.Pattern[str]:
+    """The marks of every currency but this one's (and of the ones never read): a line that holds one is pay in another
+    currency, which stays as it was posted and is not judged."""
+    parts = [c.marks for c in CURRENCIES.values() if c.code != code]
+    if not currency_of(code).sign.endswith("$"):
+        parts.append(r"\$")  # a dollar is no euro, pound or franc
+    return re.compile("|".join([*parts, _UNREAD_MONEY]), re.I)
+
+
+def in_other_currency(text: str | None, code: str | None = None) -> bool:
+    """Whether a pay line names money that is not the chosen currency's ("C$90,000" read in US dollars)."""
+    return bool(text and _elsewhere_of(currency_of(code).code).search(text))
+
+
+def has_figure(text: str | None, code: str | None = None) -> bool:
+    """Whether a line holds a figure with the chosen currency's mark ("$90,000", "€ 80k")."""
+    return bool(text and _figure_of(currency_of(code).code).search(text))
+
+
+def _figures(text: str, code: str = CURRENCY_DEFAULT):
     """(start, end, digits, k) of each pay figure in a line, in order."""
-    for m in _FIGURE.finditer(text):
+    for m in _figure_of(currency_of(code).code).finditer(text):
         yield m.start(), m.end(1) + len(m.group(2) or ""), m.group(1), m.group(2)
         if m.group(3):
             yield m.start(3), m.end(3) + len(m.group(4) or ""), m.group(3), m.group(4)
@@ -123,32 +203,85 @@ def hourly_part_time(title: str | None, comp: str | None, description: str | Non
     return bool(comp and _HOURLY.search(comp)) and is_part_time(title, comp, description)
 
 
-def parse_comp_text(text: str | None, *, part_time: bool = False) -> tuple[int | None, int | None]:
+#: A pay line that is only a bare figure or range with no mark of money or unit ("70 - 75", "60"), as a listing chip
+#: gives it, optionally with an hourly mark ("70 - 75 per hour").
+_BARE_FIGURE = r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
+_BARE_PAY = re.compile(
+    rf"\s*{_BARE_FIGURE}(?:\s*(?:-|–|—|\bto\b)\s*{_BARE_FIGURE})?\s*(?:{_HOURLY.pattern})?\s*", re.I)
+#: A bare figure this size is read as dollars an hour (no year's pay is posted in so few dollars, and no hourly rate is
+#: over the second); one this size, as dollars a year: the one guess the app makes of a unit, and only for a line with
+#: no mark of money or unit at all.
+BARE_HOURLY_MIN, BARE_HOURLY_MAX = 10, 200
+BARE_YEARLY_MIN, BARE_YEARLY_MAX = 10_000, 1_000_000
+
+
+def _read(text: str, currency: str = CURRENCY_DEFAULT) -> list[tuple[float, str]]:
+    """Each pay figure of a line as it was posted, with its unit ("hour", "month" or "year"): the one reading of pay
+    text that `parse_comp_text` (a year's range, for the gates and the ask) and `hourly_range` (what a card shows) both
+    take. A bonus, stipend or equity figure is not the pay. A line that is only a bare figure or range between
+    `BARE_HOURLY_MIN` and `BARE_HOURLY_MAX` is read as dollars an hour, one between `BARE_YEARLY_MIN` and
+    `BARE_YEARLY_MAX` as dollars a year. A line that names another currency than `currency` (the owner's, on Hard
+    pass) is not read: pay in it stays as it was posted."""
+    if in_other_currency(text, currency):
+        return []
+    hourly, monthly = bool(_HOURLY.search(text)), bool(_MONTHLY.search(text))
+    found: list[tuple[float, str]] = []
+    for start, end, digits, kilo in _figures(text, currency):
+        if _EXTRA_AFTER.match(text[end:end + 30]) or _EXTRA_BEFORE.search(text[max(0, start - 30):start]):
+            continue
+        value = float(digits.replace(",", ""))
+        value = value * 1000 if kilo else value
+        if hourly and value < 1000:
+            found.append((value, "hour"))
+        elif monthly and not hourly and value < MONTHLY_CEILING:
+            found.append((value, "month"))
+        elif not kilo and value < 1000:
+            continue  # "$5" in "5 days" is not a salary
+        else:
+            found.append((value, "year"))
+    if not found and (bare := _BARE_PAY.fullmatch(text)):
+        values = [float(g.replace(",", "")) for g in bare.groups() if g]
+        if all(BARE_HOURLY_MIN <= v <= BARE_HOURLY_MAX for v in values):
+            found = [(v, "hour") for v in values]
+        elif all(BARE_YEARLY_MIN <= v <= BARE_YEARLY_MAX for v in values) and not says_hourly(text):
+            found = [(v, "year") for v in values]
+    return found
+
+
+def parse_comp_text(
+        text: str | None, *, part_time: bool = False,
+        currency: str = CURRENCY_DEFAULT) -> tuple[int | None, int | None]:
     """(low, high) a year from a pay line like `$120,000 - $160,000`, `$120K-$160K` or `up to $150K`; hourly
     figures are read as a 2,080-hour year and monthly ones as twelve months. A bonus, stipend or equity figure is not
     the pay ("$120,000 plus a $5,000 signing bonus" is $120,000). (None, None) when the line has no figure, or when
     `part_time` and the pay is hourly: a fractional or part-time role's hour is not a full-time year's."""
     if not text:
         return None, None
-    hourly, monthly = bool(_HOURLY.search(text)), bool(_MONTHLY.search(text))
-    if part_time and hourly:
+    found = _read(text, currency)
+    if part_time and any(unit == "hour" for _, unit in found):
         return None, None
-    found = []
-    for start, end, digits, kilo in _figures(text):
-        if _EXTRA_AFTER.match(text[end:end + 30]) or _EXTRA_BEFORE.search(text[max(0, start - 30):start]):
-            continue
-        value = float(digits.replace(",", ""))
-        value = value * 1000 if kilo else value
-        if hourly and value < 1000:
-            value *= 2080
-        elif monthly and not hourly and value < MONTHLY_CEILING:
-            value *= 12
-        elif not kilo and value < 1000:
-            continue  # "$5" in "5 days" is not a salary
-        found.append(int(round(value)))
-    if not found:
+    years = [int(round(v * {"hour": 2080, "month": 12}.get(unit, 1))) for v, unit in found]
+    if not years:
         return None, None
-    return min(found), max(found)
+    return min(years), max(years)
+
+
+def says_hourly(text: str | None) -> bool:
+    """Whether a pay line names its unit as the hour: "/hr", "per hour", "an hour" or "hourly"."""
+    return bool(text and _HOURLY.search(text))
+
+
+def hourly_range(text: str | None, currency: str = CURRENCY_DEFAULT) -> tuple[float, float] | None:
+    """(low, high) dollars an hour when the line's pay is hourly, as it was posted (the same reading as
+    `parse_comp_text`, so what a card shows and what the gates and the ask judge agree), else None. A line in another
+    currency is not read (its figures would be shown as dollars)."""
+    if not text:
+        return None
+    found = _read(text, currency)
+    if not found or any(unit != "hour" for _, unit in found):
+        return None
+    values = [v for v, _ in found]
+    return min(values), max(values)
 
 
 def provisional_ask(low: int | None, high: int | None, wide_ratio: float = 1.5) -> int | None:
@@ -161,6 +294,9 @@ def provisional_ask(low: int | None, high: int | None, wide_ratio: float = 1.5) 
         return int(round(low + 0.5 * (high - low)))
     return low or high or None
 
+
+#: The smallest and largest year's pay that is believable (a posted line or a worked ask outside it is no pay figure).
+PAY_FLOOR, PAY_CEILING = 20_000, 2_000_000
 
 #: What a figure the pay gate compared is called, for the reason a role is given.
 PAY_FROM = {"minimum": "posted minimum", "maximum": "posted maximum", "ask": "estimated ask"}
@@ -181,6 +317,8 @@ def pay_check(low: int | None, high: int | None, gates: Gates,
     amount = gates.comp_floor
     if not amount:
         return "unknown", None, ""
+    if worked is not None and not PAY_FLOOR <= worked <= PAY_CEILING:
+        worked = None  # an ask that is no believable year's pay (a band in thousands read as dollars) is no ask
     low, high = low or high or None, high or low or None
     posted = low is not None
     if posted and gates.comp_against == "minimum":
@@ -223,12 +361,13 @@ def posted_pay_verdict(low: int | None, high: int | None, gates: Gates) -> tuple
         return "unknown", ""
     low, high = min(low, high), max(low, high)
     mid = (low + high) / 2
-    posted = f"${low:,}" if low == high else f"${low:,}-${high:,}"
+    sign = sign_of(gates.pay_currency)
+    posted = f"{sign}{low:,}" if low == high else f"{sign}{low:,}-{sign}{high:,}"
     if mid <= floor - POSTED_MARGIN:
-        return "fail", (f"the posted {posted} has its midpoint at ${mid:,.0f}, at least ${POSTED_MARGIN:,} under the "
-                        f"${floor:,} pay floor, so the estimated ask is under it")
+        return "fail", (f"the posted {posted} has its midpoint at {sign}{mid:,.0f}, at least {sign}{POSTED_MARGIN:,} "
+                        f"under the {sign}{floor:,} pay floor, so the estimated ask is under it")
     if low >= floor:
-        return "pass", f"the posted {posted} starts at or above the ${floor:,} pay floor"
+        return "pass", f"the posted {posted} starts at or above the {sign}{floor:,} pay floor"
     return "unknown", ""
 
 
@@ -241,8 +380,9 @@ def mostly_below_floor(low: int | None, high: int | None, floor: int) -> tuple[i
     return (low, high) if (low + high) / 2 < floor <= high else None
 
 
-def below_floor_words(band: tuple[int, int]) -> str:
-    return f"Pay mostly below your floor: ${band[0]:,}–${band[1]:,}"
+def below_floor_words(band: tuple[int, int], currency: str | None = None) -> str:
+    sign = sign_of(currency)
+    return f"Pay mostly below your floor: {sign}{band[0]:,}–{sign}{band[1]:,}"
 
 
 def age_in_days(posted: date | None, found: date | None, today: date) -> int | None:
@@ -461,6 +601,16 @@ def location_ok(
     return in_person
 
 
+def matching_place(location: str | None, work_mode: str | None, gates: Gates) -> str | None:
+    """The one place of a posting listed in several (written apart with a semicolon) that passes the work location gate
+    by itself, the first such; None when the posting names one place only, or none of them passes alone. It lets the
+    line say which place of the many let the posting through."""
+    pieces = [x.strip() for x in (location or "").split(";") if x.strip()]
+    if len(pieces) < 2:
+        return None
+    return next((x for x in pieces if location_ok(x, work_mode, gates) is True), None)
+
+
 #: The ways of working a posting could have when it states none (`fails_every_way`).
 STATED_MODES = ("remote", "hybrid", "onsite")
 
@@ -483,8 +633,18 @@ def fails_every_way(location: str | None, work_mode: str | None, gates: Gates) -
 #: The way of working a posting that states none is judged as (the owner, 2026-11-05, docs/PRD.md 30.2 and 48.14 e), in
 #: the words `location_ok` reads, and what a gate says of
 #: it. Never stored on a posting or a role: it is what the work location gate assumes while nothing states a way.
-ASSUMED_WAY = "onsite"
+#: The words a stop on the assumption gives (the default, on-site, is `ASSUMED_WAY_DEFAULT`; the owner's choice is
+#: `Gates.assumed_way`).
 ASSUMED_WAY_WORDS = "on-site assumed: the posting states no remote or hybrid"
+
+
+def assumed_way_words(way: str | None) -> str:
+    """What a line says of the way a posting that states none was judged as (`Gates.assumed_way`)."""
+    if (way or ASSUMED_WAY_DEFAULT) == ASSUMED_WAY_DEFAULT:
+        return ASSUMED_WAY_WORDS
+    if way == "unknown":
+        return "way of working not stated: check it"
+    return f"{way} assumed: the posting states no way of working"
 
 
 #: The words of a place that state a way of working the gate's own reading (`_REMOTE`, `_OTHER_WAY`) does not know: a
@@ -533,8 +693,10 @@ def role_facts(role: dict, gates: Gates, today: date) -> dict:
     low, high = role.get("comp_min"), role.get("comp_max")
     if hourly_part_time(role.get("title"), role.get("comp")):
         low = high = None  # a part-time hour is no full-time year, whatever figure an earlier reading stored
+    elif in_other_currency(role.get("comp"), gates.pay_currency):
+        low = high = None  # pay in another currency than the owner's is left as posted and not judged
     elif low is None and high is None:
-        low, high = parse_comp_text(role.get("comp"))
+        low, high = parse_comp_text(role.get("comp"), currency=gates.pay_currency)
     low = int(low) if low else None
     high = int(high) if high else None
     posted = as_date(role.get("posted"))

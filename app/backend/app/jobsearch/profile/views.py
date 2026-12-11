@@ -2,7 +2,7 @@
 to look for for the title pass and the readers (`look_for`, `for_titles`), and the whole of it, compact, for the scout
 (`for_scout`, `scoring_for_agent`). See `profile/schema.py`."""
 
-from app.jobsearch.measures.pay_place import Gates
+from app.jobsearch.measures.pay_place import CURRENCY_DEFAULT, Gates
 from app.jobsearch.profile import gates as profile_gates
 from app.jobsearch.profile import scoring as profile_scoring
 from app.jobsearch.profile.base import SECTIONS
@@ -32,18 +32,18 @@ def pay_floor(profile: Profile, target_role: str | None = None) -> int:
     return max(floor, (own.compensation.amount or 0) if own is not None and own.checks_pay() else 0)
 
 
-def _gates_of(switches: RoleGates, lines: list[Gate]) -> Gates:
+def _gates_of(switches: RoleGates, lines: list[Gate], pay_currency: str = CURRENCY_DEFAULT) -> Gates:
     """The numbers and lists of one scope's gates, as the process compares them: All's (`switches` the whole `GateSet`)
     or one role's own (`switches` its `RoleGates`, `lines` the lines that name it). `says` holds the sentence of each
     gate that is on."""
-    out = Gates(stale_days=NO_AGE_LIMIT, comp_floor=0)
+    out = Gates(stale_days=NO_AGE_LIMIT, comp_floor=0, pay_currency=pay_currency)
     if age := next((x for x in reversed(lines) if x.kind == "posting_age" and x.days), None):
         out.stale_days = age.days
         out.says["age"] = profile_gates.gate_says(age)
     comp = switches.compensation
     if switches.checks_pay():
         out.comp_floor, out.comp_against, out.comp_wide_band_ratio = comp.amount, comp.against, comp.wide_band_ratio
-        out.says["compensation"] = profile_gates.compensation_says(comp)
+        out.says["compensation"] = profile_gates.compensation_says(comp, pay_currency)
     loc = switches.location
     if switches.checks_location():
         out.places_gated = True
@@ -65,14 +65,16 @@ def engine_gates(profile: Profile) -> Gates:
     both once the title pass has named the role (`gates.role_facts`, `gating.check`; docs/PRD.md 31.9). A role with
     nothing of its own on is not in `by_role`."""
     g = profile.gates
-    out = _gates_of(g, g.checked_lines())
+    out = _gates_of(g, g.checked_lines(), g.pay_currency)
+    out.assumed_way = g.assumed_way
     if g.checks_employers():
         out.excluded_employers = [e.strip().lower() for e in g.employer_names if e.strip()]
-    role_ids = dict.fromkeys([*g.by_role, *(r for x in g.other if x.kind == "posting_age" for r in x.roles)])
+    role_ids = dict.fromkeys([*g.by_role, *(r for x in g.other if x.kind == "posting_age" and x.on for r in x.roles)])
     for role_id in role_ids:
         own = g.by_role.get(role_id, RoleGates())
-        lines = [x for x in g.other if role_id in x.roles and own.section_on(x.section)]
-        gates = _gates_of(own, lines)
+        lines = [x for x in g.other if role_id in x.roles and x.on and own.section_on(x.section)]
+        gates = _gates_of(own, lines, g.pay_currency)
+        gates.assumed_way = g.assumed_way
         if gates.adds_anything():
             out.by_role[role_id] = gates
     return out
@@ -139,8 +141,6 @@ def for_scout(profile: Profile) -> dict:
         "what_to_look_for": look_for(c),
         "hard_gates": gates,
         "scoring": {"sections": scoring_for_agent(s, c)},
-        "rules": [r.says for r in profile.settings.rules if r.area in ("search", "screening")],
-        "not_placed_yet": [n.text for doc in (c, profile.gates, s, profile.settings) for n in doc.notes],
     }
     return _compact(out)
 
@@ -161,12 +161,12 @@ def says(profile: Profile) -> dict:
     return {
         "gates": {
             "location": profile_gates.location_says(profile.gates.location),
-            "compensation": profile_gates.compensation_says(profile.gates.compensation),
+            "compensation": profile_gates.compensation_says(profile.gates.compensation, profile.gates.pay_currency),
             "other": {g.id: profile_gates.gate_says(g) for g in profile.gates.other},
             # A role's own tab on Hard pass: the sentence of each of its structured gates, by the role's id.
             "by_role": {
                 r: {"location": profile_gates.location_says(own.location),
-                    "compensation": profile_gates.compensation_says(own.compensation)}
+                    "compensation": profile_gates.compensation_says(own.compensation, profile.gates.pay_currency)}
                 for r, own in profile.gates.by_role.items()},
         },
         "asks": {a.id: profile_scoring.ask_says(a) for a in profile.scoring.asks},

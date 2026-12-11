@@ -40,6 +40,10 @@ export interface Site {
   needs: string | null;
   /** Roles found there that reached Found: 0 when there are none. */
   roles: number;
+  /** Bot checks (a challenge or CAPTCHA page) the site's hosts showed in the last 14 days: 0 when none. */
+  bot_checks: number;
+  /** When a host of the site was last seen behind Cloudflare (a `cf-ray` header, or `server: cloudflare`), or null. */
+  cloudflare_seen_at: string | null;
   list: SiteList;
   read_by: SiteReadBy;
   /** For a site left to resumebot ("auto"): what its test found, or null before it has been tested. */

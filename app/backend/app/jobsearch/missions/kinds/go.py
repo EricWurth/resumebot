@@ -10,11 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.jobsearch.missions.kinds.base import Kind, Seed, Start
 from app.jobsearch.missions.record import GO
 from app.jobsearch.models import Mission
+from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work.session_kinds import WRITER
 from app.timeutil import utc_now
-
-#: How long after its time the morning batch may still start (the app was down then); later, the day is skipped.
-GRACE = timedelta(minutes=75)
 
 
 class OpenApplyTabs(Kind):
@@ -30,8 +28,10 @@ class OpenApplyTabs(Kind):
 
     async def hold(self, session: AsyncSession, owner: str, mission: Mission, now: datetime,
                    due_at: datetime) -> Literal["wait", "skip"] | None:
-        """The morning is over once its time passed more than `GRACE` ago: wait for the next one."""
-        return "skip" if now - due_at > GRACE else None
+        """The morning is over once its time passed more than the owner's "Morning tabs may still open after their time"
+        (`morning_tabs_late_minutes`, the app was down then) ago: wait for the next one."""
+        late = (await profile_store.current(session, owner)).settings.morning_tabs_late_minutes
+        return "skip" if now - due_at > timedelta(minutes=late) else None
 
     async def start(self, session: AsyncSession, owner: str, mission: Mission, by: str) -> Start:
         """The Go button's own path (`apply_go.start`): it checks the day's roles, builds their packets and opens each

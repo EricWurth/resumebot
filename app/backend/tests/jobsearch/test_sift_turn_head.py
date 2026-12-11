@@ -13,6 +13,7 @@ from app.jobsearch.gating import sift
 from app.jobsearch.models import JobPosting
 from app.jobsearch.postings import index, same_role
 from app.jobsearch.profile import store as profile_store
+from tests.jobsearch.text_layers import raw_text_of
 from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
 
 NOW = datetime(2026, 10, 8, 5, 30, tzinfo=UTC)
@@ -31,7 +32,7 @@ async def _postings(count: int = 4) -> list:
 
 
 def _spy(monkeypatch, seen: list):
-    real_rules, real_known = gating.rules, same_role.known_roles
+    real_rules, real_known = gating.rules_for, same_role.known_roles_for
 
     async def rules(session, *args, **more):
         seen.append(("rules", session))
@@ -41,8 +42,8 @@ def _spy(monkeypatch, seen: list):
         seen.append(("known_roles", session))
         return await real_known(session, *args, **more)
 
-    monkeypatch.setattr(gating, "rules", rules)
-    monkeypatch.setattr(same_role, "known_roles", known)
+    monkeypatch.setattr(gating, "rules_for", rules)
+    monkeypatch.setattr(same_role, "known_roles_for", known)
 
 
 async def test_the_night_reads_the_rules_and_known_roles_in_a_reader_and_holds_no_turn(js, monkeypatch):
@@ -91,4 +92,4 @@ async def test_details_over_one_batch_are_written_in_several_turns_with_the_same
     async with db.session_factory()() as session:
         kept = list((await session.scalars(select(JobPosting).order_by(JobPosting.first_seen))).all())
         assert [p.detail_at for p in kept] == [NOW] * len(rows)
-        assert [p.text for p in kept] == [page["text"] for page in pages]
+        assert [await raw_text_of(session, p) for p in kept] == [page["text"].strip() for page in pages]

@@ -20,9 +20,9 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import db
+from app import db, night_log
 from app.agents import roster
-from app.jobsearch.work import hand_outs, session_kinds, wake
+from app.jobsearch.work import hand_outs, heartbeat, session_kinds, wake
 from app.models.agent import RunnerState
 from app.settings import settings
 
@@ -46,9 +46,10 @@ async def idle_runners(session: AsyncSession, owner: str, now: datetime | None =
     that they have not taken."""
     moment = now or datetime.now(UTC)
     told = await hand_outs.runners_waiting(session, owner, moment)
+    live = await roster.live_for(session, owner)
     names = [r.name for r in await roster.runner_rows(session, owner)
              if r.name.startswith(roster.POOL_PREFIX + "-") and r.state == RunnerState.idle
-             and moment - r.seen_at <= roster.LIVE_FOR and r.name not in told]
+             and moment - r.seen_at <= live and r.name not in told]
     return sorted(names, key=lambda n: (len(n), n))
 
 
@@ -70,11 +71,16 @@ async def decide(session: AsyncSession, owner: str, names: list[str]) -> list[di
 
 
 async def settle_commands(owner: str, commands: list[dict]) -> int:
-    """Send each command and, in a transaction of its own, give back the claims whose runner did not accept it. Returns
-    how many runners took one. Nothing here is inside the transaction that made the claims."""
+    """Send each command and, in a transaction of its own, give back the claims whose runner refused it or could not be
+    reached. A command whose answer is unknown (it timed out) keeps its claim to lapse with its lease: the runner may be
+    starting its session with it, and handing the item on would start a second one. Returns how many runners took one
+    or may have. Nothing here is inside the transaction that made the claims."""
     refused = [c["claim"] for c in commands
-               if not await wake.command(c["runner"], c["kind"], c["claim"], c["item"], c["model"])]
+               if await wake.command(c["runner"], c["kind"], c["claim"], c["item"], c["model"]) is False]
+    heartbeat.count("dispatch.commanded", len(commands) - len(refused))
     if refused:
+        heartbeat.count("dispatch.refused", len(refused))
+        heartbeat.say("dispatch.refused", n=len(refused), commands=len(commands))
         async with db.session_factory()() as session:
             for claim in refused:
                 await hand_outs.release(session, owner, claim)
@@ -93,18 +99,37 @@ async def dispatch_pass(owner: str | None = None, now: datetime | None = None) -
     if not settings.wake_url or moment < _quiet_until.get(who, moment):
         return 0
     try:
-        async with _passing, db.session_factory()() as session:
-            names = await idle_runners(session, who, moment)
-            commands = await decide(session, who, names) if names else []
-            await session.commit()
+        async with _passing:
+            # The look is a reader's: the idle runners and one peek of the walk for the first of them (what waits for
+            # one waits for all, as `decide` holds). A pass that hands out nothing, about four in five, takes no
+            # writer's turn: under load each statement of the walk under the turn cost seconds (2026-12-10).
+            async with db.read_session_factory()() as reader:
+                names = await idle_runners(reader, who, moment)
+                # A free session's ask, as `hand_out` made it: it is noted (memory only) and, when it begins a standing
+                # ask, the pass goes on to `hand_out`, which posts the pull's wake under the turn. Runners are in
+                # order of number and a session past the owner's limit is every higher number too, so the first one's
+                # walk finds what any idle runner's would.
+                owed = bool(names) and (
+                    await session_kinds.next_kind(reader, who, names[0], now=moment, asking=True) is not None
+                    or session_kinds.ask_began(who))
+            commands = []
+            if owed:
+                async with db.session_factory()() as session:
+                    names = await idle_runners(session, who, moment)
+                    commands = await decide(session, who, names) if names else []
+                    await session.commit()
         last_pass = datetime.now(UTC)
+        heartbeat.count("dispatch.pass")
         if names and not commands:
             _quiet_until[who] = moment + QUIET  # looked, and nothing waits: not again for a minute
         if not commands:
             return 0
         return await settle_commands(who, commands)
-    except Exception:
+    except Exception as exc:
         log.warning("dispatch failed", exc_info=True)
+        heartbeat.count("dispatch.failed")
+        if night_log.once_per_hour("dispatch.failed"):  # the first of the hour; the rest are in the hour's count
+            heartbeat.say("dispatch.failed", warn=True, error=type(exc).__name__)
         return 0
 
 

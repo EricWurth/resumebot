@@ -17,6 +17,7 @@ HTML = PARA * (30_000 // len(PARA))
 
 class _Reply:
     status_code = 200
+    headers: dict = {}
 
     def __init__(self, body):
         self._body = body

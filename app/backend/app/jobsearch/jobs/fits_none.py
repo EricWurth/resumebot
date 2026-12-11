@@ -1,7 +1,8 @@
 """Fits none of my roles (docs/PRD.md 31.3): the roles the owner pursued that were never matched to one of their target
 roles, and the postings found this week that no target role claims, so the owner can see what their role tabs miss and
-make a new tab from one ("Make this a role") or call it fine as it is. All of it is counted from the database, with no
-agent: a role's target role is the id the analyst matched it to, or one a posting carried (`Opportunity.target_role`).
+make a new tab from one ("Add this role to search") or gate its title ("Gate this role"). All of it is counted from the
+database, with no agent: a role's target role is the id the analyst matched it to, or one a posting carried
+(`Opportunity.target_role`).
 
 - **Pursued**: the roles the owner moved forward, the way the classifier counts them (`classifier.label`): a role in
   Needs Drafted, Ready to Apply, Applied or Active Discussion, or one that ended after it had reached Applied or Active
@@ -25,9 +26,12 @@ from sqlalchemy.orm import load_only
 from app.errors import DomainError
 from app.jobsearch import stages
 from app.jobsearch.fit import classifier
-from app.jobsearch.models import FitsNoneOk, JobPosting, Opportunity, StageMove
+from app.jobsearch.measures import dials
+from app.jobsearch.models import CleansedPosting, FitsNoneOk, JobPosting, Opportunity, StageMove
+from app.jobsearch.postings import cleansed, role_postings
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import store as profile_store
-from app.jobsearch.profile.schema import MAX_TITLES
+from app.jobsearch.profile.gates import Gate
 from app.timeutil import iso_utc
 
 ROLE, POSTING = "role", "posting"
@@ -51,6 +55,12 @@ class FitsNoneError(DomainError):
     """A request that can't be met, in words."""
 
     status = 404
+
+
+class FitsNoneRefused(FitsNoneError):
+    """A row that Gate this role cannot be made for, in words."""
+
+    status = 422
 
 
 def _reached_exists(owner: str):
@@ -181,22 +191,77 @@ async def _subject(session: AsyncSession, owner: str, subject_id: str) -> tuple[
     raise FitsNoneError("no role has that id")
 
 
-async def dismiss(session: AsyncSession, owner: str, subject_id: str) -> dict:
-    """Mark a role (or a posting from this week's list) "fine as is": it is stored and left out of what fits none of the
-    owner's roles. Marking one that is already marked changes nothing. Returns what was marked; `counts` says the new
-    counts, which the route reads on a reader once this is committed."""
+#: The id of the Title words line when the owner has none and Gate this role makes it (the page's own id for it,
+#: `dial-title-must`, so the Hard pass page shows it as its row).
+TITLE_WORDS_ID = "dial-title-must"
+
+
+def _same_phrase(a: str, b: str) -> bool:
+    """Whether two Title words entries are the same phrase: any case, a hyphen and a space standing for each other."""
+    return dials.values_of(a.replace("-", " ")) == dials.values_of(b.replace("-", " "))
+
+
+def _title_words_line(data: dict) -> dict | None:
+    """The owner's Title words line on the All tab, as stored (a Must of the job fact `title` that names no role)."""
+    for line in data.get("other", []):
+        if (line.get("kind") == "job_fact" and line.get("fact") == "title" and line.get("op") == "excludes"
+                and not line.get("roles")):
+            return line
+    return None
+
+
+async def gate_plan(session: AsyncSession, owner: str, subject_id: str) -> dict:
+    """What "Gate this role" does for a role (or a posting from this week's list), read only: `{kind, id, title,
+    role_id, line_off, data}`. `line_off` is whether the Title words line exists and is
+    switched off (it gates nothing). `data` is the whole Hard pass document with the row's title, as one whole phrase,
+    added to the Title words line (made, ticked, when there is none), or None when the title is already in the line.
+    Raises
+    `FitsNoneError` (422) for a row with no title, and for a title with a comma: Title words is a comma list, so the
+    phrase would be cut in two."""
+    kind, row = await _subject(session, owner, subject_id)
+    title = " ".join((row.title or "").split())
+    if not title:
+        raise FitsNoneRefused("That role has no title to gate.")
+    if "," in title:
+        raise FitsNoneRefused("That title has a comma, which Title words cannot hold. Add it on Hard pass.")
+    data = (await profile_store.current(session, owner)).gates.model_dump(mode="json")
+    line = _title_words_line(data)
+    role_id = row.id if isinstance(row, Opportunity) else row.opportunity_id
+    plan = {"kind": kind, "id": str(row.id), "title": title, "role_id": role_id, "data": None,
+            "line_off": line is not None and line.get("on") is False}
+    if line is not None:
+        if any(_same_phrase(title, w) for w in dials.values_of(line.get("value"))):
+            return plan
+        line["value"] = f"{line['value']}, {title}" if str(line.get("value") or "").strip() else title
+    else:
+        taken = {g["id"] for g in data.get("other", [])}
+        line_id, n = TITLE_WORDS_ID, 2
+        while line_id in taken:
+            line_id, n = f"{TITLE_WORDS_ID}-{n}", n + 1
+        data.setdefault("other", []).append(Gate(
+            id=line_id, kind="job_fact", section="posting", fact="title", op="excludes", value=title,
+            roles=[], share=None,
+        ).model_dump(mode="json"))
+    plan["data"] = data
+    return plan
+
+
+async def leave_list(session: AsyncSession, owner: str, subject_id: str) -> None:
+    """Take a role (or a posting from this week's list) off what fits none of the owner's roles for good, as the old
+    "fine as is" mark did (the table `FitsNoneOk` and its marks stay): a role gated out leaves the lists by its stage,
+    and one that has ended or been applied with is not moved by a gate, so it leaves by the mark. Marking one that is
+    already marked changes nothing."""
     kind, row = await _subject(session, owner, subject_id)
     marked = await session.scalar(
         select(FitsNoneOk.id).where(FitsNoneOk.owner == owner, FitsNoneOk.subject_id == row.id))
     if marked is None:
         session.add(FitsNoneOk(owner=owner, subject_id=row.id, kind=kind))
         await session.flush()
-    return {"id": str(row.id), "kind": kind, "dismissed": True}
 
 
 async def counts(session: AsyncSession, owner: str) -> dict:
     """How many roles and how many postings of this week fit none of the owner's target roles now: `{pursued,
-    this_week}`. A read: the dismiss route takes it on a reader once the mark is committed."""
+    this_week}`. A read: the gate route takes it on a reader once the row has left."""
     return {"pursued": await _pursued_count(session, owner), "this_week": await _this_week_count(session, owner)}
 
 
@@ -230,18 +295,23 @@ async def draft(session: AsyncSession, owner: str, subject_id: str) -> dict:
     save. `id` is a slug of the name that no saved target role has; the page makes its own against the tabs it holds."""
     kind, row = await _subject(session, owner, subject_id)
     title = " ".join((row.title or "").split())
-    if kind == ROLE:
-        text = row.description
-        if not text:
-            text = await session.scalar(select(JobPosting.text).where(
-                JobPosting.owner == owner, JobPosting.opportunity_id == row.id, JobPosting.text.is_not(None),
-                JobPosting.text != "").order_by(JobPosting.first_seen.desc()).limit(1))
+    if isinstance(row, Opportunity):
+        text = (await posting_text.role_texts(session, [row]))[row.id]
+        if not text:  # the newest posting of the role that holds any text, in either layer
+            seen = await session.execute(
+                select(JobPosting, CleansedPosting.text_clean)
+                .outerjoin(CleansedPosting, and_(CleansedPosting.id == JobPosting.current_cleansed_id,
+                                                 CleansedPosting.owner == JobPosting.owner))
+                .where(JobPosting.owner == owner, JobPosting.opportunity_id == row.id)
+                .order_by(JobPosting.first_seen.desc()))
+            text = next((words for posting, copy in seen.all()
+                         if (words := role_postings.working_text(posting, copy))), None)
     else:
-        text = row.text
+        text = role_postings.working_text(row, await cleansed.text_of(session, owner, row))
     saved = {r.id for r in (await profile_store.current(session, owner)).criteria.target_roles}
     name = title
     return {
-        "id": _unique_id(name, saved), "name": name, "titles": [name][:MAX_TITLES] if name else [],
+        "id": _unique_id(name, saved), "name": name, "titles": [name] if name else [],
         "description": _clip(text or "", DRAFT_DESCRIPTION_CHARS),
         "responsibilities": "", "qualifications": "", "preferred": "", "compensation": "",
     }

@@ -3,7 +3,7 @@ with a working skill is read at the time of "Read the employers' boards" (or say
 for its project starts tonight only while "Scout the boards" is on, one read in the owner's browser says whether that
 mission has ever run. Every site is made up (example.test); no network."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import select
 
@@ -11,6 +11,7 @@ from app import db
 from app.agents import roster
 from app.jobsearch.missions import core as missions
 from app.jobsearch.models import Mission, MissionRun
+from app.jobsearch.profile.schema import Settings, grid_of
 from app.models.work import Task
 from app.settings import settings
 from app.sites import autostart, completion, projects, skills, where, where_view
@@ -247,3 +248,14 @@ async def test_the_page_carries_the_status_and_the_day_a_site_was_added(client):
     assert off.status_code == 200 and (off.json()["status"], off.json()["created_at"]) == ("", added)
     on = await client.patch(f"/api/v1/sites/{row['id']}", json={"on": True})
     assert on.json()["status"] == "Waits: the reading mission is paused"
+
+
+def test_a_site_waiting_for_its_map_starts_at_the_first_ticked_hour_of_the_missions_that_search():
+    """The "Starts tonight at" hour is the first hour ticked on the grids of the boards, the scout and the browser, not
+    the old off-hours start (PRD 25.10): Monday has none ticked, so it is Tuesday's first."""
+    grids = {m: grid_of([9, 10], days=("tue",)) for m in ("read_boards", "scout_boards", "read_browser")}
+    s = Settings(run_hours=grids)
+    assert where_view._search_hour(s, date(2026, 11, 30)) == "09:00"  # a Monday
+    assert where_view._search_hour(s, date(2026, 12, 1)) == "09:00"
+    nothing = Settings(run_hours={m: grid_of([]) for m in grids})
+    assert where_view._search_hour(nothing, date(2026, 11, 30)) is None

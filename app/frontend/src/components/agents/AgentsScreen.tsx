@@ -19,6 +19,7 @@ import HowTheyWork from "./HowTheyWork";
 import { lastSeenWords, nowInk, ribbonRole, rolesWords, slotsWords, standing, statusLine, stuckWords } from "./agentWords";
 import AgentCrew from "../primitives/AgentCrew";
 import AgentKinds from "./AgentKinds";
+import AgentLimits from "./AgentLimits";
 
 // A mission draws its playbook with the process view, so it loads the way How they work does. It is a part of this screen.
 const MissionsScreen = lazy(() => import("../missions/MissionsScreen"));
@@ -259,7 +260,7 @@ export default function AgentsScreen() {
   const { data: detail, reload: reloadDetail } = useResource(
     () => (selected ? api.getAgent(selected) : Promise.resolve(null)),
     [selected, refreshKey],
-    { enabled: !missionsOpen },
+    { enabled: !missionsOpen, liveArea: "agents" },
   );
 
   // The rail's four parts: the open agent's Activity and Settings, How they work and Missions.
@@ -312,6 +313,7 @@ export default function AgentsScreen() {
     ) : (
       <>
         <AgentKinds />
+        <AgentLimits />
         <Roster
           agents={agents}
           selected={selected}

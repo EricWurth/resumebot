@@ -66,29 +66,40 @@ def stop_of(subject: gating.Subject, rules: gating.Rules) -> tuple | None:
 # --- the order, and the stop as data -------------------------------------------------------------------------------
 
 
-def test_gates_are_tried_cheapest_first_and_the_stop_says_which_gate_and_which_line_and_whose_step():
+def test_gates_are_tried_by_stage_then_row_and_the_stop_says_which_gate_and_which_line_and_whose_step():
     initech = Employer(id=uuid.uuid4(), owner=OWNER, key="initech", name="Initech", gated=True)
     hooli = Employer(id=uuid.uuid4(), owner=OWNER, key="hooli", name="Hooli", ownership="pe")
     rules = rules_for(rows=[initech, hooli], avoided={"jobs.example.test"})
     subject = who(company="Initech", location="Gotham, NY", work_mode="onsite", comp_min=40_000, comp_max=50_000,
                   posted=TODAY - timedelta(days=100), links=("https://www.jobs.example.test/a/1", None),
                   employer=initech)
-    # Each change takes away the gate that stopped the subject, and the next in the order stops it.
+    # Each change takes away the gate that stopped the subject, and the next in the order the app checks stops it:
+    # when the job is found (site, employer, location, pay, age), when the posting is read (the sentences), after the
+    # employer is researched or the role analysed (an employer fact, the share of the required items).
     for change, want in [
         ({}, ("site", "jobs.example.test", "gate")),
         ({"links": ()}, ("employer", "employer", "gate")),
-        ({"company": "Hooli", "employer": hooli}, ("location", "location", "gate")),
+        ({"employer": None, "company": "Fabrikam"}, ("location", "location", "gate")),
         ({"location": "Remote", "work_mode": "remote"}, ("compensation", "compensation", "gate")),
         ({"comp_min": 120_000, "comp_max": 150_000}, ("age", "stale", "gate")),
-        ({"posted": TODAY - timedelta(days=2)}, ("employer", "no-pe", "gate")),
-        ({"employer": None, "company": "Fabrikam",
+        ({"posted": TODAY - timedelta(days=2),
           "answers": [{"id": "travel", "answer": "fail", "evidence": "40% travel"}]}, ("rule", "travel", "reader")),
-        ({"answers": None, "analysis": {"required": [{"class": "U"}] * 4 + [{"class": "P"}]}},
+        ({"answers": None, "company": "Hooli", "employer": hooli}, ("employer", "no-pe", "gate")),
+        ({"employer": None, "company": "Fabrikam", "analysis": {"required": [{"class": "U"}] * 4 + [{"class": "P"}]}},
          ("rule", "gaps", "gate")),
         ({"analysis": {"required": [{"class": "U"}] * 3 + [{"class": "P"}] * 2}}, None),
     ]:
         subject = replace(subject, **change)
         assert stop_of(subject, rules) == want, change
+
+
+def test_a_posting_read_stop_shows_before_an_employer_fact_stop_though_the_fact_sits_in_company():
+    """The first test of the owner's decision 9: on main the part order put the employer fact (Company) first."""
+    hooli = Employer(id=uuid.uuid4(), owner=OWNER, key="hooli", name="Hooli", ownership="pe")
+    rules = rules_for(rows=[hooli])
+    subject = who(company="Hooli", employer=hooli,
+                  answers=[{"id": "travel", "answer": "fail", "evidence": "40% travel"}])
+    assert stop_of(subject, rules) == ("rule", "travel", "reader")
 
 
 def test_the_role_pages_gate_lines_are_the_lines_of_the_check():

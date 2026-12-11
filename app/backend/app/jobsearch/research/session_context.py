@@ -21,10 +21,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.views import scoring_for_agent
 from app.jobsearch.resume import cleansed_master
-from app.jobsearch.work import instruction_files
+from app.jobsearch.work import instruction_files, session_kinds
 
 ANALYSIS = "analysis"
-KINDS = (ANALYSIS,)
+#: The browser worker's and the Pathfinder's instructions and response template (docs/PRD.md 30.8): the first
+#: `browser.next_item` of a session sent them in its reply, where they were written to the cache fresh every session.
+BROWSER_READER = "browser_reader"
+PATHFINDER = "pathfinder"
+KINDS = (ANALYSIS, BROWSER_READER, PATHFINDER)
 
 
 async def resume_part(session: AsyncSession, owner: str) -> dict:
@@ -52,6 +56,16 @@ async def parts(session: AsyncSession, owner: str, kind: str) -> dict:
             "scoring": {"sections": scoring_for_agent(profile.scoring, profile.criteria)},
             "response_template": await instruction_files.read(session, owner, "templates", "jobsearch.analysis"),
         }
+    if kind in (BROWSER_READER, PATHFINDER):
+        learning = kind == PATHFINDER
+        return {
+            "instructions": await instruction_files.read(
+                session, owner, "instructions", session_kinds.LEARNER_INSTRUCTIONS if learning
+                else session_kinds.READER_INSTRUCTIONS),
+            "response_template": await instruction_files.read(
+                session, owner, "templates", session_kinds.SKILL_TEMPLATE if learning
+                else session_kinds.READER_TEMPLATE),
+        }
     raise ValueError(f"no context for {kind!r}")
 
 
@@ -60,6 +74,9 @@ INTRO = {
                "resume (what jobs.analysis part 'resume' returns, so do not call it), the owner's scoring and the "
                "response shape (what jobs.analysis returns as `scoring` and `response_template`). The role itself and "
                "its employer, gates and pay come from jobs.analysis."),
+    BROWSER_READER: ("Your instructions and the shape of what you hand back, read once. "
+                     "browser.next_item will not send them."),
+    PATHFINDER: "Your instructions and the shape of a runbook, read once. browser.next_item will not send them.",
 }
 
 

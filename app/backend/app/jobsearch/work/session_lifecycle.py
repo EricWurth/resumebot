@@ -19,7 +19,7 @@ from app.errors import Busy
 from app.jobsearch.missions import catch_up
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
-from app.jobsearch.work import availability, session_kinds
+from app.jobsearch.work import availability, heartbeat, session_kinds
 from app.jobsearch.work import hours as night
 
 log = logging.getLogger(__name__)
@@ -98,21 +98,46 @@ async def _boot(session: AsyncSession, owner: str, body: dict) -> None:
     if runner and boot:
         await _guarded(session, f"release the roles runner {runner} had before it started again",
                        lambda: analysis.release_runner(session, owner, runner, boot), busy=True)
-    # Which Chrome the browser jobs use: on a change to the owner's own, every browser site is learned again.
-    if isinstance(body.get("browser_mode"), str):
-        from app.jobsearch.browser import reader as browser_reader  # imported here, as the pool is above
-
-        await _guarded(session, "note which Chrome the browser jobs use",
-                       lambda: browser_reader.browser_mode_seen(session, owner, body["browser_mode"]), busy=True)
 
 
-async def settle(session: AsyncSession, owner: str, body: dict) -> bool:
+def _number(value: object) -> object:
+    """A figure of a word as the number it is, else nothing."""
+    return value if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def say_end(body: dict, word: "_Word", stop: bool) -> None:
+    """One night line for a session that ended (`session.end`): its kind, runner and id, what it cost and whether the
+    runner cut it short, whether it met Claude's usage limit, and whether the app told it to stop. Only counts, flags
+    and names: nothing Claude wrote (the usage-limit sentence and the result's text are left out). Never raises."""
+    try:
+        said = body.get("spend")
+        spend: dict = said if isinstance(said, dict) else {}
+        heartbeat.say(
+            "session.end", kind=word.kind or "unknown", runner=str(body.get("runner") or body.get("lane") or "-")[:40],
+            sid=word.sid, cost_usd=_number(spend.get("cost_usd")), in_tokens=_number(spend.get("input_tokens")),
+            out_tokens=_number(spend.get("output_tokens")), spend=bool(spend),
+            cut=bool(spend.get("killed") or spend.get("partial")), limit=isinstance(body.get("limit"), dict),
+            usage_limit=bool(str(body.get("usage_limit") or "").strip()), stop=stop)
+    except Exception:
+        return
+
+
+async def settle(session: AsyncSession, owner: str, body: dict, now: datetime | None = None) -> bool:
+    """A runner's heartbeat word, settled (`_settle`); a word that ended a session is also said in the night log
+    (`session.end`), once the settling has answered (a word refused as busy is sent again and said then)."""
+    stop = await _settle(session, owner, body, now)
+    if body.get("state") == "ended":
+        say_end(body, _Word.read(body), stop)
+    return stop
+
+
+async def _settle(session: AsyncSession, owner: str, body: dict, now: datetime | None = None) -> bool:
     """A runner's heartbeat word (idle, boot, started, alive, ended) in; whether the runner should end the session
     it has out. It does inside the blackout (docs/PRD.md 25.8), and its role is picked up again after. The caller
     commits. True only when the kind's verdict is "stop", or the session is alive, the blackout holds and the kind's
     verdict is not "finish". `idle` and `boot` always answer False.
 
-    Raises only `Busy` (release_runner, browser_mode_seen, the seat sweep, `note_browser`, the scout's run stamp):
+    Raises only `Busy` (release_runner, the seat sweep, the scout's run stamp):
     each of them runs in its own savepoint.
 
     Every heartbeat is also noted against the runner that sent it (`roster.note_runner`: its `runner` name, else its
@@ -120,13 +145,10 @@ async def settle(session: AsyncSession, owner: str, body: dict) -> bool:
     the owner's work says `lane` (scout.mjs): what it says is the runner's, not the connection's, so the connection's
     check-in and session are left as they are; its idle word is the runner's alone."""
     word = _Word.read(body)
-    # Whether the owner's own Chrome can take browser jobs, as the runner last found it ("" when it can): what Wake up
-    # and Run say when it cannot (`pool.note_browser`).
-    if word.state in ("idle", "ended") and isinstance(body.get("browser"), str):
-        from app.jobsearch.pool import core as pool  # the pool reads the runs
+    if word.state == "started":
+        from app.jobsearch.pool import budget  # it reads the pool, which reads the runs
 
-        await _guarded(session, "note whether the browser jobs can run",
-                       lambda: pool.note_browser(session, owner, body["browser"]), busy=True)
+        budget.note_start(owner, word.sid, now)  # in memory: the session is classed by its start (pool-spend-03)
     if word.state == "idle":
         if not body.get("lane") or body.get("lane") == "any":  # a pool session is the scout's presence too
             await roster.present(session, owner)
@@ -136,12 +158,29 @@ async def settle(session: AsyncSession, owner: str, body: dict) -> bool:
     if word.state == "boot":
         await _boot(session, owner, body)
         return False
-    if word.state == "ended" and body.get("spend") is not None:
-        from app.jobsearch.pool import budget  # it reads the pool, which reads the runs
+    if word.state == "ended":
+        from app.jobsearch.figures import sessions as figure  # late imports: they read the pool, which reads the runs
+        from app.jobsearch.pool import budget
 
-        await _guarded(session, f"keep what session {body.get('session_id')} cost",
-                       lambda: budget.record(session, owner, str(body.get("session_id") or ""), word.kind,
-                                             body["spend"]))
+        began = budget.started_at(owner, word.sid)  # before `record` forgets it
+        if body.get("spend") is not None:
+
+            async def keep() -> object:
+                try:
+                    return await budget.record(session, owner, str(body.get("session_id") or ""), word.kind,
+                                               body["spend"], now)
+                except Busy:
+                    raise
+                except Exception:
+                    budget.lost(word.sid, word.kind, body["spend"], "failed")  # said here: `_guarded` keeps no cost
+                    raise
+
+            await _guarded(session, f"keep what session {body.get('session_id')} cost", keep,
+                           busy=True)  # a Busy word is sent again (pool-spend-02)
+        # The seconds the session held its lane, counted once: after the cost is kept (a word refused as busy is sent
+        # again and counted then), and the start forgotten so a word sent twice adds nothing the second time.
+        figure.note_end(owner, roster.runner_name(body), began, now)
+        budget.drop_start(owner, word.sid)
     # The connection's row first, as every tool call takes it (`mcp_server._call`): two requests that take the same
     # two rows in opposite orders deadlock (a heartbeat against the scout's last
     # report), and the one the database ends is a 500.
@@ -152,15 +191,6 @@ async def settle(session: AsyncSession, owner: str, body: dict) -> bool:
                        kind=word.kind if session_kinds.of_runner(word.kind or "") is not None else None,
                        ended=word.state == "ended" and not word.lane)
     await roster.note_runner(session, owner, body, word.kind)
-    # The tabs a session opened in the app's Chrome close with it (docs/PRD.md 52.3): off the register now, closed once
-    # this commits.
-    if word.state == "ended" and word.sid:
-        from app.jobsearch.browser import (
-            tabs as tab_register,  # it reads the models, which read this module's neighbours
-        )
-
-        await _guarded(session, f"close the tabs of session {word.sid}",
-                       lambda: tab_register.session_ended(session, owner, word.sid))
     # What the kind does with the session's word (`session_kinds.heard`); each in its own savepoint.
     verdict = await session_kinds.heard(session, owner, word.kind or "", word.sid, word.state,
                                         claim=body.get("claim"))

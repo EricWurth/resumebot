@@ -179,7 +179,7 @@ async def every_shape(session) -> tuple[Hand, dict[str, str]]:
     await w.copy("versions-1", raw, "e" * 900, version=1)
     await w.copy("versions-2", raw, "e" * 350, version=2)
 
-    unclean = await w.role("unclean")  # the newest raw row has no copy yet: no current copy, never an older row's
+    unclean = await w.role("unclean")  # the newest raw row has no copy yet: the older whole copy stays current (PRD 58)
     c = uuid.uuid4()
     await w.posting(unclean, c, "unclean-ext")
     await w.copy("unclean-old", await w.raw(c, "unclean-ext"), "f" * 800)
@@ -199,20 +199,27 @@ async def every_shape(session) -> tuple[Hand, dict[str, str]]:
     await w.read(None, "no-role", "j" * 500)  # a posting that is not a role
 
     expected = {"alone": "alone", "longer": "longer-long", "tie": "tie-low", "chars": "chars-plain",
-                "newest": "newest-new", "versions": "versions-2", "half": "half-ready", "shared": "shared-mine"}
+                "newest": "newest-new", "versions": "versions-2", "unclean": "unclean-old", "half": "half-ready",
+                "shared": "shared-mine"}
     return w, expected
 
 
-#: The definition the pointer must give the same answer as, written with no pointer: a posting's newest raw row (by its
-#: address and `seq`), that row's copy of the highest cleaner version, and of a role's postings that have one the copy
-#: with the most characters, the lower copy id on a tie. It is the statement Postgres ran with `DISTINCT ON`.
+#: The definition the pointer must give the same answer as, written with no pointer: a posting's newest whole copy
+#: (non-empty, at least `MIN_TEXT` characters, not partial; the newest raw row by address and `seq` that has one, at its
+#: highest cleaner version), else the highest-version copy of its newest raw row (docs/PRD.md 58: a thin or empty newer
+#: read never takes the pointer from a whole copy); and of a role's postings that have one the copy with the most
+#: characters, the lower copy id on a tie. The statement Postgres ran with `DISTINCT ON`, with the whole-copy rule.
 _COPY_OF_EACH_POSTING = text("""
-SELECT p.opportunity_id, (
+SELECT p.opportunity_id, COALESCE((
+    SELECT k.id FROM js_cleansed_postings k JOIN js_raw_postings r ON r.id = k.raw_id
+    WHERE r.owner = p.owner AND r.source_id = p.employer_id AND r.ext_id = p.ext_id
+      AND length(k.text_clean) >= 300 AND k.partial = 0
+    ORDER BY r.seq DESC, k.cleaner_version DESC LIMIT 1), (
     SELECT k.id FROM js_cleansed_postings k
     WHERE k.raw_id = (SELECT r.id FROM js_raw_postings r
                       WHERE r.owner = p.owner AND r.source_id = p.employer_id AND r.ext_id = p.ext_id
                       ORDER BY r.seq DESC LIMIT 1)
-    ORDER BY k.cleaner_version DESC LIMIT 1) AS cleansed_id
+    ORDER BY k.cleaner_version DESC LIMIT 1)) AS cleansed_id
 FROM js_postings p WHERE p.owner = :owner AND p.opportunity_id IS NOT NULL""")
 
 
@@ -318,7 +325,7 @@ async def test_repoint_changes_only_the_postings_whose_pointer_is_not_what_the_r
     async with db.session_factory()() as session:
         mine = (await session.scalars(select(JobPosting.current_cleansed_id).where(
             JobPosting.owner == OWNER, JobPosting.ext_id == "unclean-ext"))).all()
-        assert mine == [None], "the newest raw row has no copy, so the posting has none"
+        assert mine == [w.copies["unclean-old"]], "the newest raw row has no copy, so the older whole copy stays"
     async with lite.begin() as conn:
         await conn.execute(text("UPDATE js_postings SET current_cleansed_id = NULL"))
     async with db.session_factory()() as session:
@@ -356,16 +363,14 @@ async def test_a_copy_made_points_its_posting_at_itself_and_a_read_that_makes_no
 
 
 async def test_each_writer_of_copies_points_every_posting_it_made_one_for(lite, monkeypatch):
-    """The detail answer (`keep_detail`'s path), a stored text (`keep_legacy`) and the cleaner run again (`recleanse`),
-    with the postings of two sources."""
+    """The detail answer (`keep_detail`'s path), a text the app holds (`keep_text`) and the cleaner run again
+    (`recleanse`), with the postings of two sources."""
     async with db.session_factory()() as session:
         w = Hand(session)
         roles = [await w.role(f"r{n}") for n in range(3)]
         postings = [await w.posting(role, uuid.uuid4(), f"p{n}") for n, role in enumerate(roles)]
         for posting in postings:
-            posting.text = "stored text " * 40
-        await session.flush()
-        assert await raw_copies.keep_legacy(session, OWNER) == 3
+            assert await raw_copies.keep_text(session, posting, "stored text " * 40) == 1
         legacy = [await _pointer(session, p) for p in postings]
         assert None not in legacy and len(set(legacy)) == 3
         await _kept(session, postings[0], "c" * 400)
@@ -383,20 +388,23 @@ async def test_each_writer_of_copies_points_every_posting_it_made_one_for(lite, 
         assert await defined_current(session) == {r.id: c for r, c in zip(roles, again, strict=True)}
 
 
-async def test_a_copy_made_for_the_newest_row_wins_over_an_older_posting_copy_of_more_text(lite):
+async def test_a_newer_partial_copy_of_less_text_does_not_take_the_pointer_from_a_whole_one(lite):
+    """docs/PRD.md 58 (the pointer is sticky): a thin or partial newer read leaves the posting at the whole copy it
+    names, since once the posting's own text column is gone that copy is the only whole text. Before the two text
+    layers the newer, shorter copy took the pointer (a newer whole copy of less text still takes it: `every_shape`, the
+    "newest" role)."""
     async with db.session_factory()() as session:
         w = Hand(session)
-        role = await w.role("two")
+        role = await w.role("cut")
         one = await w.posting(role, uuid.uuid4(), "one")
-        other = await w.posting(role, uuid.uuid4(), "other")
         await _kept(session, one, "x" * 900)
-        await _kept(session, other, "y" * 500)
-        await _kept(session, one, "x" * 350)  # the posting's newest copy is the shorter now
+        whole = await _pointer(session, one)
+        await _kept(session, one, "x" * 350)  # a cut of the same words: partial
         await session.commit()
     async with db.session_factory()() as session:
-        found = await cleansed.current_for_roles(session, OWNER)
-        assert found == {role.id: await _pointer(session, other)}, "500 characters beat 350"
-        assert found == await defined_current(session)
+        assert await _pointer(session, one) == whole
+        assert await cleansed.current_for_roles(session, OWNER) == {role.id: whole}
+        assert await cleansed.current_for_roles(session, OWNER) == await defined_current(session)
 
 
 # --- the plan --------------------------------------------------------------------------------------------------------
@@ -445,6 +453,8 @@ async def test_a_roles_newest_rank_is_the_latest_one_for_the_newest_profile(lite
     async with db.session_factory()() as session:
         w = Hand(session)
         mixed, steady, zero = await w.role("mixed"), await w.role("steady"), await w.role("zero")
+        for held in (mixed, steady, zero):  # a rank counts only for a role that holds its posting's text (24.24)
+            held.description = "Lead the programs team and run its review. " * 12
         await w.read(mixed, "m1", "a" * 400)
         await w.read(mixed, "m2", "b" * 400)
         await w.read(steady, "s1", "c" * 400)

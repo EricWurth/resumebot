@@ -2,6 +2,7 @@
 touches on the machine (git, the app's commands, the clock, the health check, the process table) is a fake here; the
 folders are made up under tmp_path. Nothing starts a program, a server or a window."""
 
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -231,7 +232,11 @@ def test_an_update_stops_backs_up_swaps_and_keeps_the_old_code(world):
     backup = next((data / "backups").iterdir())
     assert (backup / ".env").exists() and (backup / "secrets" / "claude-oauth-token").exists()
     assert not any((backup / folder).exists() for folder in ("logs", "claude", "work", "browser-profile"))
-    with sqlite3.connect(backup / "resumebot.db") as copy:
+    assert not (backup / "resumebot.db").exists(), "the database copy is compressed, not left plain"
+    plain = data.parent / "unpacked.db"
+    with gzip.open(backup / "resumebot.db.gz", "rb") as packed:
+        plain.write_bytes(packed.read())
+    with sqlite3.connect(plain) as copy:
         assert copy.execute("pragma quick_check").fetchone() == ("ok",)
         assert copy.execute("select a from t").fetchone() == (1,)
     assert snapshot(data, skip=("install", "run", "backups")) == owned, "the data folder is only added to"
@@ -540,3 +545,89 @@ def test_the_data_folder_is_the_variable_then_a_registered_door_then_the_default
     monkeypatch.delenv(inst.DATA_VARIABLE)
     (home / ".claude.json").unlink()
     assert data_for() == inst.default_data_folder()
+
+
+def test_an_environment_made_through_a_link_is_not_current_and_a_real_one_is(tmp_path, monkeypatch):
+    """uv's managed Python sits behind a junction on Windows and every access through it leaks kernel memory (the
+    2026-11-25 finding): such an environment is made again from the real folder."""
+    cfg = inst.venv_python(tmp_path).parent.parent / "pyvenv.cfg"
+    assert inst.venv_home_is_real(tmp_path)  # no environment: nothing to rebuild
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("home = /uv/cpython-3.12\nversion = 3.12.16\n", encoding="utf-8")
+    behind_a_link = {"/uv/cpython-3.12": "/uv/cpython-3.12.16"}
+    monkeypatch.setattr(inst.os.path, "realpath", lambda p: behind_a_link.get(str(p), str(p)))
+    assert not inst.venv_home_is_real(tmp_path)
+    monkeypatch.setattr(inst.os.path, "realpath", lambda p: str(p))  # no link anywhere: macOS, a real folder
+    assert inst.venv_home_is_real(tmp_path)
+
+
+def test_a_replacing_install_makes_no_backup_anywhere_but_under_the_data_folders_backups(world):
+    code, data, host, tmp = world
+    assert run(world)[0] == 0
+    host.tags.append("app-v2.6.0")
+    host.app_up, host.version = True, "2.5.5"
+    before = {p for p in tmp.rglob("*")}
+    assert run(world)[0] == 0
+    added = [p for p in tmp.rglob("*") if p not in before]
+    allowed = (data / "backups", data / "install", data / "run", code)
+    strays = [p.relative_to(tmp).as_posix() for p in added
+              if not any(p == place or place in p.parents for place in allowed)
+              and not (p.parent == code.parent and p.name.startswith("resumebot-old-"))
+              and not any(q.parent == code.parent and q.name.startswith("resumebot-old-") for q in p.parents)]
+    assert strays == []
+    assert any((data / "backups") in p.parents for p in added), "the one backup is made under the data folder"
+
+
+def _older_install_backup(data: Path, stamp: str = "20200101-000000") -> Path:
+    older = data / "backups" / f"install-{stamp}"
+    older.mkdir(parents=True)
+    (older / "resumebot.db.gz").write_bytes(gzip.compress(b"x" * 10))
+    return older
+
+
+def test_only_the_newest_installer_backup_is_kept_and_other_files_are_left_alone(world):
+    """docs/PRD.md path 55 (2.58.1): the installer's backup follows the backup rule: one newest kept."""
+    code, data, host, _ = world
+    assert run(world)[0] == 0
+    with sqlite3.connect(data / "resumebot.db") as db:
+        db.execute("create table t (a)")
+    db.close()
+    older = _older_install_backup(data)
+    nightly = data / "backups" / "resumebot-20200101-000000Z.sqlite3.gz"
+    nightly.write_bytes(b"nightly")
+    stranger = data / "backups" / "notes.txt"
+    stranger.write_text("not ours", encoding="utf-8")
+    host.tags.append("app-v2.6.0")
+    host.app_up, host.version = True, "2.5.5"
+    assert run(world)[0] == 0
+    kept = sorted(p.name for p in (data / "backups").glob("install-*"))
+    assert len(kept) == 1 and kept[0] != older.name
+    assert nightly.exists() and stranger.exists()
+
+
+def test_an_installer_backup_that_fails_deletes_no_older_one(world, monkeypatch):
+    code, data, host, _ = world
+    assert run(world)[0] == 0
+    older = _older_install_backup(data)
+    (data / "resumebot.db").write_bytes(b"")
+    host.tags.append("app-v2.6.0")
+    host.app_up, host.version = True, "2.5.5"
+    monkeypatch.setattr(inst.shutil, "copytree", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert run(world)[0] == inst.NO_BACKUP
+    assert older.exists(), "the only backup there is stays when the new one fails"
+
+
+def test_an_older_plain_installer_backup_is_pruned_when_the_new_one_is_compressed(tmp_path):
+    """docs/PRD.md path 55 (2.58.1): installer backups made before 2.58.1 hold a plain database; a gzipped new
+    copy is far smaller on disk, yet it is the same database, so the older folder goes (like with like)."""
+    backups = tmp_path / "backups"
+    old = backups / "install-20200101-000000"
+    old.mkdir(parents=True)
+    (old / "resumebot.db").write_bytes(bytes(range(256)) * 2000)
+    new = backups / "install-20210101-000000"
+    new.mkdir()
+    with gzip.open(new / "resumebot.db.gz", "wb") as packed:
+        packed.write(bytes(range(256)) * 2000)
+    assert (new / "resumebot.db.gz").stat().st_size * 2 < (old / "resumebot.db").stat().st_size
+    assert inst.prune_install_backups(new) == [old.name]
+    assert not old.exists()

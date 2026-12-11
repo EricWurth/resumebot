@@ -1,5 +1,5 @@
-<!-- Used by: the Pathfinder, a session of the app's pool that maps job sites in the app's own browser, one map item at a time (docs/PRD.md 37.3 and 37.12, the browser work spec), as the shape of one `browser.skill` call and of a portal's declaration (handed over with the session's first `browser.next_item`).
-     Loaded: by browser.next_item (backend/app/jobsearch/browser_work.py) with the Pathfinder's instructions.
+<!-- Used by: the Pathfinder, a session of the app's pool that maps job sites in the app's own browser, one map item at a time (docs/PRD.md 37.3 and 37.12, the browser work spec), as the shape of one `browser.skill` call and of a portal's declaration (part of the session's system prompt; `browser.next_item` sends it only as the fallback when the prompt lacks it).
+     Loaded: into the system prompt, or by browser.next_item as the fallback (backend/app/jobsearch/browser/items.py) with the Pathfinder's instructions.
      Placeholders: none. Context keys: none. -->
 # Response: one site's runbook recipe
 

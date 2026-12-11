@@ -7,6 +7,8 @@
     "ashbyhq.com"
   ],
   "order": 3,
+  "stop_scope": "board",
+  "public_api": true,
   "mail": {
     "kind": "system",
     "senders": [
@@ -109,11 +111,6 @@
     }
   },
   "flags": {
-    "drawn": true,
-    "probe_names": false
-  },
-  "probe": {
-    "url": "https://api.ashbyhq.com/posting-api/job-board/{slug}",
-    "present": "jobs"
+    "drawn": true
   }
 }

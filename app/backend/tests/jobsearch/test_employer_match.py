@@ -150,7 +150,11 @@ def test_no_rule_of_the_table_asks_the_owner():
 
 
 def test_the_table_has_a_case_for_every_rule():
-    assert {row.values[0] for row in ROWS} == set(employer_match.RULES)
+    assert {row.values[0] for row in ROWS} == {
+        employer_match.DECIDED, employer_match.AGENCY, employer_match.CONTRADICTED, employer_match.BRAND,
+        employer_match.TAGGED, employer_match.SAME_NAME, employer_match.WEBSITE_AND_NAMES,
+        employer_match.CONFIRMED_WEBSITE, employer_match.SAME_ACCOUNT, employer_match.WEBSITE_UNCONFIRMED,
+        employer_match.NAMES, employer_match.CAREERS, employer_match.NOTHING}
 
 
 #: The rules read before the evidence, in order, with the tie that makes each.
@@ -839,7 +843,7 @@ async def test_different_confirmed_websites_are_never_merged_and_never_asked_abo
     assert len(await _all(Employer)) == 2 and await _questions() == []
 
 
-async def test_every_open_question_is_closed_with_a_note_and_is_no_decision(js):
+async def test_every_open_question_is_closed_with_a_note_and_is_no_decision(js, client):
     """Questions raised before the owner's decision of 2026-11-13, with the researcher's words on them or not, are all
     closed, and a pair that is two employers is not merged. A closed one is not the owner's answer: new evidence
     still merges the pair."""
@@ -852,7 +856,13 @@ async def test_every_open_question_is_closed_with_a_note_and_is_no_decision(js):
             await inbox.raise_task(session, OWNER, key=employer_pairs.pair_key(a, b), kind=employer_pairs.KIND_MERGE,
                                    title="same?", detail=detail)
         await session.commit()
+    async with db.session_factory()() as session:
+        assert not await employer_pairs.nothing_to_settle(session, OWNER), "a question to close is a turn to take"
     assert await _settle() == {"merged": 0}
+    async with db.session_factory()() as session:
+        assert await employer_pairs.nothing_to_settle(session, OWNER)
+    assert (await client.get("/api/v1/inbox")).json()["items"] == []
+    assert (await client.get("/api/v1/inbox/history")).json()["items"] == [], "closed by the app, not decided"
     for pair in (stale, kept, researched):
         closed = {t.key: t for t in await _questions()}[employer_pairs.pair_key(*pair)]
         assert (closed.state, closed.answer, closed.note, closed.assignee) == (
@@ -898,4 +908,4 @@ async def test_a_merge_that_fails_is_logged_not_asked_and_the_other_merges_go_on
     names = await _names()
     assert "Acme" in names and "Acme Labs" in names and len(names) == 3, "the Acme pair stays two, the other merged"
     assert await _questions() == []
-    assert "merging two employer records failed" in caplog.text
+    assert caplog.text.count("merging two employer records failed") == 1, "once, not once a round"

@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
 from app.jobsearch.fetch import polite
-from app.sites import round_process, site_check
+from app.sites import paging_check, round_process, site_check
 from app.sites.base import CHECK_DIFFERENCE_MAX_CHARS, OPEN_STATUSES, PlanEngineError
 from app.sites.loop import advance_after_report
 from app.sites.models import Plan, PlanItemAction, PlanTask, PlanTaskStatus, Project
@@ -49,7 +49,7 @@ async def read_ahead(session: AsyncSession, project: Project, plan: Plan) -> dic
         return {}
     if await report_for_version(session, project.id, plan.version) is not None:
         return {}
-    return await site_check.read_ahead(session, project)
+    return await site_check.read_ahead(session, project, plan)
 
 
 async def _open_do(session: AsyncSession, project: Project, plan: Plan):
@@ -78,12 +78,15 @@ async def _advance(session: AsyncSession, project: Project, plan: Plan) -> tuple
 
 
 async def complete_plan_check(
-    session: AsyncSession, task: PlanTask, project: Project, on_plan: Any, difference: str | None = None,
+    session: AsyncSession, task: PlanTask, project: Project, on_plan: Any, difference: str | None = None, *,
+    cause: str | None = None, scan: dict | None = None,
 ) -> PlanTask:
     """A plan check's result: `on_plan` (bool) and, when it is off plan, `difference` (what differs, in the plan's "off
     plan means" terms; at most `CHECK_DIFFERENCE_MAX_CHARS`). Stored as the usual finding (verdict ok or issue, note =
     difference). Called by the check's own step (`site.check`); the round writes the report once every check has
-    ended."""
+    ended. `cause` (`base.SITE_DOWN`) says the check was off plan only because the site did not answer. `scan` (what
+    the check learned of paging and the way the site is scanned, `paging_check`) is kept in the finding and said in the
+    Activity line."""
     if not is_plan_check(task):
         raise PlanEngineError("that isn't a plan check")
     if task.superseded:
@@ -98,14 +101,17 @@ async def complete_plan_check(
     key = (task.data or {}).get("key") or task.item_key
     title = (task.data or {}).get("title") or task.title
     task.findings = [{
-        "key": key, "verdict": "ok" if on_plan else "issue", "cause": None, "note": None if on_plan else text,
+        "key": key, "verdict": "ok" if on_plan else "issue", "cause": None if on_plan else cause,
+        "note": None if on_plan else text, **({"scan": scan} if scan else {}),
     }]
+    way = paging_check.said(scan)
     task.status = PlanTaskStatus.done
     task.checked_out_by = None
     task.checked_out_at = None
     _record_activity(
         session, project, "app", "check_on_plan" if on_plan else "check_off_plan",
-        f"On plan: {title}" if on_plan else f"Off plan: {title} — {text}", task_id=task.id,
+        (f"On plan: {title}" if on_plan else f"Off plan: {title} — {text}") + (f". {way}" if way else ""),
+        task_id=task.id,
     )
     await session.flush()
     # A check the code feeds (not the one that runs inside its own run) is read by its run: it decides on plan or not.

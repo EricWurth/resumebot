@@ -1,5 +1,5 @@
-"""Go's checks: before the tabs of Ready to apply open, each role is checked, and the batch is refilled (the owner,
-2026-10-16).
+"""Go's checks: before a role's page opens, the role is checked (the owner, 2026-10-16), one role at a time in the order
+Launch takes them (`Examiner`, the owner, 2026-11-24), and the batch is refilled.
 
 1. **The mail** (`mail/reader.py`, read-only): a confirmation that the owner already applied moves the role to Applied,
 with
@@ -7,27 +7,28 @@ with
 2. **The posting.** The main test (the owner, 2026-10-16) compares the page the role's text was read from with the
    posting held (`compared`, `posting_match.py`): the text there is open, part of it is open and flagged "posting
    changed" on the history (`note_changed`), neither its text nor its title is closed. Code takes a match only as
-   evidence it is open; the app's Chrome decides closed. The quick signals beside it: in code first (`open_state`) the
+   evidence it is open. The quick signals beside it: in code first (`open_state`) the
    job system's own answer for the posting (a drawn system's board search, its reader's `listed`: a posting it does not
    find is closed), else the page, read
    politely (`polite.py`: robots.txt, a request a second to a host, an honest user agent). A 404 or 410, a schema.org
    JobPosting whose `validThrough` has passed, or a page that says it no longer takes applications or is missing (the
-   one list, `closed_words.py`), or, in the browser, a redirect to a page of the site without the posting's id
-   (`moved_away`), is closed: the role
+   one list, `closed_words.py`), is closed: the role
    ends as Gone Quiet, "the posting went", with that evidence (`quiet.end_gone`). Code says "open" only on
    evidence (the job system's own text, or a JobPosting whose `validThrough` has not passed): a plain page that merely
    says nothing proves nothing, because many pages draw "no longer accepting applications" only in a browser.
-   What code cannot tell (a job board's page, one that refuses the app, one that says nothing) is looked at in the
-   app's own Chrome over DevTools (`browser_verdict`, `BROWSER_SECONDS` a page, pages of different hosts side by side,
-   a host's pages one after another) before the tab opens; closed there ends the role the same way and the batch is
-   refilled. Still unknown after that counts as open, and a page the app could not read stays a priority browser `read`
-   item (`browser_queue._wanted`) that lives `BROWSER_LIFE`.
+   What code cannot tell (a job board's page, one that refuses the app, one that says nothing) is looked at once by
+   the page browser (Camoufox: one page load, under its job system's turn, `browser_verdict`) before the page opens in
+   the owner's browser (the owner, 2026-11-24: "The page is checked for if its still active"); closed there ends the
+   role the same way. Still unknown after that counts as open, and a page the app could not read stays a priority
+   browser `read` item (`browser_queue._wanted`) that lives `BROWSER_LIFE`. The app's Chrome is not used: the page
+   browser never loads a host only its own browser reads, which counts as open.
 3. **The line**: `prepare` walks the line (Ready to apply, then Application is ready, in the board's order:
    `board.ready_line`), role by role, until `ready_to_launch_size` roles pass or the line runs out. A role with no
    apply link is skipped. A role at an employer applied to within `days_between_employer_applications` days is
    skipped too (`employer_gap`).
 
-A role checked in the last `CHECKED_WITHIN` is not checked again (the night's pre-check, `precheck`, at `PRECHECK_AT`,
+A role checked in the last `posting_check_fresh_hours` is not checked again (the night's pre-check, `precheck`, from
+`posting_check_from`,
 runs the same checks on the next batch and its refill so Go is quick). Nothing here clicks Apply or fills a form, and
 nothing is written to the mailbox.
 
@@ -37,10 +38,10 @@ pipeline's turn after the queue is balanced), without waiting for Go: the postin
 of the role's own source compared with the posting held (`compared`). The result is on the role (`go_check`,
 `go_checked_at`, a line of its history and its row's words). A posting that is gone ends the role as in step 2, and it
 leaves Ready to Launch with its reason; a page that refuses the app, or a job board's, is looked at by the browser as
-the owner's own item (`browser_checks`, priority 0, at any hour), never by a Chrome started from the turn. A page that
+the owner's own item (`browser_checks`, priority 0, at any hour). A page that
 said nothing either way (a timeout, a posting drawn in the browser, no answer: `UNKNOWN`, which Go counts as open) is
 not: it says so on the role and Launch checks it again before its tab opens, so a short outage never queues a read for
-every role that came in. At most `ENTRIES_PER_CHECK` roles are checked in one call, the rest by the next. Go's own run
+every role that came in. At most `postings_per_check` roles are checked in one call, the rest by the next. Go's own run
 still checks the role (the owner's mail for an application already sent, the posting again) unless the browser's check
 is waiting (`_fresh`). Services flush; the route or the night's task commits."""
 
@@ -49,29 +50,46 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
 from app.jobsearch import adapters, as_read, ats, consent, stages
 from app.jobsearch.address import is_board_link
-from app.jobsearch.browser import posting_match
+from app.jobsearch.browser import launch_link, posting_match
 from app.jobsearch.employers import core as employers
-from app.jobsearch.fetch import polite
+from app.jobsearch.fetch import bot_checks, host_stops, polite
+from app.jobsearch.fetch.fault import judge as judge_fault
 from app.jobsearch.fetch.polite import Fetcher, Refused
 from app.jobsearch.mail import login as mail_login
 from app.jobsearch.mail import reader as go_mail
 from app.jobsearch.mail import sync as mail_sync
-from app.jobsearch.models import Employer, Opportunity, StageMove
+from app.jobsearch.missions import busy
+from app.jobsearch.models import (
+    ORIGIN_EMAIL,
+    ORIGIN_TRACKER,
+    STAGE_MOVES_AT,
+    Employer,
+    Opportunity,
+    StageMove,
+    posting_still_sought,
+)
 from app.jobsearch.pipeline import board, quiet
+from app.jobsearch.postings import closed_page
 from app.jobsearch.postings import closed_words as phrases
 from app.jobsearch.postings import dates as posted_dates
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import store as profile_store
+from app.jobsearch.writing import packets
 from app.mailmine import imap
 from app.mailmine.message import Seen, scrub_quote
 from app.sites import registry
@@ -80,33 +98,25 @@ from app.trail import service as trail
 
 log = logging.getLogger(__name__)
 
-#: A role checked this recently is not checked again by Go.
-CHECKED_WITHIN = timedelta(hours=12)
 #: How long a browser check stays in the browser's queue: a short life, so a stale check never lingers.
 BROWSER_LIFE = timedelta(hours=2)
-#: How long the posting check of one role may take in code, and how long Chrome may take to start.
-FETCH_SECONDS, START_SECONDS = 20.0, 20.0
-#: How long a page may take in the app's browser: longer than the longest the read waits on a page that has loaded.
-#: `BROWSER_READ_SECONDS` is that wait, `browser_code.SETTLE_SECONDS + FILL_SECONDS` (a page that shows fewer than
-#: `FILL_CHARS` characters, as a closed posting's one line does, uses all of it); that module imports this one, so the
-#: sum is stated here and a test holds the two equal (`test_go_browser_check.py`). `BROWSER_LOAD_SECONDS` is the
-#: allowance on top for opening the tab and loading the page: about what a page that draws itself had of the 10 seconds
-#: the whole check had before (2026-11-11: with the budget equal to the read's waits, a short page was never read and
-#: every check of it said unknown).
-BROWSER_READ_SECONDS, BROWSER_LOAD_SECONDS = 10.0, 10.0
-BROWSER_SECONDS = BROWSER_READ_SECONDS + BROWSER_LOAD_SECONDS
-#: The night's pre-check: at the end of the off-hours window, in the owner's time, and how late it may still start.
-PRECHECK_AT, PRECHECK_UNTIL = time(6, 45), time(7, 45)
+#: How long the posting check of one role may take in code.
+FETCH_SECONDS = 20.0
+#: The longest one page of the page browser may take, the wait for its job system's turn (`groups.PAGE_TURN_WAIT`, 120
+#: seconds) included.
+BROWSER_SECONDS = 240.0
+#: How long a role's check stays good, the night's pre-check's window and how many roles a call checks are the owner's
+#: (Missions, Open my apply tabs: `Settings.posting_check_fresh_hours`, `posting_check_from`, `posting_check_until`,
+#: `postings_per_check`).
 #: What `go_check` holds: the posting is open (or nothing said it closed), or a browser checks it. The check made when
 #: a role comes into Ready to Launch (`check_entered`) holds `ENTERED` (the posting was found open), `LOOKING` (code
 #: could not read the page: the browser looks, `browser_checks`) or `UNCLEAR` (the page said nothing either way, and
 #: Launch checks it again). Go's own run takes none of them as its check (`_fresh`), since it reads the owner's mail
 #: too, and checks the role itself.
 OPEN, BROWSER, ENTERED, LOOKING, UNCLEAR = "open", "browser", "entered", "looking", "unclear"
-#: How many roles `check_entered` checks in one call: each page may take `FETCH_SECONDS`, and the calls run in the
-#: pipeline's turn, so a long list of entries is taken a deck at a time (the turn goes on to the rest).
-ENTRIES_PER_CHECK = 15
-#: The two that wait for a browser's look (`browser_checks`).
+#: `check_entered` checks the owner's `postings_per_check` roles in one call: each page may take `FETCH_SECONDS`, and
+#: the calls run in the pipeline's turn, so a long list of entries is taken a deck at a time (the turn goes on to the
+#: rest). The two that wait for a browser's look (`browser_checks`).
 BROWSER_LOOKS = (BROWSER, LOOKING)
 #: What a posting check finds. `CHANGED`: the posting is up, in other words than the text held (it counts as open).
 CLOSED, UNKNOWN, UNREADABLE, CHANGED = "closed", "unknown", "unreadable", "changed"
@@ -125,84 +135,173 @@ class Outcome:
     ready: list[Opportunity] = field(default_factory=list)
     skipped: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    #: The employer gap (`employer_gap`), read once: the days, and the day each employer last became Applied.
+    #: The employer gap (`employer_gap`), read once: the days, and the days each employer's counted applications began.
     gap: _Gap | None = None
 
 
-def _web(text: str | None) -> str | None:
-    text = (text or "").strip()
-    return text if text.lower().startswith(("http://", "https://")) else None
-
-
-def _bare(link: str) -> bool:
-    """A site's home page: no path and no query, so no particular posting."""
-    parts = urlsplit(link)
-    return not parts.path.strip("/") and not parts.query
+_web, _bare, _links = launch_link.web, launch_link.bare, launch_link.addresses
 
 
 def link_of(role: Opportunity) -> str | None:
-    """The address Go opens: the employer's own posting when sourcing found it (`source_url` of kind "employer"), else
-    the apply link, else the role's link; the first of those that is a web address and not a bare home page, else the
-    first that is a web address; None when none is."""
-    own = _web(role.source_url) if role.source_kind == "employer" else None
-    found = [x for x in (own, _web(role.apply_url), _web(role.url)) if x]
-    return next((x for x in found if not _bare(x)), found[0] if found else None)
+    """The address Go opens (`launch_link.link_of`): the employer's own posting when sourcing found it (`source_url` of
+    kind "employer"), else the apply link, else the role's link; the first of those that is not a bare home page, else
+    the first that is a web address."""
+    return launch_link.link_of(role)
+
+
+#: The stages a role is in after an application was made to its employer, bar Gone Quiet (`_gap`): Applied, in a
+#: discussion, rejected, withdrawn.
+APPLIED_STAGES = (stages.APPLIED, stages.ACTIVE_DISCUSSION, stages.REJECTED, stages.WITHDREW)
+
+
+#: How many applications at one employer within the days hold the next one (the owner, 2026-11-30: "No, the rule was
+#: Two within 60 days. Meaning pause the third. A spot clears if one is actively rejected."). Not
+#: `GateSet.employer_limit_count`, which limits open applications (`pipeline.employer_limit`).
+GAP_APPLICATIONS = 2
 
 
 @dataclass
 class _Gap:
-    """`Settings.days_between_employer_applications` and, by employer key, the last day an application began."""
+    """`Settings.days_between_employer_applications` and, by employer key, the day each application that counts began
+    (oldest first, those inside the days only)."""
 
     days: int
     today: date
-    last: dict[str, date]
+    last: dict[str, list[date]]
+
+
+def _counted(gap: _Gap, key: str) -> list[date]:
+    return gap.last.get(key, [])
+
+
+def _opens(gap: _Gap, key: str) -> date | None:
+    """The day a place at the employer is next expected: the day the count falls below two. None when it is not held."""
+    days = _counted(gap, key)
+    if len(days) < GAP_APPLICATIONS:
+        return None
+    return days[len(days) - GAP_APPLICATIONS] + timedelta(days=gap.days)
+
+
+def _key(employer_id: object, company: str) -> str:
+    return str(employer_id) if employer_id else "name:" + employers.key_of(company)
+
+
+def gap_key(role: Opportunity) -> str:
+    """The key the employer gap counts a role under: its employer record when it has one, else its company name
+    (`employers.key_of`); the key of `employer_limit` too."""
+    return _key(role.employer_id, role.company)
+
+
+#: While a call holds `gap_shared()`, the gap it reads is kept here by (owner, day) for the rest of that call.
+_SHARED_GAP: ContextVar[dict[tuple[str, date], _Gap] | None] = ContextVar("shared_employer_gap", default=None)
+
+
+@contextmanager
+def gap_shared() -> Iterator[None]:
+    """For the length of one call (a page's request): the employer gap is read from the database once, however many
+    of the call's steps ask for it (the board's challenger ledger, its gap-held reads and the day each gap ends each
+    asked, a read of every Applied move of the owner's). Nothing is kept past the `with`: the next call reads anew."""
+    token = _SHARED_GAP.set({})
+    try:
+        yield
+    finally:
+        _SHARED_GAP.reset(token)
 
 
 async def _gap(session: AsyncSession, owner: str, out: Outcome, today: date) -> _Gap | None:
-    """The employer gap as it stands (read once per Go); None when the owner left it blank."""
+    """The employer gap as it stands (read once per Go, or once per call under `gap_shared`); None when the owner left
+    it blank."""
+    shared = _SHARED_GAP.get()
+    if out.gap is None and shared is not None and (owner, today) in shared:
+        out.gap = shared[owner, today]
     if out.gap is None:
         days = (await profile_store.current(session, owner)).settings.days_between_employer_applications
-        last: dict[str, date] = {}
+        last: dict[str, list[date]] = {}
         if days and days > 0:
-            rows = (await session.execute(
-                select(Opportunity.company, Opportunity.created_at, func.max(StageMove.at))
-                .outerjoin(StageMove, (StageMove.role_id == Opportunity.id) & (StageMove.to_status == stages.APPLIED))
-                .where(Opportunity.owner == owner, Opportunity.status == stages.APPLIED)
-                .group_by(Opportunity.id))).all()
-            for company, created, moved in rows:
-                when = aware(moved or created)
+            # Each application started within the days counts, whatever has become of it since (Applied, in a
+            # discussion, withdrawn or gone quiet), except one actively rejected (the role's stage is Rejected, or it
+            # was closed with the reason they said no): that frees its spot (the owner, 2026-11-30). A role of those
+            # stages with no application move (a tracker import) counts from the day it was found, except Gone Quiet,
+            # which may have ended without ever being applied to, and Withdrew, which the tracker also uses for a role
+            # deferred and never applied to. An application move is a move to Applied, or to Active Discussion (a role
+            # the mail moved there was applied to). A role's day is its newest Applied move, else its newest Active
+            # Discussion move (the Applied day of a re-applied role is kept as it was).
+            # The two stages are written into the statement, not sent as arguments, as the partial index of migration
+            # 0215 (`ix_js_stage_moves_applications`, 78 of 312,000 moves) writes them: the planner matches an index's
+            # condition to the statement's text, and an argument is never a match.
+            moved_to = [literal_column(f"'{stage}'") for stage in (stages.APPLIED, stages.ACTIVE_DISCUSSION)]
+            application = (
+                select(Opportunity.company, Opportunity.employer_id, Opportunity.created_at, Opportunity.status,
+                       Opportunity.ended_reason, Opportunity.origin, Opportunity.go_opened_at,
+                       func.max(case((StageMove.to_status == stages.APPLIED, StageMove.at))),
+                       func.max(case((StageMove.to_status == stages.ACTIVE_DISCUSSION, StageMove.at))))
+                .outerjoin(StageMove, (StageMove.role_id == Opportunity.id) & StageMove.to_status.in_(moved_to))
+                .where(Opportunity.owner == owner).group_by(Opportunity.id))
+            # The two ways in are two statements, each read through its own index; one statement with an OR between
+            # them read every role of the owner (0.4 s of 77,000 roles for the 1,600 that count).
+            by_stage = await session.execute(application.where(Opportunity.status.in_(APPLIED_STAGES)))
+            by_move = await session.execute(application.where(
+                Opportunity.status.not_in(APPLIED_STAGES),
+                Opportunity.id.in_(select(StageMove.role_id).where(StageMove.to_status.in_(moved_to)))))
+            rows = [*by_stage.all(), *by_move.all()]
+            for company, employer_id, created, status, reason, origin, opened, applied, discussed in rows:
+                if status == stages.REJECTED or reason == stages.THEY_SAID_NO:
+                    continue
+                fallback = created if status in APPLIED_STAGES and status != stages.WITHDREW else None
+                if origin not in (ORIGIN_TRACKER, ORIGIN_EMAIL) and applied is None and opened is None:
+                    # A role (any origin but the tracker's or a mail's own) the mail reader moved into Active
+                    # Discussion, with no Applied move and no Launch, was never applied to: its move is no application
+                    # (the owner, 2026-12-07).
+                    discussed = None
+                    if status == stages.ACTIVE_DISCUSSION:
+                        fallback = None
+                moved = applied or discussed
+                when = aware(moved or fallback)
                 if when is None:
                     continue
                 day = when.astimezone(owner_zone()).date()
-                key = employers.key_of(company)
-                last[key] = max(day, last.get(key, day))
+                if (today - day).days < days:
+                    last.setdefault(_key(employer_id, company), []).append(day)
+            for found in last.values():
+                found.sort()
         out.gap = _Gap(days or 0, today, last)
+        if shared is not None:
+            shared[owner, today] = out.gap
     return out.gap if out.gap.days > 0 else None
 
 
 async def employer_gap(session: AsyncSession, owner: str, role: Opportunity, out: Outcome, today: date) -> str | None:
-    """The line that says why a role is skipped: the owner applied to its employer within their number of days; None
-    when the number is blank or no application is that recent. Nothing is changed on the role."""
+    """The line that says why a role is skipped: two applications at its employer began within the owner's number of
+    days and none was rejected; None when the number is blank or fewer count. Nothing is changed on the role."""
     gap = await _gap(session, owner, out, today)
-    day = gap.last.get(employers.key_of(role.company)) if gap else None
-    if gap is None or day is None or (gap.today - day).days >= gap.days:
+    opens = _opens(gap, gap_key(role)) if gap else None
+    if gap is None or opens is None:
         return None
-    ago = (gap.today - day).days
-    return f"Applied to {role.company} {ago} day{'' if ago == 1 else 's'} ago."
+    return (f"Two applications to {role.company} in the last {gap.days} days; "
+            f"a place is expected on {opens:%b} {opens.day}.")
+
+
+async def gap_ends(session: AsyncSession, owner: str, today: date) -> dict[str, date]:
+    """The day a place is next expected for each employer (`gap_key`) the gap holds: the day the older of its
+    two counted applications passes the owner's number of days (a rejection frees one sooner). Empty when blank."""
+    gap = await _gap(session, owner, Outcome(), today)
+    if gap is None:
+        return {}
+    return {k: o for k in gap.last if (o := _opens(gap, k)) is not None}
 
 
 async def gapped_employers(session: AsyncSession, owner: str, today: date) -> set[str]:
-    """The employers (`employers.key_of`) the owner applied to within their number of days (`employer_gap`): no role at
-    one takes a deck or Ready to Launch place (`pipeline.rebalance`). Empty when the number is blank."""
+    """The employers (`gap_key`) with two applications counted within the owner's number of days
+    (`employer_gap`): no role at one takes a deck or Ready to Launch place (`pipeline.rebalance`). Empty when blank."""
     gap = await _gap(session, owner, Outcome(), today)
-    return {k for k, day in gap.last.items() if (gap.today - day).days < gap.days} if gap else set()
+    return {k for k in gap.last if _opens(gap, k) is not None} if gap else set()
 
 
 #: The last zone on Earth to see a date end: a date-only `validThrough` is past only once the day has ended there.
 _LAST_ZONE = timezone(timedelta(hours=-12))
 
 
-def _past(valid_through: object, today: date | None = None, now: datetime | None = None) -> date | None:
+def past(valid_through: object, today: date | None = None, now: datetime | None = None) -> date | None:
     """The day a JobPosting's `validThrough` names, when it has passed at `now` (the clock; `today` is no longer used).
     An instant (a time with `Z` or an offset, or an epoch) has passed when it is before `now`, and names the owner's day
     of it; a date-only value has passed only after that day has ended in the last zone on Earth (UTC-12), so a posting
@@ -219,6 +318,17 @@ def _past(valid_through: object, today: date | None = None, now: datetime | None
     except ValueError:
         return None
     return day if datetime.combine(day + timedelta(days=1), time(), _LAST_ZONE) <= now else None
+
+
+_past = past  # the name older callers and tests use
+
+
+def ended_note(link: str, data: dict | None, now: datetime | None = None) -> str | None:
+    """The sentence for a posting whose own `validThrough` has passed (`past`), or None: built here once, for Go's two
+    reads and the page recipes' (`html_run.closed_note`)."""
+    if day := past((data or {}).get("validThrough"), now=now):
+        return f"{link}: the posting's own data says it took applications until {day:%d %B %Y}."
+    return None
 
 
 def closed_words(text: str | None) -> str | None:
@@ -244,12 +354,13 @@ def compared(role: Opportunity | None, link: str, text: str | None) -> posting_m
     """How much of the role's held posting the page at `link` carries (`posting_match.compare`), or None when there is
     nothing to compare: the role holds no text, or `link` is not the page the text was read from (an application form
     or a careers home does not carry the posting, and is not judged by it)."""
-    if role is None or not (role.description or "").strip():
+    held = posting_text.stashed_text(role)
+    if role is None or not held:
         return None
     source = source_link(role)
     if source is None or _page_key(source) != _page_key(link):
         return None
-    return posting_match.compare(role.title, role.description, text)
+    return posting_match.compare(role.title, held, text)
 
 
 #: A posting's id in an address: a GUID, or a long number with at most a short prefix ("R13956", "JR0027479").
@@ -263,7 +374,9 @@ def _ids(url: str) -> set[str]:
 
 
 def _site(host: str | None) -> str:
-    return ".".join((host or "").lower().split(".")[-2:])
+    """The registered name of a host: its last two labels, three under a country domain such as `co.uk`
+    (`polite.platform_of`, the one list)."""
+    return polite.platform_of(host or "")
 
 
 _FRAME = re.compile(r"<iframe\b[^>]*?\bsrc\s*=\s*[\"']([^\"']+)", re.I)
@@ -302,6 +415,8 @@ async def open_state(fetch: Fetcher, link: str, today: date, role: Opportunity |
         # A system that draws its postings in a browser: its page says nothing, so its reader's answer for the posting
         # is the one thing code can judge by. Every other system's page is read below, as any page is.
         adapter, board, ref = found.read.reader, found.read.board.parts, found.read.posting
+        if getattr(adapter, "page_only", False):  # read only in the page browser: no plain call, the browser looks
+            return UNREADABLE, "a job system read only in the page browser"
         listed = getattr(adapter, "listed", None)
         if listed is not None:  # a drawn system: the board's own search says whether the posting is still on it
             try:
@@ -312,9 +427,10 @@ async def open_state(fetch: Fetcher, link: str, today: date, role: Opportunity |
                 return CLOSED, (f"{link} is no longer on the employer's {ats.label(found.system)} board: "
                                 "its search finds no such posting.")
         try:
-            got = await adapter.detail(fetch, board, ref)
+            with polite.posting_page():
+                got = await adapter.detail(fetch, board, ref)
         except adapters.AdapterError as exc:
-            if said := polite.gone(link, exc.status):
+            if said := polite.posting_gone(link, exc.status):
                 return CLOSED, said
             return UNKNOWN, ""
         except (Refused, httpx.HTTPError, ValueError):
@@ -327,16 +443,18 @@ async def open_state(fetch: Fetcher, link: str, today: date, role: Opportunity |
             return CHANGED, found.words()  # the job system's own answer for this posting: up, in other words
         return (OPEN if text else UNKNOWN), ""
     try:
-        reply = await fetch.get(link, patient=False)
+        reply = await fetch.get(link, patient=False, posting=True)
     except polite.NotPublic:
         return UNKNOWN, ""
-    except Refused as exc:
-        if getattr(exc, "unreachable", False):  # the site did not answer: that is not the site saying no
+    except Refused as refusal:
+        if judge_fault(refusal).no_answer:
+            # the host rests or was stopped by the app's own record, or our own line is down: none of it is the site's
+            # answer, and none says anything of the posting
             return UNKNOWN, ""
         return UNREADABLE, "the site does not let the app read it"
     except (httpx.HTTPError, ValueError):
         return UNKNOWN, ""
-    if said := polite.gone(link, reply.status_code):
+    if said := polite.posting_gone(link, reply.status_code, reply.text, reply.headers):
         return CLOSED, said
     if reply.status_code in REFUSING:
         return UNREADABLE, f"the site answered HTTP {reply.status_code}"
@@ -344,10 +462,10 @@ async def open_state(fetch: Fetcher, link: str, today: date, role: Opportunity |
         return UNKNOWN, ""
     page = reply.text
     data = adapters.job_posting(page) or {}
-    if day := _past(data.get("validThrough")):
-        return CLOSED, f"{link}: the posting's own data says it took applications until {day:%d %B %Y}."
-    text = adapters.html_to_text(page[:400_000])
-    if said := closed_words(text):
+    if ended := ended_note(link, data):
+        return CLOSED, ended
+    text = adapters.html_to_text(page[:400_000])  # the whole page, for the comparison with the posting held
+    if said := closed_page.closed_in_own_words(page[:400_000]):
         return CLOSED, f'{link} says "{said}".'
     found = compared(role, link, text)
     if found is not None and found.verdict == posting_match.MATCH:
@@ -358,7 +476,8 @@ async def open_state(fetch: Fetcher, link: str, today: date, role: Opportunity |
 
 
 async def browser_page(link: str):
-    """The page at `link` as the app's own Chrome shows it (tests replace this); raises BrowserUnavailable."""
+    """The page at `link` as the page browser (Camoufox) shows it, once its job system's one-site-at-a-time turn is held
+    (`code.open_page`; tests replace this); raises BrowserUnavailable."""
     from app.jobsearch.browser import (
         code as browser_code,  # imported here: browser_code imports modules that import this one
     )
@@ -366,36 +485,49 @@ async def browser_page(link: str):
     return await browser_code.open_page(link)
 
 
-async def start_browser() -> str:
-    """Start the app's Chrome if it is closed (tests replace this): "" when it is up, else why it could not start."""
-    from app.jobsearch.browser import code as browser_code
-
-    try:
-        return await asyncio.wait_for(browser_code.start_browser(), START_SECONDS)
-    except Exception as exc:
-        return f"Chrome could not be started ({type(exc).__name__})"
-
-
 def _site_name(address: str | None) -> str:
     """What the site at an address is called, by its runbook; the site otherwise."""
     runbook = registry.by_address(address)
     return runbook.name if runbook else "the site"
 
+
 _SIGN_IN_PAGE = re.compile(r"/(?:authwall|login|signin|sign-in|uas/login|checkpoint)\b", re.I)
 
 
 async def browser_verdict(link: str, today: date, role: Opportunity | None = None) -> tuple[str, str]:
-    """Whether the posting at `link` still takes applications, as the app's Chrome shows it (`page_verdict`);
-    `UNKNOWN` when the browser could not load it or took too long."""
+    """Whether the posting at `link` still takes applications, as the page browser shows it (`page_verdict`);
+    `UNKNOWN` when the browser could not load it or took too long, and when the host is stopped or resting: nothing is
+    loaded there (a stop in force counts for nothing, and a load would only be one more request to a host held back;
+    deep review 2, item 38)."""
+    if host_stops.stopped_reason(link):
+        return UNKNOWN, ""
     try:
         page = await asyncio.wait_for(browser_page(link), BROWSER_SECONDS)
-    except Exception:  # unavailable, too slow, or anything else: the tab opens as before
+    except Exception:  # unavailable, too slow, or anything else: it says nothing of the posting
         return UNKNOWN, ""
+    return await checked_verdict(page, link, today, role)
+
+
+async def checked_verdict(page, link: str, today: date, role: Opportunity | None = None) -> tuple[str, str]:
+    """`page_verdict`, and a bot check the page shows is counted (`bot_checks`) and refused like any other: its host is
+    stopped (`host_stops.record_fetch_refusal`: the first pauses it to the owner's next off hours start, a second after
+    that stops it for good), with the reason that it showed a bot check. The verdict is still `UNKNOWN`: a check says
+    nothing of the posting."""
+    from app.jobsearch.browser import code as browser_code  # imported here, as `page_verdict` does
+
+    if role is not None and not posting_text.is_stashed(role):  # a role that takes its text from a posting's copy
+        async with db.read_session_factory()() as reader:  # the tab is compared with it (a read: no turn is taken)
+            await posting_text.stash_texts(reader, [role])
+    if browser_code.page_state(page.html, page.url or "") == browser_code.STATE_CHECK:
+        where = page.url or link
+        host = urlsplit(where).hostname or urlsplit(link).hostname or ""
+        await host_stops.record_fetch_refusal(where if urlsplit(where).hostname else host, 403,
+                                              f"{host} showed a bot check", bot_checks.CODE)
     return page_verdict(page, link, today, role)
 
 
 def page_verdict(page, link: str, today: date, role: Opportunity | None = None) -> tuple[str, str]:
-    """What a page the app's Chrome shows says about the posting at `link` (`browser_verdict`, and Go's tabs).
+    """What a page the page browser shows says about the posting at `link` (`browser_verdict`).
 
     The main test is the posting held (`compared`, on the page its text was read from): its text there is `OPEN`, part
     of it `CHANGED`, neither its text nor its title `UNKNOWN` (lacking the posting is not proof it is gone).
@@ -408,7 +540,7 @@ def page_verdict(page, link: str, today: date, role: Opportunity | None = None) 
         code as browser_code,  # imported here: browser_code imports modules that import this one
     )
 
-    if said := polite.gone(link, page.status):
+    if said := polite.posting_gone(link, page.status, page.html):
         return CLOSED, said
     links = registry.board_reader("links")
     if links is not None and links.removed_redirect(page.url):  # a board sends a removed posting to a search page
@@ -416,12 +548,12 @@ def page_verdict(page, link: str, today: date, role: Opportunity | None = None) 
     if _SIGN_IN_PAGE.search(page.url or ""):
         return UNKNOWN, ""
     data = adapters.job_posting(page.html) or {}
-    if day := _past(data.get("validThrough")):
-        return CLOSED, f"{link}: the posting's own data says it took applications until {day:%d %B %Y}."
+    if ended := ended_note(link, data):
+        return CLOSED, ended
     # What the posting check reads leaves out a cookie banner's words: they say nothing of the posting, and a page that
     # is only a banner then shows too little to judge (`posting_match.MIN_PAGE_WORDS`), not a drawn page without it.
     text = adapters.html_to_text(consent.without_banners(page.html))
-    if said := closed_words(text):
+    if said := closed_page.closed_in_own_words(page.html):
         return CLOSED, f'{link} says "{said}" (as the browser shows it).'
     if browser_code.page_state(page.html, page.url or "") == browser_code.STATE_CHECK:
         return UNKNOWN, ""  # a bot check hides the posting: what is missing from it says nothing
@@ -448,6 +580,15 @@ async def note_changed(session: AsyncSession, role: Opportunity, link: str, said
         detail=f"{link}: {said}" if said else link)
 
 
+def _failed_today(role: Opportunity, now: datetime) -> bool:
+    """Whether the role's packet failed today (the owner, 2026-12-07, deep review 2 item 46): its skip names a packet
+    failure and was written on the owner's day (`go.py` stamps `go_checked_at` with it), and no ready packet has cleared
+    it since (`packets.stale_go_skips`). The next press that day leaves it out, said; a later day tries it again."""
+    stamped = aware(role.go_checked_at)
+    return (packets.is_packet_failure_skip(role.go_skip) and stamped is not None
+            and stamped.astimezone(owner_zone()).date() == now.astimezone(owner_zone()).date())
+
+
 def _fresh(role: Opportunity, now: datetime, within: timedelta) -> bool:
     checked = aware(role.go_checked_at)
     return checked is not None and role.go_check in (OPEN, BROWSER) and timedelta(0) <= now - checked < within
@@ -466,8 +607,26 @@ def _mail_words(seen: Seen) -> str:
     return f'The mail of {seen.day:%d %B %Y} from {seen.sender_name}: "{scrub_quote(seen.subject, 160)}".'
 
 
+@contextmanager
+def _on_the_mails_day(session: AsyncSession, day: date) -> Iterator[None]:
+    """The stage moves flushed inside are stamped with the mail's own day (the owner's noon, as `mail.act.dated`), so
+    the gap and quiet clocks count from the day the application was sent, not the day Launch read the mail. A mail of
+    today is left to the clock. The caller flushes inside the block."""
+    info = session.sync_session.info
+    if day >= owner_today() or STAGE_MOVES_AT in info:
+        yield
+        return
+    info[STAGE_MOVES_AT] = datetime.combine(day, time(12), owner_zone()).astimezone(UTC)
+    try:
+        yield
+    finally:
+        info.pop(STAGE_MOVES_AT, None)
+
+
 async def _applied(session: AsyncSession, owner: str, role: Opportunity, seen: Seen) -> None:
-    role.status, role.ended_reason = stages.APPLIED, None
+    with _on_the_mails_day(session, seen.day):
+        role.status, role.ended_reason = stages.APPLIED, None
+        await session.flush()
     await trail.record(
         session, owner, event=APPLIED_EVENT, tier="result", link=("opportunity", role.id),
         sentence=f"Applied: your mail says you applied to {role.title} at {role.company}.", detail=_mail_words(seen))
@@ -490,10 +649,12 @@ class _Mail:
         if who is None:
             self.notes.append(mail_sync.NO_MAILBOX)
             return None
+        settings = (await profile_store.current(self.session, self.owner)).settings
+        days, leave_out = settings.email_lookback_days, settings.mail_leave_out_tabs
         await db.release(self.session)  # the mailbox may take seconds: no transaction is held while it answers
         try:
             async with asyncio.timeout(go_mail.READ_SECONDS):
-                self.mails = await asyncio.to_thread(go_mail.read_confirmations, who, self.today)
+                self.mails = await asyncio.to_thread(go_mail.read_confirmations, who, self.today, days, leave_out)
         except imap.MailReadError as exc:
             self.notes.append(f"Mail wasn't checked: {exc}")
         except TimeoutError:
@@ -517,13 +678,36 @@ async def applied_by_mail(session: AsyncSession, owner: str, now: datetime | Non
         return 0
     notes: list[str] = []
     mails = await _Mail(session, owner, notes, owner_today(now)).get()
-    moved = 0
+    moves: list[tuple[uuid.UUID, Seen]] = []
     for role in opened:
         said, seen = go_mail.best(mails or [], await _names(session, role), role.title)
         if said == go_mail.SURE and seen is not None:
+            moves.append((role.id, seen))
+    if not moves:
+        return 0
+    if not await db.release_if_free(session):  # inside a process step: the caller's own transaction takes the write
+        return await _write_applied(session, owner, moves)
+    # Applied feeds the employer gap rule, so the write is never dropped: a busy database is waited out, in a session of
+    # its own, and the caller's next statement begins a fresh transaction that sees it
+    return await busy.retrying("Launch's mail check", lambda: _write_applied_apart(owner, moves))
+
+
+async def _write_applied(session: AsyncSession, owner: str, moves: list[tuple[uuid.UUID, Seen]]) -> int:
+    """Move each role of `moves` to Applied (a role no longer before Applied is left): flushes, the caller commits."""
+    moved = 0
+    for role_id, seen in moves:
+        role = await session.get(Opportunity, role_id)
+        if role is not None and role.status in stages.PRE_APPLY:
             await _applied(session, owner, role, seen)
             moved += 1
     await session.flush()
+    return moved
+
+
+async def _write_applied_apart(owner: str, moves: list[tuple[uuid.UUID, Seen]]) -> int:
+    async with db.session_factory()() as own:
+        moved = await _write_applied(own, owner, moves)
+        await own.commit()
     return moved
 
 
@@ -539,40 +723,23 @@ async def _code_check(fetch: Fetcher, role: Opportunity, link: str, today: date)
         return UNKNOWN, ""
 
 
+#: Why a role whose posting was found closed is not opened when Hard pass is set to keep such roles.
+GONE_KEPT = "the posting is gone (Hard pass is set not to close it), so Launch did not open it."
+
+
 async def _settle(session: AsyncSession, role: Opportunity, link: str, state: str, said: str, now: datetime,
                   unreadable: bool) -> str | None:
     """Record a verdict: None when the role may open, else the line that says why it was skipped. `unreadable` is
     whether code could not read the page (so a browser check is still queued when no browser settled it)."""
-    if state == CLOSED and await quiet.end_gone(session, role, link, said):
-        return "the posting is closed; moved to Gone Quiet."
+    if state == CLOSED:
+        if await quiet.end_gone(session, role, link, said):
+            return "the posting is closed; moved to Gone Quiet."
+        return GONE_KEPT  # Hard pass keeps the role: it stays as it is, and Launch opens nothing for it
     if state == CHANGED:
         await note_changed(session, role, link, said)
     role.go_check = BROWSER if (unreadable and state not in (OPEN, CHANGED)) else OPEN
     role.go_checked_at = now
     return None
-
-
-async def _browse(waiting: list[tuple[Opportunity, str, str]], today: date) -> list[tuple[str, str]]:
-    """The browser verdict of each `(role, link, code state)`, in order: hosts side by side, a host's pages one after
-    another. When the role's text was read from another page than `link` (`source_link`), that page is looked at too,
-    unless `link` already showed the posting closed: it is the page the posting held is compared with."""
-    by_host: dict[str, list[int]] = {}
-    for n, (_, link, _) in enumerate(waiting):
-        by_host.setdefault((urlparse(link).hostname or "").lower(), []).append(n)
-    verdicts: list[tuple[str, str]] = [(UNKNOWN, "")] * len(waiting)
-
-    async def one_host(indexes: list[int]) -> None:
-        for n in indexes:
-            role, link, _ = waiting[n]
-            verdicts[n] = await browser_verdict(link, today, role)
-            source = source_link(role) if (role.description or "").strip() else None
-            if source and verdicts[n][0] != CLOSED and _page_key(source) != _page_key(link):
-                at_source = await browser_verdict(source, today, role)
-                if at_source[0] in (CLOSED, CHANGED) or verdicts[n][0] == UNKNOWN:
-                    verdicts[n] = at_source
-
-    await asyncio.gather(*(one_host(ix) for ix in by_host.values()))
-    return verdicts
 
 
 @dataclass
@@ -607,29 +774,32 @@ async def _look(session: AsyncSession, owner: str, role: Opportunity, link: str,
 
 
 async def prepare(session: AsyncSession, owner: str, now: datetime | None = None, *,
-                  within: timedelta = CHECKED_WITHIN, progress: dict | None = None) -> Outcome:
+                  within: timedelta | None = None, progress: dict | None = None) -> Outcome:
     """Walk the line until the batch holds `ready_to_launch_size` roles that pass the checks (or the line runs out). A
-    role checked within `within` is taken as it stands. The line is taken a step at a time (as many roles as the batch
-    still needs): each is checked in code, those code cannot tell go to the browser together, and a role found closed is
-    replaced by the next step. `progress` (the run's state, which the page polls) is told how many roles of the batch
+    role checked within `within` (the owner's `posting_check_fresh_hours` when none is given) is taken as it stands.
+    The line is taken a step at a time (as many roles as the batch still needs): each is checked in code, those code
+    cannot tell go to the browser together, and a role found closed is replaced by the next step. `progress` (the run's
+    state, which the page polls) is told how many roles of the batch
     are to be checked (`check_total`) and how many have been (`checked`)."""
     now = now or datetime.now(UTC)
+    if within is None:
+        within = timedelta(hours=(await profile_store.current(session, owner)).settings.posting_check_fresh_hours)
     today = owner_today(now)
     line, target = await board.ready_line(session, owner)
     out = Outcome()
     if progress is not None:
         progress.update(check_total=min(target, len(line)), checked=0)
     mail = _Mail(session, owner, out.notes, today)
-    fetch = polite.make()
+    with polite.direct_ok():  # applying, not searching: it does not stop when the VPN is wanted and down
+        fetch = polite.make()
     queue, place = iter(line), {str(r.id): n for n, r in enumerate(line)}
-    browser_why: str | None = None  # None: Chrome not asked for yet; "": up; else why it could not start
-    not_checked = 0
     try:
         while len(out.ready) < target:
             step = [r for _, r in zip(range(target - len(out.ready)), queue, strict=False)]
             if not step:
                 break
             slots: list[Opportunity | _Looked | None] = []  # one per role of the step, in order
+            await posting_text.stash_texts(session, step)  # the checks compare each with the page, with no session
             for role in step:
                 link = link_of(role)
                 if (waited := await employer_gap(session, owner, role, out, today)) is not None:
@@ -642,6 +812,10 @@ async def prepare(session: AsyncSession, owner: str, now: datetime | None = None
                     out.skipped.append({"id": str(role.id), "title": role.title, "company": role.company,
                                         "why": role.go_skip})
                     slots.append(None)
+                elif _failed_today(role, now):  # its packet failed today: not checked nor asked for again
+                    out.skipped.append({"id": str(role.id), "title": role.title, "company": role.company,
+                                        "why": role.go_skip or ""})
+                    slots.append(None)
                 elif _fresh(role, now, within):
                     role.go_skip = None
                     slots.append(role)
@@ -650,17 +824,9 @@ async def prepare(session: AsyncSession, owner: str, now: datetime | None = None
                     slots.append(await _look(session, owner, role, link, mail, fetch, today, out))
                 if progress is not None:
                     progress["checked"] = min(progress["checked"] + 1, progress["check_total"])
-            undecided = [s for s in slots if isinstance(s, _Looked) and s.state in (UNREADABLE, UNKNOWN)]
-            if undecided:
-                await db.release(session)  # the browser's looks take seconds a page: no transaction is held meanwhile
-            if undecided and browser_why is None:
-                browser_why = await start_browser()  # once: Chrome is closed most of the day, and stays up for the run
-            if undecided and browser_why:
-                verdicts = iter([(UNKNOWN, "")] * len(undecided))
-                not_checked += len(undecided)
-            else:
-                verdicts = iter(await _browse([(s.role, s.link, s.state) for s in undecided], today)
-                                if undecided else [])
+            for slot in slots:
+                if isinstance(slot, _Looked) and slot.state == UNREADABLE and registry.own_browser(slot.link):
+                    slot.state = UNKNOWN  # a board only its own browser reads: what code cannot tell counts as open
             for slot in slots:
                 if slot is None:
                     continue
@@ -668,15 +834,6 @@ async def prepare(session: AsyncSession, owner: str, now: datetime | None = None
                     out.ready.append(slot)
                     continue
                 state, said, unreadable = slot.state, slot.said, slot.state == UNREADABLE
-                if slot in undecided:
-                    seen_state, seen_said = next(verdicts)
-                    shown = seen_state if seen_state in (OPEN, CLOSED, CHANGED) else UNKNOWN
-                    await trail.record(
-                        session, owner, event=BROWSER_EVENT, link=("opportunity", slot.role.id),
-                        sentence=f"Checked in the browser: {shown}.",
-                        detail=(seen_said or (f"The browser could not look: {browser_why}." if browser_why else None)))
-                    if seen_state != UNKNOWN:
-                        state, said = seen_state, seen_said
                 why = await _settle(session, slot.role, slot.link, state, said, now, unreadable)
                 if why is None:
                     out.ready.append(slot.role)
@@ -685,12 +842,137 @@ async def prepare(session: AsyncSession, owner: str, now: datetime | None = None
                                         "company": slot.role.company, "why": why[0].upper() + why[1:]})
     finally:
         await fetch.close()
-    if not_checked:
-        out.notes.append(f"The closed-posting check couldn't run for {not_checked} "
-                         f"{'role' if not_checked == 1 else 'roles'}: {browser_why}.")
     await session.flush()
     out.skipped.sort(key=lambda s: place[s["id"]])  # in the line's order, whichever check said it
     return out
+
+
+@dataclass
+class Examined:
+    """What one role's checks found: whether it may open, and the lines it left for the run's status."""
+
+    active: bool
+    skipped: list[dict] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+class Examiner:
+    """The checks of one run of Launch, one role at a time, in the order Launch takes the roles (the owner, 2026-11-24:
+    "The page is checked for if its still active, then if it is the packet is built"). `open` begins it, `examine` is
+    one role's turn, `close` ends it; the mail is read once and the fetcher is the polite one, shared by the run.
+
+    A role's turn is the same as a role's turn in `prepare`: the employer gap, a link, the owner's mail, then the
+    posting in code (`open_state`). What code cannot tell (`UNREADABLE` or `UNKNOWN`) is looked at once by the page
+    browser, one page load, under its job system's turn (`browser_verdict`); a host only its own browser reads is not
+    loaded and counts as open. A role found closed ends as Gone Quiet, as it does everywhere (`quiet.end_gone`)."""
+
+    def __init__(self, owner: str, now: datetime | None = None, within: timedelta | None = None) -> None:
+        self.owner = owner
+        self.now = now or datetime.now(UTC)
+        self.within = within
+        self.today = owner_today(self.now)
+        self.out = Outcome()
+        self.mail: _Mail | None = None
+        self.fetch: Fetcher | None = None
+
+    async def open(self, session: AsyncSession) -> None:
+        if self.within is None:
+            self.within = timedelta(
+                hours=(await profile_store.current(session, self.owner)).settings.posting_check_fresh_hours)
+        self.mail = _Mail(session, self.owner, self.out.notes, self.today)
+        self._make_fetch()
+
+    def _make_fetch(self) -> None:
+        with polite.direct_ok():  # applying, not searching: it does not stop when the VPN is wanted and down
+            self.fetch = polite.make()
+
+    async def close(self) -> None:
+        fetch, self.fetch = self.fetch, None
+        if fetch is not None:
+            await fetch.close()
+
+    async def idle(self) -> None:
+        """The checks of a lap are done and the run waits for its packets: the fetcher is closed, so nothing is held
+        through the wait, and the next role's turn makes another (the mail already read stays read)."""
+        await self.close()
+
+    async def examine(self, session: AsyncSession, role: Opportunity) -> Examined:
+        """The checks of one role, in the caller's session (which the caller commits). No transaction is held while a
+        page is read."""
+        assert self.mail is not None, "open the examiner first"
+        if self.fetch is None:  # closed while the run waited for its packets (`idle`)
+            self._make_fetch()
+        assert self.fetch is not None
+        before, noted = len(self.out.skipped), len(self.out.notes)
+        entry = {"id": str(role.id), "title": role.title, "company": role.company}
+
+        def skipped(why: str) -> Examined:
+            role.go_skip = why
+            self.out.skipped.append({**entry, "why": why})
+            return Examined(False, self.out.skipped[before:], self.out.notes[noted:])
+
+        link = link_of(role)
+        self.out.gap = None  # read afresh: an application the mail or the owner made since the last role counts
+        if (waited := await employer_gap(session, self.owner, role, self.out, self.today)) is not None:
+            return skipped(waited)
+        if link is None:
+            return skipped("It has no apply link.")
+        if _failed_today(role, self.now):
+            return skipped(role.go_skip or "")
+        role.go_skip = None
+        if _fresh(role, self.now, self.within or timedelta(0)):
+            return Examined(True, notes=self.out.notes[noted:])
+        self.mail.session = session
+        looked = await _look(session, self.owner, role, link, self.mail, self.fetch, self.today, self.out)
+        if looked is None:  # the mail says it was applied for: the skip line is in `out`
+            return Examined(False, self.out.skipped[before:], self.out.notes[noted:])
+        state, said, unreadable = looked.state, looked.said, looked.state == UNREADABLE
+        if state in (UNREADABLE, UNKNOWN):
+            if registry.own_browser(link):
+                state, unreadable = UNKNOWN, False  # the page browser never loads that host: it counts as open
+            else:
+                seen_state, seen_said = await browser_verdict(link, self.today, role)
+                if seen_state != UNKNOWN:  # a page that said nothing is not logged: it is no finding
+                    await trail.record(session, self.owner, event=BROWSER_EVENT, link=("opportunity", role.id),
+                                       sentence=f"Checked in the browser: {seen_state}.", detail=seen_said or None)
+                    state, said = seen_state, seen_said
+        why = await _settle(session, role, link, state, said, self.now, unreadable)
+        if why is None:
+            return Examined(True, notes=self.out.notes[noted:])
+        self.out.skipped.append({**entry, "why": why[0].upper() + why[1:]})
+        return Examined(False, self.out.skipped[before:], self.out.notes[noted:])
+
+
+async def recheck(session: AsyncSession, owner: str, roles: list[Opportunity], now: datetime | None = None) -> dict:
+    """The last look before Launch opens its tabs (the packets of a long run were built since the roles were
+    checked): each role's posting in code alone, never the page browser, and what the posting says moves the role as
+    it does everywhere (`_settle`: closed is Gone Quiet with its evidence). The owner's mail is read by the caller
+    (`applied_by_mail`). A page code cannot tell counts as open. Returns `{role id: why}` for each role that is not
+    to open. The caller's session is released before each page is read (nothing is held through a read) and the
+    caller commits."""
+    now = now or datetime.now(UTC)
+    today = owner_today(now)
+    with polite.direct_ok():  # applying, not searching: it does not stop when the VPN is wanted and down
+        fetch = polite.make()
+    left: dict = {}
+    try:
+        await posting_text.stash_texts(session, roles)  # the checks compare each with the page, with no session
+        for role in roles:
+            link = link_of(role)
+            if link is None:
+                left[role.id] = "It has no apply link."
+                continue
+            await db.release(session)
+            state, said = await _code_check(fetch, role, link, today)
+            if state in (UNREADABLE, UNKNOWN):
+                state = UNKNOWN  # no page browser here: it counts as open
+            why = await _settle(session, role, link, state, said, now, False)
+            if why is not None:
+                left[role.id] = why[0].upper() + why[1:]
+    finally:
+        await fetch.close()
+    await session.flush()
+    return left
 
 
 async def browser_checks(session: AsyncSession, owner: str, now: datetime | None = None) -> list[tuple]:
@@ -700,7 +982,8 @@ async def browser_checks(session: AsyncSession, owner: str, now: datetime | None
     now = now or datetime.now(UTC)
     rows = (await session.scalars(select(Opportunity).where(
         Opportunity.owner == owner, Opportunity.status == stages.READY_TO_LAUNCH,
-        Opportunity.go_check.in_(BROWSER_LOOKS), Opportunity.go_checked_at >= now - BROWSER_LIFE))).all()
+        Opportunity.go_check.in_(BROWSER_LOOKS), Opportunity.go_checked_at >= now - BROWSER_LIFE,
+        posting_still_sought()))).all()  # a posting found gone that Hard pass keeps is given up on, not looked at again
     return [(r.id, link) for r in rows if (link := link_of(r)) is not None]
 
 
@@ -753,7 +1036,7 @@ def _ready_check_words(state: str) -> str:
 
 async def check_entered(session: AsyncSession, owner: str, now: datetime | None = None) -> int:
     """Check the posting of the roles that came into Ready to Launch since they were last checked
-    (`entered_unchecked`, the first `ENTRIES_PER_CHECK` of them): each is read in code as Go's check reads it
+    (`entered_unchecked`, the first `postings_per_check` of them): each is read in code as Go's check reads it
     (`open_state`: the role's own source, compared with the posting held), with no transaction open while a page is
     read. A posting found gone ends the role (`quiet.end_gone`: Gone Quiet, "the posting went", which takes it out of
     Ready to Launch with its reason). A page code could not read (a board's, or one that refuses the app) marks the role
@@ -763,16 +1046,19 @@ async def check_entered(session: AsyncSession, owner: str, now: datetime | None 
     found open when it came in (`ENTERED`). Each check says so in a line of the role's history. A role with no link to
     check is marked checked and nothing more (Go says "It has no apply link" when it meets it). Only a role still in
     Ready to Launch and not opened when the checks are written is written (`as_read.lock`). Returns how many roles were
-    checked or ended; a caller that gets `ENTRIES_PER_CHECK` back may call again."""
+    checked or ended; a caller that gets the owner's `postings_per_check` back may call again."""
     now = now or datetime.now(UTC)
-    roles = await entered_unchecked(session, owner, ENTRIES_PER_CHECK)
+    per_check = (await profile_store.current(session, owner)).settings.postings_per_check
+    roles = await entered_unchecked(session, owner, per_check)
     if not roles:
         return 0
+    await posting_text.stash_texts(session, roles)
     links = {r.id: link for r in roles if (link := link_of(r))}
     looks: dict = {}
     if links:
         await db.release_if_free(session)  # the pages are read with no transaction open
-        fetch = polite.make()
+        with polite.direct_ok():
+            fetch = polite.make()
         try:
             looks = await _code_looks(fetch, [(r, links[r.id]) for r in roles if r.id in links], owner_today(now))
         finally:
@@ -789,7 +1075,15 @@ async def check_entered(session: AsyncSession, owner: str, now: datetime | None 
             role.go_checked_at = now
             continue
         state, said = looks.get(role.id, (UNKNOWN, ""))
-        if state == CLOSED and await quiet.end_gone(session, role, link, said):
+        if state == UNREADABLE and registry.own_browser(link):
+            state = UNKNOWN  # no browser of the app's looks at that host: Launch opens it as it stands
+        if state == CLOSED:
+            if await quiet.end_gone(session, role, link, said):
+                continue
+            # Hard pass keeps the role: it is stamped checked, in no state that reads as open (Launch checks it again
+            # before any tab, and the browser has no look of it), so no pipeline turn reads its page again
+            role.go_check, role.go_checked_at = UNCLEAR, now
+            done -= 1
             continue
         if state == CHANGED:
             await note_changed(session, role, link, said)
@@ -804,38 +1098,9 @@ async def check_entered(session: AsyncSession, owner: str, now: datetime | None 
 
 # --- the night's pre-check ------------------------------------------------------------------------------------------
 
-_prechecked: dict[str, date] = {}
-_running: set[asyncio.Task] = set()
-
-
-def precheck_due(owner: str, now: datetime | None = None) -> bool:
-    """Whether the night's pre-check should run now: from `PRECHECK_AT` to `PRECHECK_UNTIL` in the owner's time, once a
-    day."""
-    local = (now or datetime.now(UTC)).astimezone(owner_zone())
-    return PRECHECK_AT <= local.time() < PRECHECK_UNTIL and _prechecked.get(owner) != local.date()
-
-
 async def precheck(owner: str, now: datetime | None = None) -> Outcome:
     """Check the next batch and its refill now, whatever was checked before, so Go only re-checks what changed."""
     async with db.session_factory()() as session:
         out = await prepare(session, owner, now, within=timedelta(0))
         await session.commit()
     return out
-
-
-def start_precheck(owner: str, now: datetime | None = None) -> bool:
-    """Start the night's pre-check in the background when it is due (the schedule calls this on each pass)."""
-    if not precheck_due(owner, now):
-        return False
-    _prechecked[owner] = (now or datetime.now(UTC)).astimezone(owner_zone()).date()
-
-    async def run() -> None:
-        try:
-            await precheck(owner)
-        except Exception:  # the night's work goes on without it; Go checks in full instead
-            log.warning("the night's pre-check for Go failed", exc_info=True)
-
-    task = asyncio.create_task(run())
-    _running.add(task)
-    task.add_done_callback(_running.discard)
-    return True

@@ -68,7 +68,7 @@ RECIPE_FINISH_WITHIN = timedelta(minutes=15)
 #: The role's fields a session reports, and the most each holds. This is what the agent writes (a summary of the
 #: posting in a few sentences, not the owner's own text, which has no limit); a job title is a line. The parser's
 #: instructions (`jobsearch.parser.instructions.md`) ask for the posting's title and up to 3 close variants, "never
-#: more than 4": that is MAX_TITLES (a target role itself holds more, `profile.MAX_TITLES`).
+#: more than 4": that is MAX_TITLES (a target role itself holds as many as its owner writes).
 TEXT_FIELDS = ("description", "responsibilities", "qualifications", "preferred", "compensation")
 MAX_TEXT_CHARS = 1000
 MAX_NAME_CHARS = 120
@@ -112,6 +112,21 @@ def _last_touched(job: ParseJob) -> datetime | None:
     if job.kind == RECIPE.value and job.taken_at:
         return job.taken_at + (RECIPE_FINISH_WITHIN - FINISH_WITHIN)
     return job.taken_at
+
+
+async def owed_late(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire(drop_old=False)` has anything to look at: a terms job to settle or an open job (a read)."""
+    from app.sites import terms_read
+
+    return await terms_read.owed(session, owner, now) or await job_queue.has_open(
+        session, ParseJob, owner, working=READING)
+
+
+async def owed_old(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire(fail_late=False)` has anything to write: a terms job to settle or an old row (a read)."""
+    from app.sites import terms_read
+
+    return await terms_read.owed(session, owner, now) or await job_queue.has_old(session, ParseJob, owner, now)
 
 
 async def expire(session: AsyncSession, owner: str, now: datetime | None = None, *, fail_late: bool = True,
@@ -307,7 +322,8 @@ async def take_next(session: AsyncSession, owner: str, now: datetime | None = No
         return {"ok": True, "id": str(job.id), "kind": STRUCTURE, "text": job.text, "how": posting_structure.HOW,
                 "response_template": await instruction_files.read(session, owner, "templates", STRUCTURE_TEMPLATE)}
     if job.kind == RANK:
-        return {"ok": True, "id": str(job.id), "kind": RANK, "text": job.text, "how": rank.HOW,
+        return {"ok": True, "id": str(job.id), "kind": RANK, "text": job.text,
+                "how": await rank.how_for(session, owner),
                 "response_template": await instruction_files.read(session, owner, "templates", RANK_TEMPLATE)}
     if job.kind == CLAIMS:
         return {"ok": True, "id": str(job.id), "kind": CLAIMS, "text": job.text, "how": cleansed_master.HOW,
@@ -377,10 +393,11 @@ def check_fields(raw) -> dict:
     return out
 
 
-def check_resume_fields(raw) -> dict:
+def check_resume_fields(raw, text: str | None = None) -> dict:
     """The master resume's fields as a session reported them, tidied (`resume_parse.check`); anything that does not fit
-    is named, every problem at once, so the session can fix it and send it again."""
-    clean, problems = resume_parse.check(raw)
+    is named, every problem at once, so the session can fix it and send it again. With the resume's `text`, a line
+    that is not in it is refused by name (the owner, 2026-12-07: the import copies the owner's words verbatim)."""
+    clean, problems = resume_parse.check(raw, text)
     if problems:
         error = ParseError("; ".join(problems))
         error.how_to_fix = "fix those and send jobs.parse_report again with the same id"
@@ -411,7 +428,7 @@ async def report(session: AsyncSession, owner: str, job_id: str, fields, now: da
     if job.kind == TERMS:
         return await _report_terms(session, owner, job, fields, now)
     if job.kind == RESUME:
-        clean = check_resume_fields(fields)
+        clean = check_resume_fields(fields, job.text)
         nothing = resume_parse.is_empty(clean)
     else:
         clean = check_fields(fields)

@@ -16,11 +16,13 @@ short tags, never rows. The hub takes those arrivals on the page's event loop an
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Callable, Coroutine, Iterable, Sequence
 from typing import Any
 
-from app import notice
+from app import night_log, notice
 from app.jobsearch.pipeline import live, live_sink
+from app.jobsearch.work import windows
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +30,25 @@ log = logging.getLogger(__name__)
 RESYNC = "resync"
 #: The most distinct items of one kind one owner's window may hold; more are told as one `resync`.
 MOST_ITEMS = 50
+
+#: What the hub did since the last window line (debug mode's `hub.window`, `windows.flush_all`): items that arrived,
+#: items no open stream wanted, windows opened, items handed to the sink, windows too large (they became a `resync`),
+#: `resync`s asked for and published, and the times the page lost track of the engine.
+_counts: Counter[str] = Counter()
+
+
+def count(name: str, by: int = 1) -> None:
+    """Add to the window's count of `name` (debug mode only: nothing is kept with it off). Never raises."""
+    if night_log.debug_on():
+        _counts[name] += by
+
+
+def flush_counts() -> None:
+    """One `hub.window` line when anything was counted (with the streams open now), then start again."""
+    said = dict(_counts)
+    _counts.clear()
+    if said:
+        night_log.emit_debug("page", "hub.window", **dict(sorted(said.items())), streams=len(live.broker.open_owners()))
 
 
 class Hub:
@@ -43,24 +64,31 @@ class Hub:
         self._resyncs: set[str | None] = set()
         self._resync_wait: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
+        windows.register(flush_counts)
 
     def arrive(self, owner: str, items: Iterable[Sequence[Any]]) -> None:
         """Take the items of one datagram: (kind, id, text tags) each."""
         for kind, ident, wire in items:
+            count("arrived")
             if kind == RESYNC:
                 self._resync_soon(owner)
                 continue
             self._notify(kind, [ident])
             if kind not in live.TOPICS or not self._heard(owner, kind):
+                count("unheard")
                 continue
             window = self._window.get((owner, kind))
             if window is None:
+                count("windows")
                 window = self._window[(owner, kind)] = {}
                 self._spawn(self._send_window(owner, kind))
             window[ident + "|" + ",".join(wire)] = (kind, ident, live_sink.item_tags(list(wire)))
 
     def lost_track(self) -> None:
-        """A datagram was lost, or the engine started again: every open stream reads again."""
+        """A datagram was lost, or the engine started again: every open stream reads again, and every caller waiting
+        for an answer reads its row now (the answer's datagram may be the one lost, or the old engine's)."""
+        count("lost_track")
+        notice.waiters.wake_all()
         self._resync_soon(None)
 
     def busy(self) -> bool:
@@ -100,6 +128,7 @@ class Hub:
         return task
 
     def _resync_soon(self, owner: str | None) -> None:
+        count("resyncs_asked")
         self._resyncs.add(owner)
         if self._resync_wait is None:
             self._resync_wait = self._spawn(self._resync_after_window())
@@ -115,6 +144,7 @@ class Hub:
         due, self._resyncs = self._resyncs, set()
         owners = set(live.broker.open_owners()) if None in due else {o for o in due if o is not None}
         for owner in owners:
+            count("resyncs_published")
             live.broker.publish(owner, RESYNC, {})
 
     async def _send_window(self, owner: str, kind: str) -> None:
@@ -123,9 +153,11 @@ class Hub:
         if not items:
             return
         if len(items) > MOST_ITEMS:
+            count("oversize")
             self._resyncs.add(owner)
             self._publish_resyncs()
             return
+        count("items_sent", len(items))
         try:
             self._sink.announce(owner, items)
         except Exception:  # what the page is told must never take the page down

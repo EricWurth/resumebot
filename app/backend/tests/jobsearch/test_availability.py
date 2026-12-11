@@ -18,15 +18,18 @@ import pytest
 from app import db
 from app.agents import roster
 from app.jobsearch.profile import store as profile_store
+from app.jobsearch.profile.schema import grid_of
 from app.jobsearch.work import availability, hours
 from app.jobsearch.work.availability import Barred, Question, Reason
-from tests.support import OWNER
+from tests.support import OWNER, save_settings
 
 #: A Wednesday, 6:00 Pacific: inside the default peak window, which ends at 18:00 UTC (the owner's zone is UTC here).
 AT = datetime(2026, 7, 1, 13, 0, tzinfo=UTC)
 PEAK_ENDS = datetime(2026, 7, 1, 18, 0, tzinfo=UTC)
 #: When the limit a session met lifts, well inside the window and before it ends.
 LIFTS = AT + timedelta(hours=2)
+#: The next ticked hour (1 AM, the only one the day's grid below ticks) after `AT`: when the catch-up's hold lifts.
+NIGHT = datetime(2026, 7, 2, 1, 0, tzinfo=UTC)
 
 BLACKOUT = "Claude's peak hours: no Claude work until 6:00 PM."
 POOL_VOICE = {
@@ -41,7 +44,7 @@ ANSWERS: dict[Question, dict[Reason, tuple[datetime | None, str]]] = {
     Question.POOL: {r: POOL_VOICE[r] for r in (Reason.RESTARTING, Reason.PAUSED, Reason.PEAK, Reason.USAGE)},
     Question.CATCH_UP: {
         Reason.PAUSED: POOL_VOICE[Reason.PAUSED], Reason.USAGE: POOL_VOICE[Reason.USAGE],
-        Reason.PEAK: (PEAK_ENDS, "busy hours")},
+        Reason.PEAK: (PEAK_ENDS, "busy hours"), Reason.DAY: (NIGHT, "your hours")},
     Question.WORKER: {
         Reason.PAUSED: (None, "The owner has paused the agents."),
         Reason.PEAK: (None, BLACKOUT + hours.BLACKOUT_HINT)},
@@ -56,7 +59,7 @@ ORDERS = {
     Question.POOL: (Reason.RESTARTING, Reason.PAUSED, Reason.PEAK, Reason.USAGE),
     Question.WORKER: (Reason.PAUSED, Reason.PEAK),
     Question.JOB: (Reason.PEAK, Reason.ABSENT, Reason.PAUSED, Reason.USAGE),
-    Question.CATCH_UP: (Reason.PAUSED, Reason.USAGE, Reason.PEAK),
+    Question.CATCH_UP: (Reason.PAUSED, Reason.USAGE, Reason.PEAK, Reason.DAY),
 }
 
 
@@ -66,8 +69,9 @@ def the_owners_zone_is_utc(monkeypatch):
 
 
 async def _stand(*reasons: Reason, silent_for: timedelta | None = None) -> None:
-    """Make exactly these reasons stand at `AT`, and no other. An agent that has checked in lately is the default;
-    `ABSENT` means none ever did, or none for `silent_for`."""
+    """Make exactly these reasons stand at `AT`, and no other (`DAY`, the catch-up's, is the clock outside the ticked
+    hours of the grid of Analyse the finds). An agent that has checked in lately is the default; `ABSENT` means none
+    ever did, or none for `silent_for`."""
     availability.forget()
     async with db.session_factory()() as session:
         conn = await roster.ensure_roster(session, OWNER)
@@ -78,7 +82,10 @@ async def _stand(*reasons: Reason, silent_for: timedelta | None = None) -> None:
             conn.last_seen_at = AT - timedelta(minutes=1)
         else:
             conn.last_seen_at = None if silent_for is None else AT - silent_for
-        await profile_store.save(session, OWNER, "settings", {"avoid_peak": Reason.PEAK in reasons}, by="test")
+        await profile_store.save(session, OWNER, "settings", {
+            "avoid_peak": Reason.PEAK in reasons,
+            # `AT` is outside the one hour the day's grid ticks (1 AM): the day stands unless every hour is ticked
+            "run_hours": {"analyse_finds": grid_of([1] if Reason.DAY in reasons else range(24))}}, by="test")
         if Reason.USAGE in reasons:
             await availability.limit_met(session, OWNER, {"resets_at": LIFTS.isoformat()}, now=AT)
         await session.commit()
@@ -117,10 +124,10 @@ async def test_with_nothing_standing_every_question_is_clear(js):
 
 
 async def test_an_agent_silent_for_a_while_is_absent_in_the_owners_job_words(js):
-    await _stand(Reason.ABSENT, silent_for=timedelta(minutes=11))
-    assert await _ask(Question.JOB) == Barred(Reason.ABSENT, None, "No agent has checked in for 11 minutes.")
-    await _stand(Reason.ABSENT, silent_for=timedelta(minutes=9))
-    assert await _ask(Question.JOB) is None, "heard within the last ten minutes is there"
+    await _stand(Reason.ABSENT, silent_for=timedelta(minutes=31))
+    assert await _ask(Question.JOB) == Barred(Reason.ABSENT, None, "No agent has checked in for 31 minutes.")
+    await _stand(Reason.ABSENT, silent_for=timedelta(minutes=29))
+    assert await _ask(Question.JOB) is None, "heard within the owner's stuck minutes (30) is there"
     await _stand(Reason.ABSENT, silent_for=timedelta(hours=5))
     assert (await _ask(Question.JOB)).words == "No agent has checked in for 5 hours."
     await _stand(Reason.ABSENT, silent_for=timedelta(days=3))
@@ -236,10 +243,21 @@ async def test_a_time_claude_gave_is_believed_when_it_is_ahead_and_within_eight_
     for bad in (None, "", "not a time", (AT - timedelta(minutes=1)).isoformat(), AT.isoformat(),
                 (AT + timedelta(days=9)).isoformat()):
         availability.forget()
-        assert await _met({"resets_at": bad}) == AT + availability.RETRY_AFTER, repr(bad)
+        assert await _met({"resets_at": bad}) == AT + timedelta(minutes=30), repr(bad)
     availability.forget()
-    assert await _met({}) == AT + availability.RETRY_AFTER
-    assert await _met("said nothing") == AT + availability.RETRY_AFTER, "a heartbeat that is no dict says nothing"
+    assert await _met({}) == AT + timedelta(minutes=30)
+    assert await _met("said nothing") == AT + timedelta(minutes=30), "a heartbeat that is no dict says nothing"
+
+
+async def test_the_wait_when_claude_gave_no_time_is_the_owners_minutes_at_the_next_read(js):
+    await _stand()
+    assert await _met({}) == AT + timedelta(minutes=30), "the default is the half hour the code held before"
+    await save_settings(OWNER, usage_limit_retry_minutes=7)
+    availability.forget()
+    assert await _met({}) == AT + timedelta(minutes=7)
+    availability.forget()
+    ahead = AT + timedelta(hours=2)
+    assert await _met({"resets_at": ahead.isoformat()}) == ahead, "a time Claude gave still wins"
 
 
 async def test_a_later_shorter_reading_never_cuts_a_hold_short(js):

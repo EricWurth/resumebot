@@ -17,8 +17,8 @@ from app.mailmine import imap, providers
 from tests.jobsearch.test_go_checks import _add, _prepare, pages, role  # noqa: F401  (fixtures and helpers)
 from tests.support import OWNER
 
-PASSWORD = "abcd efgh ijkl mnop"
-SQUASHED = "abcdefghijklmnop"
+PASSWORD = "wxyz klmn pqrs tuvw"  # no hex letters: an id in the log never looks like it
+SQUASHED = "wxyzklmnpqrstuvw"
 
 
 @pytest.fixture(autouse=True)
@@ -106,7 +106,7 @@ async def test_a_saved_login_is_sealed_in_the_database_and_never_returned_or_log
         raw = (await session.execute(text("select * from js_mail_logins"))).all()
         who = await mail_login.saved(session, OWNER)
     for thing in [*shown, stored, str(raw)]:
-        assert SQUASHED not in thing and "abcd" not in thing
+        assert SQUASHED not in thing and "wxyz" not in thing
     assert who is not None and who.password == SQUASHED  # spaces dropped, opened only for the read
     assert SQUASHED not in repr(who)
 

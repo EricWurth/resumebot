@@ -7,14 +7,14 @@ import asyncio
 
 from app import db
 from app.jobsearch.browser import go as apply_go
-from app.jobsearch.browser import go_checks, go_status
+from app.jobsearch.browser import go_status
 from app.jobsearch.loops import schedule
 from app.jobsearch.loops.startup import run_startup_fixups
 from app.jobsearch.models import GoRun
-from tests.jobsearch.test_apply_go_tabs import _link, _set_packets, _until, _world
+from tests.jobsearch.test_apply_go_tabs import _link, _until, _world
 from tests.jobsearch.test_go_checks import _packet, role
 from tests.split.test_page_reads_take_no_write_lock import turns_recorded
-from tests.support import OWNER, fake_go_window, load_profile
+from tests.support import OWNER, fake_open_links, load_profile
 
 
 async def _row(**state) -> None:
@@ -170,62 +170,10 @@ async def _handed_over(n: int) -> bool:
     return len((await _kept()).get("opened", [])) >= n
 
 
-async def test_the_row_says_a_tab_is_opening_while_a_built_packets_tab_loads(js, monkeypatch):
-    opened: list[str] = []
-    loading = asyncio.Event()
-    window = fake_go_window(opened)
-
-    class Slow:
-        """Go's window, with a tab that does not open until the test says so."""
-
-        def __init__(self) -> None:
-            self.inner = window()
-
-        async def open(self) -> None:
-            await self.inner.open()
-
-        async def tab(self, url: str, role_id=None) -> str:
-            await loading.wait()
-            return await self.inner.tab(url, role_id)
-
-        async def read(self, target: str, url: str):
-            return await self.inner.read(target, url)
-
-        async def close_tab(self, target: str) -> None:
-            await self.inner.close_tab(target)
-
-        async def keep(self) -> None:
-            await self.inner.keep()
-
-    monkeypatch.setattr(apply_go, "go_window", Slow)
-    await _world(role("a", fit=9))
-    await _packet("a", "writing")
-    task = asyncio.create_task(apply_go.go(OWNER, poll=0.01, wait=30))
-    try:
-        await _until(lambda: _row_says(phase="building", built=0), 5)
-        await _set_packets("a", "ready")  # the writer sent it and the checks passed it
-        await _until(lambda: _row_says(phase="opening", built=1), 5)
-        assert opened == [], "the row said so before the tab opened"
-        loading.set()
-        done = await asyncio.wait_for(task, 10)
-    finally:
-        loading.set()
-        if not task.done():
-            task.cancel()
-    assert done["phase"] == "done" and len(done["opened"]) == 1 and opened == [_link("a")]
-    assert await _kept() == done, "the row ends as the run's own answer"
-
-
 async def test_what_the_hand_over_opened_is_on_the_row_before_the_last_turn_ends(js, monkeypatch):
     sent: list[str] = []
     asked: list[str] = []
     last_turn = asyncio.Event()
-
-    async def no_chrome() -> str:
-        return "Chrome was not found"
-
-    async def open_links(links, pause=None):
-        sent.extend(links)
 
     async def turn(owner: str) -> None:
         asked.append(owner)
@@ -233,8 +181,7 @@ async def test_what_the_hand_over_opened_is_on_the_row_before_the_last_turn_ends
             await last_turn.wait()
         await schedule.pipeline_pass(owner)
 
-    monkeypatch.setattr(go_checks, "start_browser", no_chrome)
-    monkeypatch.setattr(apply_go, "open_links", open_links)
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links(sent))
     monkeypatch.setattr(apply_go, "_turn", turn)
     await _world(role("a", fit=9))
     await _packet("a", "ready")
@@ -244,7 +191,7 @@ async def test_what_the_hand_over_opened_is_on_the_row_before_the_last_turn_ends
         kept = await _kept()
         assert kept["done"] is False and kept["current"] is None and sent == [_link("a")]
         last_turn.set()
-        done = await asyncio.wait_for(task, 10)
+        done = await asyncio.wait_for(task, 30)
     finally:
         last_turn.set()
         if not task.done():

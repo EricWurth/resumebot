@@ -399,6 +399,25 @@ def dial_gate(gate, known: dict) -> tuple[str, str]:
     return ("pass" if hit else "fail"), f"{dial.noun if dial else gate.fact} {shown}"
 
 
+def terms_dial_gate(gate, known: dict) -> tuple[str, str]:
+    """A terms gate that stands for Leads business development or Main work (`Gate.dial_fact`) against the facts a short
+    Claude read stored of the role: the same verdicts the dial's Must always gave (`dial_gate`), on the gate's terms.
+    With no terms listed there is nothing to search, so it passes, whatever an earlier list left stored."""
+    if not gate.terms:
+        return "pass", "no terms are listed"
+    if gate.dial_fact == dials.MAIN_WORK:
+        return _main_work_gate(known, gate.model_copy(update={"value": ",".join(gate.terms)}))
+    return dial_gate(gate.model_copy(update={"kind": "job_fact", "op": "in", "value": "no"}), known)
+
+
+def terms_dial_says(gate) -> str:
+    """The sentence a terms gate on Leads business development or Main work is stopped on, as the dial always said it:
+    "Whether the role leads business development is no." and "The role's main work has none of: ..."."""
+    if gate.dial_fact == dials.MAIN_WORK:
+        return dials.says(dials.MAIN_WORK, "excludes", ",".join(gate.terms)) or ""
+    return dials.says(dials.LEADS_BD, "in", "no") or ""
+
+
 def employer_gate(gate, known: dict) -> tuple[str, str]:
     """An employer-fact gate against the record's facts: pass, fail, or unknown (the record doesn't hold the fact
     yet: research hasn't filled it), with the fact it rests on."""
@@ -888,8 +907,8 @@ def grading_best(profile: Profile) -> dict[str, int]:
     g = profile.scoring.grade_requirements
     if g is None or not g.on:
         return {"required": 0, "preferred": 0}
-    return {"required": max(0, g.required_proven, g.required_transferable, g.required_unproven),
-            "preferred": max(0, g.preferred_proven_or_transferable, g.preferred_unproven)}
+    return {"required": max(0, g.required_proven, g.required_transferable, g.required_unproven) if g.required_on else 0,
+            "preferred": max(0, g.preferred_proven_or_transferable, g.preferred_unproven) if g.preferred_on else 0}
 
 
 def bounds(profile: Profile) -> Span | None:
@@ -1034,6 +1053,22 @@ def queue_percent(role, span: tuple[int, int] | None) -> int | None:
     asks = asks_share(breakdown, grade)
     value = match if asks is None else w * match + (1 - w) * asks
     return max(0, min(100, half_up(value * 100)))
+
+
+#: The stages before a role's first read. A fit stored on a role there is the scout's own, made from a search result
+#: (no posting text), and is no number of the role's (the owner, 2026-11-30, docs/PRD.md 24.24).
+_GETTING_READY = ("followup_needed", "landing_zone", "cleansed_data", "first_impression")
+
+
+def own_fit(role) -> int | None:
+    """The fit a list other than the pipeline's card may show: none for a role still getting ready (its stored fit is
+    the scout's, from a search result, which is not enough to score), else the stored fit."""
+    return None if getattr(role, "status", None) in _GETTING_READY else role.fit
+
+
+def own_percent(role, span: tuple[int, int] | None) -> int | None:
+    """`percent_of`, but none for a role still getting ready (`own_fit`)."""
+    return None if getattr(role, "status", None) in _GETTING_READY else percent_of(role, span)
 
 
 def has_no_percent(role) -> bool:

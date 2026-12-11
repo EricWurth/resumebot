@@ -42,9 +42,9 @@ function stubServer(opts: { count?: number; unread?: number; me?: unknown; meSta
           gates: {
             sections_off: [], location: { remote: noWay, hybrid: noWay, in_person: noWay },
             compensation: { amount: null, against: "ask", wide_band_ratio: 1.5 },
-            other: [], by_role: {}, employer_limit: true, employer_names: [], notes: [],
+            other: [], by_role: {}, employer_limit: true, employer_limit_count: 2, employer_names: [],
           },
-          scoring: { sections_off: [], asks: [], by_role: {}, notes: [] },
+          scoring: { sections_off: [], asks: [], by_role: {} },
           settings: {},
           says: { gates: { location: "", compensation: "", other: {} }, asks: {} },
           versions: { criteria: 1, gates: 1, scoring: 1, settings: 1 },
@@ -133,19 +133,6 @@ describe("App", () => {
     expect(home).toHaveTextContent("resumebot");
   });
 
-  it("starts from the address: an empty or unknown one is the Pipeline too, and #/agents opens Agent Settings", async () => {
-    stubServer();
-    for (const hash of ["", "#/", "#/somewhere/else"]) {
-      go(hash);
-      const { unmount } = render(<App />);
-      expect(await pipeline()).toBeInTheDocument();
-      unmount();
-    }
-    go("#/agents");
-    render(<App />);
-    expect(await screen.findByRole("heading", { level: 1, name: "Agent Settings" })).toBeInTheDocument();
-  });
-
   it("keeps the old addresses #/me, #/profile and #/inbox working under their new names", async () => {
     stubServer({ profile: true });
     for (const [hash, title] of [["#/me", "My Resume"], ["#/profile", "Search Settings"], ["#/inbox", "Notifications"]] as const) {
@@ -171,8 +158,9 @@ describe("App", () => {
     expect(within(tabs).getAllByRole("link").map((t) => t.textContent)).toEqual(["Activity", "Settings", "How they work", "Missions"]);
     expect(within(tabs).getByRole("link", { name: "Missions" })).toHaveAttribute("aria-current", "page");
     // The Missions page is inside, with its content and no title of its own.
-    expect(await screen.findByRole("heading", { level: 2, name: /Claude.s peak hours/ })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 2, name: /The missions/ })).toBeInTheDocument();
+    // Claude's peak hours moved to the Schedule tab of Search Settings (PRD 25.10): the page has the missions.
+    expect(await screen.findByRole("heading", { level: 2, name: /The missions/ })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 2, name: /Claude.s peak hours/ })).toBeNull();
     expect(screen.queryByRole("heading", { level: 1, name: "Missions" })).toBeNull();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     // The bar marks Agent Settings, and the address stays #/missions.
@@ -214,14 +202,14 @@ describe("App", () => {
     expect(await pipeline()).toBeInTheDocument();
   });
 
-  it("Search Settings opens on Where to look, and has the parts in order: Where to look, What to look for, Hard pass, Prioritization, Also sent to agents, About", async () => {
+  it("Search Settings opens on Where to look, and has the parts in order: Where to look, Schedule, What to look for, Hard pass, Prioritization, About", async () => {
     stubServer({ profile: true });
     render(<App />);
     await pipeline();
     fireEvent.click(within(screen.getByRole("navigation", { name: "Pages" })).getByRole("button", { name: "Search Settings" }));
     const rail = await screen.findByRole("navigation", { name: "Search Settings" });
     expect(within(rail).getAllByRole("button").map((t) => t.textContent)).toEqual(
-      ["Where to look", "What to look for", "Hard pass", "Prioritization", "Also sent to agents", "About"],
+      ["Where to look", "Schedule", "What to look for", "Hard pass", "Prioritization", "About"],
     );
     expect(within(rail).getByRole("button", { name: "Where to look" })).toHaveAttribute("aria-pressed", "true");
     expect(window.location.hash).toBe("#/profile");

@@ -27,45 +27,114 @@ COUNTRY_CODE = {"Canada": "CA", "Germany": "DE", "India": "IN", "Israel": "IL", 
 
 #: Countries, with the regions and cities postings most often name instead of the country.
 ABROAD: dict[str, tuple[str, ...]] = {
-    "Canada": ("Canada", "Ontario", "Quebec", "British Columbia", "Alberta", "Manitoba", "Nova Scotia", "Toronto",
-               "Vancouver", "Montreal", "Calgary", "Ottawa"),
+    # A name that is also a US town or state (Georgia, Lebanon, Peru IN, Victoria, Valencia CA, Santiago, Athens,
+    # Cairo, Vienna, Moscow, Lima) is never listed bare: the country's own name carries it. The three-letter words are
+    # ISO country codes, matched as whole upper-case tokens only (`_compiled`), never a two-letter state code.
+    "Canada": ("Canada", "Ontario", "Quebec", "Quebec City", "British Columbia", "Alberta", "Manitoba", "Nova Scotia",
+               "Saskatchewan", "Toronto", "Vancouver", "Montreal", "Montral", "Calgary", "Ottawa", "Mississauga",
+               "Halifax", "Winnipeg", "Edmonton", "Saskatoon", "QC"),
     "Mexico": ("Mexico", "Ciudad de México", "Guadalajara", "Monterrey"),
     "United Kingdom": ("United Kingdom", "UK", "England", "Scotland", "Wales", "Northern Ireland", "London",
-                       "Manchester", "Edinburgh", "Birmingham, UK"),
-    "Ireland": ("Ireland", "Dublin"),
+                       "Manchester", "Edinburgh", "Birmingham, UK", "Nottingham", "Derby", "Welwyn", "Glasgow",
+                       "Cardiff", "Belfast", "GBR"),
+    "Ireland": ("Ireland", "Dublin", "IRL"),
     "India": ("India", "Bengaluru", "Bangalore", "Hyderabad", "Pune", "Chennai", "Mumbai", "Gurugram", "Gurgaon",
-              "Noida", "New Delhi", "Haryana", "Karnataka", "Maharashtra", "Telangana", "Tamil Nadu", "Kolkata"),
+              "Noida", "New Delhi", "Haryana", "Karnataka", "Maharashtra", "Telangana", "Tamil Nadu", "Kolkata",
+              "IND"),
     "Philippines": ("Philippines", "Manila", "Cebu", "Taguig", "Makati"),
     "Australia": ("Australia", "Sydney", "Melbourne", "Brisbane", "Perth", "New South Wales", "Victoria, AU"),
-    "New Zealand": ("New Zealand", "Auckland", "Wellington"),
-    "Germany": ("Germany", "Deutschland", "Berlin", "Munich", "München", "Frankfurt", "Hamburg"),
-    "France": ("France", "Paris"),
-    "Spain": ("Spain", "Madrid", "Barcelona"),
-    "Portugal": ("Portugal", "Lisbon"),
-    "Netherlands": ("Netherlands", "Amsterdam"),
-    "Belgium": ("Belgium", "Brussels"),
-    "Switzerland": ("Switzerland", "Zurich", "Zürich", "Geneva"),
-    "Italy": ("Italy", "Milan", "Rome"),
-    "Poland": ("Poland", "Warsaw", "Krakow", "Kraków"),
-    "Romania": ("Romania", "Bucharest"),
-    "Sweden": ("Sweden", "Stockholm"),
-    "Denmark": ("Denmark", "Copenhagen"),
+    "New Zealand": ("New Zealand", "Auckland", "Wellington", "NZL"),
+    "Germany": ("Germany", "Deutschland", "Berlin", "Munich", "München", "Frankfurt", "Hamburg", "Mannheim",
+                "Stuttgart", "Cologne", "Köln", "Düsseldorf", "Dusseldorf", "Leipzig", "Dresden", "DEU"),
+    "France": ("France", "Paris", "FRA"),
+    "Spain": ("Spain", "Madrid", "Barcelona", "ESP"),
+    "Portugal": ("Portugal", "Lisbon", "PRT"),
+    "Netherlands": ("Netherlands", "Amsterdam", "Rotterdam", "NLD"),
+    "Belgium": ("Belgium", "Brussels", "BEL"),
+    "Switzerland": ("Switzerland", "Zurich", "Zürich", "Geneva", "CHE"),
+    "Italy": ("Italy", "Milan", "Rome", "ITA"),
+    "Poland": ("Poland", "Warsaw", "Krakow", "Kraków", "POL"),
+    "Romania": ("Romania", "Bucharest", "ROU"),
+    "Sweden": ("Sweden", "Stockholm", "SWE"),
+    "Denmark": ("Denmark", "Copenhagen", "DNK"),
     "Norway": ("Norway", "Oslo"),
     "Finland": ("Finland", "Helsinki"),
-    "Israel": ("Israel", "Tel Aviv"),
+    "Israel": ("Israel", "Tel Aviv", "ISR"),
     "United Arab Emirates": ("United Arab Emirates", "UAE", "Dubai", "Abu Dhabi"),
-    "Singapore": ("Singapore",),
-    "Japan": ("Japan", "Tokyo"),
-    "China": ("China", "Shanghai", "Beijing", "Shenzhen"),
+    "Singapore": ("Singapore", "SGP"),
+    "Japan": ("Japan", "Tokyo", "JPN"),
+    "China": ("China", "Shanghai", "Beijing", "Shenzhen", "CHN"),
     "Hong Kong": ("Hong Kong",),
-    "South Korea": ("South Korea", "Seoul"),
-    "Brazil": ("Brazil", "São Paulo", "Sao Paulo"),
-    "Argentina": ("Argentina", "Buenos Aires"),
-    "Colombia": ("Colombia", "Bogotá", "Bogota", "Medellín"),
+    "South Korea": ("South Korea", "Seoul", "KOR"),
+    "Brazil": ("Brazil", "São Paulo", "Sao Paulo", "BRA"),
+    "Argentina": ("Argentina", "Buenos Aires", "ARG"),
+    "Colombia": ("Colombia", "Bogotá", "Bogota", "Medellín", "Cartagena"),
     "Costa Rica": ("Costa Rica",),
-    "South Africa": ("South Africa", "Cape Town", "Johannesburg"),
+    "South Africa": ("South Africa", "Cape Town", "Johannesburg", "ZAF"),
+    "Hungary": ("Hungary", "Budapest", "HUN"),
+    "Indonesia": ("Indonesia", "Jakarta", "Batam", "IDN"),
+    "Thailand": ("Thailand", "Bangkok", "Rayong", "THA"),
+    "Malaysia": ("Malaysia", "Kuala Lumpur", "Selangor", "Penang", "MYS"),
+    "Vietnam": ("Vietnam", "Viet Nam", "Hanoi", "Ho Chi Minh", "HoChiMinhCity", "Saigon", "VNM"),
+    "Serbia": ("Serbia", "Belgrade", "SRB"),
+    "Bulgaria": ("Bulgaria", "BGR"),
+    "Czech Republic": ("Czech Republic", "Czechia", "Prague", "CZE"),
+    "Austria": ("Austria", "Wien", "AUT"),
+    "Turkey": ("Turkey", "Türkiye", "Istanbul", "Ankara", "TUR"),
+    "Taiwan": ("Taiwan", "Taipei", "TWN"),
+    "Greece": ("Greece", "GRC"),
+    "Ukraine": ("Ukraine", "Kyiv", "Kiev", "UKR"),
+    "Chile": ("Chile", "CHL"),
+    "Peru": ("Peru",),
+    "Egypt": ("Egypt", "EGY"),
+    "Saudi Arabia": ("Saudi Arabia", "Riyadh", "Jeddah", "SAU"),
+    "Qatar": ("Qatar", "Doha", "QAT"),
+    "Kenya": ("Kenya", "Nairobi"),
+    "Nigeria": ("Nigeria", "Lagos", "NGA"),
+    "Croatia": ("Croatia", "Zagreb", "HRV"),
+    "Slovakia": ("Slovakia", "Bratislava", "SVK"),
+    "Slovenia": ("Slovenia", "Ljubljana", "SVN"),
+    "Lithuania": ("Lithuania", "Vilnius", "LTU"),
+    "Latvia": ("Latvia", "Riga", "LVA"),
+    "Estonia": ("Estonia", "Tallinn"),
+    "Luxembourg": ("Luxembourg", "LUX"),
+    "Sri Lanka": ("Sri Lanka", "Colombo"),
+    "Pakistan": ("Pakistan", "Karachi", "Lahore", "Islamabad"),
+    "Bangladesh": ("Bangladesh", "Dhaka"),
+    "Uruguay": ("Uruguay", "Montevideo"),
     "EMEA": ("EMEA", "APAC", "LATAM"),
 }
+
+#: Words in a country's list that are also US towns: one counts for the country only when the place gives the
+#: country another way (its name, its ISO code or another word of its list), never alone or beside a US state code
+#: ("Manchester", "Manchester, NH"). Bigger names (London, Paris, Berlin, Dublin, Rome, Madrid) stay abroad when bare.
+AMBIGUOUS: dict[str, tuple[str, ...]] = {
+    "United Kingdom": ("Manchester", "Derby", "Nottingham"),
+    "Australia": ("Perth",),
+}
+#: A province's name that is also a US town: with only the country's code beside it, as a US state's ("Ontario, CA"),
+#: it is the town. The name alone, or with any other word of the country's list, stays the country's.
+_CODE_AMBIGUOUS: dict[str, tuple[str, ...]] = {"Canada": ("Ontario",)}
+
+
+@functools.cache
+def _firm_words(country: str) -> tuple[str, ...]:
+    """The country's words that name it without help: its list less the ambiguous towns."""
+    skip = {w.lower() for w in AMBIGUOUS.get(country, ())}
+    return tuple(w for w in ABROAD[country] if w.lower() not in skip)
+
+
+def _names_country(text: str, country: str) -> bool:
+    """Whether the place names `country`, the ambiguous words aside (see AMBIGUOUS)."""
+    code = COUNTRY_CODE.get(country)
+    soft = _CODE_AMBIGUOUS.get(country, ())
+    words = tuple(w for w in _firm_words(country) if w not in soft)
+    if _has(text, words):
+        return True
+    if not _has(text, soft):
+        return False
+    # Only the province's name is there: a country code that is a US state's code ("CA") makes it that state's town.
+    return not (code and code in _TAIL_CODE.findall(text))
 
 
 @functools.lru_cache(maxsize=2048)
@@ -102,11 +171,12 @@ def abroad(location: str | None, allowed: list[str]) -> str | None:
     # A place that names another country is abroad: "Berlin, DE" is Germany, not Delaware. It is not when it also says
     # the United States in words ("Canada or the United States"), or ends in a state's code that is not that country's
     # own ("Manchester, NH").
-    for country, words in ABROAD.items():
+    for country in ABROAD:
         if country.lower() in allowed_l:
             continue
-        if _has(text, words):
-            if any(_has(text, ABROAD.get(a, (a,))) for a in allowed if a.lower() != country.lower()):
+        if _names_country(text, country):
+            others = [a for a in allowed if a.lower() != country.lower()]
+            if any(_has(text, _firm_words(a) if a in ABROAD else (a,)) for a in others):
                 return None
             if us_allowed and (says_us(text) or _other_state_code(text, country)):
                 return None

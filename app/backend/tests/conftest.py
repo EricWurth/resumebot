@@ -4,6 +4,8 @@ instead of sent). The process engine's own tests are the package's (app/packages
 
 import gc
 import os
+import signal
+import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -30,6 +32,7 @@ from tests.support import (
     js,  # noqa: F401  (a fixture, used by name)
     offline_internet,
     open_internet,
+    page_browser_loops_that_end_with_the_block,
     pin_clock,
     schema_template,  # noqa: F401  (a fixture `js` asks for)
 )
@@ -50,6 +53,86 @@ def roles_are_sourced_unless_the_test_says_not(mapper, connection, target):
 
 
 @pytest.fixture(autouse=True)
+def _no_console_signals(monkeypatch):
+    """On Windows os.kill(pid, 0), CTRL_C_EVENT and CTRL_BREAK_EVENT are console control events that reach every
+    process on the console (found 2026-12-03: one such probe ended the nightly check's whole tree). A test that
+    would send one fails instead; every other call passes through."""
+    if sys.platform != "win32":
+        yield
+        return
+    real_kill = os.kill
+    console = {0, signal.CTRL_C_EVENT, signal.CTRL_BREAK_EVENT}  # type: ignore[attr-defined]
+
+    def guarded(pid, sig):
+        if sig in console:
+            raise AssertionError(f"os.kill({pid}, {int(sig)}) on Windows is a console-wide control event")
+        return real_kill(pid, sig)
+
+    monkeypatch.setattr(os, "kill", guarded)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_ready_notes_between_tests():
+    """The browser queue's notes of the groups it has an item ready in (`groups.set_ready`, the kanban rule) are
+    process-wide: one test's note must not make a later test's board turn stand back (found merging 2.52.0: a
+    paced-clock test hung because an earlier test's note read as live under the fake clock)."""
+    from app.jobsearch.fetch import groups
+
+    groups._READY.clear()
+    yield
+    groups._READY.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_host_pace():
+    """A host's pace is kept for the whole event loop (`polite._HostPace`); the tests share a loop and fake their own
+    clocks, so each starts with no host having been asked. Here, not in a folder's conftest: tests of sites, the
+    database and the builders build a Fetcher too, and a pace left by one made the next really sleep."""
+    from app.jobsearch.fetch import host_clock, polite
+
+    polite._HOST_PACE.clear()
+    host_clock.reset()
+    yield
+    polite._HOST_PACE.clear()
+    host_clock.reset()
+
+
+@pytest.fixture(autouse=True)
+def the_nights_downloads_start_at_nothing():
+    """The night's download counts (`fetch/traffic.py`) and the refusal log's search day (`fetch/refusal_log.py`) are
+    module state. A test that reads begins and ends with none, so no summary a test builds carries another test's
+    downloads. The log's day is forgotten too: `groups.begin` resets the counts only when the search day changes, so a
+    day left by an earlier test in the same worker kept the requests a test made before its night began (7 plain
+    requests in a folder run, 5 alone)."""
+    from app.jobsearch.fetch import refusal_log, traffic
+
+    def forget() -> None:
+        refusal_log._night = None
+        refusal_log._hosts.clear()
+        refusal_log._systems.clear()
+        refusal_log._gone.clear()
+        # the counters are never reset by a night (2.48.0): a test starts them at nothing itself
+        traffic._plain[:] = [0, 0]
+        traffic._unchanged[0] = 0
+        traffic._pages[:] = [0, 0]
+        traffic.new_night()
+
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
+def the_page_browser_waits_no_gap_unless_a_test_says_otherwise(monkeypatch):
+    """The page browser's gap between two page loads (`camoufox.gap_seconds`, 5 to 12 s) is zero in tests, as
+    `SETTLE_SECONDS` is; `test_camoufox_page_gap.py` sets it itself."""
+    from app.jobsearch.browser import camoufox
+
+    monkeypatch.setattr(camoufox, "gap_seconds", lambda: 0.0)
+
+
+@pytest.fixture(autouse=True)
 def the_owners_zone_is_utc_and_the_unique_mark_starts_over(monkeypatch):
     """Clock pin: the owner's zone is UTC in every test, whatever `JOBSEARCH_TIMEZONE` or the
     machine's own settings file says, so no test's answer depends on where it runs (a test of a zone names its own, and
@@ -59,19 +142,23 @@ def the_owners_zone_is_utc_and_the_unique_mark_starts_over(monkeypatch):
     from app import timeutil
 
     monkeypatch.setattr(timeutil.settings, "timezone", "UTC")
+    monkeypatch.setattr(timeutil, "_chosen_zone", "")
     monkeypatch.setattr(timeutil, "_last_unique", datetime.min.replace(tzinfo=UTC))
 
 
-@pytest.fixture(autouse=True)
-def no_test_writes_the_users_environment(monkeypatch):
-    """`resumebot init` sets the data folder variable for the user on Windows (the registry). No test does that for
-    real: this one raises, so a test that needs the call replaces it with a recorder of its own."""
+@pytest.fixture(autouse=True, scope="session")
+def no_test_writes_the_users_environment():
+    """`resumebot init` sets the data folder variable for the user on Windows (the registry). No test or fixture does
+    that for real: this one raises, so a test that needs the call replaces it with a recorder of its own. It is
+    session-wide so a module-scoped fixture is made under it too (one wrote the real variable, found 2026-12-07)."""
     from app import setup_cli
 
     def refused(name, value):
         raise OSError("tests never write the user's environment")
 
-    monkeypatch.setattr(setup_cli, "_set_user_variable", refused)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(setup_cli, "_set_user_variable", refused)
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -116,6 +203,19 @@ def the_clock_says_noon(monkeypatch):
 
 
 @pytest.fixture
+def map_window_open(monkeypatch):
+    """The off hours are open for the whole test, and so is the time a map and a recording wait for: a map and a
+    recording go in the owner's off hours (the owner, 2026-11-24: the map window is gone, a map step runs at any off
+    hour), the owner's too (2026-11-23: "if i add a site, or ask you to add it, it waits until midnight"; PRD 52.9),
+    so a
+    test whose subject is what is done with one asks for it with `pytest.mark.usefixtures("map_window_open")`; a test of
+    the hours themselves sets `night.in_ticked` after it."""
+    from app.jobsearch.work import hours as night
+
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)
+
+
+@pytest.fixture
 def the_queue_is_made_before_a_hand_out(monkeypatch):
     """The browser's queue is made (forced, as the work queue's `browser.reconcile` makes it) before each call of the
     door's `next_item` and of the code worker's `code_take`. The calls make nothing themselves: in the app the to-do has
@@ -133,10 +233,10 @@ def the_queue_is_made_before_a_hand_out(monkeypatch):
         await db.release_if_free(session)
         return await real_next_item(session, owner, now)
 
-    async def code_take(session, owner, sid, now=None):
+    async def code_take(session, owner, sid, now=None, only=None):
         await bq.refresh(session, owner, now)
         await db.release_if_free(session)
-        return await real_code_take(session, owner, sid, now)
+        return await real_code_take(session, owner, sid, now, only)
 
     monkeypatch.setattr(bd, "next_item", next_item)
     monkeypatch.setattr(bd, "code_take", code_take)
@@ -220,6 +320,17 @@ def reads_no_web(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def robots_answers_are_not_kept_between_tests():
+    """The app keeps each host's robots.txt answer for a day, for every fetcher (`polite.forget_robots`); a test starts
+    with none kept, and leaves none for the next."""
+    from app.jobsearch.fetch import polite
+
+    polite.forget_robots()
+    yield
+    polite.forget_robots()
+
+
+@pytest.fixture(autouse=True)
 def deck_employer_research_off(monkeypatch):
     """A role going on deck queues its employer's research, and the deck's read waits for it a short while
     (`employer_research.queue_for_deck`). The tests of the analysis flow run without that;
@@ -230,38 +341,37 @@ def deck_employer_research_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def haiku_reads_off(monkeypatch):
-    """The gate-facts step's short Haiku read is on in the app (`gate_facts.HAIKU_READS`), and a role that waits for it
-    is held back from the analyst. The tests of the analysis flow run without it; tests/jobsearch/test_gate_facts.py
-    turns it on where it tests the read."""
+def haiku_reads_off(request, monkeypatch):
+    """The gate-facts step's short read by a small model is on in the app (the owner's setting,
+    `Settings.small_model_reads_facts`, read by `gate_facts.small_model_reads`), and a role that waits for it is held
+    back from the analyst. The tests of the analysis flow run without it; tests/jobsearch/test_gate_facts.py turns it on
+    where it tests the read, and a test module that sets `real_short_read_setting = True` runs the setting itself."""
     from app.jobsearch.gating import gate_facts
 
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", False)
+    if not getattr(request.module, "real_short_read_setting", False):
+        monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: False)
 
 
 @pytest.fixture(autouse=True)
-def go_reaches_no_mail_and_no_chrome(monkeypatch):
-    """Go checks each role before its tab opens (`go_checks.py`): the owner's mail and the posting. No test reaches the
+def go_reaches_no_mail_and_no_browser(monkeypatch):
+    """Go checks each role before its links open (`go_checks.py`): the owner's mail and the posting. No test reaches the
     mail (there is no mail login: none is saved), and the posting is read through `polite.make` (`reads_no_web`), so
     each posting counts as open, unless a test of the checks puts its own answers in."""
-    from app.jobsearch.browser import go_checks
-
-    go_checks._prechecked.clear()
-    # Nor the machine's own Chrome: the browser is "up", every page it is asked for is unreadable, and Go's window is a
-    # stand-in that opens nothing (tests.support.fake_go_window).
-    from app.jobsearch.browser import code as browser_code
+    # Nor the machine's own browser: Go's launch is a stand-in that opens nothing (tests.support.fake_open_links).
     from app.jobsearch.browser import go as apply_go
-    from tests.support import fake_go_window
+    from app.jobsearch.browser import go_checks
+    from tests.support import fake_open_links
 
-    async def up() -> str:
-        return ""
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links([]))
+
+    # Nor the page browser: a page code cannot tell is asked of it (`go_checks.browser_page`), and in a test it is
+    # unavailable, so the page says nothing and the posting counts as open, unless a test puts its own pages in.
+    from app.jobsearch.browser import code as browser_code
 
     async def no_page(link):
         raise browser_code.BrowserUnavailable("no browser in tests")
 
-    monkeypatch.setattr(go_checks, "start_browser", up)
     monkeypatch.setattr(go_checks, "browser_page", no_page)
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window([]))
 
 
 @pytest.fixture(autouse=True)
@@ -277,6 +387,26 @@ async def go_starts_fresh_and_leaves_nothing_running():
 
 
 @pytest.fixture(autouse=True)
+async def page_browsers_leave_nothing_running():
+    """A shared page browser a test started (a fake one) keeps its sample, memory look and idle close running on the
+    tests' one event loop; they end with the test, so none wakes in a later one (one spun for good where the later test
+    made `asyncio.sleep` return at once, and the whole check hung). The work is
+    `tests.support.page_browser_loops_that_end_with_the_block`, which a test of its own pins."""
+    async with page_browser_loops_that_end_with_the_block():
+        yield
+
+
+@pytest.fixture(autouse=True)
+async def asks_run_apart_end_with_their_test():
+    """An ask nobody waits for runs as a task of its own in the one-program app (`engine_asks.run_apart`): none outlives
+    its test, so none writes to the database of the next."""
+    yield
+    from app.jobsearch.work import engine_asks
+
+    await engine_asks.settled()
+
+
+@pytest.fixture(autouse=True)
 def launch_takes_its_turn_where_it_is_asked(monkeypatch):
     """Launch (`browser/go.py`) asks the work queue's dispatcher for a turn and waits for it (`schedule.pipeline_turn`).
     No test runs a dispatcher unless it says so, so nothing would answer and Launch would wait out its whole wait. In a
@@ -286,30 +416,11 @@ def launch_takes_its_turn_where_it_is_asked(monkeypatch):
     from app.jobsearch.loops import schedule
 
     async def turn(owner: str) -> None:
-        await schedule.pipeline_pass(owner)
+        if not apply_go._held():  # a held app asks for no turn, as the real one
+            await schedule.pipeline_pass(owner)
 
+    turn.real = apply_go._turn  # type: ignore[attr-defined]  # the held tests put the real one back
     monkeypatch.setattr(apply_go, "_turn", turn)
-
-
-@pytest.fixture(autouse=True)
-def tests_never_reach_the_browser_bridge(monkeypatch):
-    """The tab register closes tabs by asking the browser bridge (`tab_register.bridge_post`), which in a running
-    install
-    is the live one. No test reaches it: every ask is kept (the fixture's value) and answered as a bridge that closed
-    what it was told to and found nothing gone, unless a test of the register answers differently."""
-    from app.jobsearch.browser import tabs as tab_register
-
-    asks: list[tuple[str, dict]] = []
-
-    async def bridge_post(path: str, body: dict) -> dict | None:
-        asks.append((path, body))
-        if path == "/tabs/close":
-            return {"closed": len(body.get("targets") or [])}
-        return {"closed": 0, "gone": []}
-
-    monkeypatch.setattr(tab_register, "bridge_post", bridge_post)
-    monkeypatch.setattr(tab_register, "_go_rows", False)
-    return asks
 
 
 @pytest.fixture(autouse=True)
@@ -330,14 +441,6 @@ def tests_call_as_host_test(monkeypatch):
     from app.settings import settings
 
     monkeypatch.setattr(settings, "allowed_hosts", "test")
-
-
-@pytest.fixture(autouse=True)
-def no_packet_folder(monkeypatch):
-    """A packet folder named in the machine's own settings file must not receive the tests' packets."""
-    from app.settings import settings
-
-    monkeypatch.setattr(settings, "packet_dir", "")
 
 
 @pytest.fixture(autouse=True)
@@ -381,7 +484,7 @@ def off_peak_clock(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def always_off_hours_and_counts_fresh(monkeypatch):
-    """The pool starts work of its own only in the owner's off hours (night.in_off_hours), which read the wall clock
+    """The pool starts work of its own only in the owner's off hours (night.in_ticked), which read the wall clock
     when no time is given: without a time a test is in off hours, so it never depends on the hour it runs. A test of the
     window passes the time. The page's waiting counts are kept 30 seconds (`pool.COUNTS_FOR`): no test keeps them."""
     from datetime import timedelta
@@ -389,8 +492,12 @@ def always_off_hours_and_counts_fresh(monkeypatch):
     from app.jobsearch.pool import core as pool
     from app.jobsearch.work import hours as night
 
-    in_off_hours = night.in_off_hours
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: True if now is None else in_off_hours(s, now))
+    # The same for the grid (`night.in_ticked`, docs/PRD.md 25.10): everything the schedule starts keeps to a ticked
+    # hour, and with no time given a test is in one, so it never depends on the hour it runs. A test of the grid passes
+    # the time.
+    in_ticked = night.in_ticked
+    monkeypatch.setattr(
+        night, "in_ticked", lambda s, mission, now=None: True if now is None else in_ticked(s, mission, now))
     monkeypatch.setattr(pool, "COUNTS_FOR", timedelta(0))
     pool._counts.clear()
 
@@ -416,6 +523,35 @@ def browser_work_starts_fresh(monkeypatch):
     session_kinds.forget()  # the kinds just handed nothing (the backstop)
     dispatcher.forget()
     monkeypatch.setattr(bp, "gap", lambda: timedelta(seconds=8))
+    from app.jobsearch.fetch import natural
+    monkeypatch.setattr(natural, "GAP_SECONDS", (8.0, 8.0))  # the natural pace: 8 seconds, and no break
+    monkeypatch.setattr(natural, "BREAK_EVERY", (10**9, 10**9))
+    from app.jobsearch.fetch import polite
+
+    class Midpoint:  # a plain read waits exactly its pace; test_natural_pace.py draws the random one
+        @staticmethod
+        def uniform(low, high):
+            return (low + high) / 2
+
+    monkeypatch.setattr(polite, "RNG", Midpoint())
+    import time
+
+    from app.jobsearch.fetch import groups
+
+    # A wait of the fetcher's or the page browser's (`groups.sleep`) takes no real time in a test, and moves a clock of
+    # its own on instead (`groups.now`): with the real clock left running, a loop that waits until its floor has
+    # passed (`fetch/host_clock.py`, 5 to 12 seconds each) spun for the whole floor, 44 s in one test and 14 s in
+    # another. A test that fakes `groups.now` itself does so after this and is as it was.
+    ahead = [time.monotonic()]
+
+    async def no_wait(seconds):
+        ahead[0] += max(0.0, seconds or 0.0)
+
+    monkeypatch.setattr(groups, "now", lambda: ahead[0])
+    monkeypatch.setattr(groups, "sleep", no_wait)
+    monkeypatch.setattr(groups, "ACTIVE", None)
+    groups._NIGHTS.clear()
+    groups._DEFAULT.clear()
     yield
     for kept in (bq._stall_logged,
                  pool._in_window,
@@ -594,3 +730,16 @@ def fake_starts():
         yield recorder
     finally:
         engine_calls.install(before)
+
+
+@pytest.fixture(autouse=True)
+def light_checks_off(monkeypatch):
+    """A failed page read is followed by one ping of the host (`fetch/light_check.py`). Tests that do not mean to
+    exercise it make none (the offline fetcher would answer every check as a site down and, after three, pause reading);
+    `tests/jobsearch/test_light_check.py` turns it on."""
+    from app.jobsearch.fetch import light_check
+
+    light_check.reset()
+    monkeypatch.setattr(light_check, "on", False)
+    yield
+    light_check.reset()

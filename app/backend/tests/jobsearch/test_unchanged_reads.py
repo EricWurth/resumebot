@@ -113,7 +113,7 @@ async def test_a_read_that_changes_nothing_the_cleaner_reads_keeps_no_copy_wakes
         js, sliced):
     """Thousands of raw rows a night were written for postings whose only change
     was a count the cleaner never reads, and each woke the role's settle and its re-rank. The index row still takes
-    the read: last seen moves, a posting that was Not checked or closed is open again."""
+    the read: a posting that was Not checked or closed is open again; last seen is not moved (the owner, 2026-11-24)."""
     acme_id, _role = await _first_read(sliced)
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
@@ -122,7 +122,7 @@ async def test_a_read_that_changes_nothing_the_cleaner_reads_keeps_no_copy_wakes
     counts = await _read_again(acme_id, sliced, _listed(applicants=7))
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
-        assert (posting.last_seen, posting.closed_at, posting.not_checked_at) == (LATER, None, None)
+        assert (posting.last_seen, posting.closed_at, posting.not_checked_at) == (NIGHT, None, None)
     assert counts["reopened"] == 1
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (1, 1), "no raw row and no copy"
     assert await _woken_by_a_copy() == [], "no role is woken for a copy that was not made"
@@ -137,6 +137,8 @@ async def test_a_volatile_count_that_moves_every_night_adds_no_row_after_the_fir
 
 
 # Each input the cleaner reads, changed (a value that is another, one that is gone): a copy is kept and the role woken.
+# (A text that is gone is not one: an item that says none keeps the text the posting held, PRD 28.8a, in
+# test_list_without_texts.py.)
 CHANGED = {
     "title": {"title": "Head of Programs"},
     "company": {},  # given by the store's `company`, below
@@ -153,7 +155,6 @@ CHANGED = {
     "comp min gone": {"comp_min": None},
     "comp max gone": {"comp_max": None},
     "posted gone": {"posted": None},
-    "text gone": {"text": None},
 }
 
 
@@ -241,11 +242,11 @@ async def _a_posting_that_holds(kind: str) -> uuid.UUID:
     """A posting the index knows whose only raw row is a detail answer, or the text it held before copies were kept."""
     async with db.session_factory()() as session:
         acme = await _acme(session)
-        await _store(session, acme, _listing(_posting(ext_id="1", title="Programs Lead", location="Remote",
-                                                      text=TEXT if kind == "legacy" else None)))
+        await _store(session, acme, _listing(_posting(ext_id="1", title="Programs Lead", location="Remote")))
         posting = (await session.scalars(select(JobPosting))).one()
         if kind == "legacy":
-            assert await raw_copies.keep_legacy(session, OWNER, NIGHT) == 1
+            # a text the app holds: a `legacy` row
+            assert await raw_copies.keep_text(session, posting, TEXT, NIGHT) == 1
         else:
             await raw_copies._keep_report(session, posting, {"page": 1}, reader="code:text", text=TEXT,
                                          kind=raw_copies.DETAIL, content_type="text/plain", now=NIGHT)
@@ -294,7 +295,7 @@ async def test_a_report_a_detail_answer_and_a_reported_item_are_kept_whatever_th
         for n in (1, 2):
             more = Detailed(text=TEXT)
             more.raw = {"id": 1, "content": TEXT, "views": n}
-            assert await hold.hold(session, posting, hold.answer(more), copy_text=TEXT, now=LATER) == 1
+            assert await hold.hold(session, posting, hold.answer(more), put=hold.Put(TEXT, hold.KEEP), now=LATER) == 1
         await session.commit()
     assert [r.kind for r in await _raw()] == ["item", "item", "detail", "item", "detail", "detail", "detail"]
 

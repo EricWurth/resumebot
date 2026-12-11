@@ -221,10 +221,12 @@ def may_name_a_role(seen: Seen) -> bool:
         not _sent_from(seen, JOB_BOARDS) or _OWN_APPLICATION.search(seen.subject) is not None)
 
 
-def worth_reading(seen: Seen, employer_keys: list[str] = ()) -> bool:  # pyright: ignore[reportArgumentType]
+def worth_reading(seen: Seen, employer_keys: list[str] = (),  # pyright: ignore[reportArgumentType]
+                  invite: bool = False) -> bool:
     """From the header alone: whether the start of the message is worth fetching. A job system's mail, a subject with a
-    job word, or a sender whose address names an employer of a role the owner has. Never anything else."""
-    if from_a_system(seen) or _JOB_SUBJECT.search(seen.subject):
+    job word, a sender whose address names an employer of a role the owner has, or a mail the server found by its
+    calendar invite (`invite`, docs/PRD.md 14.3). Never anything else."""
+    if invite or from_a_system(seen) or _JOB_SUBJECT.search(seen.subject):
         return True
     sender = re.sub(r"[^a-z0-9]", "", seen.sender_key.split("@")[-1].split(".")[0])
     return any(len(k.replace(" ", "")) >= 4 and k.replace(" ", "") in sender for k in employer_keys)

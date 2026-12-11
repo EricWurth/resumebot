@@ -15,14 +15,12 @@ from app.jobsearch.factory import build_app
 from app.settings import APP_NAME, VERSION
 
 #: The routes the engine serves besides `/health`: the lane doors (hand-out, instructions, context, heartbeat, drain,
-#: busy, tabs and reconcile, capabilities, seat). `/mcp` and `/mcp-browser` are the engine's mounts (`engine.DOORS`).
+#: capabilities, seat). `/mcp` and `/mcp-browser` are the engine's mounts (`engine.DOORS`).
 LANE_DOORS = frozenset({
     "GET /api/v1/agent/work", "GET /api/v1/agent/instructions", "GET /api/v1/agent/context",
     "POST /api/v1/agent/heartbeat", "POST /api/v1/agent/browser/drain", "GET /api/v1/agent/browser/drain",
-    "GET /api/v1/agent/browser/busy", "GET /api/v1/agent/browser/tabs", "POST /api/v1/agent/browser/tabs",
-    "DELETE /api/v1/agent/browser/tabs/{target_id}", "POST /api/v1/agent/browser/tabs/release",
-    "POST /api/v1/agent/browser/tabs/reconcile", "POST /api/v1/agent/capabilities", "POST /api/v1/agent/seat/take",
-    "POST /api/v1/agent/seat/{run_id}/answer",
+    "POST /api/v1/agent/capabilities", "POST /api/v1/agent/seat/take",
+    "POST /api/v1/agent/seat/{run_id}/answer", "GET /api/v1/agent/session-settings", "POST /otlp/v1/logs",
 })
 
 
@@ -82,7 +80,7 @@ def test_a_router_moved_between_the_lists_moves_its_routes_and_only_those(monkey
     assert now_engine == before_engine | moved
 
 
-async def test_a_route_the_page_serves_answers_on_the_page_and_the_others_are_not_there():
+async def test_a_route_the_page_serves_answers_on_the_page_and_the_others_are_not_there(js):
     app = build_app("page")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost:8430") as client:
         served = await client.get("/api/v1/me")

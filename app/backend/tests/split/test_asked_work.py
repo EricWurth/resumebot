@@ -10,9 +10,7 @@ from app import db
 from app.inbox import service as inbox
 from app.jobsearch import page
 from app.jobsearch.factory import build_app
-from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import SearchRun
-from app.models.work import Task
 from tests.split import asked_support
 from tests.split.test_route_programs import _keys
 from tests.support import OWNER, load_profile
@@ -46,11 +44,11 @@ async def test_the_page_answers_a_decision_with_no_engine_and_rings_nothing_for_
 async def test_search_again_on_the_page_starts_the_search_in_the_page_and_knocks_for_it(js, monkeypatch):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
-        started = await run.start_round(session, OWNER, started_by="manual", focus="banks")
-        await run.fail_run(session, started, "The scout didn't finish this search, so it was closed. Search again.")
+        task = await inbox.raise_task(  # an old one: a failed search raises none any more (2.35.2)
+            session, OWNER, key="search:old:again", kind="search_failed", title="Search again?",
+            options=[{"id": "search_again", "label": "Search again"}, {"id": "not_now", "label": "Not now"}])
+        task_id = task.id
         await session.commit()
-        task_id = (await session.scalars(
-            select(Task.id).where(Task.owner == OWNER, Task.kind == "search_failed"))).one()
     asked_support.as_the_page(monkeypatch)  # after the set-up: from here the route runs as the page program
     with asked_support.the_engine(answers=False) as told:
         async with AsyncClient(transport=ASGITransport(app=page.app), base_url="http://test") as http:

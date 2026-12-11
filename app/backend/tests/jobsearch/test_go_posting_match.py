@@ -1,7 +1,8 @@
 """Go's main check, the posting held compared with the page (`posting_match.py`, `go_checks.compared`), and its quick
 signals: the one list of closed and missing phrases (`closed_words.py`) and a redirect to a page without the
-posting's id (`go_checks.moved_away`). Two tabs opened on "The page you are looking for doesn't exist." after the
-checks had called them open. Synthetic roles and pages only."""
+posting's id (`go_checks.moved_away`), as the page browser shows the page (`go_checks.page_verdict`, asked for a page
+code cannot tell, in Launch's order of 2026-11-24). Two tabs opened on "The page you are looking for doesn't exist."
+after the checks had called them open. Synthetic roles and pages only."""
 
 
 import pytest
@@ -13,7 +14,7 @@ from app.jobsearch.browser.code import Page
 from app.jobsearch.models import Opportunity
 from app.jobsearch.postings import closed_words
 from tests.jobsearch.test_go_checks import TODAY, _add, _packet, _roles, _trail, role
-from tests.support import OWNER, fake_go_window
+from tests.support import OWNER, fake_open_links
 
 SOURCE = "https://careers.example.test/jobs/48213/product-lead"
 POSTING = " ".join(
@@ -107,23 +108,6 @@ def test_a_page_other_than_the_one_its_text_came_from_is_not_judged_by_it():
     role = held()
     form = "https://apply.example.test/form/48213"
     assert go_checks.page_verdict(page(f"<h1>Careers</h1>{FILLER}", form), form, TODAY, role) == (go_checks.OPEN, "")
-
-
-async def test_the_browser_check_reads_the_source_page_when_the_apply_link_is_another(monkeypatch):
-    role = held(apply_url="https://apply.example.test/form/48213")
-    shown = {role.apply_url: page(f"<h1>{TITLE}</h1><form>Apply</form>", role.apply_url),
-             SOURCE: page(f"<h1>Careers</h1>{FILLER}")}
-
-    read = []
-
-    async def browser_page(link):
-        read.append(link)
-        return shown[link]
-
-    monkeypatch.setattr(go_checks, "browser_page", browser_page)
-    [(state, said)] = await go_checks._browse([(role, role.apply_url, go_checks.UNKNOWN)], TODAY)
-    assert SOURCE in read, "the source page is read when the apply link is another"
-    assert state == go_checks.UNKNOWN, "the source page lacks the posting: unreadable, not closed (was CLOSED)"
 
 
 # --- the phrases ------------------------------------------------------------------------------------------------------
@@ -347,14 +331,17 @@ async def test_a_changed_posting_is_flagged_on_its_history_and_opens(js, monkeyp
     opened: list[str] = []
     link = "https://careers.example.test/open/a"
     part = POSTING[: len(POSTING) // 3] + " ".join(f"new sentence {n} about other work" for n in range(60))
-    pages = {link: Page(url=link, status=200, html=f"<h1>Product Lead a</h1><p>{part}</p>")}
-    monkeypatch.setattr(go_checks, "start_browser", _chrome_up)
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window(opened, pages))
-    await _add(role("a", description=POSTING, source_url=link, go_check=go_checks.OPEN,
-                    go_checked_at=_now()))
+    shown = Page(url=link, status=200, html=f"<h1>Product Lead a</h1><p>{part}</p>")
+
+    async def browser_page(asked):
+        return shown
+
+    monkeypatch.setattr(go_checks, "browser_page", browser_page)  # code cannot tell: the page browser looks
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links(opened))
+    await _add(role("a", description=POSTING, source_url=link))
     await _packet("a")
     body = await apply_go.go(OWNER, poll=0, wait=0)
-    assert [o["title"] for o in body["opened"]] == ["Product Lead a"]
+    assert [o["title"] for o in body["opened"]] == ["Product Lead a"] and opened == [link]
     [line] = await _trail(go_checks.CHANGED_EVENT)
     assert "Posting changed" in line.sentence and "of the posting's text is on the page" in (line.detail or "")
     roles = await _roles()
@@ -362,28 +349,18 @@ async def test_a_changed_posting_is_flagged_on_its_history_and_opens(js, monkeyp
         "a changed posting is flagged, and the role opens all the same")
 
 
-async def test_go_opens_the_batch_in_the_apps_chrome_and_never_in_the_owners_own(js, monkeypatch):
-    opened: list[str] = []
-    launched: list[str] = []
-
-    async def open_links(links, pause=None):
-        launched.extend(links)
-
-    monkeypatch.setattr(go_checks, "start_browser", _chrome_up)
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window(opened))
-    monkeypatch.setattr(apply_go, "open_links", open_links)
-    await _add(role("a", go_check=go_checks.OPEN, go_checked_at=_now()))
-    await _packet("a")
-    body = await apply_go.go(OWNER, poll=0, wait=0)
-    assert opened == ["https://careers.example.test/open/a"] and launched == []
-    assert not any("your own Chrome" in n for n in body["notes"])
+@pytest.mark.parametrize(("link", "final", "closed"), [
+    ("https://www.brand-a.co.uk/jobs/48213", "https://careers.group-b.co.uk/search", False),
+    ("https://www.brand-a.co.uk/jobs/48213", "https://jobs.brand-a.co.uk/search", True),
+    ("https://www.brand-a.com.au/jobs/48213", "https://www.group-b.com.au/search", False),
+])
+def test_a_country_code_domain_is_one_site_per_name_not_one_site_for_the_whole_suffix(link, final, closed):
+    assert go_checks.moved_away(link, final) is closed
 
 
-async def _chrome_up():
-    return ""
-
-
-def _now():
-    from datetime import UTC, datetime
-
-    return datetime.now(UTC)
+def test_a_frame_from_another_host_under_the_same_country_suffix_is_foreign():
+    page_url = "https://www.brand-a.co.uk/jobs/1"
+    assert go_checks._framed('<iframe src="https://jobs.brand-a.co.uk/x"></iframe>', page_url)
+    assert not go_checks._framed('<iframe src="https://boards.group-b.co.uk/x"></iframe>', page_url)
+    assert not go_checks._framed('<iframe src="https://boards.group-b.com.au/x"></iframe>',
+                                 "https://www.brand-a.com.au/jobs/1")

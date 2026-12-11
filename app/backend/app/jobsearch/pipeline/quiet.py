@@ -1,13 +1,13 @@
-"""Three rules that end idle roles (docs/PRD.md 14.7, 15.1.8 and 15.1.9).
+"""One rule that ends idle roles (docs/PRD.md 14.7, 15.1.8), and the one way a posting that is gone ends a role.
 
-This module holds the first two, which are code with no Claude and no fetching:
+**No word came back.** An Applied role with no word for the owner's number of days (`Settings.no_reply_days`) moves to
+Gone Quiet, "No word came back" (`_rule_two`, code with no Claude and no fetching).
 
-1. **The posting went.** A role in any status before Applied, or Applied, whose posting the employer took down
-   moves to Gone Quiet, "The posting went", with the evidence in its history.
-2. **No word came back.** An Applied role with no word for the owner's number of days (`Settings.no_reply_days`) moves
-   to Gone Quiet, "No word came back".
-
-(The third, "Still worth it?", moved nothing by itself; its screen and routes are gone.)
+**The posting went is no rule of the night any more** (the owner, 2026-11-24: "We don't care if a posting is 'seen'
+until we go to apply. No reason to log that or recheck if its active if we aren't applying ot it."). The night's read
+no longer closes a posting a read did not list (`postings.store`), so nothing here moves a role because its board
+stopped listing it. A role ends for its posting going only where something looked at the posting for the role: its
+text read, a browser read of its page, or the check when it goes to apply (`end_gone`).
 
 **One way to end a role by rule: `end_role`.** It sets the status and the reason on the role, writes the history line
 and flushes, so the stage move, the classifier's history and the Pipeline's last-day changes all come from the
@@ -16,16 +16,9 @@ before-flush listener on the role (`models._record_stage_moves`), never from a b
 
 **A rule never moves a role the owner moved by hand since the evidence it acts on** (`hand_since`): the owner's
 `role_moved` (`placement.MOVED_EVENT`) and `packet_asked` lines, later than the evidence. A role the owner pulled back
-stays back for that closing; a posting that closes again later is a new closing. Rule 2 has no hand line of its own: it
+stays back for that closing. Rule 2 has no hand line of its own: it
 counts from the day the role became Applied, so a hand move into Applied starts the count again. A rule never moves a
 role back out of Gone Quiet either: the owner does that by hand.
-
-**Rule 1 reads only what the app read from the employer's own board** (a job system, or the employer's own site; never a
-job board, the owner's browser, or the posting the log keeps for a role), and only a read that could have returned the
-posting closes it (`postings.store`, docs/PRD.md 39.5): this module reads `closed_at` and adds nothing to it. A role
-moves when it has a closed posting that speaks and none that speaks is open or Not checked. The postings of a role are
-those linked to it and the employer's unlinked ones that carry one of the role's links (`same_role`): the link the app
-followed a role to is not always one a posting was linked by. It reads and writes no link.
 
 One run at a time for an owner (a named lock, `db.transaction_lock`, taken by `run`). **No role row is waited for.** A
 rule reads the roles in its stages with nothing locked, decides in memory, and locks only the roles it will move
@@ -36,25 +29,20 @@ browser queue's refresh, whose items hold a role `FOR KEY SHARE` in the order th
 write to those roles waiting.) Days are the owner's days. Services flush; the route (or the night's step) commits."""
 
 import logging
+import time
 import uuid
-from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import NamedTuple
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only
 
-from app import db, program
-from app.jobsearch import as_read, ats, off_turn, stages
-from app.jobsearch.employers.core import key_of
-from app.jobsearch.models import POSTING_NOT_FOUND, JobPosting, Opportunity, StageMove, posting_not_found
+from app import db, night_log, program
+from app.jobsearch import as_read, off_turn, stages
+from app.jobsearch.models import POSTING_NOT_FOUND, Opportunity, StageMove, posting_not_found
 from app.jobsearch.pipeline import placement
-from app.jobsearch.postings import coop as cooperating
-from app.jobsearch.postings import same_role, unbuilt
-from app.jobsearch.postings.coop import Cooperate
+from app.jobsearch.postings import unbuilt
 from app.jobsearch.profile import store as profile_store
 from app.models.work import TrailEvent
 from app.timeutil import owner_today, owner_zone
@@ -69,6 +57,8 @@ HAND_LINES = (placement.MOVED_EVENT, "packet_asked")
 POSTING_WENT_EVENT, NO_REPLY_EVENT = "posting_went", "no_reply"
 #: The history line a posting taken down by the employer leaves, when the role's own source said so (`end_gone`).
 REMOVED_EVENT = "posting_removed"
+#: What a note says of a role that stays where it is because Hard pass closes none whose posting went.
+_NOT_CLOSED = "and Hard pass is set not to close a role when its posting goes, so the role is not moved"
 #: The stages rule 1 acts on (Active Discussion and every Ended stage are left alone), and the one rule 2 acts on.
 RULE_ONE_STAGES = (*stages.PRE_APPLY, stages.APPLIED)
 RULE_TWO_STAGE = stages.APPLIED
@@ -76,21 +66,70 @@ RULE_TWO_STAGE = stages.APPLIED
 CHUNK = 2000
 
 
+#: The closure lines one pass writes before it says "and N more" (`closure.more`).
+CLOSURE_LINES = 20
+#: A closure outside a pass (a posting read, a mail) counts in a window this long, then starts a new one.
+CLOSURE_WINDOW_SECONDS = 3600.0
+#: The kinds of closure a night line names (`path`): what ended the role, not the free words of its history.
+PATHS = ("no_reply", "posting_gone", "noise", "mail", "other")
+#: The path a role's end reason belongs to.
+_PATH_OF = {stages.NO_REPLY: "no_reply", stages.POSTING_GONE: "posting_gone", stages.NOISE: "noise",
+            stages.THEY_SAID_NO: "mail"}
+_window = {"lines": 0, "over": 0, "since": 0.0, "pass": False}
+
+
+def _closure_said(event_name: str, **fields: object) -> None:
+    """One night line `closure.*`, INFO, through `app.night.closure`. Never raises."""
+    try:
+        logging.getLogger(f"{night_log.LOGGER}.closure").info(night_log.line(event_name, **fields))
+    except Exception:  # a log that fails says nothing
+        return
+
+
+def begin_pass() -> None:
+    """A pass that may close many roles begins: its first `CLOSURE_LINES` closures are lines, the rest are counted."""
+    end_pass()
+    _window.update(lines=0, over=0, since=time.monotonic(), **{"pass": True})
+
+
+def end_pass() -> None:
+    """The pass is over: say how many closures went unsaid, once, and start a clean count."""
+    if _window["over"]:
+        _closure_said("closure.more", n=_window["over"])
+    _window.update(lines=0, over=0, since=time.monotonic(), **{"pass": False})
+
+
+def _closure(role: Opportunity, was: str, path: str | None, evidence: dict[str, object] | None,
+             who: str | None) -> None:
+    """The night line for one role ended by code: from and to stage, the path, the end reason and what the code saw
+    (`evidence`: short words and a host, never a URL's path or the role's title). Past `CLOSURE_LINES` in a pass (or in
+    an hour outside one) it is only counted."""
+    try:
+        now = time.monotonic()
+        if not _window["pass"] and now - _window["since"] > CLOSURE_WINDOW_SECONDS:
+            end_pass()
+        if _window["lines"] >= CLOSURE_LINES:
+            _window["over"] += 1
+            return
+        _window["lines"] += 1
+        reason = role.ended_reason or ""
+        kind = path or _PATH_OF.get(reason, "other")
+        _closure_said(
+            "closure", role=str(role.id)[:8], employer8=str(role.employer_id or "")[:8], was=was, to=role.status,
+            path=kind, reason=reason, by=who or "app", **(evidence or {}))
+    except Exception:  # a log that fails says nothing
+        return
+
+
 @dataclass
 class Result:
-    """The step's output, as the playbook's `quiet`."""
+    """The step's output, as the playbook's `quiet` (its `went` is no longer asked of this module: nothing moves a role
+    because a read stopped listing its posting, so the action answers 0 for it)."""
 
-    #: Roles moved because the posting went.
-    went: int = 0
     #: Applied roles moved because no word came back.
     silent: int = 0
     #: The no-reply number in force; None when blank.
     days: int | None = None
-
-
-def _speaking() -> list[str]:
-    """The postings that speak for a role (R1.1): read by the app from the employer's own board."""
-    return [*ats.SYSTEMS, ats.OWN_SITE]
 
 
 def days_of(raw: int | None) -> int | None:
@@ -104,7 +143,7 @@ def _days(n: int) -> str:
 
 
 def report_lines(data: dict | None) -> list[str]:
-    """The run-report lines for the step's output (`{"went", "silent", "days"}`): rule 2's line only, and nothing when
+    """The run-report lines for the step's output (`{"silent", "days"}`): rule 2's line only, and nothing when
     its count is zero or the number is blank. The wording is written here and nowhere else."""
     if not data:
         return []
@@ -152,21 +191,50 @@ async def _settle(session: AsyncSession, owner: str) -> None:
 
 async def end_role(
         session: AsyncSession, owner: str, role: Opportunity, *, reason: str, event: str, sentence: str,
-        detail: str | None, to: str = stages.GONE_QUIET, who: str | None = None) -> TrailEvent:
+        detail: str | None, to: str = stages.GONE_QUIET, who: str | None = None, path: str | None = None,
+        evidence: dict[str, object] | None = None) -> TrailEvent:
     """The only way a rule ends a role (G2): the status and the reason on the role (the reason before the flush, so the
     listener keeps it), then the history line, which flushes. `to` is an Ended stage: Gone Quiet for a rule, Rejected
     for the mail reader's rejection (reason `they_said_no`). Returns the line it wrote, with the id the mail record
     keeps. The line is the app's, a result, linked to the role (with `who`, the named agent's: the code checker's).
-    Nothing here checks that the role may move: the caller has."""
+    Nothing here checks that the role may move: the caller has. The night log gets one `closure` line for the role
+    (`_closure`): `path` says which road closed it (default: the end reason's), `evidence` what the code saw."""
     if to not in stages.ENDED:
         raise ValueError(f"a role ends in {', '.join(stages.ENDED)}, not {to}")
     if reason not in stages.END_REASONS:
         raise ValueError(f"no end reason called {reason}")
+    was = role.status
     role.ended_reason = reason
     role.status = to
-    return await trail.record(
+    written = await trail.record(
         session, owner, event=event, sentence=sentence, actor="agent" if who else "app", who=who,
         agent_slug="scout" if who else None, tier="result", link=("opportunity", role.id), detail=detail)
+    _closure(role, was, path, evidence, who)
+    return written
+
+
+async def closes_when_gone(session: AsyncSession, owner: str) -> bool:
+    """Whether a role is closed when the employer takes its posting down (Hard pass: Close a role when the employer
+    takes the posting down; on unless the owner turned it off)."""
+    return (await profile_store.current(session, owner)).gates.close_when_posting_gone
+
+
+async def _stay_gone(session: AsyncSession, role: Opportunity, link: str, said: str, who: str | None, *,
+                     why: str) -> None:
+    """A role that stays where it is though its posting is gone: the app gives up on the posting
+    (`models.POSTING_NOT_FOUND`, so no reader asks for it again) and the history says so, once."""
+    if posting_not_found(role):
+        return
+    role.analysis = {**(role.analysis or {}), POSTING_NOT_FOUND: True}
+    label = stages.LABELS.get(role.status, role.status)
+    await trail.record(
+        session, role.owner, event=REMOVED_EVENT,
+        sentence=f"The employer took the posting down; the role stays in {label}.",
+        actor="agent" if who else "app", who=who, agent_slug="scout" if who else None, tier="result",
+        link=("opportunity", role.id),
+        detail=f"The role's source, {link}, says the posting is gone: {(said or '').strip()[:500]} You are in "
+               f"{label}, {why}, and the app looks for its posting no more.")
+    await session.flush()
 
 
 async def end_gone(session: AsyncSession, role: Opportunity, link: str, said: str, who: str | None = None) -> bool:
@@ -181,38 +249,36 @@ async def end_gone(session: AsyncSession, role: Opportunity, link: str, said: st
     from app.jobsearch.research import line  # analysis reads this module; imported here, never at the top
 
     if role.status in unbuilt.STAGES:
-        if not posting_not_found(role):
-            role.analysis = {**(role.analysis or {}), POSTING_NOT_FOUND: True}
-            label = stages.LABELS.get(role.status, role.status)
-            await trail.record(
-                session, role.owner, event=REMOVED_EVENT,
-                sentence=f"The employer took the posting down; the role stays in {label}.",
-                actor="agent" if who else "app", who=who, agent_slug="scout" if who else None, tier="result",
-                link=("opportunity", role.id),
-                detail=f"The role's source, {link}, says the posting is gone: {(said or '').strip()[:500]} You are in "
-                       f"{label}, so the role is not moved, and the app looks for its posting no more.")
-            await session.flush()
+        await _stay_gone(session, role, link, said, who, why="so the role is not moved")
         return False
     if role.status not in RULE_ONE_STAGES:
+        return False
+    if not await closes_when_gone(session, role.owner):  # Hard pass: the owner closes none of them
+        await _stay_gone(session, role, link, said, who, why=_NOT_CLOSED)
         return False
     await line.leave(session, role, line.ROLE_CLOSED)  # research that was done stays done; one in line leaves the line
     await end_role(
         session, role.owner, role, reason=stages.POSTING_GONE, event=REMOVED_EVENT,
         sentence="Gone Quiet: the employer took the posting down.",
-        detail=f"The role's source, {link}, says the posting is gone: {(said or '').strip()[:500]}", who=who)
+        detail=f"The role's source, {link}, says the posting is gone: {(said or '').strip()[:500]}", who=who,
+        path="posting_gone", evidence={"host": night_log.host_only(link or ""), "said": (said or "").strip()[:80]})
     return True
 
 
-async def hand_since(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, datetime]:
+async def hand_since(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID], *,
+                     undo_is_hand: bool = True) -> dict[uuid.UUID, datetime]:
     """The time of each role's latest owner hand line (`HAND_LINES`); absent when
     it has none. A rule leaves a role alone when this is later than its evidence (G4). `placement`'s "ever" (the gates'
-    `Hold.MOVED`) is not used: it would exempt every role the owner marked Applied by hand."""
+    `Hold.MOVED`) is not used: it would exempt every role the owner marked Applied by hand. `undo_is_hand` False leaves
+    out the lines of a move back from Closed (`placement.MOVED_BACK_NOTE`), an undo and no choice (noise closing)."""
     found: dict[uuid.UUID, datetime] = {}
     for ids in _chunks(list(dict.fromkeys(role_ids))):
+        where = [TrailEvent.owner == owner, TrailEvent.actor == "person", TrailEvent.event.in_(HAND_LINES),
+                 TrailEvent.link_kind == "opportunity", TrailEvent.link_id.in_(ids)]
+        if not undo_is_hand:
+            where.append(func.coalesce(TrailEvent.detail, "") != placement.MOVED_BACK_NOTE)
         rows = await session.execute(
-            select(TrailEvent.link_id, func.max(TrailEvent.at)).where(
-                TrailEvent.owner == owner, TrailEvent.actor == "person", TrailEvent.event.in_(HAND_LINES),
-                TrailEvent.link_kind == "opportunity", TrailEvent.link_id.in_(ids)).group_by(TrailEvent.link_id))
+            select(TrailEvent.link_id, func.max(TrailEvent.at)).where(*where).group_by(TrailEvent.link_id))
         found.update({role_id: _utc(at) for role_id, at in rows if role_id is not None and at is not None})
     return found
 
@@ -256,221 +322,6 @@ async def _lock_movers(
         session, Opportunity, movers, stands=(Opportunity.status,), where=(Opportunity.status.in_(stage_list),))
 
 
-# --- rule 1: the posting went -----------------------------------------------------------------------------------------
-
-_POSTING_COLUMNS = load_only(
-    JobPosting.id, JobPosting.employer_id, JobPosting.ats, JobPosting.company, JobPosting.title, JobPosting.url,
-    JobPosting.apply_url, JobPosting.links, JobPosting.opportunity_id, JobPosting.first_seen, JobPosting.last_seen,
-    JobPosting.closed_at, JobPosting.not_checked_at)
-
-
-def _firm(name: str | None) -> str:
-    return key_of(name) or " ".join((name or "").lower().split())
-
-
-def _same_employer(role: Opportunity, posting: JobPosting) -> bool:
-    """Whether a posting belongs to the role's employer: the record it is filed under, or, for a role with no record,
-    the company's key (as `same_role.Known` has it)."""
-    if role.employer_id is not None:
-        return posting.employer_id == role.employer_id
-    firm = _firm(role.company)
-    return bool(firm) and firm == _firm(posting.company)
-
-
-def _links(*links: str | None) -> list[str]:
-    return [link.strip() for link in links if link and link.strip()]
-
-
-_ROWID = literal_column(f"{JobPosting.__tablename__}.rowid")
-
-
-class Mark(NamedTuple):
-    """The newest row of the postings table at one moment: its rowid and its id. A row written after the moment has a
-    higher rowid, as long as this row is still there (SQLite numbers a new row one above the table's highest, so it can
-    go below this one only when the highest rows were deleted since)."""
-    rowid: int
-    id: uuid.UUID | None
-
-
-async def _mark(session: AsyncSession) -> Mark:
-    """The postings table's newest row now (`Mark(0, None)` for an empty table: every row is then newer)."""
-    row = (await session.execute(select(_ROWID, JobPosting.id).order_by(_ROWID.desc()).limit(1))).first()
-    return Mark(0, None) if row is None else Mark(row[0], row[1])
-
-
-async def _speaking_postings(
-        session: AsyncSession, owner: str, roles: Sequence[Opportunity], *, since: Mark | None = None
-) -> dict[uuid.UUID, dict[uuid.UUID, JobPosting]]:
-    """Each role's postings that speak (R1.1, R1.2): those linked to it, and an employer-own posting with no link that
-    carries one of the role's links. A posting carries a role's link when the two share a link exactly (trimmed), or
-    share a mark (the same host and the same id: a tracking suffix, a title slug or a `www.` does not matter) and the
-    posting belongs to the role's employer. A link with no id has no mark and matches only exactly. Read only.
-
-    With `since` only the second half is read, and only the postings with no link written after that mark (by the
-    table's rowid, a search, not a scan), matched the same way: what the turn needs to see whether a repost with no link
-    was written since the first read. When the mark's row is gone (the highest rows were deleted, so a new row may
-    have taken a number at or below it) every unlinked posting is read, as the first read did."""
-    by_role: dict[uuid.UUID, dict[uuid.UUID, JobPosting]] = defaultdict(dict)
-    pause = cooperating.Cooperate()  # for the loops over the roles and their linked postings
-    for ids in () if since is not None else _chunks([role.id for role in roles]):
-        for posting in await off_turn.scalars_in_slices(session, select(JobPosting).options(_POSTING_COLUMNS).where(
-                JobPosting.owner == owner, JobPosting.ats.in_(_speaking()), JobPosting.opportunity_id.in_(ids)
-        ).execution_options(populate_existing=True)):
-            await pause()
-            if posting.opportunity_id is not None:
-                by_role[posting.opportunity_id][posting.id] = posting
-    exact: dict[str, set[uuid.UUID]] = defaultdict(set)
-    by_mark: dict[str, set[uuid.UUID]] = defaultdict(set)
-    by_id = {role.id: role for role in roles}
-    for role in roles:
-        await pause()  # pure work per role: the loop is given back every few milliseconds
-        links = _links(role.url, role.apply_url, role.board_url)
-        for link in links:
-            exact[link].add(role.id)
-        for mark in same_role.marks(links):
-            by_mark[mark].add(role.id)
-    if not exact and not by_mark:
-        return by_role
-    coop = Cooperate()
-    unlinked = select(JobPosting).options(_POSTING_COLUMNS).where(JobPosting.ats.in_(_speaking()))
-    if since is not None and (
-            since.id is None or await session.scalar(select(_ROWID).where(JobPosting.id == since.id)) == since.rowid):
-        # A handful of rows by the rowid, "no link" checked in memory below. The owner is compared as an expression so
-        # that no index on it competes: the planner would search all of the owner's rows by it.
-        unlinked = unlinked.where(_ROWID > since.rowid, JobPosting.owner + "" == owner)
-    else:
-        unlinked = unlinked.where(JobPosting.owner == owner, JobPosting.opportunity_id.is_(None))
-    for posting in await off_turn.scalars_in_slices(session, unlinked.execution_options(populate_existing=True)):
-        await coop()  # pure work per posting: the loop is given back every few milliseconds
-        if posting.opportunity_id is not None:
-            continue
-        links = _links(*same_role.posting_links(posting))
-        carried: set[uuid.UUID] = set()
-        for link in links:
-            carried |= exact.get(link, set())
-        for mark in same_role.marks(links):
-            carried |= {rid for rid in by_mark.get(mark, ()) if _same_employer(by_id[rid], posting)}
-        for role_id in carried:
-            by_role[role_id][posting.id] = posting
-    return by_role
-
-
-def _gone(postings: Iterable[JobPosting]) -> JobPosting | None:
-    """The posting that says a role's posting went (R1.3): the latest closed one, when at least one speaking posting is
-    closed and none is open or Not checked. None otherwise (a repost leaves a role alone; so does a board nothing is
-    checking)."""
-    latest: JobPosting | None = None
-    latest_at: datetime | None = None
-    for posting in postings:
-        if posting.closed_at is None:
-            return None  # open, or Not checked: nothing says the employer took everything down
-        closed = _utc(posting.closed_at)
-        if latest_at is None or closed > latest_at:
-            latest, latest_at = posting, closed
-    return latest
-
-
-def _board_words(role: Opportunity, posting: JobPosting) -> str:
-    """The evidence of a closing, as the role's history says it (R1.6)."""
-    company = posting.company or role.company
-    board = f"{company}'s own site" if posting.ats == ats.OWN_SITE else f"{company}'s {ats.label(posting.ats)} board"
-    closed = posting.closed_at
-    seen = f"It was last seen on {_said(_day(posting.last_seen))}" if posting.last_seen else "It was seen before"
-    gone = (f" and was not in the read of {_said(_day(closed))}, which could have returned it" if closed else "")
-    return (f'{board} no longer lists "{posting.title}". {seen}{gone}. '
-            f"The role was in {stages.LABELS.get(role.status, role.status)}.")
-
-
-async def _move_for_posting(
-        session: AsyncSession, owner: str, role: Opportunity, *, at: datetime, words: str,
-        hand_at: datetime | None) -> bool:
-    """The guard and the move, for a role that is locked and current: its stage (G3) and the owner's hand since the
-    evidence (G4). Writes the one line. The only place a role leaves play because its posting went."""
-    if role.owner != owner or role.status not in RULE_ONE_STAGES:
-        return False
-    if hand_at is not None and hand_at > _utc(at):
-        return False
-    await end_role(
-        session, owner, role, reason=stages.POSTING_GONE, event=POSTING_WENT_EVENT,
-        sentence="Gone Quiet: the posting went.", detail=words)
-    return True
-
-
-async def _evidence_again(
-        session: AsyncSession, owner: str, speaking: dict[uuid.UUID, dict[uuid.UUID, JobPosting]],
-        roles: Mapping[uuid.UUID, Opportunity], since: Mark) -> dict[uuid.UUID, JobPosting | None]:
-    """Under the turn, the cheap evidence of the roles about to move, read again (the postings that were the evidence
-    and the ones linked to the roles now, and a posting with no link written since the first read that carries a
-    role's link): each role's `_gone` posting as it stands now, None when the role's postings no longer say it went (a
-    repost linked or opened since the read). A posting read before keeps its place in the order, so a tie of two
-    closings at one instant picks the same one as the first read did."""
-    role_ids = list(roles)
-    ids = {pid for rid in role_ids for pid in speaking.get(rid, {})}
-    fresh: dict[uuid.UUID, JobPosting] = {}
-    for part in _chunks(sorted(ids)):
-        for posting in await session.scalars(select(JobPosting).options(_POSTING_COLUMNS).where(
-                JobPosting.owner == owner, JobPosting.ats.in_(_speaking()), JobPosting.id.in_(part))
-                .execution_options(populate_existing=True)):
-            fresh[posting.id] = posting
-    linked: dict[uuid.UUID, dict[uuid.UUID, JobPosting]] = defaultdict(dict)
-    for part in _chunks(sorted(role_ids)):
-        for posting in await session.scalars(select(JobPosting).options(_POSTING_COLUMNS).where(
-                JobPosting.owner == owner, JobPosting.ats.in_(_speaking()), JobPosting.opportunity_id.in_(part))
-                .order_by(JobPosting.id).execution_options(populate_existing=True)):
-            if posting.opportunity_id is not None:
-                fresh[posting.id] = posting
-                linked[posting.opportunity_id][posting.id] = posting
-    carried = await _speaking_postings(session, owner, list(roles.values()), since=since)
-    now: dict[uuid.UUID, JobPosting | None] = {}
-    for rid in role_ids:
-        mine = {pid: fresh[pid] for pid in speaking.get(rid, {}) if pid in fresh}
-        for pid, posting in linked.get(rid, {}).items():
-            mine.setdefault(pid, posting)
-        for pid, posting in carried.get(rid, {}).items():
-            mine.setdefault(pid, posting)
-        now[rid] = _gone(mine.values())
-    return now
-
-
-async def _rule_one(
-        session: AsyncSession, owner: str, *, apart: bool = False) -> tuple[int, frozenset[uuid.UUID]]:
-    """Move the roles whose posting the employer took down: how many moved, and the roles it left for the next run
-    because another transaction held them (rule 2 leaves those alone too, G12). After the filter (R1.5): the filter
-    links a repost to its role, and run before it a role would move the night its repost first appears. Only the roles
-    that are due are locked, once they are decided (`_lock_movers`).
-
-    With `apart` the read half (the roles, their postings, the owner's hand lines) is made in a reader's session, which
-    takes no writer turn, and the decision in memory. The write half takes the turn for the moves only: the roles
-    are locked (and so read again), the cheap evidence is read again under the turn, and only a role that still
-    qualifies is written (a repost linked or opened, or a hand move, between the read and the lock keeps the role)."""
-    async with off_turn.reading(session, apart=apart) as reader:
-        since = await _mark(reader)  # before the first read: a posting written after it is read again under the turn
-        roles = await _roles(reader, owner, RULE_ONE_STAGES)
-        if not roles:
-            return 0, frozenset()
-        speaking = await _speaking_postings(reader, owner, roles)
-        due = {role.id: gone for role in roles if (gone := _gone(speaking.get(role.id, {}).values())) is not None}
-        if not due:
-            return 0, frozenset()
-        hand = await hand_since(reader, owner, due)
-    held = await _lock_movers(session, [role for role in roles if role.id in due], RULE_ONE_STAGES)
-    if reader is not session:  # the read was made before the turn: look at the evidence again under it
-        due = {rid: gone for rid, gone in (await _evidence_again(session, owner, speaking, held.rows, since)).items()
-               if gone is not None}
-        hand = await hand_since(session, owner, due)
-    moved = 0
-    for role in roles:
-        posting = due.get(role.id)
-        if posting is None or posting.closed_at is None or role not in held:
-            continue
-        row = held.rows[role.id]
-        if await _move_for_posting(
-                session, owner, row, at=posting.closed_at, words=_board_words(row, posting),
-                hand_at=hand.get(role.id)):
-            moved += 1
-    return moved, frozenset(held.skipped)
-
-
 # --- rule 2: no word came back ----------------------------------------------------------------------------------------
 
 
@@ -503,13 +354,11 @@ def _due(
 
 
 async def _rule_two(
-        session: AsyncSession, owner: str, today: date | None, left: Collection[uuid.UUID] = (), *,
-        apart: bool = False) -> tuple[int, int | None]:
+        session: AsyncSession, owner: str, today: date | None, *, apart: bool = False) -> tuple[int, int | None]:
     """Move the Applied roles that have heard nothing for the owner's number of days: (how many, the number in force).
     The days count from the later of the day the role became Applied (else the day the app first held it) and the day
-    of the last mail matched to it, as the mail itself came (R2.1 to R2.3). A role is ended once: rule 1 has moved its
-    roles before this reads the stage, and the ones it left because another transaction held them (`left`) are left
-    here too, for the next run's rule 1 (G12). Only the roles that are due are locked (`_lock_movers`).
+    of the last mail matched to it, as the mail itself came (R2.1 to R2.3). Only the roles that are due are
+    locked (`_lock_movers`).
 
     With `apart` the read half is made in a reader's session and the write half takes the turn for the moves only; the
     roles' Applied days and matched mail are read again under the turn, and only a role still due is written (a mail
@@ -520,7 +369,7 @@ async def _rule_two(
         days = days_of(settings.no_reply_days)
         if days is None:
             return 0, None
-        roles = [role for role in await _roles(reader, owner, (RULE_TWO_STAGE,)) if role.id not in left]
+        roles = [role for role in await _roles(reader, owner, (RULE_TWO_STAGE,))]
         if not roles:
             return 0, days
         ids = [role.id for role in roles]
@@ -549,33 +398,39 @@ async def _rule_two(
 
 
 async def run(session: AsyncSession, owner: str, *, today: date | None = None) -> Result:
-    """Rules 1 then 2 under the lock (G7, G12), and the watch settled once at the end (G9). Returns what moved, as the
+    """`_run` as one pass for the night log: its first closures are lines, the rest are counted (`begin_pass`)."""
+    begin_pass()
+    try:
+        return await _run(session, owner, today=today)
+    finally:
+        end_pass()
+
+
+async def _run(session: AsyncSession, owner: str, *, today: date | None = None) -> Result:
+    """Rule 2 under the lock (G7, G12), and the watch settled once at the end (G9). Returns what moved, as the
     playbook's `quiet`.
 
     Where the transaction may be ended (`db.can_release`) the run holds no transaction while it reads: it takes the
-    owner's named lock for the block (a second run is told busy after the lock wait), reads each rule in a reader's
-    session, and takes the writer's turn for each rule's moves alone, committed before the next rule reads the stage.
-    Anywhere else (a savepoint, a process step) the caller's transaction is the whole and the lock lasts to its end."""
+    owner's named lock for the block (a second run is told busy after the lock wait), reads in a reader's session, and
+    takes the writer's turn for the moves alone. Anywhere else (a savepoint, a process step) the caller's transaction
+    is the whole and the lock lasts to its end."""
     program.require("engine")
     if not db.can_release(session):
         await _lock(session, owner)
-        went, left = await _rule_one(session, owner)
-        silent, days = await _rule_two(session, owner, today, left)
-        if went or silent:
+        silent, days = await _rule_two(session, owner, today)
+        if silent:
             await _settle(session, owner)
-        return Result(went=went, silent=silent, days=days)
+        return Result(silent=silent, days=days)
     async with db.named_lock(
             f"quiet:{owner}", wait=db.lock_wait_seconds(), why="a quiet run for you is going; nothing was changed"):
         await db.release(session)
-        went, left = await _rule_one(session, owner, apart=True)
-        await db.release(session)
         try:
-            silent, days = await _rule_two(session, owner, today, left, apart=True)
+            silent, days = await _rule_two(session, owner, today, apart=True)
         except Exception:
-            log.exception("moving the Applied roles that heard nothing failed; the roles that went are kept")
+            log.exception("moving the Applied roles that heard nothing failed")
             await session.rollback()
             silent, days = 0, None
         await db.release(session)
-        if went or silent:
+        if silent:
             await _settle(session, owner)
-        return Result(went=went, silent=silent, days=days)
+        return Result(silent=silent, days=days)

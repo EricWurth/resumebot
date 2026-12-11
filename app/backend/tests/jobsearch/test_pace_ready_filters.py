@@ -76,6 +76,7 @@ def sent():
 
 
 @pytest.mark.parametrize("code,mine", [(True, True), (True, False), (False, True), (False, False)])
+@pytest.mark.usefixtures("map_window_open")
 async def test_ask_answers_what_it_did_before_the_filters_moved_into_sql(js, code, mine):
     await _seed()
     kinds = (bp.READ, bp.RECORD, bp.MAP)
@@ -97,7 +98,9 @@ async def test_ask_asks_sql_for_the_code_and_owner_filters_and_reads_the_survivo
     domains = [q for q in seen if "FROM js_browser_domains" in q]
     busy = [q for q in seen if "SELECT js_browser_items.domain" in q]
     assert domains and all("domain IN" in q for q in domains), domains
-    assert busy and all("domain IN" in q for q in busy), busy
+    # Changed on purpose (the owner, 2026-11-20, PRD path 28: one read at a time per read group): a group spans domains,
+    # so the leased items' domains are read whole (a worker holds one each); the domains' own pace stays narrowed.
+    assert busy and all("state = " in q and "domain IN" not in q for q in busy), busy
 
 
 async def test_ask_leaves_the_unfiltered_reads_as_they_were(js):

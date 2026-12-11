@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-r"""resumebot on this computer, as one stack: the local Postgres (none when JOBSEARCH_DATABASE_URL is a SQLite URL),
-the page and the engine (the page's port plus 100), two programs on one database, on 127.0.0.1,
-and the five lanes
-(app/scout/lanes-local.mjs). Python's
-standard library only, and it needs no container, no service and no administrator rights.
+r"""resumebot on this computer, as one stack: the page and the engine (the page's port plus 100), two programs
+on one database, on 127.0.0.1, and the five lanes (app/scout/lanes-local.mjs). Python's standard
+library only, and it needs no container, no service and no administrator rights.
 
 <python> below is the app environment's own Python once `setup` has made it (app/backend/.venv/Scripts/python.exe), and
 before that, for the first `setup`, uv's own Python 3.12: the path `uv python find --managed-python 3.12` prints. Never
@@ -16,11 +14,11 @@ app/backend/app/setup_cli.py).
                                                          requirements.lock; --dev adds the test tools), the
                                                          `resumebot` command in it, the page (npm) and the junction
                                                          its build needs
-    <python> app/scripts/local/stack.py start [--hold]  Postgres (if used), the app, the lanes, in the background;
+    <python> app/scripts/local/stack.py start [--hold]  the page, the engine, the lanes, in the background;
                                                          returns when /health answers. --hold: the schedule and the
                                                          lanes stay off (for a rehearsal on a copy of the data: nothing
                                                          runs by itself)
-    <python> app/scripts/local/stack.py stop            the lanes, the app, then Postgres (if used)
+    <python> app/scripts/local/stack.py stop            the lanes, the engine, then the page
     <python> app/scripts/local/stack.py status          what is running, and what /health says
     <python> app/scripts/local/stack.py run [--hold]    like start, in this window, until Ctrl+C
     <python> app/scripts/local/stack.py smoke [--lanes] the checks of a running app (read-only); exit status 0 when
@@ -28,10 +26,9 @@ app/backend/app/setup_cli.py).
 
 `start` runs the page (app.jobsearch.page, the owner's address) and the engine (app.jobsearch.engine, the page's port
 plus 100) as two programs on the one database. The lanes start once the engine's /health answers and are sent to the
-engine's address (RESUMEBOT_APP_URL for them; RESUMEBOT_PAGE_URL is the page, which the browser window's first tab
-shows); `stop` ends the lanes, then the engine, then the page. Their logs are page.log and engine.log; their pid files
-are page.pid and engine.pid. `--hold` turns off the scheduled searches and the lanes; the engine still answers the
-page's asks.
+engine's address (RESUMEBOT_APP_URL for them); `stop` ends the lanes, then the engine, then the page. Their logs are
+page.log and engine.log; their pid files are page.pid and engine.pid. `--hold` turns off the scheduled searches and
+the lanes; the engine still answers the page's asks.
 
 The data folder is RESUMEBOT_DATA_DIR (default: the user's own folder, the one `resumebot init` makes). It holds:
 
@@ -39,31 +36,28 @@ The data folder is RESUMEBOT_DATA_DIR (default: the user's own folder, the one `
                   files) and of the lanes (SCOUT_*, RESUMEBOT_*: lanes-local.mjs); RESUMEBOT_APP_URL says where the
                   app listens (default http://127.0.0.1:8430; the host must be this machine). Values are read raw:
                   write a Windows path unquoted or with slashes (C:/data/x), and keep a "$" out of a value that
-                  is not single-quoted. RESUMEBOT_PACKET_DIR names a folder where each finished packet's resume and
-                  cover letter (PDF and Word) are saved, one folder per role; init names Documents/resumebot by default
-                  on a new install; unset (an older install), nothing is saved.
+                  is not single-quoted. The folder finished packets are saved to is not here: it is on
+                  Document Creation Rules.
     secrets\      agent-token, wake-secret, owner-token (made by setup; the app and the lanes read the same files;
                   the owner token is the action door's, `/mcp-owner/`, which only the owner's own Claude Code
                   session holds: `stack.py owner-header` hands it to the project's .mcp.json),
                   claude-oauth-token (the lanes' sign-in, from `resumebot signin`), browser-token (the browser door's)
-    pg\           Postgres (app/scripts/local/pg.py)
+    pg\           the old Postgres folder, kept only for a rollback (nothing in the app reads it)
     logs\         start.log (every reason a command of this launcher stopped, with the time: a start that fails under
                   pythonw prints nothing anywhere else), page.log, engine.log, supervisor.log, lanes.log,
-                  lanes-stdout.log (what the lanes launcher
-                  prints, crashes included) and the lanes' runs*.log: each over 10 MB is set aside (3 kept), at a
-                  start and, about once a minute, while it runs; db-snapshot-*.txt, what the database was doing
+                  lanes-stdout.log (what the lanes launcher prints, crashes included) and the lanes' runs*.log: each
+                  over 10 MB is set aside (3 kept; night.log: 5 MB, 8 kept), at a start and, about once a minute,
+                  while it
+                  runs; db-snapshot-*.txt, what the database was doing
                   when the supervisor restarted a program that stopped answering /health (10 kept)
     run\          pid files, the lanes' MCP configs, the stop request
     work\, claude\   the lanes' own working and Claude folders
 
-The full backend suite, on this computer against the local Postgres (a separate job from the install; it makes its own
-databases beside `resumebot` and drops them with the run, so the app's database is not touched):
+The whole check, the backend suite included, is one command and needs no database server (each test works on a SQLite
+file of its own):
 
     <python> app/scripts/local/stack.py setup --dev
-    cd app/backend
-    set DATABASE_URL=<JOBSEARCH_DATABASE_URL of the data folder's .env, with the database name resumebot_test>
-    .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider -n 4 --durations=15
-    (the process engine's own tests: cd ..\packages\process-engine, then the same python -m pytest -q)
+    <python> app/scripts/dev.py check
 
 No installer and no start at sign-in: the instance is started by hand or by the desktop shortcut. Windows
 is what it is made for; the rest of it runs elsewhere too, for the tests.
@@ -74,22 +68,28 @@ from __future__ import annotations
 import argparse
 import ctypes
 import datetime as dt
+import hashlib
+import io
 import json
 import os
+import platform
 import re
 import runpy
 import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -101,7 +101,6 @@ BACKEND = APP / "backend"
 FRONTEND = APP / "frontend"
 SCOUT = APP / "scout"
 ENGINE_SRC = APP / "packages" / "process-engine" / "src"
-PG_SCRIPT = HERE / "pg.py"
 #: The built page the app serves (`npm run build:package`), and where the launcher's own build is made first.
 PAGE_DIR = BACKEND / "app" / "page"
 PAGE_INDEX = PAGE_DIR / "index.html"
@@ -113,12 +112,32 @@ DATA_VARIABLE = "RESUMEBOT_DATA_DIR"
 SECRET_FILES = ("agent-token", "wake-secret", "owner-token", "browser-token")
 DEFAULT_APP_URL = "http://127.0.0.1:8430"
 DEFAULT_SCOUT_PORT = 8651
-#: The port the stack's own Postgres takes unless RESUMEBOT_PG_PORT says otherwise (pg.py `DEFAULT_PORT`; a test holds
-#: the two equal).
-DEFAULT_PG_PORT = 5433
 LANE_COUNT = 5
 #: The engine's port is the page's plus this (app/backend/app/notice.py `OFFSET`; a test holds the two equal).
 ENGINE_OFFSET = 100
+#: The tunnel's proxy (docs/PRD.md 28.14): wireproxy, a userspace WireGuard client with a local HTTP proxy, listens on
+#: the page's port plus this. The programs it is for learn its address from this variable (app/backend/app/settings.py
+#: `egress_proxy`; a test holds the names equal).
+EGRESS_OFFSET = 200
+EGRESS_VARIABLE = "JOBSEARCH_EGRESS_PROXY"
+#: wireproxy's byte counter (its `-i` listener, loopback only): the page's plus INFO_OFFSET; the engine reads it once a
+#: minute (`fetch/tunnel_meter.py`). The variable carries its address to the engine, and only when the tunnel has it.
+INFO_OFFSET = 300
+INFO_VARIABLE = "JOBSEARCH_EGRESS_INFO"
+#: Set to 1 for the programs and the lanes when the owner gave a WireGuard config or a country: job traffic then goes
+#: through the tunnel or not at all, even when the tunnel failed to start (the owner, 2026-11-21).
+EGRESS_WANTED_VARIABLE = "JOBSEARCH_EGRESS_WANTED"
+#: The one wireproxy release the app uses, and the SHA-256 of each platform's archive, checked before anything is kept.
+WIREPROXY_VERSION = "v1.1.3"
+WIREPROXY_URL = ("https://github.com/pufferffish/wireproxy/releases/download/"
+                 f"{WIREPROXY_VERSION}/wireproxy_{{platform}}.tar.gz")
+WIREPROXY_SHA256 = {
+    "windows_amd64": "bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f",
+    "darwin_amd64": "5d89742a0f381d9508d3ad828a0d300dceee24fa49015427eaff42a23f7a50bd",
+    "darwin_arm64": "28d34342c48c309b628d9c06ab4efc05b82fba49821f360605c02139c02547a5",
+}
+#: How long the download of wireproxy may take: seconds.
+WIREPROXY_DOWNLOAD_SECONDS = 120
 #: How long `smoke` waits for the page and for the engine to answer /health: seconds. The engine's first start on a
 #: large database takes minutes (the migration check, the fix-ups, the lookups) and answers nothing until it is done.
 SMOKE_PAGE_WAIT = 60
@@ -127,6 +146,10 @@ SMOKE_ENGINE_WAIT = 600
 SMOKE_LIVE_WAIT = 10
 LOG_LIMIT = 10 * 1024 * 1024
 LOG_KEEP = 3
+#: The night log (app/backend/app/night_log.py, logs/night.log): set aside at 5 MB, 8 kept, whoever writes it.
+NIGHT_LOG = "night.log"
+NIGHT_LIMIT = 5 * 1024 * 1024
+NIGHT_KEEP = 8
 #: While it runs the supervisor looks at the logs this often (`roll`), and a process whose output is one of them looks
 #: this often for a log that was set aside under it (`follow`): seconds.
 ROLL_EVERY, FOLLOW_EVERY = 60.0, 5.0
@@ -178,6 +201,32 @@ def supervisor_say(text: str) -> None:
     print(f"{wall_clock().isoformat(timespec='seconds')} supervisor {os.getpid()} {text}", flush=True)
 
 
+def stop_requested(stop_file: Path) -> bool:
+    """Whether the stop file is there. A look that fails (WinError 1450, insufficient system resources, 2026-12-02)
+    says no: Path.exists() re-raises an OSError that is not a not-found kind, and one must not end the app."""
+    try:
+        return stop_file.exists()
+    except OSError:
+        return False
+
+
+def night_say(logs: Path, event: str, **fields: object) -> None:
+    """One line in the night log, as the app writes them: the time with its offset, the event, then key=value words
+    (a word with a space in it is quoted and cut to 120 characters). Never raises: a log that fails says nothing."""
+    try:
+        words = []
+        for key, value in fields.items():
+            text = " ".join(str(value).split())[:120]
+            words.append(f'{key}="{text}"' if (" " in text or not text) else f"{key}={text}")
+        path = logs / NIGHT_LOG
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rotate(path, NIGHT_LIMIT, NIGHT_KEEP)
+        with open(path, "a", encoding="utf-8", errors="replace") as out:
+            out.write(f"{wall_clock().isoformat(timespec='seconds')} {event} {' '.join(words)}".rstrip() + "\n")
+    except Exception:
+        return
+
+
 # --- the data folder, its .env, the settings -----------------------------------------------------------------------
 
 
@@ -203,7 +252,7 @@ def parse_env(text: str) -> dict[str, str]:
         if not found:
             continue
         value = found.group(2)
-        quoted = re.match(r"^([\"'])(.*)\1$", value)
+        quoted = re.match(r"^([\"'])(.*?)\1\s*(?:#.*)?$", value)
         out[found.group(1)] = quoted.group(2) if quoted else re.sub(r"\s+#.*$", "", value)
     return out
 
@@ -243,14 +292,8 @@ class Config:
         return bool(self.environ.get(name) or self.file.get(name))
 
     @property
-    def uses_postgres(self) -> bool:
-        """True only when JOBSEARCH_DATABASE_URL is a Postgres URL (an existing Postgres instance). A
-        SQLite URL, or none yet (a new install before `resumebot init`), starts, stops and asks no Postgres."""
-        return self.get("JOBSEARCH_DATABASE_URL").startswith("postgres")
-
-    @property
     def db_file(self) -> Path | None:
-        """The SQLite database file JOBSEARCH_DATABASE_URL names (sqlite+aiosqlite:///<path>), None for Postgres."""
+        """The SQLite database file JOBSEARCH_DATABASE_URL names (sqlite+aiosqlite:///<path>)."""
         if not self.get("JOBSEARCH_DATABASE_URL").startswith("sqlite"):
             return None
         path = self.get("JOBSEARCH_DATABASE_URL").split("://", 1)[-1].split("?", 1)[0]
@@ -279,6 +322,29 @@ class Config:
         return f"http://127.0.0.1:{self.engine_port}"
 
     @property
+    def egress_port(self) -> int:
+        """The tunnel's proxy port: the page's plus EGRESS_OFFSET."""
+        return self.port + EGRESS_OFFSET
+
+    @property
+    def egress_url(self) -> str:
+        return f"http://127.0.0.1:{self.egress_port}"
+
+    @property
+    def info_port(self) -> int:
+        """The tunnel's byte counter port: the page's plus INFO_OFFSET."""
+        return self.port + INFO_OFFSET
+
+    @property
+    def info_url(self) -> str:
+        return f"http://127.0.0.1:{self.info_port}"
+
+    @property
+    def wireproxy_exe(self) -> Path:
+        """Where the pinned wireproxy lives: the data folder's bin, one folder for each version."""
+        return self.data / "bin" / f"wireproxy-{WIREPROXY_VERSION}" / ("wireproxy.exe" if WINDOWS else "wireproxy")
+
+    @property
     def scout_port(self) -> int:
         raw = self.get("SCOUT_PORT")
         return int(raw) if raw.isdigit() and 0 < int(raw) < 65536 - LANE_COUNT else DEFAULT_SCOUT_PORT
@@ -291,7 +357,7 @@ class Config:
     def python(self) -> Path:
         return self.venv / ("Scripts/python.exe" if WINDOWS else "bin/python")
 
-    def app_environment(self, hold: bool) -> dict[str, str]:
+    def app_environment(self, hold: bool, proxy: str = "", wanted: bool = False, info: str = "") -> dict[str, str]:
         """What the app is started with: this environment, the data folder, UTF-8 and unbuffered output; the lanes' wake
         address and their count unless the settings name them; the schedule off when held. Anything of Python's own that
         the shell started this with is dropped."""
@@ -303,17 +369,32 @@ class Config:
                 env[name] = value
         if hold:
             env["JOBSEARCH_RUN_SCHEDULE"] = "false"
+        env.pop(EGRESS_VARIABLE, None)  # the address of a tunnel that runs, never one an old shell left
+        env.pop(EGRESS_WANTED_VARIABLE, None)
+        env.pop(INFO_VARIABLE, None)  # the counter of a tunnel that carries one, never an old shell's
+        if proxy:
+            env[EGRESS_VARIABLE] = proxy
+        if info:
+            env[INFO_VARIABLE] = info
+        if wanted:
+            env[EGRESS_WANTED_VARIABLE] = "1"
         return env
 
-    def lanes_environment(self) -> dict[str, str]:
+    def lanes_environment(self, proxy: str = "", wanted: bool = False) -> dict[str, str]:
         """What the lanes are started with. They are the engine's: `RESUMEBOT_APP_URL` is the engine's address
         (their API and the doors `/mcp` and `/mcp-browser` are the engine's; lanes-local.mjs lets the environment beat
-        .env).
-        `RESUMEBOT_PAGE_URL` is the owner's page, which the browser window's first tab shows."""
+        .env)."""
         env = dict(self.environ)
         env[DATA_VARIABLE] = str(self.data)
         env["RESUMEBOT_APP_URL"] = self.engine_url
-        env["RESUMEBOT_PAGE_URL"] = self.app_url
+        env.pop(EGRESS_VARIABLE, None)
+        env.pop(INFO_VARIABLE, None)  # the lanes get no counter address
+        env.pop(EGRESS_WANTED_VARIABLE, None)
+        if proxy:
+            env[EGRESS_VARIABLE] = proxy
+        # a VPN is wanted: with no proxy the lanes start no browser and no web tool (scout.mjs)
+        if wanted:
+            env[EGRESS_WANTED_VARIABLE] = "1"
         if not self.has("SCOUT_JOBWRAP_PYTHON"):
             # The sessions' job wrapper (jobwrap.py, standard library only) runs under the app's own Python: a PC
             # without the `py` launcher has no other.
@@ -346,16 +427,39 @@ def _filetime(pid: int) -> int | None:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
+def _start_stamp(pid: int) -> int:
+    """When a live process began, as a number that differs from a later process's with the same pid: field 22 of
+    /proc/<pid>/stat (Linux), else `ps -o lstart=` (macOS). 0 when neither can say."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return int(stat.rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        said = quiet_run(["ps", "-o", "lstart=", "-p", str(pid)], timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    return zlib.crc32(said.encode("utf-8")) or 0 if said else 0
+
+
 def process_mark(pid: int) -> int | None:
-    """What tells this process from a later one that is given its number: its creation time (Windows); on other
-    systems the number alone is all there is, and a live process gives 0."""
-    if WINDOWS:
+    """What tells this process from a later one that is given its number: its creation time (Windows FILETIME; on
+    macOS and Linux its start time); 0 when a live process's start time cannot be read."""
+    if WINDOWS or sys.platform == "win32":  # the real platform too: a test may fake WINDOWS off
         return _filetime(pid)
+    if not _alive(pid):
+        return None
+    return _start_stamp(pid)
+
+
+def _alive(pid: int) -> bool:
+    """The liveness probe, off Windows only: there os.kill(pid, 0) is CTRL_C_EVENT, sent to every process on the
+    console. A seam, so a test can say who is alive without probing."""
     try:
         os.kill(pid, 0)
     except OSError:
-        return None
-    return 0
+        return False
+    return True
 
 
 def kill_tree(pid: int) -> None:
@@ -395,7 +499,11 @@ class PidFile:
         except (OSError, ValueError, KeyError, TypeError):
             return None
         now = process_mark(pid)
-        return pid if now is not None and now == mark else None
+        if now is None:
+            return None
+        # off Windows a mark of 0 is a file written before start times were kept, or a start time that could not be
+        # read: the number alone is all there is, as before
+        return pid if now == mark or (not WINDOWS and 0 in (now, mark)) else None
 
     def clear(self) -> None:
         self.path.unlink(missing_ok=True)
@@ -471,7 +579,10 @@ def roll(logs: Path, limit: int = LOG_LIMIT, keep: int = LOG_KEEP) -> None:
     (`follow`). A log that cannot be moved now is left whole for the next look."""
     for log in logs.glob("*.log"):
         try:
-            rotate(log, limit, keep)
+            if log.name == NIGHT_LOG:
+                rotate(log, NIGHT_LIMIT, NIGHT_KEEP)
+            else:
+                rotate(log, limit, keep)
         except OSError:
             continue
 
@@ -528,6 +639,8 @@ class Child:
         self.proc: subprocess.Popen | None = None
         self.started = 0.0
         self.delay = 5.0
+        self.asked = False
+        self.ended_why: str | None = None  # set by `watch_child` when it ends the program, read once by `tend`
 
     def start(self) -> None:
         sink = subprocess.DEVNULL
@@ -544,20 +657,29 @@ class Child:
             if self.log is not None:
                 os.close(sink)
         self.started = time.monotonic()
+        self.asked = False
         self.pidfile.write(self.proc.pid)
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def ask(self) -> None:
+        """Ask it to finish (once: a second Ctrl+Break would make the server quit without finishing), and go on. A
+        stop asks the page and the engine together, so their waits run side by side."""
+        if self.proc is None or not self.alive() or self.asked:
+            return
+        self.asked = True
+        try:
+            self.proc.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM)  # type: ignore[attr-defined]
+        except OSError:
+            pass
 
     def finish(self, grace: float) -> bool:
         """Ask it to finish, wait `grace` seconds, then end its tree. True when it finished by itself."""
         if self.proc is None or not self.alive():
             self.pidfile.clear()
             return True
-        try:
-            self.proc.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM)  # type: ignore[attr-defined]
-        except OSError:
-            pass
+        self.ask()
         try:
             self.proc.wait(timeout=grace)
             clean = True
@@ -626,8 +748,7 @@ class PortUse(NamedTuple):
 
 def install_ports(config: Config, lanes: bool = True) -> list[PortUse]:
     """Every port this install's programs take, as `start` uses them: the page's (TCP, and UDP for its notices), the
-    engine's (the same two), the lanes' (not under `start --hold`, which starts none), and Postgres's only when this
-    stack runs its own."""
+    engine's (the same two), and the lanes' (not under `start --hold`, which starts none)."""
     page_move = "RESUMEBOT_APP_URL in the data folder's .env (the engine takes that port plus 100)"
     uses = [
         PortUse(config.port, False, "the page's", page_move),
@@ -638,10 +759,6 @@ def install_ports(config: Config, lanes: bool = True) -> list[PortUse]:
     if lanes:
         uses += [PortUse(config.scout_port + index, False, f"lane {index + 1}'s",
                          "SCOUT_PORT in the data folder's .env") for index in range(LANE_COUNT)]
-    if config.uses_postgres:
-        raw = config.get("RESUMEBOT_PG_PORT")
-        uses.append(PortUse(int(raw) if raw.isdigit() else DEFAULT_PG_PORT, False, "Postgres's",
-                            "RESUMEBOT_PG_PORT in the data folder's .env"))
     return uses
 
 
@@ -721,35 +838,6 @@ def tail(path: Path, lines: int = 12) -> str:
         return "(no log)"
 
 
-# --- Postgres (app/scripts/local/pg.py) ----------------------------------------------------------------------------
-
-
-def pg_environment(config: Config) -> dict[str, str]:
-    env = dict(config.environ)
-    env[DATA_VARIABLE] = str(config.data)
-    if config.has("RESUMEBOT_PG_PORT"):  # pg.py reads the environment only; the data folder's .env names the port too
-        env["RESUMEBOT_PG_PORT"] = config.get("RESUMEBOT_PG_PORT")
-    return env
-
-
-def postgres(config: Config, action: str) -> int:
-    """pg.py start | stop | status, with this data folder; it prints its own sentences. With a SQLite URL there is
-    no Postgres: nothing runs and the answer is 0."""
-    if not config.uses_postgres:
-        return 0
-    if not PG_SCRIPT.exists():
-        raise Stop(f"{PG_SCRIPT} is not there: the local Postgres comes with it")
-    try:
-        done = quiet_run([sys.executable, "-I", str(PG_SCRIPT), action], env=pg_environment(config), timeout=300)
-    except (OSError, subprocess.SubprocessError) as problem:
-        say(f"pg.py {action} could not run: {type(problem).__name__}")
-        return 1
-    for text in (done.stdout, done.stderr):
-        if text:
-            print(text, end="" if text.endswith("\n") else "\n", flush=True)
-    return done.returncode
-
-
 # --- the watch on the app: a restart when it stops answering, with a snapshot first ---------------------------------
 
 #: Once the app is up, /health is asked this often, and after this many failed answers in a row (about a minute and a
@@ -758,6 +846,9 @@ def postgres(config: Config, action: str) -> int:
 WATCH_EVERY, WATCH_FAILS = 15.0, 6
 #: A just-started app is not counted against until it has answered once, or until this long after its start.
 WATCH_START_GRACE = 300.0
+#: The engine answers no /health until its migrations and start-up fixes are done, which takes minutes on a large
+#: database (SMOKE_ENGINE_WAIT): ending it sooner would kill a migration part way. A bit longer than that wait.
+WATCH_ENGINE_GRACE = SMOKE_ENGINE_WAIT + 300.0
 #: How many database snapshots are kept in the logs folder (the oldest goes).
 SNAPSHOTS_KEPT = 10
 
@@ -776,11 +867,15 @@ class Watch:
     def due(self, now: float) -> bool:
         return now >= self.next_at
 
-    def saw(self, healthy: bool, now: float) -> bool:
-        """Note one answer (`healthy` or not) at `now`. True when the app should be restarted."""
+    def saw(self, healthy: bool, now: float, starting: bool = False) -> bool:
+        """Note one answer (`healthy` or not) at `now`. True when the app should be restarted. `starting`: it said it
+        is starting (the page's 503 while the engine migrates): that is no miss for a program that has not answered
+        ok since its start, however long it takes."""
         self.next_at = now + self.every
         if healthy:
             self.missed, self.armed = 0, True
+            return False
+        if starting and not self.armed:
             return False
         if not self.armed and now - self.started < self.grace:
             return False
@@ -804,22 +899,12 @@ def sqlite_sizes(config: Config) -> str:
 
 
 def db_snapshot(config: Config, why: str, log: Path | None = None) -> Path | None:
-    """Write what the database is doing (Postgres: pg.py snapshot, every session, what it waits on and who blocks it,
-    every lock; SQLite: the sizes of the database file and of its -wal file) and the end of `log` (default engine.log)
-    to logs/db-snapshot-<UTC time>.txt, so the cause of a stop can be read afterwards with no one watching.
-    Keeps the newest `SNAPSHOTS_KEPT`. Returns the file, or None when nothing could be written."""
+    """Write what the database is doing (the sizes of the database file and of its -wal file) and the end of `log`
+    (default engine.log) to logs/db-snapshot-<UTC time>.txt, so the cause of a stop can be read afterwards with no
+    one watching. Keeps the newest `SNAPSHOTS_KEPT`. Returns the file, or None when nothing could be written."""
     config.logs.mkdir(parents=True, exist_ok=True)
     path = config.logs / f"db-snapshot-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.txt"
-    if not config.uses_postgres:
-        said = sqlite_sizes(config)
-    else:
-        try:
-            found = quiet_run([sys.executable, "-I", str(PG_SCRIPT), "snapshot"], env=pg_environment(config),
-                              timeout=90)
-            failure = f"\n(pg.py snapshot: exit {found.returncode})\n{found.stderr}" if found.returncode else ""
-            said = found.stdout + failure
-        except (OSError, subprocess.SubprocessError) as problem:
-            said = f"(pg.py snapshot could not run: {problem})\n"
+    said = sqlite_sizes(config)
     try:
         shown = log or config.logs / "engine.log"
         path.write_text(f"{why}\n\n== the database ==\n{said}\n== the end of {shown.name} ==\n"
@@ -839,13 +924,15 @@ def watch_child(config: Config, child: Child, watch: Watch, url: str, now: float
     if not child.alive() or not watch.due(now):
         return False
     found = ask(url)
-    if not watch.saw(bool(found and found.get("status") == "ok"), now):
+    if not watch.saw(bool(found and found.get("status") == "ok"), now,
+                     starting=bool(found and found.get("status") == "starting")):
         return False
     why = (f"the {child.name} did not answer /health {watch.missed} times in a row ({watch.every:.0f}s apart; "
            f"last answer: {found}); restarting it")
     kept = db_snapshot(config, why, child.log)
     supervisor_say(why + (f"; what the database was doing is in {kept}" if kept else ""))
-    child.ended_why = "health check failed"  # type: ignore[attr-defined]
+    night_say(config.logs, "health_restart", program=child.name, missed=watch.missed)
+    child.ended_why = "health check failed"
     child.finish(10)
     return True
 
@@ -919,8 +1006,8 @@ def tend(config: Config, keepers: list[Keeper], now: float, ask: Callable[[str],
                 if child.name in QUICK_END_LOGS and child.log is not None and now - child.started < QUICK_END:
                     early = tail(child.log, 5) if child.log.exists() else ""
                 keeper.noted = (child.proc.pid, child.proc.returncode,
-                                getattr(child, "ended_why", None) or "exited", early)
-                child.ended_why = None  # type: ignore[attr-defined]
+                                child.ended_why or "exited", early)
+                child.ended_why = None
             if now < keeper.restart_at:
                 continue
             keeper.restart_at = None
@@ -932,6 +1019,8 @@ def tend(config: Config, keepers: list[Keeper], now: float, ask: Callable[[str],
                 keeper.noted = None
                 supervisor_say(f"restarted the {child.name}: old pid {old} exit {code}, new pid "
                                f"{child.proc.pid if child.proc else 0}; why: {why}")
+                night_say(config.logs, "restart", program=child.name, old_pid=old, exit=code,
+                          new_pid=child.proc.pid if child.proc else 0, why=why)
                 for line in early.splitlines():
                     print(f"    {line}", flush=True)
         if keeper.watch is not None:
@@ -1143,8 +1232,8 @@ def build_page() -> None:
 
 
 def only_me(path: Path) -> None:
-    """Leave this user alone with a folder and what is made in it (Windows: inherited access dropped, as pg.py does for
-    the Postgres folder; elsewhere the mode). Best effort: a folder in the user's own profile is private already."""
+    """Leave this user alone with a folder and what is made in it (Windows: inherited access dropped; elsewhere the
+    mode). Best effort: a folder in the user's own profile is private already."""
     try:
         if WINDOWS:
             who = quiet_run(["whoami", "/user", "/fo", "csv", "/nh"], timeout=30, check=True).stdout.strip()
@@ -1179,6 +1268,28 @@ def site_packages(config: Config) -> Path:
     return Path(said)
 
 
+def real_interpreter() -> str:
+    """The running Python by its real path. uv's managed Python sits behind a junction on Windows, and every file
+    access through it leaves kernel memory that is never freed (the 2026-11-25 finding), so the environment is made
+    from the real folder. Where nothing is a link the path is unchanged."""
+    return os.path.realpath(os.fsdecode(sys.executable))
+
+
+def home_is_real(config: Config) -> bool:
+    """False when the environment's `home` (its pyvenv.cfg) has a link in it, such as uv's junction, so every Python
+    start in it goes through that link; true when it is the real folder or the file cannot be read."""
+    try:
+        text = (config.venv / "pyvenv.cfg").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    for line in text.splitlines():
+        name, _, value = line.partition("=")
+        if name.strip() == "home" and value.strip():
+            home = value.strip()
+            return os.path.normcase(os.path.realpath(home)) == os.path.normcase(os.path.normpath(home))
+    return True
+
+
 def setup(config: Config, dev: bool, page: bool) -> None:
     """The data folder, the Python environment and the page. It binds no port (so a taken port does not stop it: `start`
     says that), refuses while the app runs (its files are in use), and takes `run/setup.pid` so two setups never work in
@@ -1209,6 +1320,14 @@ def make_environment(config: Config, dev: bool, page: bool) -> None:
             path.write_text(secrets.token_hex(32), encoding="utf-8")
             say(f"made {path}")
     state, detail = venv_state(config)
+    if state in ("ok", "unsafe") and not home_is_real(config):
+        say(f"the Python environment in {config.venv} starts through a junction; making it again from the real folder")
+        try:
+            shutil.rmtree(config.venv)
+        except OSError as problem:
+            raise Stop(f"could not remove {config.venv} ({problem.strerror or type(problem).__name__}): close what has "
+                       "it open (a terminal inside it, an editor) and run setup again") from None
+        state = "missing"
     if state == "broken":  # a venv killed half-made has python.exe and no pip; it is made again, whole
         if not (config.venv / "pyvenv.cfg").is_file():
             raise Stop(f"{config.venv} has a Python that does not run ({detail}) and is not a virtual environment this "
@@ -1222,7 +1341,7 @@ def make_environment(config: Config, dev: bool, page: bool) -> None:
         state = "missing"
     if state == "missing":
         say(f"making the app's Python environment in {config.venv}")
-        run_step([sys.executable, "-m", "venv", str(config.venv)], label="making the app's Python environment")
+        run_step([real_interpreter(), "-m", "venv", str(config.venv)], label="making the app's Python environment")
         state, detail = venv_state(config)
     if state == "broken":
         raise Stop(f"the Python environment in {config.venv} was made and does not run ({detail}). {STEP_HINT}")
@@ -1245,7 +1364,158 @@ def make_environment(config: Config, dev: bool, page: bool) -> None:
               "-e", str(BACKEND)], label="adding the resumebot command")
     if page:
         build_page()
+    ensure_wireproxy(config)
+    ensure_camoufox_build(config)
     say(f"set up. {next_step(config)}")
+
+
+# --- the tunnel (docs/PRD.md 28.14) ---------------------------------------------------------------------------------
+
+
+def egress_settings(config: Config) -> tuple[str, str]:
+    """The owner's two settings of where reads leave from, (WireGuard config path, country), read from the newest
+    settings version in the database file, read-only; blank for both when there is none, the file is not SQLite or
+    anything about it cannot be read (the launcher never stops for it)."""
+    path = config.db_file
+    if path is None or not path.is_file():
+        return "", ""
+    try:
+        with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5) as db:
+            row = db.execute("SELECT data FROM profile_versions WHERE kind = 'settings' "
+                             "ORDER BY version DESC LIMIT 1").fetchone()
+        data = json.loads(row[0]) if row and row[0] else {}
+        return str(data.get("wireguard_config") or "").strip(), str(data.get("search_from") or "").strip().upper()
+    except (sqlite3.Error, ValueError, OSError, AttributeError):
+        return "", ""
+
+
+def wireproxy_config(config: Config, user_config: str) -> Path:
+    """The small wireproxy file in the run folder: it points at the owner's own WireGuard file (never copied, never
+    read here) and opens one HTTP proxy on this machine's loopback address. Paths use forward slashes."""
+    target = config.run / "wireproxy.conf"
+    config.run.mkdir(parents=True, exist_ok=True)
+    text = f"WGConfig = {Path(user_config).as_posix()}\n\n[http]\nBindAddress = 127.0.0.1:{config.egress_port}\n"
+    target.write_text(text, encoding="utf-8")
+    return target
+
+
+def wireproxy_platform() -> str | None:
+    """The release archive's platform name for this machine, None where the app has no wireproxy to fetch."""
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("arm64", "aarch64") else "amd64" if machine in ("amd64", "x86_64") else ""
+    system = "windows" if WINDOWS else "darwin" if sys.platform == "darwin" else ""
+    name = f"{system}_{arch}"
+    return name if name in WIREPROXY_SHA256 else None
+
+
+def download(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=WIREPROXY_DOWNLOAD_SECONDS) as reply:
+        return reply.read()
+
+
+#: The browser build the page browser (`app/jobsearch/browser/camoufox.py`, `BROWSER_BUILD`) launches; a test holds the
+#: two equal. `python -m camoufox fetch` downloads it (493 MB, 938 MB unpacked), and it is pinned by hash: the install
+#: folder's `version.json` carries the archive's SHA-256, which must equal `CAMOUFOX_SHA256` in full. The asset is
+#: camoufox-152.0.4-beta.31-win.x86_64.zip of the release font-bundle-v1 (493,147,697 bytes). No Mac build is pinned
+#: yet: there the step says so and fetches nothing.
+CAMOUFOX_BUILD = "official/152.0.4-beta.31"
+CAMOUFOX_SHA256 = "ed63ea51d2a07f99bacdae0f43b9ff5518bfc9ac2f15d84e2251fe06c7141e81"
+#: Prints the SHA-256 the installed pinned build's `version.json` records (and fails when the build is not installed).
+_CAMOUFOX_PROBE = (
+    "import json, pathlib; from camoufox.pkgman import selected_launch_path as p; "
+    f"print(json.loads((pathlib.Path(p({CAMOUFOX_BUILD!r})).parent / 'version.json').read_text())['sha256'])")
+
+
+def _camoufox_probe(command: list[str]) -> str | None:
+    """The SHA-256 the environment's installed pinned Camoufox build records, or None when it finds none."""
+    try:
+        done = quiet_run(command)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = done.stdout.split() if done.returncode == 0 else []
+    return lines[-1] if lines else None
+
+
+def ensure_camoufox_build(config: Config, probe: Callable[[list[str]], str | None] = _camoufox_probe,
+                          run: Callable[..., None] = run_step) -> None:
+    """At setup: the pinned Camoufox browser build is fetched when the environment's Camoufox does not find it, and the
+    build that is installed must record the pinned archive's SHA-256 in full, or setup stops. Nothing is fetched when
+    the right build is there. Run the fetch outside the Claude desktop app: its AppData writes are virtualised and the
+    app started through Explorer cannot see them."""
+    if sys.platform != "win32":
+        say("no Camoufox browser build is pinned for this system yet: the page browser is not fetched")
+        return
+    command = [str(config.python), "-c", _CAMOUFOX_PROBE]
+    if probe(command) == CAMOUFOX_SHA256:
+        return
+    say(f"fetching the Camoufox browser build {CAMOUFOX_BUILD}")
+    run([str(config.python), "-m", "camoufox", "fetch", CAMOUFOX_BUILD], label="fetching the Camoufox browser build")
+    found = probe(command)
+    if found != CAMOUFOX_SHA256:
+        raise Stop(f"the Camoufox build {CAMOUFOX_BUILD} that is installed records {found or 'no checksum'}, not the "
+                   f"pinned {CAMOUFOX_SHA256}: it is not the archive this app is made for and nothing runs on it. "
+                   "Remove that folder from the Camoufox cache, then run setup again, outside the Claude desktop app",
+                   2)
+
+
+def ensure_wireproxy(config: Config, fetch_bytes: Callable[[str], bytes] = download) -> None:
+    """At setup, when the owner has a WireGuard config set and the pinned wireproxy is not in the data folder: fetch it
+    from its release page and keep it only when the archive's SHA-256 is the one this launcher pins (a mismatch is
+    refused and nothing is kept). Nothing is fetched when the feature is off or the program is already there."""
+    user_config, _country = egress_settings(config)
+    if not user_config or config.wireproxy_exe.is_file():
+        return
+    name = wireproxy_platform()
+    if name is None:
+        say("a WireGuard config is set, but this computer has no wireproxy to fetch: the reads will not run")
+        return
+    url = WIREPROXY_URL.format(platform=name)
+    say(f"fetching wireproxy {WIREPROXY_VERSION} ({name}) for the WireGuard tunnel")
+    try:
+        archive = fetch_bytes(url)
+    except (OSError, urllib.error.URLError) as problem:
+        raise Stop(f"wireproxy could not be fetched ({type(problem).__name__}): run setup again; it is safe to repeat",
+                   ) from None
+    if hashlib.sha256(archive).hexdigest() != WIREPROXY_SHA256[name]:
+        raise Stop("the wireproxy download is not the release this launcher pins (its checksum does not match): "
+                   "nothing was kept", 2)
+    wanted = config.wireproxy_exe.name
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        member = next((m for m in tar.getmembers() if m.isfile() and Path(m.name).name == wanted), None)
+        found = tar.extractfile(member) if member else None
+        if found is None:
+            raise Stop(f"the wireproxy archive holds no {wanted}: nothing was kept", 2)
+        body = found.read()
+    config.wireproxy_exe.parent.mkdir(parents=True, exist_ok=True)
+    config.wireproxy_exe.write_bytes(body)
+    config.wireproxy_exe.chmod(0o755)
+    say(f"wireproxy is in {config.wireproxy_exe.parent}")
+
+
+def tunnel_child(config: Config) -> Child | None:
+    """The tunnel as a child to keep, when the owner set a WireGuard config and everything it needs is there; None
+    otherwise, with the reason said in the supervisor's log (no proxy is then handed on, and the guard holds the
+    reads)."""
+    user_config, _country = egress_settings(config)
+    if not user_config:
+        return None
+    if not Path(user_config).is_file():
+        supervisor_say("a WireGuard config is set but its file is not there: no tunnel, so nothing is read")
+        return None
+    if not config.wireproxy_exe.is_file():
+        supervisor_say("a WireGuard config is set but wireproxy is not installed: run  stack.py setup  (no tunnel)")
+        return None
+    conf = wireproxy_config(config, user_config)
+    # -s: silent, so its log holds nothing of the owner's tunnel. -i: the byte counter, on loopback only, and only when
+    # its port is free: wireproxy panics when the listener cannot bind, and the tunnel is never put at risk for a meter.
+    command = [str(config.wireproxy_exe), "-s", "-c", str(conf)]
+    if port_is_free(config.info_port, False):
+        command += ["-i", f"127.0.0.1:{config.info_port}"]
+    else:
+        supervisor_say(f"the tunnel's byte counter port {config.info_port} is taken: "
+                       "the tunnel runs without its counter")
+    return Child("wireproxy", command, config.data,
+                 clean_environment(config.environ), config.logs / "wireproxy.log", config.run)
 
 
 # --- the supervisor ------------------------------------------------------------------------------------------------
@@ -1282,10 +1552,18 @@ def problems(config: Config, hold: bool) -> list[str]:
     return found
 
 
+#: How long a program's server waits, once asked to stop, for the calls still open (a tool call a lane's session made, a
+#: page's request) before it cancels them and runs its own shutdown. The doors' standing event streams are ended at the
+#: request (`app/stopping.py`), so this is only the backstop for a call that is not one. Without it a server waits for
+#: every open call for ever, and the stop ends it after `PROGRAM_GRACE` (found 2026-12-01: 60 seconds each).
+SERVER_GRACE = 3
+
+
 def program_command(config: Config, log: str, module: str, port: int) -> list[str]:
     """One program's process: `serve` below, which runs the server and follows logs/<log>.log when it is set aside."""
     return [str(config.python), str(Path(__file__).resolve()), "serve", str(config.logs / f"{log}.log"),
-            module, "--host", "127.0.0.1", "--port", str(port), "--no-server-header"]
+            module, "--host", "127.0.0.1", "--port", str(port), "--no-server-header",
+            "--timeout-graceful-shutdown", str(SERVER_GRACE)]
 
 
 def serve(log: Path, server: list[str]) -> None:
@@ -1305,16 +1583,41 @@ def serve(log: Path, server: list[str]) -> None:
     runpy.run_module("uvicorn", run_name="__main__", alter_sys=True)
 
 
-#: How long a stop waits for the lanes to finish: their browser workers' items (up to three minutes), then the lanes.
-LANES_GRACE = 210
+#: How long a stop waits for the lanes to finish: the app gives every browser item back untried at the lanes' ask
+#: (`drainBrowser`: seconds), then the lanes end their sessions.
+LANES_GRACE = 30
+#: How long a stop waits for the page, or the engine, to finish once asked, before ending it. A server that was asked
+#: finishes in `SERVER_GRACE` seconds and the shutdown after it.
+PROGRAM_GRACE = 20
+
+
+_crash_file = None
+
+
+def crash_dump(config: Config) -> Path | None:
+    """Debug mode (JOBSEARCH_DEBUG true in the environment or the data folder's .env): faulthandler writes the
+    supervisor's own hard crash to logs/crash-supervisor.log, kept open for the process. Off: no file."""
+    global _crash_file
+    if config.get("JOBSEARCH_DEBUG").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    try:
+        import faulthandler
+
+        config.logs.mkdir(parents=True, exist_ok=True)
+        path = config.logs / "crash-supervisor.log"
+        _crash_file = open(path, "a", encoding="utf-8")  # held for the process life
+        faulthandler.enable(file=_crash_file, all_threads=True)
+        return path
+    except Exception:
+        return None
 
 
 def supervise(config: Config, hold: bool) -> int:
-    """The long-running part: Postgres, then the page and the engine, then the lanes; keeps every child up on its own
+    """The long-running part: the page and the engine, then the lanes; keeps every child up on its own
     turn (`tend`): a restart after a crash, waiting longer each time, and a restart of a program that stopped answering
     /health, with a snapshot of the database written to the logs first (`watch_child`); the page, the engine and the
     lanes never wait for one another, and an engine that never answers does not end the stack; on a stop request (the
-    run/stop file, Ctrl+C, Ctrl+Break, SIGTERM) finishes the lanes, the engine, the page and Postgres in that order."""
+    run/stop file, Ctrl+C, Ctrl+Break, SIGTERM) finishes the lanes, the engine and the page in that order."""
     for folder in (config.logs, config.run):
         folder.mkdir(parents=True, exist_ok=True)
     mine = PidFile(config.run, "supervisor")
@@ -1322,7 +1625,11 @@ def supervise(config: Config, hold: bool) -> int:
     if other:
         raise Stop(f"another supervisor is already running (pid {other}): stack.py stop first", 2)
     for old in config.logs.glob("*.log"):
-        rotate(old)
+        if old.name == NIGHT_LOG:
+            rotate(old, NIGHT_LIMIT, NIGHT_KEEP)
+        else:
+            rotate(old)
+    crash_dump(config)
     own_log = config.logs / "supervisor.log"
     own = writing(own_log)  # none when this runs in a window (`run`)
     rolled = time.monotonic()
@@ -1337,7 +1644,7 @@ def supervise(config: Config, hold: bool) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), asked)
     (config.run / "mode").write_text("held" if hold else "running", encoding="utf-8")
-    for stray in ("app", "engine", "page", "lanes"):  # left by a supervisor that was ended outright
+    for stray in ("app", "engine", "page", "lanes", "wireproxy"):  # left by a supervisor that was ended outright
         pid = PidFile(config.run, stray).live()
         if pid:
             supervisor_say(f"ending the {stray} an earlier supervisor left (pid {pid})")
@@ -1346,12 +1653,25 @@ def supervise(config: Config, hold: bool) -> int:
     children: list[Child] = []
     code = 0
     try:
-        if config.uses_postgres and postgres(config, "start") != 0:
-            raise Stop("Postgres did not start")
+        tunnel = tunnel_child(config)
+        proxy = ""
+        info = ""
+        vpn_wanted = any(egress_settings(config))
+        if tunnel is not None:
+            try:
+                tunnel.start()
+                children.append(tunnel)  # first in, last out: the programs that use it stop before it
+                proxy = config.egress_url
+                info = config.info_url if "-i" in tunnel.command else ""
+                supervisor_say(f"the tunnel is starting (pid {tunnel.proc.pid if tunnel.proc else 0}) on {proxy}")
+            except OSError as problem:
+                supervisor_say(f"the tunnel could not be started ({problem.strerror or type(problem).__name__}): "
+                               "no proxy, so nothing is read")
         engine = Child("engine", program_command(config, "engine", "app.jobsearch.engine:app", config.engine_port),
-                       BACKEND, config.app_environment(hold), config.logs / "engine.log", config.run)
+                       BACKEND, config.app_environment(hold, proxy, vpn_wanted, info), config.logs / "engine.log",
+                       config.run)
         page = Child("page", program_command(config, "page", "app.jobsearch.page:app", config.port), BACKEND,
-                     config.app_environment(False), config.logs / "page.log", config.run)
+                     config.app_environment(False, proxy, vpn_wanted), config.logs / "page.log", config.run)
         # Both start at once. The list is the start order and the stop order is its reverse: the lanes, then the
         # engine, the page last (it goes on answering the owner while the others finish).
         for program in (page, engine):
@@ -1364,14 +1684,14 @@ def supervise(config: Config, hold: bool) -> int:
         for program, url in ((page, config.app_url), (engine, config.engine_url)):
             if program.proc is not None:
                 supervisor_say(f"the {program.name} is starting (pid {program.proc.pid}) on {url}")
-        page_watch, engine_watch = Watch(), Watch()
+        page_watch, engine_watch = Watch(), Watch(grace=WATCH_ENGINE_GRACE)
         page_watch.restart(time.monotonic())
         engine_watch.restart(time.monotonic())
         lanes = None
         if not hold:
             node = find_program("node") or "node"
-            lanes = Child("lanes", [node, str(SCOUT / "lanes-local.mjs")], SCOUT, config.lanes_environment(),
-                          config.logs / "lanes-stdout.log", config.run)
+            lanes = Child("lanes", [node, str(SCOUT / "lanes-local.mjs")], SCOUT,
+                          config.lanes_environment(proxy, vpn_wanted), config.logs / "lanes-stdout.log", config.run)
             children.append(lanes)
             supervisor_say("the lanes start once the engine answers")
         else:
@@ -1380,19 +1700,28 @@ def supervise(config: Config, hold: bool) -> int:
         keepers = [Keeper(page, config.app_url, page_watch), Keeper(engine, config.engine_url, engine_watch)]
         if lanes is not None:
             keepers.append(Keeper(lanes, wait_url=config.engine_url))
-        while not wanted["stop"] and not stop_file.exists():
-            time.sleep(0.5)
-            if time.monotonic() - rolled >= ROLL_EVERY:
-                rolled = time.monotonic()
-                roll(config.logs)
-                try:
-                    follow(own_log, own)
-                except OSError:
-                    pass  # the next look tries again
-            # Each child is looked after on its own turn (`tend`): a program that stopped answering /health is ended
-            # (a snapshot of the database first) and started again, a child that ended is started again after its own
-            # wait, and none of this waits for another child.
-            tend(config, keepers, time.monotonic(), health)
+        said = -60.0
+        while not wanted["stop"] and not stop_requested(stop_file):
+            try:
+                time.sleep(0.5)
+                if time.monotonic() - rolled >= ROLL_EVERY:
+                    rolled = time.monotonic()
+                    roll(config.logs)
+                    try:
+                        follow(own_log, own)
+                    except OSError:
+                        pass  # the next look tries again
+                # Each child is looked after on its own turn (`tend`): a program that stopped answering /health is
+                # ended (a snapshot of the database first) and started again, a child that ended is started again
+                # after its own wait, and none of this waits for another child.
+                tend(config, keepers, time.monotonic(), health)
+            except OSError as problem:  # a transient error (WinError 1450): wait, then go on; a stop still ends it
+                if time.monotonic() - said >= 60:
+                    said = time.monotonic()
+                    supervisor_say(
+                        f"a transient error in the supervisor loop ({problem.strerror or type(problem).__name__}); "
+                        "waiting, then going on")
+                time.sleep(5.0)
     except Stop as problem:
         supervisor_say(str(problem))
         note_failure(config.logs, "supervise", str(problem))
@@ -1401,15 +1730,20 @@ def supervise(config: Config, hold: bool) -> int:
         pass
     finally:
         supervisor_say("stopping")
+        programs_asked = False
         for child in reversed(children):
             if child.proc is None:  # never started: the lanes, when the engine never answered
                 continue
-            # The lanes let the browser workers finish the item each holds first, up to about three minutes
-            # (lanes-local.mjs `drainBrowser`).
-            clean = child.finish(LANES_GRACE if child.name == "lanes" else 60)
+            # The lanes ask the app to give every browser item back untried first, which takes seconds
+            # (lanes-local.mjs `drainBrowser`). The page and the engine are asked together, once the lanes are gone, so
+            # their waits run side by side.
+            if child.name in ("page", "engine") and not programs_asked:
+                programs_asked = True
+                for other in children:
+                    if other.name in ("page", "engine"):
+                        other.ask()
+            clean = child.finish(LANES_GRACE if child.name == "lanes" else PROGRAM_GRACE)
             supervisor_say(f"the {child.name} {'finished' if clean else 'did not finish in time and was ended'}")
-        if config.uses_postgres:
-            postgres(config, "stop")
         stop_file.unlink(missing_ok=True)
         (config.run / "mode").unlink(missing_ok=True)
         mine.clear()
@@ -1454,22 +1788,16 @@ def why_stopped(config: Config, log: Path) -> str:
     return tail(log) + (f"\nstart.log:\n{tail(start_log, 6)}" if start_log.exists() else "")
 
 
-def start(config: Config, hold: bool, wait: float) -> int:
-    found = problems(config, hold)
-    if found:
-        raise Stop("not starting:\n  " + "\n  ".join(found), 2)
-    existing = PidFile(config.run, "supervisor").live()
-    if existing:
-        say(f"already running (pid {existing}); stack.py stop first to change how it runs")
-        return status(config)
-    if health(config.app_url):
-        raise Stop(f"something already answers at {config.app_url}: is the app running without this launcher?", 2)
-    if health(config.engine_url):
-        raise Stop(f"something already answers at {config.engine_url}: is an engine running without this launcher?", 2)
+def launch_supervisor(config: Config, hold: bool, note: str = "") -> subprocess.Popen:
+    """Start the supervisor hidden and detached, its output in logs/supervisor.log (a `note` is the log's first
+    line)."""
     for folder in (config.logs, config.run):
         folder.mkdir(parents=True, exist_ok=True)
     log = config.logs / "supervisor.log"
     rotate(log)
+    if note:
+        with open(log, "a", encoding="utf-8", errors="replace") as out:
+            out.write(f"{wall_clock().isoformat(timespec='seconds')} {note}\n")
     kwargs: dict = {}
     if WINDOWS:
         info = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
@@ -1483,13 +1811,29 @@ def start(config: Config, hold: bool, wait: float) -> int:
     env["PYTHONUTF8"] = "1"
     sink = open_log(log)
     try:
-        proc = subprocess.Popen(supervisor_command(hold), cwd=BACKEND, env=env, stdin=subprocess.DEVNULL, stdout=sink,
+        return subprocess.Popen(supervisor_command(hold), cwd=BACKEND, env=env, stdin=subprocess.DEVNULL, stdout=sink,
                                 stderr=subprocess.STDOUT, **kwargs)
     except OSError as problem:
         raise Stop(f"the supervisor could not be started ({problem.strerror or type(problem).__name__}): "
                    f"{supervisor_command(hold)[0]}") from None
     finally:
         os.close(sink)
+
+
+def start(config: Config, hold: bool, wait: float) -> int:
+    found = problems(config, hold)
+    if found:
+        raise Stop("not starting:\n  " + "\n  ".join(found), 2)
+    existing = PidFile(config.run, "supervisor").live()
+    if existing:
+        say(f"already running (pid {existing}); stack.py stop first to change how it runs")
+        return status(config)
+    if health(config.app_url):
+        raise Stop(f"something already answers at {config.app_url}: is the app running without this launcher?", 2)
+    if health(config.engine_url):
+        raise Stop(f"something already answers at {config.engine_url}: is an engine running without this launcher?", 2)
+    log = config.logs / "supervisor.log"
+    proc = launch_supervisor(config, hold)
     say(f"starting (supervisor pid {proc.pid}; log {log})")
     began = time.monotonic()
     ours = PidFile(config.run, "supervisor")
@@ -1517,6 +1861,7 @@ STOP_WAIT = LANES_GRACE + 120
 
 
 def stop(config: Config, wait: float = STOP_WAIT) -> int:
+    config.run.mkdir(parents=True, exist_ok=True)
     pid = PidFile(config.run, "supervisor").live()
     if pid:
         say(f"stopping (supervisor pid {pid})")
@@ -1527,7 +1872,7 @@ def stop(config: Config, wait: float = STOP_WAIT) -> int:
         if PidFile(config.run, "supervisor").live():
             say("the supervisor did not finish in time: ending it and what it started")
             kill_tree(pid)
-    for name in ("lanes", "engine", "page", "app"):  # anything a supervisor ended outright left behind
+    for name in ("lanes", "engine", "page", "app", "wireproxy"):  # anything a supervisor ended outright left behind
         left = PidFile(config.run, name)
         stray = left.live()
         if stray:
@@ -1536,8 +1881,6 @@ def stop(config: Config, wait: float = STOP_WAIT) -> int:
         left.clear()
     PidFile(config.run, "supervisor").clear()
     (config.run / "stop").unlink(missing_ok=True)
-    if config.uses_postgres:
-        postgres(config, "stop")
     say("stopped")
     return 0
 
@@ -1582,10 +1925,7 @@ def status(config: Config) -> int:
         say(f"supervisor: running, pid {supervisor}" + (f" ({mode})" if mode else ""))
     else:
         say("supervisor: not running")
-    if config.uses_postgres:
-        postgres(config, "status")
-    else:
-        say(f"database: SQLite, {config.db_file}")
+    say(f"database: SQLite, {config.db_file}")
     found = health(config.app_url)
     say(program_line("page", config.app_url, found, None))
     say(program_line("engine", config.engine_url, health(config.engine_url), PidFile(config.run, "engine")))
@@ -1659,14 +1999,9 @@ def smoke(config: Config, lanes: bool) -> int:
         print(f"[smoke] {'ok  ' if passed else 'FAIL'} {what}{note}", flush=True)
         return passed
 
-    found = None
-    end = time.monotonic() + SMOKE_PAGE_WAIT
-    while time.monotonic() < end and not found:
-        found = health(base)
-        if not found:
-            time.sleep(2)
+    found = wait_for_health(base, SMOKE_PAGE_WAIT)  # a page that says "starting" is waited for, not taken as an answer
     check(bool(found and found.get("status") == "ok" and found.get("db") == "ok"), "/health: ok, database ok",
-          f"got {found}")
+          f"got {health(base) if not found else found}")
     want = version_of_checkout()
     if found:
         check(not want or found.get("version") == want, f"/health: version {want} (this checkout's)",
@@ -1770,7 +2105,7 @@ def main(argv: list[str] | None = None) -> int:
         serve(Path(words[1]), words[2:])
         return 0
     parser = argparse.ArgumentParser(
-        prog="stack.py", description="resumebot on this computer: Postgres (unless SQLite), the app and the lanes.")
+        prog="stack.py", description="resumebot on this computer: the page, the engine and the lanes.")
     parser.add_argument(
         "--data", help=f"the data folder (default {DATA_VARIABLE}, else this instance's own folder)")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1785,7 +2120,7 @@ def main(argv: list[str] | None = None) -> int:
             two.add_argument("--wait", type=float, default=300, help="seconds to wait for /health (default 300)")
     hidden = commands.add_parser("supervise", help=argparse.SUPPRESS)
     hidden.add_argument("--hold", action="store_true")
-    commands.add_parser("stop", help="stop the lanes, the engine, the page and Postgres (if used)")
+    commands.add_parser("stop", help="stop the lanes, the engine and the page")
     commands.add_parser("status", help="what is running")
     commands.add_parser("owner-header", help="print the owner door's Authorization header as JSON (for .mcp.json)")
     three = commands.add_parser("smoke", help="read-only checks of the running app")

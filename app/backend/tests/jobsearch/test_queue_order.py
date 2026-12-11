@@ -2,12 +2,12 @@
 the percent the owner sees, a fresh posting gains six points of it, and a role with no percent goes after every scored
 one in the classifier's order. Made-up numbers only."""
 
-from app.jobsearch.fit import role_order as queue
 from app.jobsearch.fit.role_order import effective_fit, queue_key
+from app.jobsearch.profile.schema import Settings
 
 
 def test_a_fresh_posting_gains_six_points_of_percent_and_a_stale_or_undated_one_gains_none():
-    assert queue.FRESH_BONUS_PERCENT == 6
+    assert (Settings().fresh_days, Settings().fresh_bonus) == (14, 6)
     assert effective_fit(70, 14) == 76.0 and effective_fit(70, 0) == 76.0
     assert effective_fit(70, 15) == 70.0 and effective_fit(70, None) == 70.0
     assert effective_fit(None, None) == -99.0, "no percent is under every percent a role can have"

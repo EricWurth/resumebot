@@ -26,7 +26,7 @@ ROUND, DO, CHECK = "project_round", "do_one_item", "check_one_item"
 ACTIONS = {
     "round.assemble_task", "round.start_plan", "round.make_checks", "round.write_report",
     "round.next_plan", "round.finish", "round.retry_planner", "round.turn_site_off",
-    "round.hand_to_browser",
+    "round.hand_to_browser", "round.rest",
     "item.hand_out", "item.read",
     "check.make", "site.check",
 }
@@ -127,6 +127,7 @@ def test_every_agent_step_is_the_scout_and_names_instruction_and_template_files_
     assert agents == {
         (ROUND, "PR-4"): ("scout", "projects.plan.write", "projects.plan.response"),
         (ROUND, "PR-13"): ("scout", "projects.act.learn", "projects.act.response"),
+        (ROUND, "PR-13R"): ("scout", "projects.act.review", "projects.act.response"),
         (DO, "Specialist_does"): ("scout", "projects.do.item", "projects.do.item.response"),
     }
     for _role, instruction, template in agents.values():
@@ -152,7 +153,27 @@ def test_every_path_of_the_round_can_end_and_every_step_is_reachable_from_a_star
     starts = sorted(e.id for e in rnd.elements.values() if e.kind == START)
     assert starts == ["PRT-2", "PRT-4", "PRT-5", "PRT-6", "PRT-8"]
     ends = sorted(e.id for e in rnd.elements.values() if e.kind == END)
-    assert ends == ["E-browser", "E-finished", "E-retried", "E-unreadable"]
+    assert ends == ["E-browser", "E-finished", "E-rested", "E-retried", "E-unreadable"]
+
+
+def test_after_the_report_one_gateway_sends_the_round_to_act_the_stronger_agents_review_or_a_rest():
+    rnd = build().get(ROUND)
+    gateway = rnd.elements["PR-12G"]
+    assert gateway.kind == GATEWAY
+    flows = {rnd.flows[f].id: rnd.flows[f] for f in gateway.outgoing}
+    assert {i: (f.condition, f.target, f.is_default) for i, f in flows.items()} == {
+        "F_act": (None, "PR-13", True),
+        "F_review": ('report.oversight = "review"', "PR-13R", False),
+        "F_rest": ('report.oversight = "rest"', "PR-14R", False),
+    }
+    assert [f.target for f in rnd.flows.values() if f.source == "PR-12"] == ["PR-12G"]
+    assert [f.target for f in rnd.flows.values() if f.source == "PR-13R"] == ["PR-14"]
+    assert [f.target for f in rnd.flows.values() if f.source == "PR-13"] == ["PR-14"]
+    rest = rnd.elements["PR-14R"]
+    assert rest.action == "round.rest" and rest.kind == SERVICE
+    assert [f.target for f in rnd.flows.values() if f.source == "PR-14R"] == ["E-rested"]
+    assert rnd.data_model.resolve("report.oversight") is not None
+    assert "projects.act.review" in harness_instructions.names("instructions")
 
 
 def test_the_close_rule_is_kept_the_finish_gateway_and_acts_judging_against_the_projects_outcome():
@@ -165,7 +186,7 @@ def test_the_close_rule_is_kept_the_finish_gateway_and_acts_judging_against_the_
 
 
 def test_the_loop_file_loads_as_the_harness_reads_it_and_names_files_that_exist():
-    harness = load_harness(Path(settings.vocab_path), Path(settings.kinds_path), Path(settings.process_path))
+    harness = load_harness(Path(settings.kinds_path), Path(settings.process_path))
     loop = harness.process
     assert loop is not None and loop.process == "project.pdca"
     assert [s.id for s in loop.steps] == [

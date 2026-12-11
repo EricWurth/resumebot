@@ -24,7 +24,7 @@ from app.jobsearch.work import session_kinds
 from tests.builders import analysis_setup
 from tests.employer_builders import make_employer, make_role
 from tests.jobsearch.test_rank import _jobs, _long, _profile, _role
-from tests.support import OWNER, PROFILE
+from tests.support import OWNER, PROFILE, ticked_except
 
 #: The tables `rank.unranked` read whole to pick a batch, before it asked the database to narrow: the roles, the copies
 #: of their postings and the ranks already made. It now reads only the rows of the roles in play that hold no rank
@@ -57,9 +57,10 @@ def writer(js):
 
 async def _a_pool_with_a_free_session(monkeypatch, *, by_day: bool = True) -> None:
     """The owner's connection, and a free pool session that asked a moment ago and found nothing queued (what
-    `session_kinds.hand_out` notes). `by_day`: outside the owner's off hours, so no search is the pull's to start."""
+    `session_kinds.hand_out` notes). `by_day`: outside the ticked hours of the scout's grid, so no
+    search is the pull's to start."""
     if by_day:
-        monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+        monkeypatch.setattr(night, "in_ticked", ticked_except("scout_boards"))
     async with db.session_factory()() as session:
         await roster.ensure_roster(session, OWNER)
         await session.commit()

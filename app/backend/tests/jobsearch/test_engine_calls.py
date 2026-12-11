@@ -83,11 +83,6 @@ def fake(monkeypatch):
     engine_calls.install(None)
 
 
-def test_the_reasons_are_the_wake_modules_own():
-    for name in REASONS:
-        assert getattr(engine_calls, name) == getattr(wake, name), name
-
-
 async def test_the_local_knock_calls_wake_knock_once_with_the_same_arguments(monkeypatch):
     seen = []
 
@@ -323,3 +318,34 @@ async def test_running_a_mission_sends_its_knocks_through_the_door(fake, monkeyp
     answer = await mission_asked.run(_Session(), "owner", {"mission_id": str(uuid.UUID(int=3))})
     assert answer == {"run": {"outcome": "running"}}
     assert fake.calls == [("knocks", [("k1", "search_started")])]
+
+
+async def test_in_one_program_an_ask_nobody_waits_for_runs_apart_and_the_caller_goes_on(js):
+    """`resumebot serve` runs the page and the engine in one process: an `ask_apart` (the learning of a site
+    just added, which reads its terms for up to ten minutes) must not hold the request up, as the engine's own time
+    would not."""
+    import asyncio
+
+    from app import db
+    from app.jobsearch.work import engine_asks, engine_calls
+    from tests.support import OWNER
+
+    started, release, finished = asyncio.Event(), asyncio.Event(), []
+
+    async def slow(session, owner, args):
+        started.set()
+        await release.wait()
+        finished.append(args)
+        return {"done": True}
+
+    engine_asks.register("test.slow", slow)
+    try:
+        async with db.session_factory()() as session:
+            answer = await asyncio.wait_for(engine_calls.ask_apart(session, OWNER, "test.slow", {"n": 1}), 2)
+        assert answer is None and finished == []
+        await asyncio.wait_for(started.wait(), 30)
+        release.set()
+        await engine_asks.settled()
+        assert finished == [{"n": 1}]
+    finally:
+        engine_asks._asks.pop("test.slow", None)

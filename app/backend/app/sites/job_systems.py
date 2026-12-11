@@ -7,14 +7,17 @@ switch a whole system off: the night's read then skips every employer that posts
   stays listed, so it can be switched back on, even when no employer uses it any more. The exception is a system whose
   terms deny the app (`ats.NOT_OFFERED`, docs/PRD.md path 55): while it is off it has no row and no switch, whoever
   switched it off; switched on by hand (`switch`, the route), it is listed like any other.
-- **Status**, in plain words: "Read nightly at 1:00 AM" (the time of the mission `read_boards`), "Waits: the reading
-  mission is paused" while that mission is paused, "Off" when the owner switched it off.
+- **Status**, in plain words: "Read nightly at 1:00 AM" (the time of the mission `read_boards`) only once a board was
+  read through it, "Not read yet" while none was and "Not read: its boards refused the reader" when the ones asked
+  were refused, "Waits: the reading mission is paused" while that mission is paused, "Off" when the owner switched it
+  off. A system whose read route robots.txt refuses (`robots_refused`) says "Not read: robots.txt on its read address
+  asks automated readers not to", has no switch and is given no new boards.
 - **Watched employers** (`employer_names`) are the employers the night reads through it: their site is switched on and
   works through the system's built-in reader (`where_view.through_systems`), so Sites to search leaves them to this row,
   until the owner switches the system off. For a system the app can't read they are the watched employers stuck on it:
   not one the night reads anyway through a recipe the scout learned for its site, which Sites to search shows as read.
-  **Roles found** are the distinct roles found at it that reached Found: ones its postings became, and ones whose link
-  is on it (`where_view.roles_by_source`), 0 when there are none; the list behind the number (`roles_of`) is the same
+  **Roles found** are the distinct roles that reached Found whose open postings its listed boards read
+  (`where_view.roles_by_source`), 0 when there are none; the list behind the number (`roles_of`) is the same
   roles.
 - **The switch** is the Settings field `job_systems_off` (`profile.Settings`), so a change is the next version of the
   Settings document, with who and why, and every other field kept. Services flush; the route commits.
@@ -22,7 +25,7 @@ switch a whole system off: the night's read then skips every employer that posts
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch import adapters, ats
@@ -32,10 +35,13 @@ from app.jobsearch.missions import record
 from app.jobsearch.models import Employer
 from app.jobsearch.postings import site_reads
 from app.jobsearch.profile import store as profile_store
-from app.sites import registry, where, where_view
+from app.sites import registry, robots_refused, where, where_view
 from app.sites.models import BY_APP, SEARCH, Site, SiteSkill, read_is
 
 OFF = "Off"
+#: What a system's row says while none of its boards has been read, and when every board it was asked of refused.
+NOT_READ_YET = "Not read yet: none of its boards has been read"
+BOARDS_REFUSED = "Not read: its boards refused the reader"
 #: What a system with no reader says when nothing is known for sure of why it has none (`System.why_not` says it where
 #: it is): none has been built yet, which says nothing against building one.
 NO_READER = "no reader has been built for it yet"
@@ -67,14 +73,15 @@ async def switched_off_ids(session: AsyncSession, owner: str) -> set[uuid.UUID]:
 
 async def _employer_names(
     session: AsyncSession, owner: str, keys: list[str], rows: list[dict] | None = None,
-    through: dict[str, str] | None = None,
+    through: dict[str, str] | None = None, refused: set[str] | None = None,
 ) -> dict[str, list[dict]]:
     """The watched employers of each system in `keys`, as `[{id, name}]` by name. A system the app can read: the
     employers whose site works through its built-in reader (`where_view.through_systems`, whether or not the system is
     on). One it can't: the watched employers whose board is on it, which no reader fetches. `rows` and `through` are
     `where_view.listing` and `where_view.through_systems` when the caller has them already."""
     names: dict[str, list[dict]] = {key: [] for key in keys}
-    if any(can_read(key) for key in keys):
+    refused = refused or set()
+    if any(can_read(key) and key not in refused for key in keys):
         if rows is None:
             rows = await where_view.listing(session, owner, with_roles=False)
         if through is None:
@@ -82,7 +89,7 @@ async def _employer_names(
         for row in rows:
             if through.get(row["id"]) in names:  # the label of an employer's site is the employer's name
                 names[through[row["id"]]].append({"id": row["employer_id"], "name": row["label"]})
-    stuck = [key for key in keys if not can_read(key)]
+    stuck = [key for key in keys if not can_read(key) or key in refused]
     if stuck:
         watched = (await session.execute(
             select(Employer, Site.id).join(Site, Site.employer_id == Employer.id)
@@ -95,6 +102,29 @@ async def _employer_names(
             if employer.ats and site_id not in read:
                 names[employer.ats].append({"id": str(employer.id), "name": employer.name})
     return {key: sorted(found, key=lambda e: (e["name"].lower(), e["id"])) for key, found in names.items()}
+
+
+async def used_boards(session: AsyncSession, owner: str) -> dict[str, tuple[int, int]]:
+    """Each job system an employer is on, with how many of its employers' boards its reader has read (the last read
+    answered) and how many it was refused: `{key: (read, refused)}`."""
+    counts: dict[str, tuple[int, int]] = {}
+    for key, ok, kind, n in (await session.execute(
+        select(Employer.ats, Employer.fetch_ok, Employer.fetch_kind, func.count())
+        .where(Employer.owner == owner, Employer.ats.is_not(None))
+        .group_by(Employer.ats, Employer.fetch_ok, Employer.fetch_kind))).all():
+        if key is None:
+            continue
+        read, refused = counts.get(key, (0, 0))
+        counts[key] = (read + (n if ok else 0), refused + (n if kind == "refused" else 0))
+    return counts
+
+
+def _status(key: str, read_words: str, boards: tuple[int, int]) -> str:
+    """What a switched-on system's row says: "Read nightly at ..." only once a board was read through it."""
+    if not read_words.startswith("Read"):  # the reading mission is paused
+        return read_words
+    read, refused = boards
+    return read_words if read else BOARDS_REFUSED if refused else NOT_READ_YET
 
 
 async def _read_by_recipe(session: AsyncSession, site_ids: list[uuid.UUID]) -> set[uuid.UUID]:
@@ -110,23 +140,25 @@ async def _read_by_recipe(session: AsyncSession, site_ids: list[uuid.UUID]) -> s
     return {site_id for site_id, kind in kinds.items() if kind in site_reads.LEARNED}
 
 
-async def shown(session: AsyncSession, owner: str, only: str | None = None) -> list[str]:
+async def shown(
+    session: AsyncSession, owner: str, only: str | None = None, used: dict[str, tuple[int, int]] | None = None,
+) -> list[str]:
     """The keys of the systems `listing` shows: each one an employer uses or the owner switched off, or just `only`.
     A system whose terms deny the app (`ats.NOT_OFFERED`) is left out while it is off. Only the systems the registry has
     a runbook for are shown, in the order they are asked (`registry.order`): a copy that ships fewer runbooks lists
     fewer systems."""
     if only is not None:
         return [only]
-    used = set((await session.scalars(
-        select(Employer.ats).where(Employer.owner == owner, Employer.ats.is_not(None)).distinct())).all())
+    in_use = set(await used_boards(session, owner) if used is None else used)
     off = await off_systems(session, owner)
     return [k for k in registry.order()
-            if k in ats.SYSTEMS and (k in used or k in off) and not (k in off and k in ats.NOT_OFFERED)]
+            if k in ats.SYSTEMS and (k in in_use or k in off) and not (k in off and k in ats.NOT_OFFERED)]
 
 
 async def listing(
     session: AsyncSession, owner: str, only: str | None = None, *, rows: list[dict] | None = None,
     through: dict[str, str] | None = None, roles: dict[str, list[uuid.UUID]] | None = None,
+    used: dict[str, tuple[int, int]] | None = None, refused: set[str] | None = None,
 ) -> list[dict]:
     """The job systems Where to look shows, each as `{key, name, domains, can_read, on, status, employer_names, roles}`:
     `domains` is the hosts it serves employers' pages on (the page matches them against the known site terms); readable
@@ -138,18 +170,24 @@ async def listing(
     with at least these systems), so none of it is read twice."""
     off = await off_systems(session, owner)
     read = where_view.read_words(await missions.standing(session, owner, record.READ))
-    keys = await shown(session, owner, only)
-    names = await _employer_names(session, owner, keys, rows, through)
+    if used is None:
+        used = await used_boards(session, owner)
+    if refused is None:
+        refused = await robots_refused.systems(session, owner)
+    keys = await shown(session, owner, only, used)
+    names = await _employer_names(session, owner, keys, rows, through, refused)
     if roles is None:
         roles = await where_view.roles_by_source(session, owner, systems=keys)
     out = []
     for key in keys:
-        readable = can_read(key)
+        held = key in refused  # robots.txt refuses its read route: not read, whatever the runbook says
+        readable = can_read(key) and not held
         switched_on = readable and key not in off
         out.append({
             "key": key, "name": ats.label(key), "domains": list(ats.SYSTEMS[key].domains),
             "can_read": readable, "on": switched_on,
-            "status": read if switched_on else OFF if readable else f"Can't be read: {why_not(key)}",
+            "status": (_status(key, read, used.get(key, (0, 0))) if switched_on else OFF if readable
+                       else f"Not read: {robots_refused.WHY}" if held else f"Can't be read: {why_not(key)}"),
             "employer_names": names[key], "roles": len(roles[key]),
         })
     return sorted(out, key=lambda r: (not r["can_read"], r["name"].lower()))
@@ -159,13 +197,16 @@ async def whole_page(session: AsyncSession, owner: str) -> dict:
     """What Where to look shows (`site_routes`): `{sites, job_systems}`, the sites (`where_view.page`) and the job
     systems (`listing`), everything they both need read once."""
     sites = list((await session.scalars(select(Site).where(Site.owner == owner))).all())
-    keys = await shown(session, owner)
+    used = await used_boards(session, owner)
+    refused = await robots_refused.systems(session, owner)
+    keys = await shown(session, owner, used=used)
     roles = await where_view.roles_by_source(
         session, owner, sites=[s for s in sites if s.list_name != where.AVOID], systems=keys)
     rows = await where_view.listing(session, owner, sites=sites, roles=roles)
-    through = await where_view.through_systems(session, owner, rows)
+    through = await where_view.through_systems(session, owner, rows, refused)
     return {"sites": await where_view.page(session, owner, rows=rows, through=through),
-            "job_systems": await listing(session, owner, rows=rows, through=through, roles=roles)}
+            "job_systems": await listing(session, owner, rows=rows, through=through, roles=roles, used=used,
+                                         refused=refused)}
 
 
 async def roles_of(session: AsyncSession, owner: str, key: str, offset: int = 0, limit: int = 10) -> dict:
@@ -183,6 +224,8 @@ async def switch(session: AsyncSession, owner: str, key: str, on: bool) -> dict:
     if key not in ats.SYSTEMS:
         raise where.NoSuchSite("no such job system")
     name = ats.label(key)
+    if key in await robots_refused.systems(session, owner):
+        raise where.WhereError(f"{name} is not read ({robots_refused.WHY}), so it has no switch")
     if not can_read(key):
         raise where.WhereError(f"{name} can't be read ({why_not(key)}), so it has no switch")
     current = (await profile_store.current(session, owner)).settings

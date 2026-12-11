@@ -75,6 +75,8 @@ at 2.5.1, so an old copy cannot simply pull:
   subscription and never on an API key.
 - `git`, `uv`, Node 22 or newer and Chrome. Claude installs the first three when they are missing: with `winget` on
   Windows, with Homebrew on a Mac (Homebrew itself you install first). Chrome is only for the optional browser jobs.
+  The page browser, Camoufox, is not packaged with the app: setup downloads its pinned build (`official/152.0.4-beta.31`, about
+  490 MB) from its upstream release; where and how to get it by hand is in [`docs/install.md`](docs/install.md).
 
 ## Where things live
 
@@ -82,7 +84,7 @@ at 2.5.1, so an old copy cannot simply pull:
 |---|---|---|
 | The app's code | `%LOCALAPPDATA%\Programs\resumebot` | `~/.local/share/resumebot-app` |
 | Your data: settings, secrets, the database, logs | `%LOCALAPPDATA%\resumebot` | `~/.local/share/resumebot` |
-| Resumes and cover letters it builds | `Documents\resumebot`, one folder per role | `~/Documents/resumebot` |
+| Resumes and cover letters it builds | The folder you name on Document Creation Rules, one folder per role | the same |
 
 The code is replaced when you update; your data never is. Nothing leaves your PC except what the agents send to Claude,
 the public pages they read, and what you turn on yourself (a mailbox the app reads, read-only; a backup folder you
@@ -94,7 +96,7 @@ name). See [`docs/privacy-and-terms.md`](docs/privacy-and-terms.md).
 - Learns how to search a job board you add, with your own titles and places, so the first night already finds roles. It then asks each night only for roles posted since it last read the board, tells a refusal from an empty page, checks that the search returns the roles the board showed, follows a role to the employer's own site, and says on the board's status what it learned.
 - Keeps every role it finds, with the reason it was kept or screened out.
 - Builds a tailored resume and cover letter for the roles you choose, from your master resume and nothing else.
-- Shows all of it in one page: Pipeline, Employers, My Resume, Search Settings, Notifications and Agent Settings.
+- Shows all of it in one page: Pipeline, Employers, My Resume, Search Settings (with a Schedule tab: a grid of the hours each job of the app may run, and a Pause search activity button), Notifications and Agent Settings.
 - Lets your own Claude run the app's actions for you through a local connection, which is how the onboarding works.
 
 ## What it never does
@@ -120,10 +122,12 @@ The install puts **resumebot** on your desktop (on a Mac the file is `resumebot.
   updating is the same ask as installing, `set up resumebot`: Claude backs up your data folder, replaces the app's code
   with the newest release and keeps your data ([`docs/install.md`](docs/install.md)). It also finishes an install that
   stopped half way.
-- **No automatic backup.** `scripts/backup_local.py` makes one when you run it.
+- **Backups stay on your computer.** Each night, after the work has finished, the app makes a compressed backup in your
+  data folder's `backups/` and deletes the ones older than 7 days. Both are settings in Agent Settings, under Backups.
+  `scripts/backup_local.py` makes one when you run it, and `scripts/restore_local.py` puts one back.
 - **Site terms are your risk.** Some job sites and job systems forbid automated reading in their
   terms. A site you add yourself is read after the warning, with no switch: its `robots.txt` Disallow and its terms do not
-  stop the read, a refusal pauses it until your next off hours, and it is read at the strictest of its own pace, its
+  stop the read, a refusal pauses it for two days (then to your next ticked hour), and it is read at the strictest of its own pace, its
   crawl delay and the app's default. A read even though a site's `robots.txt` asks automated readers not to, for a site
   you did not add, exists only in the owner's own copy and is off
   until the owner turns it on; the public copy ships no reader for a site whose terms forbid it, and career pages hosted on job

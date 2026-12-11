@@ -28,11 +28,11 @@ HOW = {
     "embedded": "the data the page carries",
     "list_page": "the page's links",
     "html": "small HTML from the page",
-    "page": "the app's Chrome",
+    "page": "the page browser",
     "browser": "a browser session",
 }
 #: The stage a failed recording was for, by what it was asked for (`browser/recipes/record.OWNER_ASKED`).
-STAGES = {"first": "first recording", "page": "page recording", "chain": "app's Chrome", "demote": "page's HTML"}
+STAGES = {"first": "first recording", "page": "page recording", "chain": "page browser", "demote": "page's HTML"}
 #: What a first read says when it demotes a recipe, before the reason (`browser/recipes/live._demote`).
 _DEMOTE_PREFIX = "the first read of the data recipe "
 WHY_MAX = 120

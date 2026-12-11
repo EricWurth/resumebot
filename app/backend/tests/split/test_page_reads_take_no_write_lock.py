@@ -21,6 +21,7 @@ goes into those entries. Without that, the guard would fail on the first route t
 import ast
 import asyncio
 import contextlib
+import functools
 import re
 import uuid
 from pathlib import Path
@@ -338,11 +339,18 @@ SCAN_STOPS = frozenset(forbidden.FORBIDDEN) | {"app.jobsearch.work.engine_calls"
 EXTRA_ROOTS = ("app.jobsearch.owner_actions.mcp",)
 
 
+@functools.cache
+def _tree(source: str) -> ast.AST:
+    """One parse of a module's source, shared by the two scans below and by every test of the worker: the walk over the
+    page's whole import graph is the time these tests take, and each module was parsed twice and again by each test."""
+    return ast.parse(source)
+
+
 def engine_calls_in(source: str) -> list[str]:
     """The engine calls one module's source makes by name: `wake.knock(...)` and the like, and a
     `from <...>.wake import knock`. A call made through an alias is not seen (the code does not alias them)."""
     found: list[str] = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_tree(source)):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
@@ -360,7 +368,7 @@ def app_modules_imported(module: str, is_package: bool, source: str) -> set[str]
     import resolved against `module`."""
     package = module if is_package else module.rpartition(".")[0]
     found: set[str] = set()
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_tree(source)):
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):

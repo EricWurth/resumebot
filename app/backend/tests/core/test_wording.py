@@ -7,11 +7,9 @@ from app.harness import wording
 from app.harness.instructions import MissingPlaceholder, placeholders
 from app.jobsearch.missions import core as missions
 from app.jobsearch.owner_text import ROOM_CHARS, too_large_words
-from app.settings import settings
 
 #: The values each entry's code fills it with (the keys are the placeholders it may name).
 FILLED = {
-    ("missions", "purpose_sweep_stuck"): {"stuck_minutes"},
     ("owner_text", "too_large_alone"): {"what", "size", "room", "result", "fix"},
     ("owner_text", "too_large_beside"): {"what", "size", "room", "result", "fix", "other_name", "other_size"},
 }
@@ -26,7 +24,7 @@ def test_every_placeholder_in_every_wording_file_is_one_its_code_fills():
 
 def test_a_placeholder_with_no_value_fails_loudly():
     with pytest.raises(MissingPlaceholder):
-        wording.say("missions", "purpose_sweep_stuck")
+        wording.say("owner_text", "too_large_alone")
 
 
 def test_an_unknown_name_or_group_is_refused_naming_the_file():
@@ -39,8 +37,7 @@ def test_an_unknown_name_or_group_is_refused_naming_the_file():
 def test_every_mission_has_its_purpose_filled_from_its_file():
     for key in missions.KINDS:
         purpose = missions.kind_of(key).purpose()
-        values = {"stuck_minutes": settings.stuck_minutes} if key == missions.SWEEP else {}
-        assert purpose == wording.say("missions", f"purpose_{key}", **values)
+        assert purpose == wording.say("missions", f"purpose_{key}")
         assert "{{" not in purpose
 
 

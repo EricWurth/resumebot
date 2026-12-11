@@ -12,7 +12,7 @@ from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.postings.index import fault_kind
 from app.jobsearch.states import FetchKind
 from app.sites import feed_read, feed_schema
-from app.sites.schema import Probe, Runbook
+from app.sites.schema import Runbook
 
 HOSTS = ("example.test",)
 WHO = "Example Feed"
@@ -246,7 +246,7 @@ async def test_a_page_that_holds_its_list_as_a_data_block_is_read_as_a_feed():
 
 @pytest.mark.parametrize(("status", "text", "kind"), [
     (404, "", FetchKind.GONE), (410, "", FetchKind.REFUSED), (500, "", FetchKind.NETWORK),
-    (429, "", FetchKind.NETWORK), (200, "not json", FetchKind.SHAPE),
+    (200, "not json", FetchKind.SHAPE),
     (200, '{"other": []}', FetchKind.SHAPE), (200, '{"jobs": [1, 2]}', FetchKind.SHAPE),
     (200, '{"jobs": [{"id": 1}]}', FetchKind.SHAPE),  # rows were read and none had a title
 ])
@@ -256,6 +256,17 @@ async def test_a_read_that_fails_fails_as_a_job_systems_reader_does_so_it_is_cla
                                    who=WHO, hosts=HOSTS)
     assert fault_kind(caught.value) == kind
     assert WHO in str(caught.value)
+
+
+async def test_a_429_that_comes_again_after_the_wait_is_a_rest_classed_network_not_a_refusal():
+    """Changed on purpose (the owner, 2026-11-21, docs/PRD.md 28.5a): the 429 case left the parametrized list above, as
+    the second 429 is no longer returned to the reader as a status but ends the read as a rest."""
+    from app.jobsearch.fetch.polite import Rested
+
+    with pytest.raises(Rested) as caught:
+        await feed_read.read_board(fetcher(lambda r: httpx.Response(429, headers={"Retry-After": "0"})), parsed(),
+                                   {"slug": "a"}, who=WHO, hosts=HOSTS)
+    assert fault_kind(caught.value) == FetchKind.NETWORK
 
 
 async def test_a_board_with_no_postings_is_an_empty_listing_not_a_failure():
@@ -303,6 +314,28 @@ async def test_a_detail_answer_that_is_not_the_object_it_should_be_is_a_changed_
     assert fault_kind(caught.value) == FetchKind.GONE
 
 
+async def test_a_detail_answer_without_its_live_path_says_the_posting_is_gone_as_a_404_does():
+    """Seen live 2026-12-08: a posting the system no longer lists is answered 200 with a shape-only object."""
+    url = "https://feeds.example.test/{slug}/jobs/{ext_id}"
+    read = detail_of(url=url, live="title", fields={"text": "body"})
+    for answer in ({"links": []}, {"title": "", "links": []}, {"title": None}):
+        with pytest.raises(AdapterError) as caught:
+            await feed_read.read_detail(fetcher(lambda r, a=answer: httpx.Response(200, json=a)), read,
+                                        {"slug": "a"}, {"ext_id": "1"}, who=WHO, hosts=HOSTS)
+        assert caught.value.status == 404 and fault_kind(caught.value) == FetchKind.GONE
+    got = await feed_read.read_detail(fetcher(lambda r: httpx.Response(200, json={"title": "T", "body": "Hi"})), read,
+                                      {"slug": "a"}, {"ext_id": "1"}, who=WHO, hosts=HOSTS)
+    assert got == {"text": "Hi"}
+    plain = detail_of(url=url, fields={"text": "body"})
+    assert await feed_read.read_detail(fetcher(lambda r: httpx.Response(200, json={"links": []})), plain,
+                                       {"slug": "a"}, {"ext_id": "1"}, who=WHO, hosts=HOSTS) == {}
+    for reply in (httpx.Response(500), httpx.Response(200, text="not json")):
+        with pytest.raises(AdapterError) as caught:
+            await feed_read.read_detail(fetcher(lambda r, x=reply: x), read, {"slug": "a"}, {"ext_id": "1"},
+                                        who=WHO, hosts=HOSTS)
+        assert caught.value.status != 404
+
+
 async def test_sections_with_titles_make_the_text_of_a_detail():
     read = detail_of(url="https://feeds.example.test/{slug}/jobs/{ext_id}", objects=["ad.sections"], fields={
         "text": {"blocks": [{"at": "ad.sections.about", "heading": "title", "body": "text"},
@@ -348,29 +381,6 @@ async def test_a_postings_page_gives_its_schema_org_places_and_pay_when_the_list
                                     {"slug": "a"}, {"ext_id": "5"}, who=WHO, hosts=HOSTS)
 
 
-# --- is there a board by this name ----------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(("answer", "board", "name"), [
-    ({"offers": [{"company": {"name": " Acme "}}]}, True, "Acme"),
-    ({"offers": [{"company": {}}]}, True, None),
-    ({"offers": []}, False, None), ({"offers": "x"}, False, None), ({}, False, None), ([], False, None)])
-async def test_the_data_form_of_the_probe_finds_a_board_when_its_list_has_postings_and_names_the_employer(
-        answer, board, name):
-    spec = Probe(url="https://{slug}.feeds.example.test/api", present="offers", name="offers.0.company.name")
-    got = await feed_read.probe(fetcher(lambda r: httpx.Response(200, json=answer)), spec, "acme")
-    assert (got is not None) == board
-    assert got is None or got.name == name
-
-
-async def test_a_probe_that_asks_for_a_dict_only_and_one_that_is_refused_or_not_json():
-    spec = Probe(url="https://feeds.example.test/{slug}")
-    assert await feed_read.probe(fetcher(lambda r: httpx.Response(200, json={"name": "x"})), spec, "a") is not None
-    for answer in (httpx.Response(404), httpx.Response(200, text="x"), httpx.Response(200, json=[1])):
-        assert await feed_read.probe(fetcher(lambda r, a=answer: a), spec, "a") is None
-    assert await feed_read.probe(fetcher(lambda r: httpx.Response(200, json={})), Probe(), "a") is None
-
-
 # --- the grammar is checked ------------------------------------------------------------------------------------------
 
 
@@ -400,7 +410,7 @@ async def test_a_probe_that_asks_for_a_dict_only_and_one_that_is_refused_or_not_
     {"board_parts": {"slug": "[a-z]+"}},
     {"board_parts": {"guid": "("}},
     {"detail": {"url": "https://feeds.example.test/{slug}/x", "fields": {"text": "t"}}},     # no {ext_id}
-    {"detail": {"url": "https://feeds.example.test/{ext_id}", "fields": {"title": "t"}}},    # not a detail field
+    {"detail": {"url": "https://feeds.example.test/{ext_id}", "fields": {"salary": "t"}}},    # not a detail field
     {"detail": {"from_list": True}},
     {"detail": {"from_list": True, "take": ["title"]}},
     {"detail": {"url": "https://feeds.example.test/{ext_id}", "answer": "page_job_posting", "fields": {"text": "t"}}},
@@ -425,12 +435,3 @@ def test_a_runbooks_read_is_checked_when_it_loads_and_built_once_for_the_runbook
     assert feed_read.of(other) is None and feed_read.of(Runbook.model_validate({**runbook(), "read": None})) is None
 
 
-def test_a_probe_that_is_data_names_its_board_and_nothing_else():
-    book = Runbook.model_validate(runbook(probe={"url": "https://x.example.test/{slug}", "present": "a.b",
-                                                 "name": "c"}))
-    assert book.probe and book.probe.present == "a.b"
-    for probe in ({"present": "a"}, {"url": "http://x.example.test/{slug}"}, {"url": "https://x.example.test/"},
-                  {"url": "https://x.example.test/{slug}/{other}"}, {"url": "https://x/{slug}", "name": "a b!"}):
-        with pytest.raises(ValueError):
-            Runbook.model_validate(runbook(probe=probe))
-    assert json.loads(Runbook.model_validate(runbook(probe={})).model_dump_json())["probe"]["url"] is None

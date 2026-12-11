@@ -14,7 +14,8 @@ from app import db
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fit import classifier
 from app.jobsearch.models import JobPosting, Opportunity
-from app.jobsearch.postings import coop
+from app.jobsearch.postings import coop, role_postings
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import EXAMPLE_SYSTEM, OWNER
 
 NOW = datetime(2026, 11, 5, 5, 30, tzinfo=UTC)
@@ -34,8 +35,10 @@ def _role(n, title, **more):
 
 
 def _posting(employer, ext_id, title, minutes=0, **more):
-    return JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id, company=employer.name,
-                      title=title, first_seen=NOW + timedelta(minutes=minutes), last_seen=NOW, links=[], **more)
+    text = more.pop("text", None)
+    return holding(JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id,
+                              company=employer.name, title=title, first_seen=NOW + timedelta(minutes=minutes),
+                              last_seen=NOW, links=[], **more), text)
 
 
 async def _examples_as_they_were(session, owner):
@@ -48,16 +51,19 @@ async def _examples_as_they_were(session, owner):
             JobPosting.owner == owner, JobPosting.opportunity_id.is_not(None)).order_by(
             JobPosting.first_seen, JobPosting.id)):
         seen.setdefault(p.opportunity_id, p)
+    await role_postings.stash_copies(session, seen.values())
     out = []
     for role in roles:
         marked = classifier.label(role, gone_far)
         if marked is None:
             continue
         posting = seen.get(role.id)
-        body = role.description or (posting.text if posting else None)
+        body = role.description or (role_postings.working_of(posting) if posting else None)
         out.append((classifier.text_of(role.title, posting.department if posting else None, body), *marked))
-    for posting in await session.scalars(select(JobPosting).where(
-            JobPosting.owner == owner, JobPosting.owner_override.is_(True))):
+    overridden = (await session.scalars(select(JobPosting).where(
+        JobPosting.owner == owner, JobPosting.owner_override.is_(True)))).all()
+    await role_postings.stash_copies(session, overridden)
+    for posting in overridden:
         out.append((classifier.posting_text(posting), True, classifier.MOVED_FORWARD_WEIGHT))
     return out
 
@@ -86,7 +92,7 @@ async def _world(session):
         session.add(_posting(acme, f"second-{at}", role.title, minutes=1 + 5, department="Other dept",
                              text="A later posting's text that is not the first.", opportunity_id=role.id))
     session.add(_posting(acme, "mine", "Night Nurse", owner_override=True, text=BODY))
-    await session.flush()
+    await enter_texts(session)
 
 
 async def test_the_narrow_examples_are_the_ones_read_whole_on_roles_with_several_postings(js):
@@ -117,14 +123,16 @@ async def test_a_role_reads_its_first_posting_whatever_the_order_the_database_gi
         made.append(_posting(acme, "c0", "Policy Lead", minutes=3, department="Dept c", text="Text c",
                              opportunity_id=roles[2].id))
         session.add_all(made)
-        await session.flush()
+        await enter_texts(session)
+        await role_postings.stash_copies(session, made)
         gone_far = await classifier.reached_set(session, OWNER)
         expected = []
         for role in sorted(roles, key=lambda r: r.id):
             first = min((p for p in made if p.opportunity_id == role.id), key=lambda p: (p.first_seen, p.id))
             marked = classifier.label(role, gone_far)
             assert marked is not None
-            expected.append((classifier.text_of(role.title, first.department, first.text), *marked))
+            body = role_postings.working_of(first)
+            expected.append((classifier.text_of(role.title, first.department, body), *marked))
         got = await classifier.examples(session, OWNER)
     assert got == expected
 
@@ -138,9 +146,10 @@ async def test_the_sample_of_the_background_is_the_postings_whose_id_has_the_lea
         acme = await employers.find_or_make(session, OWNER, "Fabrikam")
         made = [_posting(acme, f"n{n}", f"Role {n}", text=f"Never a role {n}") for n in range(12)]
         session.add_all(made)
-        await session.flush()
+        await enter_texts(session)
+        await role_postings.stash_copies(session, made)
         ordered = sorted(made, key=lambda p: hashlib.md5(str(p.id).encode()).hexdigest())
-        expected = [classifier.text_of(p.title, p.department, p.text) for p in ordered[:5]]
+        expected = [classifier.text_of(p.title, p.department, role_postings.working_of(p)) for p in ordered[:5]]
         got = await classifier.background(session, OWNER, 10.0, 0.0)
         again = await classifier.background(session, OWNER, 10.0, 0.0)
     assert [text for text, *_x in got] == expected and got == again
@@ -248,7 +257,7 @@ async def test_the_texts_of_the_background_are_made_with_the_loop_given_back_bet
     async with db.session_factory()() as session:
         acme = await employers.find_or_make(session, OWNER, "Fabrikam")
         session.add_all([_posting(acme, f"loose-{n}", f"Loose Posting {n}", text=BODY) for n in range(6)])
-        await session.flush()
+        await enter_texts(session)
         task = turns.start()
         try:
             made = await classifier.background(session, OWNER, 100.0, 0.0)

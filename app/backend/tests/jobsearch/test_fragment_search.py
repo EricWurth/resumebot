@@ -1,6 +1,6 @@
 """A board whose page asks a script endpoint for a small piece of HTML holding the cards (a fragment), and the employer
 and id a card names. Every site is made up (`*.example.test`); nothing here reaches the network, a model or a real
-browser: the fetcher is `httpx.MockTransport` and Chrome is `FakeChrome`."""
+browser: the fetcher is `httpx.MockTransport` and browser is `FakeBrowser`."""
 
 import json
 from urllib.parse import quote
@@ -26,7 +26,8 @@ from tests.jobsearch.test_board_chain import (  # noqa: F401  (`quick` is a fixt
 )
 from tests.jobsearch.test_html_recipes import posting, shell
 from tests.jobsearch.test_page_recipes import RECIPE as PAGE_RECIPE
-from tests.jobsearch.test_page_recipes import FakeChrome
+from tests.jobsearch.test_page_recipes import FakeBrowser
+from tests.support import scripted_tab
 
 TYPED = {"phrase": "Chef", "second": "Sous", "place": "Northtown"}
 
@@ -51,7 +52,8 @@ def _asked(host: str, q: str, after: str, *, where: str | None = "Northtown", st
 
 
 def _fragment_board(host: str = "frag.example.test", *, place_id: bool = False) -> Board:
-    """A board whose start page draws its cards by script: Chrome renders them, a plain fetch gets a frame, and the page
+    """A board whose start page draws its cards by script: browser renders them, a plain fetch gets a frame, and the
+    page
     asked `/ajax/jobs` for the pieces of HTML that hold them."""
     typed = TYPED
     raw: list = [_asked(host, "Chef", "phrase", where=None), _asked(host, "Sous", "second", where=None),
@@ -330,7 +332,7 @@ def test_the_recorder_finds_a_company_and_the_row_itself_as_the_id_on_cards_that
 
 
 async def test_a_page_recipe_files_a_role_under_the_company_its_row_names_and_dedupes_by_the_id(monkeypatch):
-    class Rows(FakeChrome):
+    class Rows(FakeBrowser):
         async def call(self, method, params=None, session_id=None):
             expression = (params or {}).get("expression", "")
             if expression.startswith("/*rb:rows*/"):
@@ -345,7 +347,7 @@ async def test_a_page_recipe_files_a_role_under_the_company_its_row_names_and_de
                 return {"result": {"value": json.dumps(rows)}}
             return await super().call(method, params, session_id)
 
-    monkeypatch.setattr(page_recipe, "make_tools", lambda: Rows({"": [[]]}))
+    scripted_tab(monkeypatch, Rows({"": [[]]}))
     recipe = skills.parse_recipe({**PAGE_RECIPE, "row": "li.row", "company": "span.who", "job_id": "li.row"})
     assert isinstance(recipe, skills.PageRecipe)
     got = await page_recipe.run(recipe, [])

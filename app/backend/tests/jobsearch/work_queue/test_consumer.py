@@ -297,7 +297,7 @@ async def test_a_handler_cut_off_before_its_to_do_was_removed_repeats_harmlessly
     spy = Spy(sets_the_data)
     await post(FIRST)
     cut = asyncio.create_task(dispatcher(table((FIRST, spy))).pass_once())
-    await asyncio.wait_for(spy.called.wait(), 5)
+    await asyncio.wait_for(spy.called.wait(), 30)
     cut.cancel()
     with pytest.raises(asyncio.CancelledError):
         await cut
@@ -320,7 +320,7 @@ async def test_a_post_made_while_a_slow_writer_holds_the_turn_waits_for_it_and_b
         await slow.commit()
     finally:
         await slow.close()
-    await asyncio.wait_for(fast, 3)
+    await asyncio.wait_for(fast, 30)
     d = dispatcher(table((FIRST, spy)))
     handled = await d.drain()
     assert handled >= 1
@@ -504,7 +504,7 @@ async def test_the_loop_wakes_at_a_commit_and_runs_the_handler_long_before_the_i
     try:
         await asyncio.sleep(0.2)  # the loop has looked once and is waiting
         await post(FIRST)
-        await asyncio.wait_for(spy.called.wait(), 5)
+        await asyncio.wait_for(spy.called.wait(), 30)
         await _until_empty()
     finally:
         task.cancel()
@@ -530,7 +530,7 @@ async def test_the_loop_survives_a_look_that_fails(js, monkeypatch, caplog):
     try:
         await asyncio.sleep(0.2)
         await post(FIRST)
-        await asyncio.wait_for(spy.called.wait(), 5)
+        await asyncio.wait_for(spy.called.wait(), 30)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

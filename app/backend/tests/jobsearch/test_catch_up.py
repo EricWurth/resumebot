@@ -4,9 +4,10 @@ without the nightly number; it holds in Claude's peak hours and at its usage lim
 again after; it looks for the employers' job systems; and a normal night is unchanged. Everything is made up."""
 
 import asyncio
+import contextlib
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -35,8 +36,9 @@ from app.jobsearch.work import hours as night
 from app.settings import settings
 from app.timeutil import owner_today, owner_zone
 from tests.builders import analysis_setup, findings, save_documents, settle_housekeeping, submit_findings
-from tests.jobsearch.example_world import PROBING_SYSTEM, example_world, probe_answer, probe_url  # noqa: F401
+from tests.jobsearch.example_world import example_world  # noqa: F401
 from tests.support import (
+    EVERY_HOUR,
     FIVE,
     ON_A_SCALE_OF_FIVE,
     OWNER,
@@ -44,6 +46,7 @@ from tests.support import (
     PROFILE,
     answered,
     load_profile,
+    save_settings,
     tracker_row,
     tracker_workbook,
 )
@@ -131,6 +134,26 @@ def other_sites_say_nothing(monkeypatch):
     seen: list[str] = []
     monkeypatch.setattr(polite, "make", lambda: _internet({}, seen))
     return seen
+
+
+ENGINE = "http://engine.example.test/search"
+
+
+@pytest.fixture
+def the_engine(monkeypatch):
+    """The owner's search engine, a fake: `answers` by query (none: no result), `asked` the queries made."""
+    from app.jobsearch.fetch import engine_search
+
+    asked: list[str] = []
+    answers: dict[str, list] = {}
+
+    async def search(address, query, **kw):
+        asked.append(query)
+        return [{"url": u, "title": t} for u, t in answers.get(query, [])]
+
+    monkeypatch.setattr(engine_search, "search", search)
+    search.asked, search.answers = asked, answers  # type: ignore[attr-defined]
+    return search
 
 
 async def _world(rows=ROWS, *, target_roles: bool = False, settings_over: dict | None = None, **parts):
@@ -266,7 +289,8 @@ async def test_an_import_that_stores_roles_starts_the_catch_up_and_says_so(js, t
         assert len((await session.scalars(select(MissionRun).where(MissionRun.started_by == "import"))).all()) == 1
 
 
-async def test_an_import_that_cannot_start_the_catch_up_saves_nothing(js, tmp_path, monkeypatch, capsys):
+async def test_an_import_whose_catch_up_cannot_start_keeps_its_roles_and_starts_it_when_run_again(
+        js, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(settings, "owner", OWNER)
 
     async def cannot(*_a, **_k):
@@ -277,7 +301,9 @@ async def test_an_import_that_cannot_start_the_catch_up_saves_nothing(js, tmp_pa
     assert await cli._import_tracker(SimpleNamespace(xlsx=str(path))) == 1
     assert "error: the made-up reason" in capsys.readouterr().err
     async with db.session_factory()() as session:
-        assert (await session.scalars(select(Opportunity))).all() == [], "the import was not saved"
+        assert len((await session.scalars(select(Opportunity))).all()) == 7, "the roles were saved in their own turns"
+    monkeypatch.undo()
+    assert await cli._import_tracker(SimpleNamespace(xlsx=str(path))) == 0, "again, the catch-up starts"
 
 
 # --- which roles ---------------------------------------------------------------------------------------------------
@@ -577,6 +603,23 @@ async def test_peak_hours_hold_the_catch_up_and_it_goes_on_when_they_end(js):
     assert "Paused" not in await _summary()
 
 
+async def test_what_an_import_brings_in_waits_for_your_hours_and_goes_on_when_they_begin(js, monkeypatch):
+    """The owner, 2026-11-23: "A job i add should wait unless its urgent", and 2026-11-28, the grid (PRD 25.10).
+    Researching an imported role reads its source's page, so outside the ticked hours of the analysis' grid nothing is
+    handed to the analyst and the run says it waits for your hours."""
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
+    monkeypatch.setattr(night, "next_ticked", lambda s, mission, at=None: datetime.now(UTC) + timedelta(hours=5))
+    started = await _world()
+    assert await _with_the_analyst() == [], "nothing is handed to the analyst by day"
+    assert started.entry.started["catch_up"]["hold"]["why"] == "day"
+    assert "Paused: your hours" in await _summary()
+    assert await _the_runner_asks() is None
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: True)
+    knocked = await _advance()
+    assert await _with_the_analyst() == ["Initech"] and knocked[0][1] == "analysis_asked"
+    assert "Paused" not in await _summary()
+
+
 async def test_a_paused_scout_holds_the_catch_up_too(js):
     async with db.session_factory()() as session:
         await roster.ensure_roster(session, OWNER)
@@ -705,7 +748,7 @@ async def test_a_limit_met_by_a_lane_holds_the_whole_pool_until_it_lifts_and_the
 async def test_a_limit_with_no_time_holds_the_pool_half_an_hour(js, client, scout_token, clock):
     await client.post("/api/v1/agent/heartbeat", json=_ended_at_the_limit(None), headers=scout_token)
     async with db.session_factory()() as session:
-        assert await availability.limit_until(session, OWNER) == clock.now + availability.RETRY_AFTER
+        assert await availability.limit_until(session, OWNER) == clock.now + timedelta(minutes=30)
 
 
 async def test_a_catch_up_that_starts_while_a_lane_holds_the_limit_hands_the_analyst_nothing(
@@ -746,6 +789,7 @@ async def test_the_runner_is_told_nothing_waits_at_the_limit_and_the_next_role_t
 async def _scout_due(night_ends: datetime) -> None:
     """The search mission on and due since an hour ago on an hourly clock, finishing at `night_ends`."""
     zone = owner_zone()
+    await save_settings(OWNER, **EVERY_HOUR)  # the passes are at the test clock's times: every hour is ticked
     async with db.session_factory()() as session:
         await missions.ensure(session, OWNER)
         scout = await session.scalar(select(Mission).where(Mission.owner == OWNER, Mission.key == missions.SCOUT))
@@ -885,10 +929,9 @@ async def test_a_run_where_no_role_could_be_researched_ends_failed(js):
 
 
 async def test_the_employers_job_systems_are_looked_for_by_the_apps_own_detection_when_the_research_is_done(
-        js, monkeypatch, other_sites_say_nothing):
+        js, monkeypatch, other_sites_say_nothing, the_engine, example_world):  # noqa: F811
     seen = other_sites_say_nothing
-    monkeypatch.setattr(polite, "make", lambda: _internet({
-        probe_url("northwind"): probe_answer("Northwind")}, seen))
+    the_engine.answers["Northwind careers"] = [("https://jobs.slugsys.test/northwind", "Northwind jobs")]
     rows = [
         tracker_row("Northwind", "Programs Lead", status="second_impression",
                     url="https://www.board.test/jobs/view/1"),
@@ -898,7 +941,7 @@ async def test_the_employers_job_systems_are_looked_for_by_the_apps_own_detectio
         tracker_row("Soylent", "Programs Lead", status="rejected", url="https://www.board.test/jobs/view/3"),
         tracker_row("Hooli", "Programs Lead", status="dead", url="https://www.board.test/jobs/view/4"),
     ]
-    await _world(rows)
+    await _world(rows, settings_over={"search_engine_url": ENGINE})
     async with db.session_factory()() as session:  # an employer the import did not bring in: never asked about
         await employers.find_or_make(session, OWNER, "Outsider")
         await session.commit()
@@ -914,18 +957,19 @@ async def test_the_employers_job_systems_are_looked_for_by_the_apps_own_detectio
     async with db.session_factory()() as session:
         by_name = {e.name: e for e in (await session.scalars(select(Employer))).all()}
     assert by_name["Wingtip"].ats == "tenantsys" and by_name["Wingtip"].ats_found_by == "link"
-    assert by_name["Northwind"].ats == PROBING_SYSTEM and by_name["Northwind"].ats_found_by == "probe"
-    assert by_name["Soylent"].ats is None and by_name["Hooli"].ats is None, "no feed names them: left to the scout"
-    assert by_name["Outsider"].ats is None and not any("outsider" in u for u in seen)
+    assert by_name["Northwind"].ats == "slugsys" and by_name["Northwind"].ats_found_by == "search"
+    assert by_name["Soylent"].ats is None and by_name["Hooli"].ats is None, "no board named: left to the scout"
+    assert by_name["Outsider"].ats is None and "Outsider careers" not in the_engine.asked
     assert "Found the job system of 2 employers that had none." in run.summary
 
 
 async def test_the_job_systems_are_looked_for_a_few_employers_a_pass_and_each_only_once(
-        js, monkeypatch, other_sites_say_nothing):
+        js, monkeypatch, other_sites_say_nothing, the_engine):
     seen = other_sites_say_nothing
     monkeypatch.setattr(catch_up, "BOARDS_A_PASS", 2)
     names = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
-    await _world([tracker_row(n, "Programs Lead", status="dead") for n in names])
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in names],
+                 settings_over={"search_engine_url": ENGINE})
     await _advance()
     assert len((await _state())["boards"]["looked"]) == 2 and (await _run()).outcome == "running"
     assert "(2 of 5 employers looked at)" in await _summary()
@@ -933,8 +977,31 @@ async def test_the_job_systems_are_looked_for_a_few_employers_a_pass_and_each_on
     assert len((await _state())["boards"]["looked"]) == 4
     await _advance()
     assert (await _run()).outcome == "done" and len((await _state())["boards"]["looked"]) == 5
-    asked = [u for u in seen if probe_url("") in u]
-    assert len(asked) == 5 and len(set(asked)) == 5, "an employer is asked about once, not once a pass"
+    assert sorted(the_engine.asked) == sorted(f"{n} careers" for n in names), "searched once, not once a pass"
+    assert not [u for u in seen if "/v1/boards/" in u], "no board is guessed by name"
+
+
+async def test_the_schedule_pass_reads_the_employers_pages_with_no_transaction_open(js, monkeypatch):
+    """Found 2026-11-30: a pass that looked for 166 employers' job systems read their pages inside its savepoint,
+    holding the file's one write turn for minutes, and a robots.txt saved through a second writer then waited on that
+    turn for good: every write of the app was answered busy until the engine was restarted. The search of the owner's
+    engine for an employer's board is made the same way (PRD 32.3e)."""
+    from app.jobsearch.fetch import engine_search
+
+    held: list[tuple[str, bool]] = []
+
+    async def search(address, query, **kw):
+        held.append((query, db.in_transaction()))
+        return []
+
+    monkeypatch.setattr(engine_search, "search", search)
+    await _world([tracker_row("Alpha", "Programs Lead", status="dead")], settings_over={"search_engine_url": ENGINE})
+    async with db.session_factory()() as session:
+        await missions.schedule_pass(session, OWNER)
+        await session.commit()
+    assert held, "the employer's job system was looked for"
+    assert [query for query, in_one in held if in_one] == [], "no search is made while a transaction is open"
+    assert (await _run()).outcome == "done"
 
 
 async def test_an_employer_the_owner_set_or_gated_is_not_asked_about(js, other_sites_say_nothing):
@@ -1274,3 +1341,329 @@ def test_the_hold_is_said_with_a_time_in_the_owners_own_day(monkeypatch):
     now = datetime(2026, 10, 13, 12, 0, tzinfo=UTC)
     assert night.when_words(now + timedelta(hours=3), now) == "3:00 PM"
     assert night.when_words(now + timedelta(days=2), now) == "Oct 15, 12:00 PM"
+
+
+# --- inside the Research employers hours the job-system look is one continuous loop (2.51.0, B) -----------------------
+
+
+NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"]
+
+
+@pytest.fixture
+async def the_loops_end_with_the_test():
+    yield
+    await catch_up.stop_looking()
+
+
+async def _pass() -> list[tuple[str, str]]:
+    async with db.session_factory()() as session:
+        knocks = await missions.schedule_pass(session, OWNER)
+        await session.commit()
+    return knocks
+
+
+async def _loops_end() -> None:
+    await asyncio.gather(*list(catch_up._looping.values()), return_exceptions=True)
+
+
+async def _looked() -> int:
+    return len((await _state())["boards"]["looked"])
+
+
+def _each_chunk_is(monkeypatch, then=None) -> list[int]:
+    """The employers' job systems are looked for two at a time (never a sleep: the loop has none), and `then(n)` runs
+    when the n-th chunk is being read. Returns the chunk numbers seen."""
+    monkeypatch.setattr(catch_up, "BOARDS_A_PASS", 2)
+    seen: list[int] = []
+    real = resolve.from_pages
+
+    async def counted(*args, **kwargs):
+        seen.append(len(seen) + 1)
+        if then is not None:
+            await then(len(seen))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(resolve, "from_pages", counted)
+    return seen
+
+
+async def test_in_a_ticked_hour_one_pass_looks_for_every_employer_with_no_wait_between_chunks(
+        js, monkeypatch, other_sites_say_nothing, the_loops_end_with_the_test, the_engine):
+    """Before: 20 employers a pass and a 300 s sleep between passes (about 37 an hour, the 2026-12-02 night's 231 left).
+    Now the first chunk is the pass's own and a background task goes on with the rest, with no sleep (PRD 25.14)."""
+    seen = other_sites_say_nothing
+    chunks = _each_chunk_is(monkeypatch)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:5]],
+                 settings_over={"search_engine_url": ENGINE})
+    await _pass()
+    await _loops_end()
+    assert (await _run()).outcome == "done" and await _looked() == 5
+    assert chunks == [1, 2, 3], "one chunk in the pass and two in the task, from one pass"
+    assert sorted(the_engine.asked) == sorted(f"{n} careers" for n in NAMES[:5]), "an employer is searched once"
+    assert not [u for u in seen if "/v1/boards/" in u]
+    assert not catch_up.looping(OWNER)
+
+
+async def test_outside_the_ticked_hours_no_loop_starts_and_nothing_is_read(
+        js, monkeypatch, other_sites_say_nothing, the_loops_end_with_the_test):
+    seen = other_sites_say_nothing
+    _each_chunk_is(monkeypatch)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:5]])
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
+    await _pass()
+    assert not catch_up.looping(OWNER) and not catch_up._looping and not seen and await _looked() == 0
+    assert catch_up.start_looking(OWNER) is True  # started by hand it still asks the grid before each round
+    await _loops_end()
+    assert not seen and await _looked() == 0
+
+
+async def test_the_hour_ending_between_two_rounds_stops_the_loop_after_the_round_in_flight(
+        js, monkeypatch, the_loops_end_with_the_test):
+    hour = {"on": True}
+
+    async def going(session, owner, settings, mission, now=None):
+        return hour["on"]
+
+    async def when(n):
+        if n == 2:  # the task's first round is being read: the hour ends under it
+            hour["on"] = False
+
+    from app.jobsearch.work import schedule_gate
+
+    monkeypatch.setattr(schedule_gate, "running", going)
+    _each_chunk_is(monkeypatch, when)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:8]])
+    await _pass()
+    await _loops_end()
+    assert await _looked() == 4, "the round in flight finished and nothing new began"
+    assert (await _run()).outcome == "running" and not catch_up.looping(OWNER)
+
+
+async def test_pausing_search_activity_stops_the_loop(js, monkeypatch, the_loops_end_with_the_test):
+    from app.jobsearch.work import schedule_gate
+
+    async def when(n):
+        if n == 2:
+            async with db.session_factory()() as session:
+                await schedule_gate.pause(session, OWNER)
+                await session.commit()
+
+    _each_chunk_is(monkeypatch, when)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:8]])
+    await _pass()
+    await _loops_end()
+    assert await _looked() == 4 and (await _run()).outcome == "running" and not catch_up.looping(OWNER)
+
+
+async def test_a_second_start_while_the_loop_is_alive_makes_no_second_task(
+        js, monkeypatch, the_loops_end_with_the_test):
+    gate = asyncio.Event()
+
+    async def hold(n):
+        await gate.wait()
+
+    _each_chunk_is(monkeypatch, hold)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:5]])
+    assert catch_up.start_looking(OWNER) is True
+    first = catch_up._looping[OWNER]
+    await asyncio.sleep(0)
+    assert catch_up.looping(OWNER) and catch_up.start_looking(OWNER) is False
+    assert catch_up._looping[OWNER] is first and len(catch_up._looping) == 1
+    gate.set()
+    await _loops_end()
+    assert (await _run()).outcome == "done"
+
+
+async def test_a_look_that_ends_early_ends_the_task_and_a_later_pass_starts_it_again(
+        js, monkeypatch, the_loops_end_with_the_test):
+    calls: list[int] = []
+    real = resolve.look
+
+    async def look(session, owner, limit=None, only=None, go_on=None):
+        calls.append(1)
+        if len(calls) == 2:  # the task's first round: the page browser is gone
+            return {"looked": 0, "found": {}, "ended": "unavailable"}
+        return await real(session, owner, limit=limit, only=only)
+
+    monkeypatch.setattr(resolve, "look", look)
+    _each_chunk_is(monkeypatch)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:8]])
+    await _pass()
+    await _loops_end()
+    assert len(calls) == 2 and await _looked() == 4, "the task ended with the round that said so: no tight retry"
+    assert (await _state())["boards"]["stopped"] is True and not catch_up.looping(OWNER)
+    await _pass()  # the next pass: the chunk is its own, and the rest go to a task that starts again
+    await _loops_end()
+    assert (await _run()).outcome == "done" and await _looked() == 8 and len(calls) == 4
+
+
+async def test_an_employer_whose_look_was_skipped_is_not_looked_and_waits_for_a_later_run(
+        js, monkeypatch, the_loops_end_with_the_test):
+    """Before: the whole chunk was marked looked, so a stopped host's employers counted as looked and never came back.
+    Now they are `waiting`: kept out of the rest of this run's passes (no spin), reported apart from `left` (so the
+    run's loop can end), offered again by the next run (a new run's state starts with none waiting)."""
+    seen: list[list[str]] = []
+    skip = {"name": "Bravo"}
+
+    async def look(session, owner, limit=None, only=None, go_on=None):
+        rows = (await session.scalars(select(Employer).where(Employer.id.in_(only)))).all()
+        seen.append(sorted(e.name for e in rows))
+        return {"looked": 0, "found": {}, "skipped": [e.id for e in rows if e.name == skip["name"]]}
+
+    monkeypatch.setattr(resolve, "look", look)
+    _each_chunk_is(monkeypatch)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:3]])
+    await _pass()
+    await _loops_end()
+    st = await _state()
+    assert len(st["boards"]["looked"]) == 2 and len(st["boards"]["waiting"]) == 1
+    names = sorted(n for chunk in seen for n in chunk)
+    assert names == ["Alpha", "Bravo", "Charlie"], "the skipped one is not re-picked"
+    async with db.session_factory()() as session:
+        bravo = (await session.scalars(select(Employer.id).where(Employer.name == "Bravo"))).one()
+        assert str(bravo) in st["boards"]["waiting"]
+        assert await catch_up._waiting(session, st) == 1 and await catch_up._unknown(session, st) == []
+    assert (await _run()).outcome == "done", "a waiting employer never holds the run open"
+
+
+async def test_a_busy_round_loses_the_employers_saved_before_it_and_the_next_pass_goes_on(
+        js, monkeypatch, the_loops_end_with_the_test):
+    from app import errors
+
+    broken = {"on": True}
+
+    async def when(n):
+        if n == 3 and broken["on"]:
+            raise errors.Busy("the database is busy")
+
+    _each_chunk_is(monkeypatch, when)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:8]])
+    await _pass()
+    await _loops_end()
+    assert await _looked() == 4, "the chunks before the busy one are kept"
+    assert not catch_up.looping(OWNER)
+    broken["on"] = False
+    await _pass()
+    await _loops_end()
+    assert (await _run()).outcome == "done" and await _looked() == 8
+
+
+async def test_the_pass_returns_while_the_loop_is_still_looking(js, monkeypatch, the_loops_end_with_the_test):
+    gate = asyncio.Event()
+
+    async def hold(n):
+        if n == 2:
+            await gate.wait()
+
+    _each_chunk_is(monkeypatch, hold)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:5]])
+    await asyncio.wait_for(_pass(), 30)
+    assert catch_up.looping(OWNER), "the pass did not wait for the whole loop"
+    await asyncio.wait_for(_pass(), 30)  # another pass while it loops: no second runner on the instance
+    assert catch_up.looping(OWNER) and len(catch_up._looping) == 1
+    gate.set()
+    await _loops_end()
+    assert (await _run()).outcome == "done"
+
+
+async def test_what_a_round_asks_to_wake_is_sent_and_none_is_lost(js, monkeypatch, the_loops_end_with_the_test):
+    from app.jobsearch.loops import schedule
+
+    sent: list[tuple[str, str]] = []
+    rounds: list[int] = []
+
+    async def send(knocks):
+        sent.extend(knocks)
+
+    async def advance(session, owner, *, heavy=True, now=None):
+        rounds.append(1)
+        return [("analyst", f"round {len(rounds)}")]
+
+    answers = iter([True, True, False])
+
+    async def wanted(session, owner):
+        return next(answers)
+
+    async def progress(session, owner):  # each round moved the run on
+        return len(rounds)
+
+    monkeypatch.setattr(schedule, "send_knocks", send)
+    monkeypatch.setattr(catch_up, "advance", advance)
+    monkeypatch.setattr(catch_up, "boards_wanted", wanted)
+    monkeypatch.setattr(catch_up, "_looked_total", progress)
+    await _world([tracker_row("Alpha", "Programs Lead", status="dead")])
+    assert catch_up.start_looking(OWNER)
+    await _loops_end()
+    assert sent == [("analyst", "round 1"), ("analyst", "round 2"), ("analyst", "round 3")]
+
+
+async def test_the_engines_end_cancels_a_loop_that_holds_a_tab_before_anything_is_torn_down(js, monkeypatch):
+    from app.jobsearch import engine
+
+    gate = asyncio.Event()
+    order: list[str] = []
+
+    async def hold(n):
+        await gate.wait()
+
+    _each_chunk_is(monkeypatch, hold)
+    await _world([tracker_row(n, "Programs Lead", status="dead") for n in NAMES[:5]])
+
+    @contextlib.asynccontextmanager
+    async def fake_start(_application):
+        yield
+
+    real = catch_up.stop_looking
+
+    async def stopping():
+        await real()
+        order.append("loops stopped")
+
+    monkeypatch.setattr(engine, "_start", fake_start)
+    monkeypatch.setattr(catch_up, "stop_looking", stopping)
+    async with engine.lifespan(engine.app):
+        assert catch_up.start_looking(OWNER)
+        await asyncio.sleep(0)
+        task = catch_up._looping[OWNER]
+        assert not task.done()
+    assert task.cancelled() and order == ["loops stopped"] and not catch_up.looping(OWNER)
+
+
+# --- the sweep closes a catch-up whose process is over or gone ----------------------------------------------------
+
+
+async def test_the_sweep_closes_a_catch_up_whose_process_ended_and_one_whose_process_is_gone(js):
+    await _world()
+    run = await _run()
+    instance_id = UUID(catch_up.state_of(run)["instance"])
+    async with db.session_factory()() as session:  # the process ended without the pass that closes the run seeing it
+        await session.execute(update(ProcInstance).where(ProcInstance.id == instance_id).values(
+            status="completed", ended_at=datetime.now(UTC)))
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert await catch_up.settle_stuck(session, OWNER) == 1
+        await session.commit()
+    assert (await _run()).outcome in ("done", "failed") and (await _run()).ended_at is not None
+    assert await _gone_instance_is_closed() == 1
+
+
+async def _gone_instance_is_closed() -> int:
+    """A second run, whose process row is not there: the sweep closes it as failed."""
+    async with db.session_factory()() as session:
+        entry = await missions.open_run(session, OWNER, missions.ANALYSE, started_by="import", summary="", started={})
+        catch_up.save(entry, {**catch_up.new_state(), "instance": str(uuid4())}, instances=[])
+        await session.commit()
+        run_id = entry.id
+    async with db.session_factory()() as session:
+        closed = await catch_up.settle_stuck(session, OWNER)
+        await session.commit()
+        row = await session.get(MissionRun, run_id)
+        assert row.outcome == "failed" and "gone" in row.summary
+    return closed
+
+
+async def test_the_sweep_leaves_a_catch_up_whose_process_is_waiting(js):
+    await _world()
+    async with db.session_factory()() as session:
+        assert await catch_up.settle_stuck(session, OWNER) == 0
+    assert (await _run()).outcome == "running"

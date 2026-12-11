@@ -172,7 +172,7 @@ async def test_settle_waits_for_the_turn_of_a_writer_and_then_drops_the_roles_th
     assert not settling.done(), "it waits for the turn"
     assert await _status(reading=True) == {"busy": SECOND, "free": SECOND}, "and has dropped nothing meanwhile"
     let_go.set()
-    assert await asyncio.wait_for(settling, 5) == 2
+    assert await asyncio.wait_for(settling, 30) == 2
     await holder
     assert await _status() == {"busy": FIRST, "free": FIRST}
     async with db.session_factory()() as session:

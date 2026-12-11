@@ -167,10 +167,32 @@ describe("planImport: an import adds to the master and never takes away", () => 
     expect(plan.merged.competencies.map((c) => [c.area, c.items])).toEqual([["Tools", ["Ticket tracker", "Spreadsheets"]], ["Training", ["Onboarding"]]]);
   });
 
+  it("C# is not a duplicate of C++", () => {
+    const held = { ...HELD, competencies: [{ id: "c", area: "Tools", items: ["C++"] }] };
+    const plan = planImport(held, read({ competencies: [{ area: "Tools", items: ["C#", "C++"] }] }));
+    expect(plan.merged.competencies[0].items).toEqual(["C++", "C#"]);
+    expect(plan.groups[0].lines.map((l) => [l.text, l.fate])).toEqual([["C#", "new"], ["C++", "duplicate"]]);
+  });
+
+  it("adds no empty area when every term of it is already held", () => {
+    const plan = planImport(HELD, read({ competencies: [{ area: "Training", items: ["Ticket Tracker"] }] }));
+    expect(plan.merged.competencies.map((c) => c.area)).toEqual(["Tools"]);
+  });
+
   it("gives every added line a fresh id that is settled from its words on save, and keeps the ids it had", () => {
     const plan = planImport(HELD, read({ achievements: ["Cut the backlog by half"], roles: [role({ employer: "Contoso", title: "Director", bullets: ["I lead the project office"] })] }));
     const saved = pruneResume(plan.merged);
     expect(saved.achievements.map((a) => a.id)).toEqual(["a", "cut-the-backlog-by-half"]);
     expect(saved.roles.map((r) => r.id)).toEqual(["now", "before", "director-contoso"]);
+  });
+
+  it("saves an imported summary variant with a settled slug id, never a placeholder (resume-r3-1)", () => {
+    const plan = planImport(HELD, read({ summary: "Something else entirely about building things." }));
+    const saved = pruneResume(plan.merged);
+    expect(saved.summary_variants.length).toBe(2);
+    for (const v of saved.summary_variants) {
+      expect(v.id).toMatch(/^[a-z0-9][a-z0-9-]*$/);
+      expect(v.id.startsWith("~new-")).toBe(false);
+    }
   });
 });

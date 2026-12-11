@@ -1,4 +1,4 @@
-import type { BoardCard, EndedReason, InterviewInput, RoleDetail, RoleSummary, ScoredAsk } from "../../api/types/pipeline";
+import type { BoardCard, EndedReason, InterviewInput, PostingAsk, RoleDetail, RoleSummary, ScoredAsk } from "../../api/types/pipeline";
 import { dateTimeInWords } from "../../lib/dates";
 import { formatCount, formatDollars } from "../../lib/format";
 import { safeHref } from "../../lib/links";
@@ -25,6 +25,8 @@ interface Props {
   onMove: (to: string) => void;
   onClose: (reason: string) => void;
   onMoveBack: () => void;
+  /** The owner's yes (true) or his taking it back (false) on an AI-aimed ask of the posting (docs/PRD.md 43.11). */
+  onPostingAskYes: (ask: string, yes: boolean) => Promise<void>;
   onAskPacket: (feedback: string) => void;
   onSavePacketFiles: (packetId: string) => void;
   /** The role's interviews (docs/PRD.md 15.2): each throws a refusal, in words, for the form or button that asked. */
@@ -100,9 +102,67 @@ function Summary({ summary }: { summary: RoleSummary }) {
   );
 }
 
+const WHERE_WORDS: Record<PostingAsk["where"], string> = {
+  resume: "in your resume", cover_letter: "in your cover letter", application: "in your application", message: "in a message", other: "somewhere else",
+};
+
+/** What the writer records when it adds nothing for a message or other place (`posting_ask_lines`, packet_writer.py). */
+const NOT_WRITTEN = "the posting asks for it somewhere this app does not write";
+
+/** An ask's words as the packet's record of where it went spells them (the writer stores the raw ask), so two spellings
+ * of the same ask compare equal. The owner's yes is never compared with this: the server sends each ask's own key. */
+const askKey = (ask: string) => ask.replace(/\s+/g, " ").trim().toLowerCase();
+
+/** The newest live packet's record of where an ask's standard line went, if it holds one. */
+const placedIn = (ask: string, packets: RoleDetail["packets"]) =>
+  packets.find((p) => p.status !== "replaced" && p.status !== "failed")?.reasoning?.placed?.find((x) => askKey(x.ask) === askKey(ask));
+
+/** Where the newest live packet put an attention check's standard line (docs/PRD.md 43.11), in words. */
+function placedWords(ask: string, where: PostingAsk["where"], packets: RoleDetail["packets"]): string {
+  const placed = placedIn(ask, packets);
+  if (!placed && (where === "message" || where === "other")) return `Not added: ${NOT_WRITTEN}.`;
+  if (!placed) return "Will be added when the packet is written.";
+  if (placed.document === "resume") return "Added at the end of your resume.";
+  if (placed.document === "cover_letter") return "Added at the end of your cover letter.";
+  return `Not added: ${placed.reason ?? "no place for it in your documents"}.`;
+}
+
+/** The sentences planted in the posting, one quiet line each (docs/PRD.md 43.11): an attention check, with where its
+ * standard line went; and an ask aimed at AI tools, ignored unless the owner includes it. Nothing when there are none. */
+function PostingAsks({ asks, keys, yes, packets, busy, onYes }: { asks: PostingAsk[]; keys: string[]; yes: string[]; packets: RoleDetail["packets"]; busy: boolean; onYes: (ask: string, yes: boolean) => Promise<void> }) {
+  if (asks.length === 0) return null;
+  return (
+    <section className="fi-sec" aria-label="Asks in the posting">
+      <ul className="fi-plain">
+        {asks.map((a, i) => {
+          if (a.to === "person") {
+            return (
+              <li key={i}>
+                Attention check: asks for &ldquo;{a.ask}&rdquo; {WHERE_WORDS[a.where]}. <span>{placedWords(a.ask, a.where, packets)}</span>
+              </li>
+            );
+          }
+          const included = yes.includes(keys[i] ?? askKey(a.ask));
+          const stale = !included && placedIn(a.ask, packets)?.document;
+          return (
+            <li key={i}>
+              Asks AI tools for &ldquo;{a.ask}&rdquo;: {included ? "included at your word" : "ignored"}.{" "}
+              {included && <span>{placedWords(a.ask, a.where, packets)} </span>}
+              {stale && <span>Still in the current packet until it is built again. </span>}
+              <button type="button" className="fi-btn" disabled={busy} onClick={() => void onYes(a.ask, !included)}>
+                {included ? "Leave it out" : "Include it"}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 /** The role, open beside the list: who and where, its stage, its pay and ask, why it fits, its hard passes, the posting
  * and its history. On a phone it is a page of its own, with the way back to the list. */
-export default function RolePane({ card, detail, endedReasons, busy, backLabel, onBack, onStar, onMove, onClose, onMoveBack, onAskPacket, onSavePacketFiles, onAddInterview, onEditInterview, onRemoveInterview, onPrepareInterview, onRefresh, onCorrect }: Props) {
+export default function RolePane({ card, detail, endedReasons, busy, backLabel, onBack, onStar, onMove, onClose, onMoveBack, onPostingAskYes, onAskPacket, onSavePacketFiles, onAddInterview, onEditInterview, onRemoveInterview, onPrepareInterview, onRefresh, onCorrect }: Props) {
   const data = detail?.data ?? null;
   const role: BoardCard | null = data?.role ?? card;
   if (!role) {
@@ -123,6 +183,8 @@ export default function RolePane({ card, detail, endedReasons, busy, backLabel, 
   const asks = (data?.scoring.asks ?? []).filter((a) => a.state !== "unscored");
   const met = asks.filter((a) => (a.earned ?? 0) > 0).length;
   const gates = data?.gates ?? [];
+  // `held` is not in the shared type (outside this lane's files): the role page's answer carries it.
+  const held = (data as { held?: string | null } | null | undefined)?.held ?? null;
   const passed = gates.filter((g) => g.result === "pass").length;
   // This role's own way in: the employer's application when it is known, else the posting. (Launch in Browser, on the
   // list, opens every Ready to Launch role; this opens only this one.)
@@ -205,6 +267,8 @@ export default function RolePane({ card, detail, endedReasons, busy, backLabel, 
 
         {data?.summary && <Summary summary={data.summary} />}
 
+        {data && <PostingAsks asks={data.posting_asks ?? []} keys={data.posting_asks_keys ?? []} yes={data.posting_asks_yes ?? []} packets={data.packets} busy={busy} onYes={onPostingAskYes} />}
+
         {data && <PacketPart packets={data.packets} busy={busy} blocked={!!data.peak?.now} onAsk={onAskPacket} onSaveFiles={onSavePacketFiles} />}
 
         {data && (
@@ -243,6 +307,13 @@ export default function RolePane({ card, detail, endedReasons, busy, backLabel, 
                 );
               })}
             </ul>
+          </section>
+        )}
+
+        {held && (
+          <section className="fi-sec">
+            <h3>Held, not stopped</h3>
+            <p>{held[0].toUpperCase() + held.slice(1)}. The role is kept and takes its place when the fact arrives.</p>
           </section>
         )}
 

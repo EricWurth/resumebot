@@ -1,4 +1,4 @@
-"""The deck's take-whole and make-roles stages and the stated place hold the writer's one turn for their
+"""The deck's make-roles stage and the stated place hold the writer's one turn for their
 writes alone, not for the reads that decide what to write. Each reads in a reader's session where its
 caller holds nothing, writes a batch of roles to a transaction, and writes the same as a pass inside one
 transaction. Made-up data."""
@@ -18,9 +18,7 @@ from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import JobPosting, Opportunity
 from app.jobsearch.pipeline import deck
 from app.jobsearch.pipeline import from_posting as role_from_posting
-from app.jobsearch.postings import raw_copies
-from app.jobsearch.postings import text as posting_text
-from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
+from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, asked_by_profile_store, load_profile
 
 NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
 WORDS = "A whole posting with real duties, asks and a place. " * 12
@@ -39,49 +37,20 @@ async def _second_writer_gets_through() -> bool:
             await other.rollback()
 
 
-def _mark_keep_whole_text(monkeypatch) -> dict:
-    """`raw_copies.keep_whole_text` finds its candidates with `off_turn.reading` too, inside the transaction
-    `take_whole` has just written and flushed in, where it must read in that session (it sees the batch's uncommitted
-    descriptions). The returned dict says whether that call is running, so a spy can tell `take_whole`'s own reading
-    from it."""
-    inside = {"now": False}
-    real = raw_copies.keep_whole_text
-
-    async def marked(*args, **more):
-        inside["now"] = True
-        try:
-            return await real(*args, **more)
-        finally:
-            inside["now"] = False
-
-    monkeypatch.setattr(raw_copies, "keep_whole_text", marked)
-    return inside
-
-
-class _Reads(list):
-    """The readings of the stages (`reads`), and apart from them what `keep_whole_text` saw: (the session it read in
-    was the writer's own, with the flushed batch in it)."""
-
-    def __init__(self):
-        super().__init__()
-        self.in_writer: list[tuple[bool, bool]] = []
-
-
 @pytest.fixture
 def reads(monkeypatch):
     """What each `off_turn.reading` of the stages gave: (a reader's session, a second writer got through while it was
-    open). The reading `keep_whole_text` makes inside a writer's transaction is kept in `.in_writer` instead."""
-    seen = _Reads()
-    inside = _mark_keep_whole_text(monkeypatch)
+    open)."""
+    seen: list[tuple[bool, bool]] = []
     real = off_turn.reading
 
     @contextlib.asynccontextmanager
     async def watched(session, **more):
-        async with real(session, **more) as reader:
-            if inside["now"]:
-                seen.in_writer.append((reader is session, db.is_reader(reader)))
+        if asked_by_profile_store():  # in_force's look (1C), not one of the stages' reads
+            async with real(session, **more) as reader:
                 yield reader
-                return
+            return
+        async with real(session, **more) as reader:
             apart = db.is_reader(reader)
             seen.append((apart, await _second_writer_gets_through() if apart else False))
             yield reader
@@ -104,84 +73,6 @@ async def _in_a_transaction_that_writes(run):
         out = await run(session)
         await session.commit()
     return out
-
-
-# --- take_whole ---------------------------------------------------------------------------------------------------
-
-
-async def _snippet_roles(n: int) -> None:
-    source, then = uuid.uuid4(), datetime.now(UTC) - timedelta(hours=2)
-    async with db.session_factory()() as session:
-        for i in range(n):
-            role = Opportunity(owner=OWNER, slug=f"snip-{i}", company=f"Firm {i}", title=f"Lead {i}",
-                               origin="scout", match_key=f"firm {i}|lead {i}", status=stages.FIRST_IMPRESSION,
-                               description=f"Lead {i}", description_at=then)
-            session.add(role)
-            await session.flush()
-            session.add(JobPosting(owner=OWNER, employer_id=source, ats=EXAMPLE_SYSTEM, ext_id=str(i),
-                                   company=role.company, title=role.title, match_key=role.match_key,
-                                   first_seen=then, last_seen=then, links=[], opportunity_id=role.id, text=WORDS,
-                                   detail_at=then))
-        await session.commit()
-
-
-async def _descriptions() -> dict[str, str | None]:
-    async with db.session_factory()() as session:
-        return {r.slug: r.description for r in await session.scalars(
-            select(Opportunity).execution_options(populate_existing=True))}
-
-
-async def test_the_roles_that_wait_for_a_whole_text_are_found_without_the_writers_turn_and_given_it_a_batch_at_a_time(
-        js, monkeypatch, reads, transactions):
-    """The scan of every role's description held the file's one turn for 0.4 to 1.2 s a turn. It is read in a reader's
-    session (a second writer gets through), and the roles are written `WHOLE_BATCH` to a transaction."""
-    monkeypatch.setattr(posting_text, "WHOLE_BATCH", 2)
-    await _snippet_roles(3)
-    reads.clear()
-    transactions.clear()
-    async with db.session_factory()() as session:
-        given = await posting_text.take_whole(session, OWNER)
-        await session.commit()
-    assert len(given) == 3 and reads == [(True, True)], "found apart, and a second writer got through"
-    assert reads.in_writer == [(True, False)] * 2, "each batch's raw copies are found in the writer's own session"
-    assert _writing(transactions, "js_opportunities") == 2, "two batches (2 and 1), each its own transaction"
-    apart = await _descriptions()
-    assert set(apart.values()) == {WORDS.strip()}
-
-
-async def test_a_pass_inside_one_transaction_gives_take_whole_the_same_roles_and_texts(js, monkeypatch, reads):
-    monkeypatch.setattr(posting_text, "WHOLE_BATCH", 2)
-    await _snippet_roles(3)
-    reads.clear()
-    given = await _in_a_transaction_that_writes(lambda s: posting_text.take_whole(s, OWNER))
-    assert len(given) == 3 and reads == [(False, False)], "a transaction with a write in it is read in itself"
-    assert reads.in_writer == [(True, False)] * 2, "and so are the raw copies of each batch"
-    assert set((await _descriptions()).values()) == {WORDS.strip()}
-
-
-async def test_a_role_that_took_a_whole_text_since_it_was_found_waiting_is_left_as_it_is(js, monkeypatch):
-    """The roles are found apart and read again in the transaction that writes them: one whose description became a
-    whole text meanwhile (the owner's edit, a read) is not given another, and its date is not moved."""
-    await _snippet_roles(3)
-    real = off_turn.reading
-    inside = _mark_keep_whole_text(monkeypatch)
-    mine = "The owner's own words about the role, written out in full. " * 10
-
-    @contextlib.asynccontextmanager
-    async def then_changed(session, **more):
-        async with real(session, **more) as reader:
-            yield reader
-        if inside["now"]:  # keep_whole_text's read, in the writer's transaction: a second writer would be nested
-            return
-        async with db.session_factory()() as other:
-            await other.execute(update(Opportunity).where(Opportunity.slug == "snip-0").values(description=mine))
-            await other.commit()
-
-    monkeypatch.setattr(off_turn, "reading", then_changed)
-    async with db.session_factory()() as session:
-        assert len(await posting_text.take_whole(session, OWNER)) == 2
-        await session.commit()
-    assert await _descriptions() == {"snip-0": mine, "snip-1": WORDS.strip(), "snip-2": WORDS.strip()}
 
 
 # --- make_roles ---------------------------------------------------------------------------------------------------

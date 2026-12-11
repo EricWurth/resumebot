@@ -18,7 +18,7 @@ from app.jobsearch.research import employer as employer_research
 from app.jobsearch.work import hours as night
 from app.jobsearch.work import session_kinds
 from app.timeutil import owner_today
-from tests.support import OWNER, load_profile
+from tests.support import OWNER, load_profile, ticked_except
 
 TODAY = owner_today()
 
@@ -60,7 +60,7 @@ async def test_a_role_on_deck_queues_its_unresearched_or_stale_employer_and_no_o
 
 
 async def test_research_queued_for_the_deck_is_handed_out_at_any_hour_before_the_deck_read(js, monkeypatch):
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)  # by day
+    monkeypatch.setattr(night, "in_ticked", ticked_except(*night.DAY))  # by day
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
         await _deck_role(session, "Acme")

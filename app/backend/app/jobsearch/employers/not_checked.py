@@ -5,7 +5,7 @@ its job system is one a new install starts with off (`ats.NOT_OFFERED`, docs/PRD
 resumebot doesn't read it unless it is switched on by hand, `where_view._status`), when the app turns a site off
 because it cannot be read (29.3), or when the employer is gated. Its postings then stay in the
 log with nothing checking whether the employer still lists them, so the log must not call them open: they are marked
-Not checked (`JobPosting.not_checked_at`), with the day they were last seen (`last_seen`, which is kept). They are not
+Not checked (`JobPosting.not_checked_at`), with nothing said of when they were last listed. They are not
 closed either, since nothing says the employer took them down. No stage works a Not checked posting and the log counts
 none of them as open (`JobPosting.is_open`).
 

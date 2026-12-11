@@ -141,7 +141,7 @@ async def test_an_unknown_posting_date_is_never_stale(js):
     assert verdict["fit"] == 5 and "F_fresh" in ways
 
 
-async def test_the_age_comes_from_the_day_found_when_the_posting_has_no_date(js):
+def test_the_age_comes_from_the_day_found_when_the_posting_has_no_date():
     gates = gates_with()
     raw = {"company": "N", "title": "D", "fit": 5, "work_mode": "remote",
            "found": (TODAY - timedelta(days=40)).isoformat()}

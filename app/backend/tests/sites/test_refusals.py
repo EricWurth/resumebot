@@ -35,7 +35,7 @@ def stops(monkeypatch):
     """What the guard told the host-stop record: (host, status)."""
     told: list[tuple[str, int]] = []
 
-    async def record(host: str, status: int) -> None:
+    async def record(host: str, status: int, why=None, via=None) -> None:
         told.append((host, status))
 
     monkeypatch.setattr(host_stops, "record_fetch_refusal", record)

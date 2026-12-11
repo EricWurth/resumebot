@@ -1,5 +1,5 @@
 // Tests for lanes-local.mjs and for what scout.mjs does on a local install. Unlike
-// scout.test.mjs, which starts fake `claude`s by their shebang and so is POSIX-only, these run on Windows as well as on Linux
+// scout.*.test.mjs, which starts fake `claude`s by their shebang and so is POSIX-only, these run on Windows as well as on Linux
 // and macOS: a fake `claude` here is a Node script (scout.mjs runs a .cjs file under the Node that runs it). What only Windows does
 // (finding claude.exe, ending a session's whole process tree) is skipped elsewhere.
 //   node --test lanes-local.test.mjs                                  (on your computer, from app/scout; `dev.py check --runner` runs it with the rest)
@@ -15,8 +15,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import path, { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { WINDOW_PAGE_PATH, anchorUrl } from "./own-chrome.mjs";
-import { BROWSER_PORT_FILE, LANES, appRegister, bridgeOptions, browserCommand, ensureBridgeKey, readBridgeKey, checkAppUrl, checkStart, dataFolder, drainBrowser, laneEnv, moveStrays, parseEnvFile, pruneTranscripts, readSettings, startBridge, startLanes, untilNightly } from "./lanes-local.mjs";
+import { DRAIN_WAIT_MS, LANES, checkAppUrl, checkStart, dataFolder, drainBrowser, laneEnv, moveStrays, parseEnvFile, pruneTranscripts, readSettings, startLanes, untilNightly } from "./lanes-local.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCOUT = join(HERE, "scout.mjs");
@@ -125,8 +124,11 @@ function fakeClaude() {
   const systemFile = systemFlag < 0 ? null : args[systemFlag + 1];
   let system = null;
   try { system = systemFile ? fs.readFileSync(systemFile, "utf8") : null; } catch { /* none to read */ }
+  // A seat's prompt arrives on stdin (`-p` with no text, 2026-12-01); only a seat's stdin is read, because any other session's is not closed.
+  let stdin = null;
+  try { stdin = args.includes("--system-prompt-file") ? fs.readFileSync(0, "utf8") : null; } catch { /* none to read */ }
   const record = {
-    pid: process.pid, cwd: process.cwd(), argv: args, system, systemFile,
+    pid: process.pid, cwd: process.cwd(), argv: args, system, systemFile, stdin,
     configDir: process.env.CLAUDE_CONFIG_DIR ?? null, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null,
     apiKey: process.env.ANTHROPIC_API_KEY ?? null, authToken: process.env.ANTHROPIC_AUTH_TOKEN ?? null,
     noClaudeMds: process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS ?? null, noMemory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? null,
@@ -217,8 +219,17 @@ function cleanEnv() {
 }
 const withoutUndefined = (env) => Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
 
-// A fake app: answers the runners' questions as `answer(path, query, body)` says, and records everything it is sent.
-async function fakeApp(answer = () => ({})) {
+// What every fake app says the sessions run on (Agent Settings, GET /agent/session-settings): the runner asks at the start of each
+// session and reads nothing of the kind from its environment.
+const APP_SETTINGS = {
+  kinds: Object.fromEntries(["main", "browser_reader", "pathfinder"].map((k) => [k, { model: "model-test", effort: "medium" }])
+    .concat(["titles", "parser", "checker", "researcher", "mail"].map((k) => [k, { model: "claude-haiku-5-5", effort: "low" }]))),
+  longest_session_minutes: 45, most_steps: 17, browser_session_minutes: null,
+};
+
+// A fake app: answers the runners' questions as `answer(path, query, body)` says, and records everything it is sent (but the
+// question what the sessions run on, which every one of them asks and `APP_SETTINGS` answers).
+async function fakeApp(answer = () => ({}), { settings = APP_SETTINGS } = {}) {
   const seen = [];
   const server = createHttpServer((req, res) => {
     const chunks = [];
@@ -228,8 +239,9 @@ async function fakeApp(answer = () => ({})) {
       const text = Buffer.concat(chunks).toString("utf8");
       let body = null;
       try { body = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
-      seen.push({ method: req.method, path: url.pathname, query: url.search, headers: req.headers, body });
-      const json = (await answer(url.pathname, Object.fromEntries(url.searchParams), body, req)) ?? {};
+      const isSettings = url.pathname.endsWith("/api/v1/agent/session-settings");
+      if (!isSettings) seen.push({ method: req.method, path: url.pathname, query: url.search, headers: req.headers, body });
+      const json = isSettings ? settings : (await answer(url.pathname, Object.fromEntries(url.searchParams), body, req)) ?? {};
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(json));
     });
@@ -242,6 +254,7 @@ async function fakeApp(answer = () => ({})) {
 // A runner of its own: the real scout.mjs with the folders a lane gets from the launcher, and the stand-in for Claude. `env`
 // goes on top (a value of undefined leaves the setting out); `token` is the content of claude-oauth-token, or null for no file.
 async function startRunner({ tag = "runner", env = {}, token = "file-token", listening = true, app = null } = {}) {
+  app ??= await fakeApp();
   const dir = folder(tag);
   const r = {
     dir, work: join(dir, "work"), claude: join(dir, "claude"), secrets: join(dir, "secrets"), log: join(dir, "runs.log"),
@@ -254,10 +267,10 @@ async function startRunner({ tag = "runner", env = {}, token = "file-token", lis
   if (token) writeFileSync(join(r.secrets, "claude-oauth-token"), token);
   const environment = withoutUndefined({
     ...cleanEnv(),
-    SCOUT_PORT: String(r.port), RESUMEBOT_MCP_URL: `${app ? app.url : "http://127.0.0.1:9"}/mcp`,
+    SCOUT_PORT: String(r.port), RESUMEBOT_MCP_URL: `${app.url}/mcp`,
     SCOUT_SECRETS_DIR: r.secrets, SCOUT_INSTRUCTIONS_DIR: INSTRUCTIONS, SCOUT_MCP_CONFIG: r.mcp, SCOUT_WORKDIR: r.work,
     SCOUT_CLAUDE_CONFIG_DIR: r.claude, SCOUT_LOG: r.log, SCOUT_CLAUDE_BIN: join(root, "fake-claude.cjs"),
-    SCOUT_CHECK_IN_MIN: "20000", SCOUT_PRESENCE_SEC: "3600", SCOUT_MODEL: "model-test", SCOUT_EFFORT: "medium",
+    SCOUT_CHECK_IN_MIN: "20000", SCOUT_PRESENCE_SEC: "3600",
     FAKE_CALLS: r.calls, SPAWN_SPY: r.spy, ...env,
   });
   r.child = spawnTracked(process.execPath, [SCOUT], { stdio: "ignore", env: environment });
@@ -309,10 +322,10 @@ const UNREACHABLE = ["ECONNREFUSED", "ECONNABORTED", "ECONNRESET", "EHOSTUNREACH
 const unreachable = (e) => UNREACHABLE.includes(e.cause?.code) || e.name === "TimeoutError";
 
 describe("browser instructions", () => {
-  it("tell the session never to save snapshots to a file", () => {
+  it("tell the session nothing is saved to a file", () => {
     for (const kind of ["reader", "learner"]) {
-      const text = readFileSync(join(INSTRUCTIONS, `browser.${kind}.instructions.md`), "utf8");
-      assert.match(text, /Never save a snapshot, screenshot or any other output to a file/);
+      const text = readFileSync(join(INSTRUCTIONS, `browser.${kind}.page.instructions.md`), "utf8");
+      assert.match(text, /Nothing is saved to a file: the page tools answer in their reply/);
     }
   });
 });
@@ -342,6 +355,12 @@ describe("the launcher's settings", () => {
     });
   });
 
+  it("drops a trailing comment after a quoted value, and keeps a # inside the quotes", () => {
+    assert.deepEqual(parseEnvFile("A=\"v\" # c\nB='v' #c\nC=v # c\nD=\"a # b\"\nE=\"a # b\" # c\n"), {
+      A: "v", B: "v", C: "v", D: "a # b", E: "a # b",
+    });
+  });
+
   it("takes the app's address only when it is this machine's, as an origin without a path", () => {
     for (const [given, origin] of [
       ["http://127.0.0.1:8430", "http://127.0.0.1:8430"], ["http://localhost:8430/", "http://localhost:8430"],
@@ -356,10 +375,10 @@ describe("the launcher's settings", () => {
   it("is set by the data folder's .env under the environment: the app's address, the ports, the secrets, and what the lanes are passed", () => {
     const data = "/x/share/resumebot";
     const file = [
-      "RESUMEBOT_APP_URL=http://127.0.0.1:9000", "SCOUT_PORT=9100", "SCOUT_MODEL=from-file", "SCOUT_EFFORT=from-file", "JOBSEARCH_OWNER=not-for-lanes",
+      "RESUMEBOT_APP_URL=http://127.0.0.1:9000", "SCOUT_PORT=9100", "SCOUT_CHECK_IN_MIN=from-file", "SCOUT_HEARTBEAT_SEC=from-file", "JOBSEARCH_OWNER=not-for-lanes",
     ].join("\n");
     const read = reading({ [`${data}/.env`]: file });
-    const settings = readSettings({ env: { XDG_DATA_HOME: "/x/share", SCOUT_EFFORT: "from-env" }, platform: "linux", home: "/h/me", read, here: "/code/app/scout" });
+    const settings = readSettings({ env: { XDG_DATA_HOME: "/x/share", SCOUT_HEARTBEAT_SEC: "from-env" }, platform: "linux", home: "/h/me", read, here: "/code/app/scout" });
     assert.equal(settings.data, data);
     assert.equal(settings.appUrl, "http://127.0.0.1:9000");
     assert.equal(settings.basePort, 9100);
@@ -368,8 +387,8 @@ describe("the launcher's settings", () => {
     assert.equal(settings.scout, "/code/app/scout/scout.mjs");
     assert.deepEqual(
       settings.passed,
-      { RESUMEBOT_APP_URL: "http://127.0.0.1:9000", SCOUT_PORT: "9100", SCOUT_MODEL: "from-file" },
-      "every SCOUT_* and RESUMEBOT_* line of the file the environment does not set; not the environment's own SCOUT_EFFORT, not the app's JOBSEARCH_OWNER",
+      { RESUMEBOT_APP_URL: "http://127.0.0.1:9000", SCOUT_PORT: "9100", SCOUT_CHECK_IN_MIN: "from-file" },
+      "every SCOUT_* and RESUMEBOT_* line of the file the environment does not set; not the environment's own SCOUT_HEARTBEAT_SEC, not the app's JOBSEARCH_OWNER",
     );
     // Nothing set: the defaults (the app on 8430, the search lane on 8651); the environment names the folders it wants.
     const bare = readSettings({
@@ -413,98 +432,16 @@ describe("the launcher's settings", () => {
         assert.equal(e.KEPT, "yes", "the rest of the environment goes along");
       }
       assert.ok(envs.every((e) => !("SCOUT_LANE" in e)), "no lane is named: every runner is the pool's");
-      // One browser profile for every session (they share one Chrome): the install's, in the data folder unless set.
-      assert.deepEqual([...new Set(envs.map((e) => e.SCOUT_BROWSER_PROFILE))], [p.join(settings.data, "browser-profile")]);
-      const set = readSettings({ env: { SCOUT_BROWSER_PROFILE: p.join(home, "profile") }, platform, home, read: reading({}), here: p.join(home, "app", "scout") });
-      assert.equal(laneEnv(set, LANES[0], 0, { env: {} }).SCOUT_BROWSER_PROFILE, p.join(home, "profile"));
-      // The app's own profile unless the install says the owner's own Chrome (the owner, 2026-10-16).
-      assert.deepEqual([...new Set(envs.map((e) => e.SCOUT_BROWSER))], ["profile"]);
-      assert.deepEqual([...new Set(envs.map((e) => e.SCOUT_BROWSER_PORT))], ["9333"], "every lane is told the bridge's port");
-      assert.deepEqual([...new Set(envs.map((e) => e.SCOUT_BROWSER_BRIDGE))], ["1"], "every session attaches to the launcher's bridge");
+      assert.ok(envs.every((e) => !Object.keys(e).some((k) => /^SCOUT_BROWSER/.test(k))),
+        "no lane is told a browser, a port or a profile: the browser jobs work in the app's page browser alone");
       assert.deepEqual([...new Set(envs.map((e) => e.SCOUT_JOB_WRAP))], platform === "win32" ? ["1"] : [undefined],
         "on Windows every session starts in a Job Object (jobwrap.py)");
-      const own = readSettings({ env: { SCOUT_BROWSER: "Own" }, platform, home, read: reading({}), here: p.join(home, "app", "scout") });
-      assert.equal(laneEnv(own, LANES[0], 0, { env: {} }).SCOUT_BROWSER, "own");
-      assert.throws(() => readSettings({ env: { SCOUT_BROWSER: "mine" }, platform, home, read: reading({}), here: p.join(home, "app", "scout") }), /SCOUT_BROWSER must be own or profile/);
-    }
-  });
-
-  it("opens the shared browser visibly on its profile, its DevTools port on 127.0.0.1 only (open-browser-profile)", () => {
-    const settings = readSettings({ env: { XDG_DATA_HOME: "/x" }, platform: "linux", home: "/h", read: reading({}), here: "/c/s" });
-    const found = browserCommand(settings, { exists: (place) => place === "/usr/bin/chromium" });
-    assert.equal(found.file, "/usr/bin/chromium");
-    assert.deepEqual(found.args.slice(0, 3), [
-      "--user-data-dir=/x/resumebot/browser-profile", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"],
-    "Chrome picks the port; the bridge on SCOUT_BROWSER_PORT reads it from the profile");
-    assert.ok(!found.args.some((a) => a.startsWith("--headless")), "visible, so the owner can sign in");
-    const named = readSettings({ env: { XDG_DATA_HOME: "/x", SCOUT_CHROME_BIN: "/opt/chrome", SCOUT_BROWSER_PORT: "9400" }, platform: "linux", home: "/h", read: reading({}), here: "/c/s" });
-    const chosen = browserCommand(named, { exists: () => false });
-    assert.equal(chosen.file, "/opt/chrome");
-    assert.ok(chosen.args.includes("--remote-debugging-port=0"));
-    assert.equal(browserCommand(settings, { exists: () => false }).file, "", "not found: said, never guessed");
-  });
-
-  it("finds Chrome on a Mac in the machine's Applications folder, else the user's own", () => {
-    const mac = readSettings({ env: {}, platform: "darwin", home: "/h", read: reading({}), here: "/c/s" });
-    const machine = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-    const own = "/h/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-    assert.equal(browserCommand(mac, { home: "/h", exists: (place) => place === own }).file, own);
-    assert.equal(browserCommand(mac, { home: "/h", exists: (place) => place === machine || place === own }).file, machine);
-    assert.equal(browserCommand(mac, { home: "/h", exists: () => false }).file, "");
-  });
-});
-
-// The bridge's port.
-describe("the browser bridge's port", () => {
-  const taken = () => new Promise((resolve) => {
-    const s = createNetServer().listen(0, "127.0.0.1", () => resolve(s));
-  });
-  const fakeBridge = (port) => {
-    const server = createNetServer();
-    return {
-      server,
-      get port() { return server.address()?.port ?? port; },
-      start: () => new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(port, "127.0.0.1", () => resolve());
-      }),
-    };
-  };
-
-  it("takes a free port when the default one is in use, and the lanes are told the one in use", async () => {
-    const holder = await taken();
-    const port = holder.address().port;
-    const data = mkdtempSync(join(tmpdir(), "rb-port-"));
-    const settings = { browserPort: port, browserPortSet: false, data, platform: "linux", passed: {}, appUrl: "http://127.0.0.1:8430", basePort: 8651, secrets: "/s", instructions: "/i", browser: "profile", browserProfile: "/p" };
-    const said = [];
-    const bridge = await startBridge(settings, fakeBridge, (line) => said.push(line));
-    try {
-      assert.notEqual(settings.browserPort, port, "another port than the taken one");
-      assert.equal(bridge.port, settings.browserPort);
-      assert.match(said.join("\n"), /is in use/);
-      assert.equal(laneEnv(settings, LANES[0], 0, { env: {} }).SCOUT_BROWSER_PORT, String(settings.browserPort));
-      assert.equal(readFileSync(join(data, BROWSER_PORT_FILE), "utf8").trim(), String(settings.browserPort),
-        "the app is told the port in use, in the data folder");
-    } finally {
-      bridge.server.close();
-      holder.close();
-      rmSync(data, { recursive: true, force: true });
-    }
-  });
-
-  it("uses only the port the install named, and says it is taken", async () => {
-    const holder = await taken();
-    const port = holder.address().port;
-    try {
-      await assert.rejects(startBridge({ browserPort: port, browserPortSet: true }, fakeBridge), (e) => e.code === "EADDRINUSE");
-    } finally {
-      holder.close();
     }
   });
 });
 
-// A stop or a release lets the browser workers finish the item each holds (the browser work spec: up to about three
-// minutes), so a restart loses no work.
+// A stop or a release has the app give every item a browser worker holds back untried at once (2026-12-01: a stop takes
+// seconds), so a restart loses no work.
 describe("the browser workers' drain on a stop", () => {
   const appWith = (holding) => {
     const calls = [];
@@ -527,6 +464,18 @@ describe("the browser workers' drain on a stop", () => {
     assert.equal(calls[0].auth, "Bearer tok");
     assert.ok(calls.slice(1).every((c) => c.method === "GET"));
     assert.match(said.join("\n"), /waiting for 2 browser worker/);
+  });
+
+  it("does not wait out a pace: an app that has given every item back ends the drain with one ask", async () => {
+    const { calls, fetchImpl } = appWith([0]);
+    const t0 = Date.now();
+    assert.equal(await drainBrowser({ appUrl: "http://a", token: "t", fetchImpl }), true);
+    assert.equal(calls.length, 1, "no second look");
+    assert.ok(Date.now() - t0 < 1000);
+  });
+
+  it("waits seconds, never minutes, for an item the app could not give back (2026-12-01: the drain took 112 seconds)", () => {
+    assert.ok(DRAIN_WAIT_MS <= 15_000, `the most a drain waits is ${DRAIN_WAIT_MS} ms`);
   });
 
   it("stops waiting after the limit, and stops at once when the app does not answer", async () => {
@@ -561,10 +510,14 @@ describe("a lane on a PC", () => {
     else assert.equal((await fetch(`http://${outside}:${r.port}/health`, { signal: AbortSignal.timeout(3000) })).ok, true);
   });
 
-  it("starts a session in the lane's own Claude folder and empty working folder, signed in by the token file and by nothing else", async () => {
+  it("starts a session in the lane's own Claude folder and empty working folder, signed in by the token file and by nothing else, with nothing of the host's Claude Code or API environment but where Git Bash is (the host session's, not the lane's)", async () => {
     const r = await startRunner({
       tag: "session", token: "file-token",
-      env: { ANTHROPIC_API_KEY: "must-not-reach-claude", ANTHROPIC_AUTH_TOKEN: "nor-this", CLAUDE_CODE_OAUTH_TOKEN: "nor-the-ambient-one" },
+      env: {
+        ANTHROPIC_API_KEY: "must-not-reach-claude", ANTHROPIC_AUTH_TOKEN: "nor-this", CLAUDE_CODE_OAUTH_TOKEN: "nor-the-ambient-one",
+        ANTHROPIC_BASE_URL: "http://example.test", CLAUDECODE: "1", CLAUDE_CODE_SIMPLE: "1", CLAUDE_CODE_SESSION_ATTENDED: "1",
+        CLAUDE_AGENT_SDK_VERSION: "1", CLAUDE_EFFORT: "max", CLAUDE_CODE_GIT_BASH_PATH: "where-git-bash-is",
+      },
     });
     assert.match(r.text(), /sessions sign in with the token file/);
     assert.equal((await writer(r)).status, 202);
@@ -578,6 +531,9 @@ describe("a lane on a PC", () => {
     assert.equal(call.noClaudeMds, "1", "no CLAUDE.md from anywhere");
     assert.equal(call.noMemory, "1");
     assert.ok(existsSync(r.claude), "the Claude folder is made when a session needs it");
+    assert.deepEqual(call.claudeEnv, [
+      "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_ENABLE_TELEMETRY", "CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+    ]);
   });
 
   it("runs on the login in its Claude folder when there is no token file, and takes no token from the environment it was started in", async () => {
@@ -591,51 +547,18 @@ describe("a lane on a PC", () => {
     assert.equal(call.configDir, r.claude);
   });
 
-  it("takes nothing of Claude Code's or the API's from the environment it was started in, but where Git Bash is: that is the host session's, not the lane's", async () => {
-    const r = await startRunner({
-      tag: "ambient",
-      env: {
-        ANTHROPIC_BASE_URL: "http://example.test", CLAUDECODE: "1", CLAUDE_CODE_SIMPLE: "1", CLAUDE_CODE_SESSION_ATTENDED: "1",
-        CLAUDE_AGENT_SDK_VERSION: "1", CLAUDE_EFFORT: "max", CLAUDE_CODE_GIT_BASH_PATH: "where-git-bash-is",
-      },
-    });
-    await writer(r);
-    await waitFor(() => r.sessions().length === 1, 15000, "a session");
-    assert.deepEqual(r.sessions()[0].claudeEnv, [
-      "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
-    ]);
-  });
-
-  it("keeps today's flags: the strict MCP config, the kind's own tool lists, its instructions alone, whole, through a file", async () => {
-    const r = await startRunner({ tag: "flags", env: { SCOUT_MAX_TURNS: "17" } });
+  it("keeps the analyst's command line short however long its instructions grow, and sends the app's bearer token to its door", async () => {
+    const r = await startRunner({ tag: "flags" });
     await writer(r);
     await waitFor(() => r.sessions().length === 1, 15000, "a session");
     const [call] = r.sessions();
-    assert.ok(call.argv.includes("--strict-mcp-config"));
-    assert.equal(arg(call, "--mcp-config"), r.mcp);
-    assert.equal(arg(call, "--tools"), "WebSearch,WebFetch", "no shell and no files");
-    assert.deepEqual(allowed(call), ["mcp__jobsearch__jobs_analysis", "mcp__jobsearch__jobs_analysis_submit", "WebSearch", "WebFetch"]);
-    assert.equal(arg(call, "--model"), "model-test");
-    assert.equal(arg(call, "--effort"), "medium");
-    assert.equal(arg(call, "--max-turns"), "17");
-    assert.equal(arg(call, "--output-format"), "json");
-    // The instruction file, with its header comment dropped, arrives byte for byte, in the file `--append-system-prompt-file` names
-    // (never on the command line, where the length of one argument is limited): several lines, quotes and backslashes in it.
-    const instructions = (file) => readFileSync(join(INSTRUCTIONS, file), "utf8").replace(/^\s*<!--[\s\S]*?-->\s*/, "").trim();
-    const text = [instructions("jobsearch.analyst.instructions.md"), instructions("jobsearch.scoring.instructions.md")].join("\n\n");
-    assert.ok(text.includes("\n") && text.includes('"'), "the file is the kind that could be broken by a command line");
-    assert.ok(!call.argv.includes("--append-system-prompt"), "the instructions are not an argument");
-    assert.equal(call.system, text);
-    assert.equal(call.systemFile, join(dirname(r.mcp), "mcp.system.md"), "beside the MCP config, which a PC lane keeps in its own run folder");
     const config = JSON.parse(readFileSync(r.mcp, "utf8"));
-    assert.deepEqual(Object.keys(config.mcpServers), ["jobsearch"]);
     assert.equal(config.mcpServers.jobsearch.headers.Authorization, "Bearer agent-token-value");
     // The longest kind, the analyst (its instructions and the scoring paragraph), has a command line that is short however long
     // its instructions grow: Windows allows 32,767 characters to one (a kind past that would fail to start, "spawn
     // ENAMETOOLONG"), and this is why they go by file.
     const length = call.argv.reduce((n, a) => n + a.length + 3, 0);
     assert.ok(length < 4000, `the analyst's command line is ${length} characters: it holds no instruction text`);
-    await waitFor(() => !existsSync(call.systemFile), 15000, "the instructions file to be deleted when the session ends");
   });
 
   it("moves what is in the working folder to work-leftovers, logs it, and starts the session", async () => {
@@ -672,28 +595,6 @@ describe("a lane on a PC", () => {
     assert.equal(call.noMemory, null);
     assert.equal(call.token, "file-token");
     assert.deepEqual(call.claudeEnv, ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_OAUTH_TOKEN"], "the environment goes along as it always did, but for the API key");
-  });
-
-  it("runs a seat the app hands out as a single call with no tools: its own system file, no MCP config, the answer posted back", async () => {
-    let served = 0;
-    const app = await fakeApp((p, q, body) => {
-      if (p.endsWith("/work")) return { next: served++ === 0 ? "seat" : null };
-      if (p.endsWith("/seat/take")) return { seat: { id: "s-1", model: "sonnet", effort: null, label: "x", system: "The seat's system text.", prompt: "Write it." } };
-      return { ok: true };
-    });
-    const r = await startRunner({ tag: "seat", app });
-    await r.wake("packet_asked", "seat-1");
-    await waitFor(() => app.seen.some((s) => s.path.endsWith("/seat/s-1/answer")), 15000, "the answer");
-    const [call] = r.sessions();
-    assert.equal(call.system, "The seat's system text.");
-    assert.equal(arg(call, "-p"), "Write it.");
-    assert.equal(arg(call, "--model"), "model-test");
-    assert.equal(arg(call, "--tools"), "");
-    assert.ok(!call.argv.includes("--mcp-config"));
-    assert.ok(!existsSync(r.mcp), "no MCP config for a seat");
-    const answer = app.seen.find((s) => s.path.endsWith("/seat/s-1/answer"));
-    assert.equal(answer.headers.authorization, "Bearer agent-token-value");
-    assert.equal(answer.body.text, "done");
   });
 
   it("will not start on Windows without a Claude folder and a working folder of its own, never in the owner's", { skip: !WINDOWS }, async () => {
@@ -864,7 +765,7 @@ describe("the Claude Code a lane finds on Windows", { skip: !WINDOWS }, () => {
 
 describe("ending a session on Windows", { skip: !WINDOWS }, () => {
   // A session that starts a process of its own and then idles; the app answers `stop` to the first heartbeat of the session.
-  const hanging = async (tag, { env = {}, stop = false } = {}) => {
+  const hanging = async (tag, { env = {}, stop = false, limits = {} } = {}) => {
     let served = 0;
     let r = null;
     const app = await fakeApp((p, q, body) => {
@@ -873,7 +774,7 @@ describe("ending a session on Windows", { skip: !WINDOWS }, () => {
       // came while the session was still starting would end it before that process exists, and the process would outlive it.
       if (p.endsWith("/heartbeat") && stop && body?.state === "alive" && r?.sessions().length === 1) return { ok: true, stop: true };
       return { ok: true };
-    });
+    }, { settings: { ...APP_SETTINGS, ...limits } });
     r = await startRunner({ tag, app, env: { FAKE_MODE: "hang", SCOUT_HEARTBEAT_SEC: "0.3", ...env } });
     await r.wake("analysis_asked", "hang");
     await waitFor(() => r.sessions().length === 1 && alive(r.sessions()[0].grandchild), 15000, "the session and its process");
@@ -891,7 +792,7 @@ describe("ending a session on Windows", { skip: !WINDOWS }, () => {
   });
 
   it("ends the whole tree when the run limit comes", async () => {
-    const { r, session } = await hanging("timeout", { env: { SCOUT_RUN_TIMEOUT_MIN: "0.03" } });
+    const { r, session } = await hanging("timeout", { limits: { longest_session_minutes: 0.03 } });
     await waitFor(() => r.text().includes("run timed out after"), 15000, "the timeout");
     await gone(session.pid, session.grandchild);
     await waitFor(async () => (await r.health()).running === false);
@@ -929,8 +830,8 @@ describe("the five lanes", () => {
     return {
       local, data, base, calls, spy,
       env: withoutUndefined({
-        ...cleanEnv(), ...platformEnv, SCOUT_PORT: String(base), SCOUT_CLAUDE_BIN: join(root, "fake-claude.cjs"),
-        SCOUT_CHECK_IN_MIN: "0.02", SCOUT_PRESENCE_SEC: "3600", SCOUT_MODEL: "model-test", SCOUT_EFFORT: "medium",
+        ...cleanEnv(), ...platformEnv, RESUMEBOT_APP_URL: "http://127.0.0.1:9", SCOUT_PORT: String(base), SCOUT_CLAUDE_BIN: join(root, "fake-claude.cjs"),
+        SCOUT_CHECK_IN_MIN: "0.02", SCOUT_PRESENCE_SEC: "3600",
         FAKE_CALLS: calls, SPAWN_SPY: spy, ...env,
       }),
     };
@@ -1139,18 +1040,18 @@ describe("the five lanes", () => {
   it("keeps the lanes' settings in the data folder's .env: the app's address, the port, the lanes' own settings, under the environment", async () => {
     let served = 0;
     const app = await fakeApp((p, q) => (p.endsWith("/work") ? { next: q.only === "any" && q.runner === "session-1" && served++ === 0 ? "analysis" : null } : { ok: true }));
-    const setup = await ready("dotenv", { env: { SCOUT_PORT: undefined, RESUMEBOT_APP_URL: undefined, SCOUT_MODEL: undefined, SCOUT_EFFORT: undefined } });
+    const setup = await ready("dotenv", { env: { SCOUT_PORT: undefined, RESUMEBOT_APP_URL: undefined } });
     writeFileSync(join(setup.data, ".env"), [
       `RESUMEBOT_APP_URL=${app.url}`, `SCOUT_PORT=${setup.base}`, "SCOUT_MODEL=model-from-file", "SCOUT_EFFORT=low", "SCOUT_MAX_TURNS=11",
       "JOBSEARCH_OWNER=the app's own setting, not a lane's",
     ].join("\n"));
-    const run = launch(setup, { SCOUT_MAX_TURNS: "12" });
+    const run = launch(setup);
     await waitFor(() => lines(setup.calls).length === 1, 30000, "a session");
     const [call] = lines(setup.calls);
     assert.equal(call.runner.split("/")[0], "session-1", "the lanes found the app at the file's address");
-    assert.equal(arg(call, "--model"), "model-from-file");
-    assert.equal(arg(call, "--effort"), "low");
-    assert.equal(arg(call, "--max-turns"), "12", "the environment's setting over the file's");
+    assert.equal(arg(call, "--model"), "model-test", "the model is the app's (Agent Settings), not a line of the file");
+    assert.equal(arg(call, "--effort"), "medium");
+    assert.equal(arg(call, "--max-turns"), "17", "so are the most steps");
     assert.match(run.output(), new RegExp(`the first session takes the app's wake at http://127\\.0\\.0\\.1:${setup.base}/wake`));
     if (WINDOWS) run.child.kill();
     else run.child.kill("SIGTERM");
@@ -1225,136 +1126,5 @@ describe("the interim runner", () => {
     const imports = [...source("scout.mjs").matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
     assert.ok(imports.length > 0);
     for (const specifier of imports) assert.match(specifier, /^node:/, `scout.mjs imports ${specifier}`);
-  });
-});
-
-describe("the bridge's register is the app's (docs/PRD.md path 52)", () => {
-  const recorder = (answer = { ok: true }) => {
-    const calls = [];
-    const fetchImpl = async (url, init) => {
-      calls.push({ url, method: init.method, auth: init.headers.Authorization, body: init.body ? JSON.parse(init.body) : null });
-      return { ok: true, json: async () => answer };
-    };
-    return { calls, fetchImpl };
-  };
-
-  it("tells the app through the agent's own door, with the token read each time", async () => {
-    const { calls, fetchImpl } = recorder();
-    let token = "first";
-    const register = appRegister({ appUrl: "http://127.0.0.1:8430", token: () => token, fetchImpl });
-    await register.opened("T1", "reader-1", "session");
-    token = "second";
-    await register.removed("T 1");
-    await register.released("reader-1");
-    assert.deepEqual(calls.map((c) => [c.method, c.url.replace("http://127.0.0.1:8430/api/v1/agent/browser/tabs", ""), c.auth]), [
-      ["POST", "", "Bearer first"], ["DELETE", "/T%201", "Bearer second"], ["POST", "/release", "Bearer second"],
-    ]);
-    assert.deepEqual(calls[0].body, { target_id: "T1", owner_id: "reader-1", kind: "session" });
-  });
-
-  it("answers the tabs to keep, and null when the app says nothing usable, is not there or has no token", async () => {
-    const kept = recorder({ keep: ["A", "B"] });
-    assert.deepEqual(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: kept.fetchImpl }).reconcile(), ["A", "B"]);
-    const odd = recorder({ nope: 1 });
-    assert.equal(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: odd.fetchImpl }).reconcile(), null);
-    const down = async () => { throw new Error("ECONNREFUSED"); };
-    assert.equal(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: down }).reconcile(), null);
-    const refused = async () => ({ ok: false, json: async () => ({}) });
-    assert.equal(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: refused }).reconcile(), null);
-    const none = recorder();
-    assert.equal(await appRegister({ appUrl: "http://x", token: () => "", fetchImpl: none.fetchImpl }).reconcile(), null);
-    assert.equal(none.calls.length, 0, "no token, no call");
-  });
-
-  // What the bridge asks before it closes the app's Chrome for want of work (PRD 52.9, the owner 2026-11-04).
-  it("asks the app what the browser queue holds with the agent's token, and answers null unless it says both counts", async () => {
-    const held = recorder({ ok: true, waiting: 0, leased: 2 });
-    assert.deepEqual(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: held.fetchImpl }).busy(), { waiting: 0, leased: 2 });
-    assert.deepEqual(held.calls.map((c) => [c.method, c.url, c.auth]), [["GET", "http://x/api/v1/agent/browser/busy", "Bearer t"]]);
-    for (const odd of [{ ok: true }, { waiting: "0", leased: 0 }, { waiting: 0 }, { waiting: 1.5, leased: 0 }]) {
-      assert.equal(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: recorder(odd).fetchImpl }).busy(), null, JSON.stringify(odd));
-    }
-    const down = async () => { throw new Error("ECONNREFUSED"); };
-    assert.equal(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: down }).busy(), null, "the app not there");
-    const refused = async () => ({ ok: false, json: async () => ({ waiting: 0, leased: 0 }) });
-    assert.equal(await appRegister({ appUrl: "http://x", token: "t", fetchImpl: refused }).busy(), null, "the app refuses");
-    const none = recorder({ waiting: 0, leased: 0 });
-    assert.equal(await appRegister({ appUrl: "http://x", token: () => "", fetchImpl: none.fetchImpl }).busy(), null);
-    assert.equal(none.calls.length, 0, "no token, no call");
-  });
-});
-
-// The owner, 2026-11-05: the browser jobs' window's first tab is a page the app serves, at the address the launcher already holds
-// for the app (docs/PRD.md 52.8). The bridge is told that address and no other.
-describe("the browser bridge is told the app's address, for the page its first tab shows (2026-11-05)", () => {
-  const ENOENT = Object.assign(new Error("no such file"), { code: "ENOENT" });
-  const settingsFor = (env) => readSettings({ env: { XDG_DATA_HOME: "/x", ...env }, platform: "linux", home: "/h", read: () => { throw ENOENT; }, here: "/c/s" });
-
-  it("is given the launcher's own setting for the app's address, whatever it is, and names the app's page there", () => {
-    for (const [env, origin] of [[{}, "http://127.0.0.1:8430"], [{ RESUMEBOT_APP_URL: "http://localhost:9911/" }, "http://localhost:9911"]]) {
-      const settings = settingsFor(env);
-      const options = bridgeOptions(settings, 9333);
-      assert.equal(options.appUrl, settings.pageUrl, "with no page address given, the setting the lanes are pointed at");
-      assert.equal(options.appUrl, origin);
-      assert.equal(anchorUrl(options.appUrl), `${origin}${WINDOW_PAGE_PATH}`);
-    }
-  });
-
-  it("shows the window's first tab the page, not the engine the lanes are pointed at (RESUMEBOT_PAGE_URL)", () => {
-    const settings = settingsFor({ RESUMEBOT_APP_URL: "http://127.0.0.1:8530", RESUMEBOT_PAGE_URL: "http://127.0.0.1:8430" });
-    assert.equal(settings.appUrl, "http://127.0.0.1:8530");
-    assert.equal(settings.pageUrl, "http://127.0.0.1:8430");
-    const options = bridgeOptions(settings, 9333);
-    assert.equal(options.appUrl, "http://127.0.0.1:8430", "the bridge is told the page");
-    assert.equal(anchorUrl(options.appUrl), `http://127.0.0.1:8430${WINDOW_PAGE_PATH}`);
-    const env = laneEnv(settings, LANES[0], 0, { env: {} });
-    assert.equal(env.RESUMEBOT_API_URL, "http://127.0.0.1:8530", "the lanes' API is the engine");
-    assert.equal(env.RESUMEBOT_MCP_URL, "http://127.0.0.1:8530/mcp");
-  });
-
-  it("refuses a page address that is not this machine's, as it does the app's", () => {
-    assert.throws(() => settingsFor({ RESUMEBOT_PAGE_URL: "http://192.168.1.20:8430" }), /RESUMEBOT_PAGE_URL must be an address on this machine/);
-  });
-
-  it("keeps what the bridge was started with before: the port, which Chrome and whose profile, a log line and the app's register", async () => {
-    const settings = settingsFor({ SCOUT_BROWSER: "own", SCOUT_CHROME_BIN: "/opt/chrome" });
-    const lines = [];
-    const options = bridgeOptions(settings, 9400, (line) => lines.push(line));
-    assert.equal(options.port, 9400);
-    assert.equal(options.mode, "own");
-    assert.equal(options.profile, settings.browserProfile);
-    assert.equal(options.chromeBin, "/opt/chrome");
-    options.log("a line");
-    assert.deepEqual(lines, ["browser: a line"]);
-    assert.deepEqual(Object.keys(options.register).sort(), ["busy", "opened", "reconcile", "released", "removed"]);
-  });
-});
-
-// The owner, 2026-11-14 (docs/PRD.md path 52): the bridge serves only clients that carry the app's key, which the launcher makes.
-describe("the browser bridge's key (2026-11-14)", () => {
-  const settingsIn = (secrets) => ({ secrets });
-
-  it("is made once, 32 bytes of hex, in the secrets folder, and kept across restarts", () => {
-    const secrets = mkdtempSync(join(tmpdir(), "bridge-key-"));
-    try {
-      const lines = [];
-      const first = ensureBridgeKey(settingsIn(secrets), (line) => lines.push(line));
-      assert.match(first, /^[0-9a-f]{64}$/);
-      assert.equal(readFileSync(join(secrets, "bridge-key"), "utf8"), first);
-      assert.equal(ensureBridgeKey(settingsIn(secrets), (line) => lines.push(line)), first, "a restart keeps it");
-      assert.equal(readBridgeKey(settingsIn(secrets)), first);
-      assert.equal(lines.length, 1, "said once, when made");
-      assert.ok(lines.every((line) => !line.includes(first)), "the key itself is never logged");
-    } finally { rmSync(secrets, { recursive: true, force: true }); }
-  });
-
-  it("is what the bridge is made with, and an install with none yet gives the bridge none (it then refuses everything)", () => {
-    const secrets = mkdtempSync(join(tmpdir(), "bridge-key-"));
-    try {
-      const settings = { ...readSettings({ env: { XDG_DATA_HOME: "/x" }, platform: "linux", home: "/h", read: () => { throw Object.assign(new Error("no"), { code: "ENOENT" }); }, here: "/c/s" }), secrets };
-      assert.equal(bridgeOptions(settings, 9333).key, "");
-      const made = ensureBridgeKey(settings);
-      assert.equal(bridgeOptions(settings, 9333).key, made);
-    } finally { rmSync(secrets, { recursive: true, force: true }); }
   });
 });

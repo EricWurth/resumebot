@@ -159,7 +159,8 @@ describe("AgentsScreen", () => {
     // The rail names the parts: the tabs are found in the screen's rail.
     const tabs = within(await screen.findByRole("navigation", { name: "Agent Settings" }));
     expect(tabs.getByRole("link", { name: "Activity", current: "page" })).toBeInTheDocument();
-    expect(tabs.getByRole("link", { name: "Settings" })).toHaveAttribute("href", "#/agents/a1/settings");
+    // The link names the agent once the list has answered: under load that is a moment after the rail shows.
+    await waitFor(() => expect(tabs.getByRole("link", { name: "Settings" })).toHaveAttribute("href", "#/agents/a1/settings"));
     expect(screen.queryByRole("button", { name: "Skills" })).toBeNull();
     expect(await screen.findByText("Reported 12 roles.")).toBeInTheDocument();
     fireEvent.click(tabs.getByRole("link", { name: "Settings" }));
@@ -178,6 +179,16 @@ describe("AgentsScreen", () => {
     const patch = calls.find((c) => c.method === "PATCH")!;
     expect(patch.url).toBe("/api/v1/agents/a1");
     expect(patch.body).toEqual({ paused: true });
+  });
+
+  it("the owner's own Pause reads the roster again at once, without waiting for the live message", async () => {
+    const calls = renderScreen([summary()], { a1: detail() });
+    const head = await agentHead();
+    const rosterReads = () => calls.filter((c) => c.method === "GET" && /\/agents(\?|$)/.test(c.url)).length;
+    const before = rosterReads();
+    fireEvent.click(within(head).getByRole("button", { name: "Pause" }));
+    // The reload the click asks for is not held by the 1.2 s wait of live messages.
+    await waitFor(() => expect(rosterReads()).toBeGreaterThan(before), { timeout: 900 });
   });
 
   it("a paused agent says so and offers Resume", async () => {
@@ -451,9 +462,9 @@ describe("the agents by kind", () => {
     );
   });
 
-  it("shows the nightly budget blank for no limit, and saves a number and a blank again", async () => {
+  it("shows the daily budget blank for no limit, and saves a number and a blank again", async () => {
     const calls = renderScreen([summary()], { a1: detail() }, [], "#/agents", { budget: null });
-    const field = await screen.findByRole("spinbutton", { name: "Nightly budget" });
+    const field = await screen.findByRole("spinbutton", { name: "Daily budget" });
     expect(field).toHaveValue(null);
     fireEvent.change(field, { target: { value: "25" } });
     fireEvent.blur(field);
@@ -462,9 +473,9 @@ describe("the agents by kind", () => {
     await waitFor(() => expect(put('{"budget":25}')).toBe(true));
   });
 
-  it("saves null when the nightly budget is cleared", async () => {
+  it("saves null when the daily budget is cleared", async () => {
     const calls = renderScreen([summary()], { a1: detail() }, [], "#/agents", { budget: 25 });
-    const field = await screen.findByRole("spinbutton", { name: "Nightly budget" });
+    const field = await screen.findByRole("spinbutton", { name: "Daily budget" });
     expect(field).toHaveValue(25);
     fireEvent.change(field, { target: { value: "" } });
     fireEvent.blur(field);
@@ -502,5 +513,16 @@ describe("AgentsScreen, kept fresh by the live stream", () => {
     await waitFor(() => expect(reads(calls, /\/agent-kinds$/)).toBeGreaterThan(kindsBefore));
     expect(timers.seen()).toEqual([]);
     timers.stop();
+  });
+
+  it("reads the open agent's panel again when the server says agents changed", async () => {
+    const calls = renderScreen([summary()], { a1: detail() });
+    expect(await screen.findByText("The scout", { selector: ".agent-roster-name" })).toBeInTheDocument();
+    await waitFor(() => expect(reads(calls, /\/agents\/a1$/)).toBeGreaterThan(0));
+    const detailBefore = reads(calls, /\/agents\/a1$/);
+    await live.changed("missions");
+    expect(reads(calls, /\/agents\/a1$/)).toBe(detailBefore);
+    await live.changed("agents", ["a1"]);
+    await waitFor(() => expect(reads(calls, /\/agents\/a1$/)).toBeGreaterThan(detailBefore));
   });
 });

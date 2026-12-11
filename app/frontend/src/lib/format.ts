@@ -16,6 +16,21 @@ export function formatDollars(n: number): string {
   return `$${formatCount(Math.round(n))}`;
 }
 
+/** Dollars and cents ("$0.42", "$12.82"): a run's cost, where whole dollars would write a cheap run as "$0". */
+export function formatDollarsCents(n: number): string {
+  return `$${new Intl.NumberFormat(LOCALE, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n)}`;
+}
+
+/** A length of time in plain words: "under a minute", "14 min", "1 h 5 min", "2 h". */
+export function formatDuration(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 1) return "under a minute";
+  if (minutes < 60) return `${minutes} min`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
 /** A time of day as "9:40 AM", on the owner's clock (lib/dates.ts `setOwnerZone`). */
 export function formatTime(at: Date): string {
   return at.toLocaleTimeString(LOCALE, { hour: "numeric", minute: "2-digit", timeZone: getOwnerZone() });

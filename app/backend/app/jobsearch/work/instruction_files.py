@@ -35,6 +35,7 @@ from app.errors import DomainError
 from app.harness import instructions as files
 from app.jobsearch import owner_text
 from app.jobsearch.models import InstructionFile, SearchRun
+from app.jobsearch.profile.store import MOST_VERSIONS
 from app.models.handout import TaskHandout
 from app.sites.models import PlanTask, PlanTaskStatus
 from app.timeutil import iso_utc
@@ -139,6 +140,17 @@ async def resolve(session: AsyncSession, owner: str, kind: str, ref: str) -> Res
     return _resolve(kind, name, await _newest(session, owner, kind, name))
 
 
+async def stamp_files(session: AsyncSession, owner: str, pairs) -> dict[str, dict]:
+    """What is in force for each `(kind, ref)` of `pairs`, as `{"<kind>/<name>": {"sha", "version"}}`: the stamp a
+    packet keeps of the files that wrote it (a file nobody saved is version 1, so the sha is what tells a release's
+    change from the last)."""
+    out: dict[str, dict] = {}
+    for kind, ref in pairs:
+        got = await resolve(session, owner, kind, ref)
+        out[f"{got.kind}/{got.name}"] = {"sha": got.sha, "version": got.version}
+    return out
+
+
 async def read(session: AsyncSession, owner: str, kind: str, ref: str) -> str:
     """What an agent is sent: the newest saved version of the file, else the file on disk (header comment dropped,
     placeholders as written). The harness's `read` for everything that has a database session."""
@@ -234,6 +246,8 @@ async def history(session: AsyncSession, owner: str, kind: str, ref: str) -> dic
 async def version_text(session: AsyncSession, owner: str, kind: str, ref: str, version: int) -> dict:
     """One version of a file with its text, to read. Raises `FileError` when there is no such version."""
     name = file_name(kind, ref)
+    if not 1 <= version <= MOST_VERSIONS:
+        raise FileError(f"there is no version {version} of {name}")
     row = await session.scalar(
         select(InstructionFile).where(
             InstructionFile.owner == owner, InstructionFile.kind == kind, InstructionFile.name == name,

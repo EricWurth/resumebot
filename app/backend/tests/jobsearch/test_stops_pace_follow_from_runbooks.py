@@ -17,6 +17,7 @@ from app.jobsearch.browser.recipes import interact
 from app.jobsearch.browser.takeable import Taker
 from app.jobsearch.fetch import host_stops, polite
 from app.jobsearch.models import BrowserItem
+from app.jobsearch.postings import index as postings
 from app.sites import registry
 from app.sites.registry import Problem, Registry
 from app.sites.schema import Runbook
@@ -69,15 +70,20 @@ def test_every_other_host_is_stopped_under_itself_and_for_good(world, host):
     assert host_stops.ends_with_the_night(host) is False
 
 
-async def test_a_stop_at_a_regional_host_is_kept_for_the_domain_and_ends_at_the_next_off_hours_start(js, world):
+async def test_a_stop_at_a_regional_host_is_kept_for_the_domain_and_ends_a_day_on(js, world):
     by_day = datetime(2026, 11, 5, 14, 0, tzinfo=UTC)  # the made-up owner's off hours are 1 to 7 AM
     host_stops._stopped = {}  # the stops are loaded
     async with db.session_factory()() as session:
         kept = await host_stops.stop(session, OWNER, REGIONAL, by_day, "the site asked to verify a visitor")
         other = await host_stops.stop(session, OWNER, EMPLOYER, by_day, "answered 403")
         await session.commit()
-    assert (kept.domain, kept.stopped_until) == (FEED, datetime(2026, 11, 6, 1, 0, tzinfo=UTC))
-    assert (other.domain, other.stopped_until) == (EMPLOYER, None), "any other host: for good"
+    assert (kept.domain, kept.stopped_until) == (FEED, datetime(2026, 11, 6, 14, 0, tzinfo=UTC)), "a day on"
+    assert (other.domain, other.stopped_until, other.refusals) == (
+        EMPLOYER, datetime(2026, 11, 6, 14, 0, tzinfo=UTC), 1), "any other host: its first refusal pauses it"
+    async with db.session_factory()() as session:
+        later = datetime(2026, 11, 7, 3, 0, tzinfo=UTC)
+        second = await host_stops.stop(session, OWNER, EMPLOYER, later, "answered 403")
+    assert (second.stopped_until, second.refusals) == (None, 2), "its second, after the pause: for good"
     assert host_stops.stopped_reason(f"www.{FEED}", by_day) and host_stops.stopped_reason(PLAIN, by_day) is None
 
 
@@ -149,9 +155,11 @@ def test_the_backlog_of_a_followed_board_is_held_for_its_reader_and_the_owners_i
     assert takeable.held_for_feed(_row(PLAIN)) is False
 
 
-def test_a_source_on_a_followed_board_is_tried_by_code_first_and_one_on_a_plain_board_is_not(world):
+def test_a_source_on_a_followed_board_and_one_on_a_plain_board_are_both_tried_by_code_first(world):
+    """Changed 2026-11-25 (PRD 32.3a): a plain board's listing was a session's to decide; code now finds where its
+    Apply leads, so every `source` is tried by code first. The followed board's answer is unchanged."""
     assert takeable.code_first(_row(FEED)) is True
-    assert takeable.code_first(_row(PLAIN)) is False  # a board's listing: a session decides
+    assert takeable.code_first(_row(PLAIN)) is True
 
 
 def test_the_boards_are_never_taken_for_where_the_jobs_are_and_a_social_site_neither(world):
@@ -201,9 +209,11 @@ def test_a_host_whose_runbook_did_not_load_is_refused_with_a_reason_and_is_not_r
     assert "did not load" in (host_stops.stopped_reason(REGIONAL) or "")
     assert host_stops.stopped_reason(PLAIN) is None
     fetch = polite.Fetcher(httpx.AsyncClient())
-    with pytest.raises(polite.Refused):
+    with pytest.raises(polite.RunbookMissing, match="did not load") as raised:
         fetch._every(REGIONAL)
     assert fetch._every(PLAIN) == 1.0
+    # our own registry failed, not the site: no skill is retired for it (docs/PRD.md 29.4)
+    assert postings.fault_kind(raised.value) == "network"
 
 
 def test_a_host_whose_runbook_did_not_load_never_gets_a_stop_for_good(broken):

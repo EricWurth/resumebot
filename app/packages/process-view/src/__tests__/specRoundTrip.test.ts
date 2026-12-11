@@ -160,21 +160,6 @@ describe('the rules stay rules', () => {
     expect(applySpec(doc, s, one)).toContain('Processing rules.\n1. Only.\nExceptions.')
   })
 
-  it('on the shipped step Hand_out, whose rules sit under a marker', () => {
-    const text = playbooks.find(([name]) => name === 'do_one_item.bpmn')![1]
-    const { model, pid, process } = load(text)
-    const hand = node(process, 'Hand_out')
-    const out = serializeBpmn(updateNode(model, pid, 'Hand_out', (n) => (n.spec.rules = n.spec.rules.replace('1. Porter', '1. Porter (changed)'))))
-    expect(out).toContain('Processing rules.\n1. Porter (changed)')
-    expect(out).not.toMatch(/Processing rules\.1\./)
-    const back = node(parseBpmn(out).processes[0], 'Hand_out')
-    expect(back.spec.rules).toBe(hand.spec.rules.replace('1. Porter', '1. Porter (changed)'))
-    expect(back.spec.preconditions).toBe(hand.spec.preconditions)
-    const { removed, added } = lineDiff(text, out)
-    expect(removed).toHaveLength(1)
-    expect(added).toHaveLength(1)
-  })
-
   it('whole-file: adding Preconditions to a step with plain rules leaves the rules in Rules', () => {
     const text = playbooks.find(([name]) => name === 'check_one_item.bpmn')![1]
     const { model, pid } = load(text)

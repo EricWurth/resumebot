@@ -33,17 +33,20 @@ async def _held_before_the_fix(monkeypatch, *texts: str) -> list[tuple[uuid.UUID
     """A role and its posting for each text, each with the copy the cleaner made before it dropped embedded data.
     Returns (role id, posting id) in the order of the texts."""
     made = []
+    postings = []
     async with db.session_factory()() as session:
         await without_links(session)
         for n, text in enumerate(texts):
             role = make_role()
-            posting = make_posting(opportunity_id=role.id, ats="employer", ext_id=str(n), text=text)
+            posting = make_posting(opportunity_id=role.id, ats="employer", ext_id=str(n))
             session.add_all([role, posting])
             made.append((role.id, posting.id))
+            postings.append((posting, text))
         await session.flush()
         with monkeypatch.context() as before:
             before.setattr(cleanse, "drop_embedded", lambda text: (text, []))
-            assert await raw_copies.keep_legacy(session, OWNER, NOW) == len(texts)
+            for posting, text in postings:
+                assert await raw_copies.keep_text(session, posting, text, NOW) == 1
         await session.execute(delete(Todo))
         await session.commit()
     return made

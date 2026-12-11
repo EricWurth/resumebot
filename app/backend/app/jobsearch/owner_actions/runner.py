@@ -129,6 +129,10 @@ def _tell_ended(owner: str, job_id: uuid.UUID) -> None:
     notice.waiters.notify("action_run", [str(job_id)])
 
 
+class _Stopped(Exception):
+    """The job ran past its action's limit (`Action.max_seconds`)."""
+
+
 @db.background_work
 async def _work(owner: str, action: Action, args: Args, dry_run: bool, job_id: uuid.UUID, holder: str | None) -> None:
     """The job's task. It never raises: whatever happens is the row's state. When the row has changed its end the
@@ -138,8 +142,13 @@ async def _work(owner: str, action: Action, args: Args, dry_run: bool, job_id: u
         async with db.session_factory()() as session:
             ctx = Ctx(session, owner, dry_run, job_id, progress=lambda line: _progress(job_id, line))
             try:
-                outcome = (Outcome({"would_be_refused": holder}, would=f"be refused: {holder}") if holder
-                           else await action.run(ctx, args))
+                async with asyncio.timeout(None if holder else action.max_seconds) as limit:
+                    outcome = (Outcome({"would_be_refused": holder}, would=f"be refused: {holder}") if holder
+                               else await action.run(ctx, args))
+            except TimeoutError:
+                if not limit.expired():  # an action's own timeout, not the job's limit: failed on the app's side
+                    raise
+                raise _Stopped from None
             except DomainError as refused:
                 if not dry_run:
                     raise
@@ -165,6 +174,9 @@ async def _work(owner: str, action: Action, args: Args, dry_run: bool, job_id: u
         await _after(outcome.after)
     except asyncio.CancelledError:
         raise
+    except _Stopped:
+        log.warning("owner action %s stopped after %s seconds", action.name, action.max_seconds)
+        await _fail(job_id, f"It took longer than {action.max_seconds:g} s and was stopped; nothing more was read.")
     except DomainError as refused:
         log.info("owner action %s refused: %s", action.name, refused)
         await _fail(job_id, str(refused), getattr(refused, "how_to_fix", None))
@@ -219,7 +231,12 @@ async def begin(owner: str, job_id: uuid.UUID) -> dict[str, Any]:
     job's task and answers `{"started": true}`. It answers `{"started": false}` for a row that is not there, is the
     owner's no more, or is not `pending` (another look took it): a second call starts nothing. It holds no turn while
     the job runs."""
-    from app.jobsearch.owner_actions import onboarding, reads, resume_help, writes  # noqa: F401  (registers every action)
+    from app.jobsearch.owner_actions import (  # noqa: F401  (registers every action)
+        onboarding,
+        reads,
+        resume_help,
+        writes,
+    )
 
     async with db.session_factory()() as session:
         await session.connection()  # begins the transaction: the writer's turn, where the check and the claim are made
@@ -327,12 +344,20 @@ async def job(session: AsyncSession, owner: str, job_id: str | None) -> dict[str
 
 async def fail_interrupted(session: AsyncSession, owner: str) -> int:
     """At the start: a job still marked running was cut short by the restart (its task lived in the app's process). It
-    ends as failed, with why, as a board read does (`missions.settle_after_restart`). Returns how many."""
+    ends as failed, with why, as a board read does (`missions.settle_after_restart`).
+    A run that ended on its own is settled by its outcome first. Returns how many failed."""
     rows = (await session.scalars(select(ActionRun).where(
         ActionRun.owner == owner, ActionRun.state == "running"))).all()
+    failed = 0
     for row in rows:
+        action = REGISTRY.get(row.action)
+        if action is not None and action.follow is not None:
+            await action.follow(session, row)  # a run that ended on its own settles the job by its own outcome
+        if row.state != "running":
+            continue
+        failed += 1
         row.state, row.ended = "failed", utc_now()
         row.result = {"error": "the app restarted while this was running", "how_to_fix":
                       "look at what it changed (Activity, act.read) before asking it again"}
     await session.flush()
-    return len(rows)
+    return failed

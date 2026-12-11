@@ -42,6 +42,8 @@ from app.jobsearch import judged
 from app.jobsearch.gating import stopped
 from app.jobsearch.jobs import fits_none
 from app.jobsearch.models import CheckJob, JobPosting, Opportunity
+from app.jobsearch.postings import role_postings
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.views import for_titles
 from app.jobsearch.states import CheckScope, CheckState
@@ -127,6 +129,16 @@ def _last_touched(job: CheckJob) -> datetime | None:
     return job.touched_at or job.taken_at
 
 
+async def owed_late(session: AsyncSession, owner: str) -> bool:
+    """Whether `expire(drop_old=False)` has an open job to look at (a read)."""
+    return await job_queue.has_open(session, CheckJob, owner, working=WORKING)
+
+
+async def owed_old(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire(fail_late=False)` has an old row to drop (a read)."""
+    return await job_queue.has_old(session, CheckJob, owner, now)
+
+
 async def expire(session: AsyncSession, owner: str, now: datetime | None = None, *, fail_late: bool = True,
                  drop_old: bool = True) -> None:
     """Fail the jobs that took too long and drop the ones kept long enough. Run before any read of the jobs. The halves
@@ -144,9 +156,10 @@ def _place(*bits: str | None) -> str:
 
 
 def role_item(role: Opportunity, text: str | None = None) -> dict:
-    """One pursued role as the check keeps it: what it is judged by, and what it is in the app (`stage`, and `was`, the
-    target role it was found for, if any)."""
-    start = " ".join((text if text is not None else role.description or "").split())[:titles.TEXT_CHARS]
+    """One pursued role as the check keeps it: what it is judged by (`text`, the text the role has: the caller reads it
+    through the door, `postings/text.role_texts`), and what it is in the app (`stage`, and `was`, the target role it
+    was found for, if any)."""
+    start = " ".join((text or "").split())[:titles.TEXT_CHARS]
     out = {"ref": str(role.id), "title": role.title, "company": role.company,
            "place": _place(role.location, role.move_type), "text": start, "stage": role.status,
            "was": role.target_role}
@@ -176,7 +189,8 @@ async def pursued_items(session: AsyncSession, owner: str) -> tuple[list[dict], 
     rows = (await session.scalars(
         select(Opportunity).where(*where).order_by(Opportunity.created_at.desc(), Opportunity.id)
         .limit(MAX_PURSUED))).all()
-    return [role_item(r) for r in rows], total
+    held = await posting_text.role_texts(session, rows)  # a role's own text, or its posting's copy
+    return [role_item(r, held[r.id] or "") for r in rows], total
 
 
 def _title_stops():
@@ -188,13 +202,14 @@ def _title_stops():
 async def gated_items(session: AsyncSession, owner: str, size: int) -> tuple[list[dict], int]:
     """A sample of `size` of the recent postings the title check stopped: spread evenly over the newest `SAMPLE_POOL`
     times as many, so it is not one employer's latest batch. Also how many such stops there are."""
-    where = (*stopped._stopped(owner), _title_stops())
+    where = (*stopped.stopped_where(owner), _title_stops())
     total = await session.scalar(select(func.count()).select_from(JobPosting).where(*where)) or 0
     rows = list((await session.scalars(
         select(JobPosting).where(*where).order_by(JobPosting.first_seen.desc(), JobPosting.id)
         .limit(size * SAMPLE_POOL))).all())
     if len(rows) > size:
         rows = [rows[i * len(rows) // size] for i in range(size)]
+    await role_postings.stash_copies(session, rows)  # the title pass reads each on its working text
     return [posting_item(p) for p in rows], total
 
 

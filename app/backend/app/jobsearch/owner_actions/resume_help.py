@@ -22,7 +22,7 @@ from app.errors import Unprocessable
 from app.jobsearch.models import JobPosting, Proposal
 from app.jobsearch.owner_actions.onboarding import page
 from app.jobsearch.owner_actions.registry import Args, Ctx, NoArgs, Outcome, register
-from app.jobsearch.postings import cleansed
+from app.jobsearch.postings import cleansed, role_postings
 from app.jobsearch.profile import store as profile_store
 from app.timeutil import iso_or_none, utc_now
 
@@ -214,7 +214,8 @@ async def sample_postings(ctx: Ctx, args: SampleArgs) -> Outcome:
             copy = await cleansed.copy_of(s, owner, r.opportunity_id)
             text = (copy.text_clean if copy is not None else "").strip()
         if len(text) < MIN_TEXT:
-            text = ((await s.scalar(select(JobPosting.text).where(JobPosting.id == r.id))) or "").strip()
+            posting = await s.get(JobPosting, r.id)
+            text = role_postings.working_text(posting, await cleansed.text_of(s, owner, posting)) if posting else ""
         if len(text) < MIN_TEXT:
             no_text += 1
             continue

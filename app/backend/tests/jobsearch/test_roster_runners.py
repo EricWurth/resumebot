@@ -142,10 +142,10 @@ async def test_a_lane_that_stopped_heartbeating_is_shown_as_not_seen_since_and_i
     await _a_packet_is_written(ids)
     await _lanes_up(client, scout_token)
     await _quiet_for("analysis-1", 45)  # it was at work when it went quiet
-    await _quiet_for("writer", 12)
+    await _quiet_for("writer", 35)
     scout = await _scout(client)
     by_name = {r["name"]: r for r in scout["runners"]}
-    for name, minutes in (("analysis-1", 45), ("writer", 12)):
+    for name, minutes in (("analysis-1", 45), ("writer", 35)):
         gone = by_name[name]
         assert gone["state"] == "not_seen" and gone["task"] is None and gone["kind"] is None
         heard = datetime.fromisoformat(gone["seen_at"])

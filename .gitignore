@@ -1,14 +1,11 @@
-# Check-in rule: a file belongs here only if the app, the plugin or the
-# extension needs it to run, or a maintainer needs it to build, check or
+# Check-in rule: a file belongs here only if the app or the plugin
+# needs it to run, or a maintainer needs it to build, check or
 # release one. Everything else stays local.
 #
 # The tiers:
 #   the app       -- app/ (the product), docs/, and the Markdown at the root
 #   the plugin    -- plugins/, .claude-plugin/, evals/ (frozen; it retires
 #                    when the app does its last job: docs/plugin-retirement.md)
-#   the extension -- resumebot-browser-plugin/ (a Chrome extension that is
-#                    not part of the app and is not maintained; its own
-#                    .gitignore covers machine-specific files)
 #   tooling       -- scripts/ (tracked: CI and contributors run the checks),
 #                    .github/, .claude/ (the project's skills and settings)
 #   local         -- everything below

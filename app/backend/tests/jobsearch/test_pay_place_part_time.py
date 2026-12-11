@@ -81,10 +81,10 @@ def test_a_haiku_pay_quote_of_a_part_time_hourly_role_states_no_yearly_band():
     assert gate_facts.read_answer(text, raw, [gate_facts.ASK_PAY], full, "CFO").pay is not None
 
 
-def test_the_card_shows_the_hourly_range_as_written_for_a_part_time_role():
+def test_the_card_shows_hourly_pay_by_the_hour_and_a_part_time_role_as_written():
     assert role_row._pay_words(HOURLY, "Fractional CFO") == HOURLY
-    assert role_row._pay_words("$60-$80 an hour", "Chief AI Officer") == "$125K–$166K"
-    assert role_row._pay_words(HOURLY) == "$395K–$1310K"
+    assert role_row._pay_words("$60-$80 an hour", "Chief AI Officer") == "$60–$80 an hour"
+    assert role_row._pay_words(HOURLY) == "$190–$630 an hour"
 
 
 def test_an_hourly_interval_is_not_made_a_year_for_a_part_time_posting():

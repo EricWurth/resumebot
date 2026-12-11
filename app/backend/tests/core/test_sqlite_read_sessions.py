@@ -28,6 +28,11 @@ from app.timeutil import owner_today
 from tests.core.test_sqlite_writer_turn import ADD, COUNT, engine  # noqa: F401  (a fixture, asked for by name)
 from tests.support import NOON, OWNER, pin_clock
 
+#: How long a read may take while the writer holds the turn. A read that waited for the writer would never answer (the
+#: holder lets go only after the block), so the bound is only "it answered"; it is wide because the check runs on up to
+#: twelve workers and a page took over 2 seconds on a loaded machine.
+WAIT = 10
+
 
 @contextlib.asynccontextmanager
 async def a_writer_holding_the_turn():
@@ -89,14 +94,14 @@ async def little(engine):  # noqa: F811
 async def test_a_read_session_answers_while_a_writer_holds_the_turn(little):
     async with a_writer_holding_the_turn() as writer:
         await writer.execute(ADD, {"body": "not yet committed"})
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(WAIT):
             answered = await little.get("/count")
     assert answered.json() == {"notes": 0}
 
 
 async def test_a_read_session_is_still_a_reader_after_it_commits(little):
     async with a_writer_holding_the_turn():
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(WAIT):
             answered = await little.get("/count-after-a-commit")
     assert answered.json() == {"first": 0, "second": 0}
 
@@ -204,7 +209,7 @@ async def _roles() -> dict[str, uuid.UUID]:
 async def test_the_board_the_role_page_and_the_profile_answer_while_a_writer_holds_the_turn(client):
     ids = await _roles()
     async with a_writer_holding_the_turn():
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(WAIT):
             board = await client.get("/api/v1/board")
             page = await client.get(f"/api/v1/roles/{ids[stages.READY_TO_LAUNCH]}")
             row = await client.get(f"/api/v1/roles/{ids[stages.READY_TO_LAUNCH]}/row")
@@ -260,7 +265,7 @@ async def test_the_board_with_something_to_settle_answers_while_a_writer_holds_t
                                 posted=owner_today(), found=owner_today()))
         await session.commit()
     async with a_writer_holding_the_turn():
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(WAIT):
             board = await client.get("/api/v1/board", params={"column": stages.READY_TO_LAUNCH})
     assert board.status_code == 200 and board.json()["columns"][0]["count"] == 2
     async with db.read_session_factory()() as session:
@@ -282,7 +287,7 @@ async def test_a_tool_registered_as_a_read_answers_while_a_writer_holds_the_turn
         return {"ok": True, "count": counted.scalar_one()}
 
     async with a_writer_holding_the_turn():
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(WAIT):
             answered = await a_door().call(SimpleNamespace(headers={}), "jobs.read", reading, reads=True)
     assert answered == {"ok": True, "count": 0}
 
@@ -302,7 +307,7 @@ def test_the_tools_that_only_read_are_registered_as_reads():
     from app.jobsearch.browser import mcp as browser_mcp
     from app.jobsearch.owner_actions import mcp as owner_mcp
 
-    assert mcp_server.door.reads == {"item.lookup", "review.read", "lesson.list", "doc.read"}
+    assert mcp_server.door.reads == {"jobs.profile", "item.lookup", "review.read", "lesson.list", "doc.read"}
     assert owner_mcp.door.reads == {"actions.list", "act.read"}
     assert browser_mcp.door.reads == set()
 
@@ -342,6 +347,6 @@ async def test_the_agents_page_answers_while_a_writer_holds_the_turn_once_the_ro
         await roster.ensure_roster(session, OWNER)
         await session.commit()
     async with a_writer_holding_the_turn():
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(WAIT):
             answered = await client.get("/api/v1/agents")
     assert answered.status_code == 200 and answered.json()

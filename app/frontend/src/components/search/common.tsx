@@ -8,7 +8,7 @@ import { dateTimeInWords } from "../../lib/dates";
 import { useSearch, useSearchStore, type Part } from "../../state/searchStore";
 import { SavedLine, Sheet } from "../focus/parts";
 import { ALL_TAB, roleLabel } from "../profile/scope";
-import { plainRefusal } from "../profile/targetRoles";
+import RescoreLine from "./RescoreLine";
 
 /** The Saved line for the part shown: Saving, Saved with Undo and "Add a reason", or why it did not go (with what was
  * typed, so it can be put in again). Nothing for a save of another part. */
@@ -31,7 +31,7 @@ export function SaveHead({ parts }: { parts: Part[] }) {
   };
   return (
     <div className="fi-ss-saved">
-      <SavedLine state={saved.state} error={plainRefusal(saved.error)} onUndo={saved.canUndo ? () => void store.undo() : undefined}>
+      <SavedLine state={saved.state} error={saved.error} onUndo={saved.canUndo ? () => void store.undo() : undefined}>
         {saved.why ? (
           <span className="fi-ss-why">{saved.why}</span>
         ) : (
@@ -71,7 +71,7 @@ function savedBy(who: string): string {
   return who.charAt(0).toUpperCase() + who.slice(1);
 }
 
-/** Every saved version of a part, newest first (who, when, why, what changed): a sheet at the foot of the pane. It is
+/** Every saved version of a part, newest first (who, when, why, what changed): a sheet at the foot of the part's middle column. It is
  * read again when the part's version moves. */
 export function HistorySheet({ part }: { part: Part }) {
   const store = useSearchStore();
@@ -90,6 +90,7 @@ export function HistorySheet({ part }: { part: Part }) {
   }, [store, part, version]);
   return (
     <Sheet title="History" count={version ? `${version} ${version === 1 ? "version" : "versions"}` : undefined}>
+      <RescoreLine key={version} />
       {failed ? (
         <p className="fi-alert">Couldn&rsquo;t load the history.</p>
       ) : !versions ? (

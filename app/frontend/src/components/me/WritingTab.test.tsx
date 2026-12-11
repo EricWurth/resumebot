@@ -4,6 +4,7 @@ import { json, render, stubFetch } from "../../test-utils";
 import { ToastProvider } from "../toast/ToastProvider";
 import WritingTab from "./WritingTab";
 import { CHECKED_LINE } from "./meParts";
+import { WRITING_SETTINGS } from "./writingSettingsFixture";
 
 // Made up: no real person's rules or credentials.
 const NONE: { id: string; says: string }[] = [];
@@ -11,7 +12,7 @@ const WRITING: Writing = {
   voice_rules: [{ id: "voice", says: "Plain and short." }],
   ats_rules: [{ id: "one-column", says: "Use one column." }], interview_rules: [],
   resume_global: NONE, resume_header: NONE, resume_summary: NONE, resume_competencies: NONE, resume_achievements: NONE,
-  resume_experience: NONE, resume_education: NONE, role_rules: {}, page_margin_inches: null,
+  resume_experience: NONE, resume_education: NONE, role_rules: {}, page_margin_inches: null, ...WRITING_SETTINGS,
   letter_global: NONE, letter_header: NONE, letter_greeting: NONE, letter_opening: NONE, letter_body: NONE, letter_closing: NONE,
   letter_signoff: NONE, letter_role_rules: {},
   banned: [{ id: "puff", phrase: "spearheaded", why: "puffery" }],
@@ -37,7 +38,7 @@ const CHECKS = [
   { id: "years-of-experience", name: "A count of years of experience", rule: "Show what was done, not how long.", backs: "Nothing you ban appears" },
   { id: "headcount-flex", name: "A headcount used as a flex", rule: "Describe scope by what was led.", backs: "Nothing you ban appears" },
 ];
-const STYLE_HINT = "These start on. Switch one off and the packet check stops looking for it.";
+const STYLE_HINT = "These start on. Switch one off and the packet check stops looking for it. A rule that is a list of phrases reads the words you keep under it.";
 const ADD = "Add a certification or licence";
 
 interface Put {
@@ -109,7 +110,7 @@ describe("WritingTab: Document Creation Rules, Settings for QA of documentation"
     ]);
     expect(qa().getByText(STYLE_HINT)).toBeInTheDocument();
     // The page has no other switch: the five rows are every checkbox on it, in the app's order, each named by the rule's name alone.
-    expect(screen.getAllByRole("checkbox").map((c) => c.closest("label")?.textContent)).toEqual(STYLE.map((s) => s.name));
+    expect(screen.getAllByRole("checkbox").map((c) => c.closest("label")?.textContent)).toEqual([...STYLE, ...CHECKS].map((s) => s.name));
     for (const rule of STYLE) {
       expect(styleSwitch(rule.name)).toBeChecked();
       // Its sentence is in its own row, after the name.
@@ -176,7 +177,7 @@ describe("WritingTab: Document Creation Rules, Settings for QA of documentation"
     const puts = serve();
     open({ ...WRITING, style_off: ["a-rule-from-a-newer-app", "no-inline-markup"] });
     await qa().findByText("No markup");
-    expect(screen.getAllByRole("checkbox")).toHaveLength(5);
+    expect(screen.getAllByRole("checkbox")).toHaveLength(5 + CHECKS.length);
     expect(styleSwitch("No markup")).not.toBeChecked();
     fireEvent.click(styleSwitch("No em dash"));
     save();
@@ -190,10 +191,36 @@ describe("WritingTab: Document Creation Rules, Settings for QA of documentation"
     await qa().findByText("A count of years of experience");
     expect(screen.queryByRole("heading", { level: 3, name: /Always checked/i })).toBeNull();
     expect(screen.queryByText(/Always checked/i)).toBeNull();
-    // Checked automatically stays as it was, read-only, with its line.
+    // Checked automatically is a switch for each check, with its line.
     expect(qa().getByText(CHECKED_LINE)).toBeInTheDocument();
-    expect(qa().queryByDisplayValue("A headcount used as a flex")).toBeNull();
     expect(qa().getByText("A headcount used as a flex")).toBeInTheDocument();
+  });
+
+  it("switches each built-in check on or off, saves built_in_off whole, and ignores an id it does not know", async () => {
+    const puts = serve();
+    open({ ...WRITING, built_in_off: ["from-a-newer-app"] });
+    await qa().findByText("A count of years of experience");
+    expect(styleSwitch("A count of years of experience")).toBeChecked();
+    fireEvent.click(styleSwitch("A headcount used as a flex"));
+    expect(styleSwitch("A headcount used as a flex")).not.toBeChecked();
+    expect(bar()).toHaveTextContent("Unsaved changes to Settings for QA of documentation");
+    save();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body.data).toEqual({ ...WRITING, built_in_off: ["headcount-flex", "from-a-newer-app"] });
+  });
+
+  it("shows the words behind a style rule that is a list of phrases, and saves an edited list with the next version", async () => {
+    const puts = serve();
+    open();
+    await qa().findByText("No weak or inflated words");
+    expect(screen.queryByRole("textbox", { name: "Phrases for No em dash" })).toBeNull();
+    const words = screen.getByRole("textbox", { name: "Phrases for No weak or inflated words" });
+    expect(words).toHaveValue("responsible for; various");
+    fireEvent.change(words, { target: { value: "responsible for; circle back" } });
+    expect(bar()).toHaveTextContent("Unsaved changes to Settings for QA of documentation");
+    save();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body.data.style_words).toEqual({ ...WRITING.style_words, "no-weak-words": ["responsible for", "circle back"] });
   });
 
   it("shows no count on the two new lists, and the part's own count does not move when a certification is added", async () => {
@@ -284,7 +311,7 @@ describe("WritingTab: Document Creation Rules, Settings for QA of documentation"
     open();
     await qa().findByText("A count of years of experience");
     expect(screen.queryByRole("heading", { level: 3, name: "Style rules" })).toBeNull();
-    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.getAllByRole("checkbox").map((c) => c.closest("label")?.textContent)).toEqual(CHECKS.map((c) => c.name));
     expect(screen.getByRole("heading", { level: 3, name: "Certifications and licences" })).toBeInTheDocument();
   });
 });

@@ -172,16 +172,19 @@ describe("Employers", () => {
     expect(within(facts).getByText(/company site, Oct 24/)).toBeInTheDocument();
   });
 
-  it("says when its board was first counted as a date in words, on the owner's calendar", async () => {
-    const since = (days: number) => {
-      const d = new Date(`${ownerToday()}T12:00:00Z`);
-      d.setUTCDate(d.getUTCDate() - days);
-      return d.toISOString().slice(0, 10);
-    };
-    const hiring = { open: 3, opened: 2, closed: 1, days: 30 };
-    const { pane } = await openPane("#/employers/a", { employer: vi.fn(async (id: string) => detail(id, { hiring: { ...hiring, since: since(4) } })) });
-    expect(pane).toHaveTextContent(`counting since ${dateInWords(since(4))}, 1 closed so far`);
-    expect(pane).not.toHaveTextContent(since(4));
+  it("says how many postings were found in the last 30 days and the newest day in words, on the owner's calendar", async () => {
+    const day = new Date(`${ownerToday()}T12:00:00Z`);
+    day.setUTCDate(day.getUTCDate() - 4);
+    const newest = day.toISOString().slice(0, 10);
+    const { pane } = await openPane("#/employers/a", { employer: vi.fn(async (id: string) => detail(id, { hiring: { found: 3, newest, days: 30 } })) });
+    expect(pane).toHaveTextContent(`3 found in the last 30 days, newest on ${dateInWords(newest)}`);
+    expect(pane).not.toHaveTextContent(newest);
+  });
+
+  it("says none were found in the last 30 days when there are none", async () => {
+    const { pane } = await openPane("#/employers/a", { employer: vi.fn(async (id: string) => detail(id, { hiring: { found: 0, newest: null, days: 30 } })) });
+    expect(pane).toHaveTextContent("None found in the last 30 days");
+    expect(pane).not.toHaveTextContent("open now");
   });
 
   it("lists its roles with their stage, each a link to the role, and its history", async () => {
@@ -294,6 +297,51 @@ describe("Employers", () => {
     fireEvent.click(within(pane).getByRole("button", { name: "Split them out" }));
     await waitFor(() => expect(splitEmployer).toHaveBeenCalledWith("a", ["r2"], "Fabrikam"));
     expect(await screen.findByRole("region", { name: "Fabrikam" })).toBeInTheDocument();
+  });
+
+  it("Edit facts sends only what the owner changed, not a field a live update changed under the open form", async () => {
+    const { pane, api, push } = await openPane();
+    fireEvent.click(within(pane).getByRole("button", { name: "More" }));
+    fireEvent.click(within(pane).getByRole("menuitem", { name: "Edit facts" }));
+    const form = within(pane).getByRole("form", { name: "Edit its facts" });
+    push("employer", { id: "a", headquarters: "Elmhurst, ST" });
+    await waitFor(() => expect(within(pane).getByRole("form", { name: "Edit its facts" })).toBeInTheDocument());
+    fireEvent.change(within(form).getByLabelText("Notes"), { target: { value: "call them" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.editEmployer).toHaveBeenCalledWith("a", { notes: "call them" }));
+  });
+
+  it("does not offer to confirm a split preview that answers a choice the owner has since changed", async () => {
+    const preview: EmployerSplitPreview = { from: { id: "a", name: "Northwind Labs" }, to: { id: null, name: "Fabrikam", exists: false }, roles: 2, postings: 2, sites: 0, names: [], still_gated_out: 0 };
+    let answer: (p: EmployerSplitPreview) => void = () => {};
+    const splitEmployer = vi.fn();
+    const { pane } = await openPane("#/employers/a", { employerSplitPreview: vi.fn(() => new Promise<EmployerSplitPreview>((r) => (answer = r))), splitEmployer });
+    fireEvent.click(within(pane).getByRole("button", { name: "More" }));
+    fireEvent.click(within(pane).getByRole("menuitem", { name: "Split roles out" }));
+    fireEvent.click(within(pane).getByRole("checkbox", { name: "Projects Lead" }));
+    fireEvent.click(within(pane).getByRole("checkbox", { name: "Operations Manager" }));
+    fireEvent.change(within(pane).getByLabelText("Move them to the employer called"), { target: { value: "Fabrikam" } });
+    fireEvent.click(within(pane).getByRole("button", { name: "See what moves" }));
+    fireEvent.click(within(pane).getByRole("checkbox", { name: "Operations Manager" }));
+    answer(preview);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(within(pane).queryByRole("button", { name: "Split them out" })).toBeNull();
+    expect(within(pane).queryByText(splitWords(preview))).toBeNull();
+    expect(splitEmployer).not.toHaveBeenCalled();
+  });
+
+  it("shows the error, not the last view's rows, when a view change cannot be read", async () => {
+    const employers = vi.fn(async (q?: EmployerQuery): Promise<EmployerPage> => {
+      if (q?.view === "hard_pass") throw new ApiError("page program unreachable", 503);
+      return { employers: ROWS, next: null, total: 3, counts: COUNTS, industries: [] };
+    });
+    const { Screen } = setup({ employers });
+    render(<Screen />, { hash: "#/employers" });
+    const rail = await screen.findByRole("navigation", { name: "Employer views" });
+    await screen.findByRole("button", { name: "Initech" });
+    fireEvent.click(within(rail).getByRole("button", { name: /Hard pass/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("page program unreachable");
+    expect(screen.queryByRole("button", { name: "Initech" })).toBeNull();
   });
 
   it("changes a row in place when the researcher changes it at night", async () => {

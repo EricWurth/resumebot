@@ -67,8 +67,8 @@ CONTEXT_MEANS = wording.group("how_they_work")  # templates/wording.how_they_wor
 #: The parts of a hand-out, in the order they are shown, by role key.
 SENT_FIELDS: dict[str, list[str]] = {
     "scout": ["task", "note", "roles_already_known", "profile"],
-    "writer": ["packet", "role", "change_asked_for", "previous_version", "owner", "positioning", "rules", "read_next",
-               "instructions", "response_template"],
+    "writer": ["packet", "role", "change_asked_for", "previous_version", "owner", "read_next", "instructions",
+               "response_template"],
 }
 
 #: Instruction files several agents share, by the step's own instruction: the runner appends them to the system prompt
@@ -224,7 +224,8 @@ async def newest_stored_texts(session: AsyncSession) -> dict[str, str]:
     entity = edit_process.entity()
     newest = (
         select(ProcVersion.process_key, func.max(ProcVersion.number).label("number"))
-        .where(ProcVersion.entity_id == entity).group_by(ProcVersion.process_key).subquery()
+        .where(ProcVersion.entity_id == entity, ProcVersion.archived_at.is_(None))
+        .group_by(ProcVersion.process_key).subquery()
     )
     rows = await session.execute(
         select(ProcVersion.process_key, ProcVersion.xml)

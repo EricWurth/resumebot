@@ -3,6 +3,7 @@ import type { CostNight } from "../../api/types/agents";
 import { useRefreshKey } from "../../lib/appContext";
 import { useResource } from "../../lib/useResource";
 import { Block } from "../focus/parts";
+import CostMeasures from "./CostMeasures";
 
 const LABELS: Record<string, string> = {
   analyst: "Researcher",
@@ -15,6 +16,12 @@ const LABELS: Record<string, string> = {
   scout: "Search",
   pathfinder: "Pathfinder",
   site: "Site setup",
+  rank: "Ranking roles",
+  mail: "Reading mail",
+  coach: "Coaching",
+  gaps: "Finding gaps",
+  checker: "Checking roles",
+  tags: "Tagging roles",
   other: "Other",
 };
 
@@ -43,9 +50,9 @@ export default function CostNights() {
   const top = Math.max(...nights.map((n) => n.total.usd), 0.01);
   const ready = last.roles.usd_per_ready;
   return (
-    <Block id="agents-cost" title="Night cost" count={dollars(last.total.usd)} hint={`${dayWords(last.night)}, at API prices.`}>
+    <Block id="agents-cost" title="Day cost" count={dollars(last.total.usd)} hint={`${dayWords(last.night)}, at API prices.`}>
       <div className="agent-cost">
-        <ul className="agent-cost-kinds" aria-label="Last night's cost by kind of work">
+        <ul className="agent-cost-kinds" aria-label="Last day's cost by kind of work">
           {kinds.map(([kind, k]) => (
             <li key={kind} className="agent-cost-kind">
               <span className="agent-cost-name">{LABELS[kind] ?? kind}</span>
@@ -62,8 +69,9 @@ export default function CostNights() {
             : "No role reached Ready to Launch. "}
           {last.roles.gated_roles > 0 && `${dollars(last.roles.gated_usd)} went on ${last.roles.gated_roles} roles that were later gated out.`}
         </p>
+        <CostMeasures labels={LABELS} />
         {nights.length > 1 && (
-          <ol className="agent-cost-trend" aria-label="The last nights' cost">
+          <ol className="agent-cost-trend" aria-label="The last days' cost">
             {[...nights].reverse().map((n) => (
               <li key={n.night} className="agent-cost-night" title={`${dayWords(n.night)}: ${dollars(n.total.usd)}`}>
                 <span className="agent-cost-bar" style={{ height: `${Math.max(4, Math.round((n.total.usd / top) * 100))}%` }} />

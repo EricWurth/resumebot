@@ -26,7 +26,7 @@ line in the role's history. Services flush; the turn commits."""
 from sqlalchemy import and_, false, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.jobsearch import stages
+from app.jobsearch import off_turn, stages
 from app.jobsearch.models import Opportunity
 from app.jobsearch.postings import unbuilt
 from app.jobsearch.research import analysis, line
@@ -56,9 +56,11 @@ def _to_do():
 async def advance(session: AsyncSession, owner: str) -> int:
     """Mark each unbuilt role (`unbuilt.unbuilt`) waiting for its posting's text, and a role in Active Discussion with
     the owner's ask. Returns how many roles it changed. A second look at the same roles changes none."""
-    roles = (await session.scalars(select(Opportunity).where(
-        Opportunity.owner == owner, unbuilt.unbuilt(), _to_do())
-        .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
+    unmarked = (Opportunity.owner == owner, unbuilt.unbuilt(), _to_do())
+    if await off_turn.no_role(session, *unmarked):  # a look on a reader: nothing to mark, no turn
+        return 0
+    roles = (await session.scalars(select(Opportunity).where(*unmarked)
+                                   .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
     for role in roles:
         name = f"{role.title} at {role.company}"
         talks = unbuilt.in_talks(role)

@@ -20,7 +20,8 @@ interface RowProps {
   focusHead?: boolean;
   onFocused?: () => void;
   onChange: (next: Group) => void;
-  onRemove: () => void;
+  /** Takes the whole row away from its own foot; left out where the page puts Remove elsewhere (the opened row's pane head). */
+  onRemove?: () => void;
 }
 
 type Words = (typeof SET_WORDS)[keyof typeof SET_WORDS];
@@ -61,7 +62,7 @@ function StatementRow({
   return (
     <li className="fi-ss-row">
       <div className="fi-ss-points-cell">
-        {points && <PointsInput value={statement.points} label={`Points for ${name}`} onChange={(next) => onChange({ ...statement, points: next })} />}
+        {points && <PointsInput value={statement.points} label={`Weight for ${name}`} onChange={(next) => onChange({ ...statement, points: next })} />}
       </div>
       <div className="fi-ss-body">
         <GrowingText
@@ -139,7 +140,7 @@ function Frame({
 }
 
 /** The row's two buttons: one to add a statement to it, and, apart, the one that takes the whole row away. */
-function Foot({ words, name, onAdd, onRemove, onWhole }: { words: Words; name: string; onAdd: () => void; onRemove: () => void; onWhole?: () => void }) {
+function Foot({ words, name, onAdd, onRemove, onWhole }: { words: Words; name: string; onAdd: () => void; onRemove?: () => void; onWhole?: () => void }) {
   return (
     <div className="fi-ss-foot is-set">
       <button type="button" className="fi-link" aria-label={`${words.moreFor}: ${name}`} onClick={onAdd}>
@@ -150,9 +151,11 @@ function Foot({ words, name, onAdd, onRemove, onWhole }: { words: Words; name: s
           {DECIDER_WORDS.wholeRow}
         </button>
       )}
-      <button type="button" className="fi-link is-danger fi-ss-set-remove" aria-label={`${words.remove}: ${name}`} onClick={onRemove}>
-        {words.remove}
-      </button>
+      {onRemove && (
+        <button type="button" className="fi-link is-danger fi-ss-set-remove" aria-label={`${words.remove}: ${name}`} onClick={onRemove}>
+          {words.remove}
+        </button>
+      )}
     </div>
   );
 }
@@ -264,7 +267,7 @@ export function AnyOfRow({ group, focus, taken = [], focusHead, onFocused, onCha
       hintId={`${uid}-hint`}
       focusHead={focusHead}
       onFocused={onFocused}
-      lead={<PointsInput value={group.points ?? 0} label={`Points for the row: ${name}`} onChange={(points) => onChange({ ...group, points })} />}
+      lead={<PointsInput value={group.points ?? 0} label={`Weight for the row: ${name}`} onChange={(points) => onChange({ ...group, points })} />}
     >
       <ul className="fi-ss-set-rows">
         {statements.map((statement, i) => (

@@ -15,7 +15,7 @@ from app.jobsearch.pipeline import board
 from app.jobsearch.research import analysis
 from app.jobsearch.writing import packets
 from tests.builders import analysis_setup, findings, save_documents
-from tests.support import OWNER, fake_go_window, load_profile
+from tests.support import OWNER, fake_open_links, load_profile
 
 
 async def _role(slug, status, *, company=None, origin="scout", state=analysis.DONE, fit=6,
@@ -50,7 +50,7 @@ async def test_the_writer_refuses_a_role_whose_employer_is_not_named(js, origin)
 
 async def test_go_passes_an_unnamed_role_by_with_its_reason_and_goes_on_with_the_named_ones(js, monkeypatch):
     opened: list[str] = []
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window(opened))
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links(opened))
     unnamed = await _role("link", stages.READY_TO_LAUNCH, company=ADDED_LINK, fit=9, stamped=True)
     named = await _role("named", stages.READY_TO_LAUNCH, fit=5, stamped=True)
     for made in (unnamed, named):
@@ -132,7 +132,7 @@ async def test_the_days_number_is_the_ready_to_launch_size_not_the_second_impres
     async with db.session_factory()() as session:
         assert (await board.ready_line(session, OWNER))[1] == 3
         await load_profile(session, OWNER, settings={"avoid_peak": False, "second_impression_size": 9})
-        assert (await board.ready_line(session, OWNER))[1] == board.APPLY_BATCH_DEFAULT
+        assert (await board.ready_line(session, OWNER))[1] == 15
 
 
 async def test_a_role_waiting_for_its_research_again_is_not_in_the_line_but_stays_in_its_column(client):

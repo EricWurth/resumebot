@@ -3,6 +3,7 @@ the database `db.create_schema` makes from the models (same column, same check, 
 second run changes nothing. Everything here is made up."""
 
 import importlib.util
+import shutil
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -17,11 +18,10 @@ _spec.loader.exec_module(m)
 OLD_KINDS = "'posting', 'resume', 'profile', 'structure', 'rank', 'recipe', 'claims'"
 
 
-def _made(tmp_path):
-    engine = create_engine(f"sqlite:///{(tmp_path / 'a.db').as_posix()}")
-    with engine.begin() as connection:
-        db.create_schema(connection)
-    return engine
+def _made(tmp_path, schema_template):
+    """A database made from the models: a copy of the worker's `schema_template`."""
+    shutil.copyfile(schema_template, tmp_path / "a.db")
+    return create_engine(f"sqlite:///{(tmp_path / 'a.db').as_posix()}")
 
 
 def _old(connection) -> None:
@@ -48,8 +48,8 @@ def _shape(connection) -> dict:
     return {"columns": columns, "indexes": indexes, "check": "ck_js_parse_jobs_kind" in tables["js_parse_jobs"]}
 
 
-def test_a_database_brought_forward_is_the_database_the_models_make(tmp_path):
-    engine = _made(tmp_path)
+def test_a_database_brought_forward_is_the_database_the_models_make(tmp_path, schema_template):
+    engine = _made(tmp_path, schema_template)
     with engine.begin() as connection:
         made = _shape(connection)
         _old(connection)
@@ -65,16 +65,16 @@ _JOB = ("INSERT INTO js_parse_jobs (id, owner, kind, text, state, created_at) "
         "VALUES ('0000000000000000000000000000000{n}', 'o', '{kind}', '{text}', 'waiting', '2026-11-17 00:00:00')")
 
 
-def test_before_the_migration_a_job_of_the_new_kind_is_refused(tmp_path):
-    engine = _made(tmp_path)
+def test_before_the_migration_a_job_of_the_new_kind_is_refused(tmp_path, schema_template):
+    engine = _made(tmp_path, schema_template)
     with engine.begin() as connection:
         _old(connection)
         with pytest.raises(Exception, match="ck_js_parse_jobs_kind|CHECK"):
             connection.execute(text(_JOB.format(n=2, kind="terms", text="")))
 
 
-def test_the_rows_survive_and_a_job_of_the_new_kind_is_then_accepted(tmp_path):
-    engine = _made(tmp_path)
+def test_the_rows_survive_and_a_job_of_the_new_kind_is_then_accepted(tmp_path, schema_template):
+    engine = _made(tmp_path, schema_template)
     with engine.begin() as connection:
         _old(connection)
         connection.execute(text(_JOB.format(n=1, kind="recipe", text="kept text")))
@@ -85,8 +85,8 @@ def test_the_rows_survive_and_a_job_of_the_new_kind_is_then_accepted(tmp_path):
         assert rows == [("recipe", "kept text"), ("terms", "")]
 
 
-def test_a_second_run_and_a_database_made_from_the_models_change_nothing(tmp_path):
-    engine = _made(tmp_path)
+def test_a_second_run_and_a_database_made_from_the_models_change_nothing(tmp_path, schema_template):
+    engine = _made(tmp_path, schema_template)
     with engine.begin() as connection:
         made = _shape(connection)
         assert m.add_column(connection) is False and m.widen_kinds(connection) is False
@@ -99,8 +99,8 @@ def test_a_second_run_and_a_database_made_from_the_models_change_nothing(tmp_pat
         assert _shape(connection) == once
 
 
-def test_the_column_is_nullable_json_and_every_existing_site_starts_with_none(tmp_path):
-    engine = _made(tmp_path)
+def test_the_column_is_nullable_json_and_every_existing_site_starts_with_none(tmp_path, schema_template):
+    engine = _made(tmp_path, schema_template)
     with engine.begin() as connection:
         connection.execute(text("ALTER TABLE js_sites DROP COLUMN polite"))
         connection.execute(text(

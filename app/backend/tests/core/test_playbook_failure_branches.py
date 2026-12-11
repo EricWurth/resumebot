@@ -17,6 +17,7 @@ APP = db.BACKEND_DIR / "app"
 
 #: (process, agent step, its output, where the step went before the failed way was drawn)
 AGENT_STEPS = [
+    (process.PACKET, "Plan", "planned", "Compose"),
     (process.PACKET, "Compose", "composed", "Check_1"),
     (process.PACKET, "Facts_1", "gate1", "Gw_gate1"),
     (process.PACKET, "Fix", "fixed", "Check_2"),

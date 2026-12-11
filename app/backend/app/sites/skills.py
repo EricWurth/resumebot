@@ -13,11 +13,11 @@ one of five kinds (a JSON dict with a `kind`; anything else is refused with the 
               `provenance`. Still data: nothing a model wrote is ever run.
 - `list_page` plain HTML list pages: the links whose address matches `link_pattern` are the postings, the link's text
               is the title, and `next_pattern` finds the next page.
-- `page`      steps and selectors recorded once in the app's own Chrome (`jobsearch/browser/recipes/page_run.py`), run
+- `page`      steps and selectors recorded once in the page browser (`jobsearch/browser/recipes/page_run.py`), run
 each night by
-              code over DevTools with no model: the owner's target terms typed in the site's search box, the result
+              code with no model: the owner's target terms typed in the site's search box, the result
               pages walked by the next control, the posting links listed, and a posting's page read for its text. Only
-              CSS selectors (`css`), never script; run in the app's Chrome, not through the fetcher.
+              CSS selectors (`css`), never script; run in the page browser, not through the fetcher.
 - `html`      selectors recorded from the rendered page and run on the page a plain fetch gets, no browser at all
               (docs/PRD.md path 49, `jobsearch/browser/recipes/html_run.py`): the start page's posting anchors (`links`,
               inside
@@ -48,12 +48,13 @@ import json
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from re import _constants as _c
 from re import _parser
-from typing import Annotated, Any, Literal
+from types import UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import regex
@@ -89,7 +90,8 @@ from app.jobsearch.adapters import (
 )
 from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher, public_url, timeup
-from app.sites import added, addresses, embedded, html_select, recipe_ops, refusals, search_fill
+from app.jobsearch.profile.schema import SITE_READ_PAGES
+from app.sites import added, addresses, embedded, html_select, recipe_ops, records, refusals, search_fill
 from app.sites.models import Site, SiteSkill
 
 KINDS = ("adapter", "request", "embedded", "list_page", "browser", "posting", "page", "html", "html_posting")
@@ -105,6 +107,9 @@ HTML_MAX = 2_000_000
 TRY_SECONDS = 180.0
 #: The postings a test of a recipe needs to read: it stops once a page brings this many (never the whole site).
 VERIFY_ROWS = 3
+#: The postings a trial reads (the scout's `skill.try`, the Check): the owner, 2026-12-01: "I think reading 10 to make
+#: sure you've got it makes sense."
+TRIAL_ROWS = 10
 #: Text a pattern is run on is cut to this (an address, a link's words).
 MATCH_TEXT_MAX = 300
 #: Total seconds a run may spend matching patterns before it stops.
@@ -325,6 +330,71 @@ def adapter_systems() -> list[dict[str, Any]]:
             for key in sorted(ADAPTERS) if key in ats.SYSTEMS]
 
 
+#: The fields of a request recipe only code or a recording writes: the scout is not told of them.
+_RECORDED = ("provenance", "refusals", "place_map")
+
+
+def _shape_type(ann: Any, seen: dict[str, type[BaseModel]]) -> str:
+    """One type as a short word: `str`, `a|b` for a Literal, `[X]`, `{str: X}`, or a nested model's name (collected)."""
+    origin = get_origin(ann)
+    args = [a for a in get_args(ann) if a is not type(None)]
+    if origin is Literal:
+        return "|".join(str(a) for a in get_args(ann))
+    if origin in (Union, UnionType):
+        return "|".join(_shape_type(a, seen) for a in args)
+    if origin is list:
+        return f"[{_shape_type(args[0], seen)}]" if args else "[any]"
+    if origin is dict:
+        return f"{{str: {_shape_type(args[1], seen)}}}" if len(args) > 1 else "{str: any}"
+    if isinstance(ann, type) and issubclass(ann, BaseModel):
+        seen[ann.__name__] = ann
+        return ann.__name__
+    return {str: "str", int: "int", float: "number", bool: "bool"}.get(ann, "any")
+
+
+def _shape_line(model: type[BaseModel], seen: dict[str, type[BaseModel]], skip: tuple[str, ...] = ()) -> str:
+    """A model's fields in one compact line: `name: type`, `?` when optional, bounds and a field's description."""
+    bits = []
+    for name, info in model.model_fields.items():
+        if name in skip:
+            continue
+        text = f"{info.alias or name}{'' if info.is_required() else '?'}: {_shape_type(info.annotation, seen)}"
+        low = next((m.ge for m in info.metadata if hasattr(m, "ge")), None)
+        high = next((m.le for m in info.metadata if hasattr(m, "le")), None)
+        if low is not None or high is not None:
+            text += f" {low if low is not None else ''}..{high if high is not None else ''}"
+        if info.default is not None and not info.is_required() and isinstance(info.default, (str, bool, int)):
+            text += f"={info.default}"
+        if info.description:
+            text += f" ({info.description})"
+        bits.append(text)
+    return "; ".join(bits)
+
+
+def recipe_shapes() -> dict[str, Any]:
+    """Every field each recipe kind the scout writes takes, and its allowed values, generated from the schema (nothing
+    is typed twice). Sent to the scout beside the recipe template (`doc.read("site.skill")`, PRD 29.2); the
+    cross-field rules stay in the validators, whose messages reach it."""
+    seen: dict[str, type[BaseModel]] = {}
+    recipes = {
+        "adapter": _shape_line(AdapterRecipe, seen),
+        "request": _shape_line(RequestRecipe, seen, skip=_RECORDED),
+        "list_page": _shape_line(ListPageRecipe, seen),
+    }
+    parts: dict[str, str] = {}
+    queue = list(seen)
+    while queue:
+        name = queue.pop(0)
+        if name in parts:
+            continue
+        parts[name] = _shape_line(seen[name], seen, skip=_RECORDED)
+        queue.extend(n for n in seen if n not in parts and n not in queue)
+    parts = {name: parts[name] for name in sorted(parts) if name != "Provenance"}
+    return {"recipes": recipes, "parts": parts, "placeholders": list(PLACEHOLDERS), "search_blanks": list(BLANKS),
+            "posting_fields": list(FIELDS), "transform_ops": list(get_args(recipe_ops.Transform.model_fields["op"]
+                                                                            .annotation))}
+
+
 class AdapterRecipe(_Model):
     kind: Literal["adapter"]
     ats: str
@@ -354,18 +424,20 @@ class AdapterRecipe(_Model):
 
 
 class Paging(_Model):
-    #: `offset` counts postings already read (0, size, 2 * size ...); `page` counts pages from 1.
-    param: Literal["offset", "page", "cursor"]
-    #: The page size asked for. Pages are asked for until the site's last (a short or an empty one).
-    size: int = Field(ge=1, le=PAGE_SIZE_MAX)
-    #: Where the number goes: in the address's query, or in the body (POST).
-    where: Literal["query", "body"] = Field(default="query", alias="in")
-    #: The name the site uses for it, when it is not `offset` or `page`, and the name it uses for the size, if it
-    #: takes one.
-    name: str | None = None
-    size_name: str | None = None
-    #: `cursor` paging: the dotted path, in each answer, of the cursor that asks for the next page (none: the last).
-    cursor_path: str | None = None
+    param: Literal["offset", "page", "cursor"] = Field(description=(
+        "always one of these three: offset counts postings already read (0, size, 2 * size ...), page counts pages "
+        "from 1, cursor takes the next page's token from cursor_path"))
+    size: int = Field(ge=1, le=PAGE_SIZE_MAX, description=(
+        "the page size asked for; pages are asked for until the site's last (a short or an empty one)"))
+    where: Literal["query", "body"] = Field(default="query", alias="in", description=(
+        "where the number goes: in the address's query, or in the body (POST)"))
+    name: str | None = Field(default=None, description=(
+        "the site's own name for that number in the query or body, when it differs from param (param is never the "
+        "site's name)"))
+    size_name: str | None = Field(default=None, description="the site's own name for the size, if it takes one")
+    cursor_path: str | None = Field(default=None, description=(
+        "cursor paging only: the dotted path, in each answer, of the cursor that asks for the next page (none: the "
+        "last)"))
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -724,7 +796,7 @@ def css(v: str, what: str) -> str:
 
 
 class PageRecipe(_Model):
-    """A site read in the app's own Chrome by recorded steps (`jobsearch/browser/recipes/page_run.py`): `url` is the
+    """A site read in the page browser by recorded steps (`jobsearch/browser/recipes/page_run.py`): `url` is the
     page the steps
     start from; `search` the search box the owner's terms are typed in (none: the page is read as it loads) and `submit`
     the control that runs it (none: the box's own form, or Enter); `links` the anchors of the postings, `row` the
@@ -749,7 +821,7 @@ class PageRecipe(_Model):
     company: str | None = None
     job_id: str | None = None
     #: Inside a row (or the row itself): the element whose address attribute (`APPLY_ATTRS`) is the role's own apply or
-    #: employer address. Read, never clicked.
+    #: employer address. Read from the page; clicked only by `apply_click` when the page's data lacks it (PRD 32.3a).
     apply: str | None = None
     next: str | None = None
     text: str | None = None
@@ -815,7 +887,8 @@ class HtmlRecipe(_Model):
     company: str | None = None
     job_id: str | None = None
     #: Inside a row (or the row itself): the element whose address attribute (`APPLY_ATTRS`) is the role's own apply or
-    #: employer address. Read, never fetched or clicked.
+    #: employer address. Read from the page, never fetched; clicked only by `apply_click` when the data lacks it
+    #: (PRD 32.3a).
     apply: str | None = None
     date: str | None = None
     next: str | None = None
@@ -1397,8 +1470,55 @@ def unmapped_note(left: list[str]) -> str | None:
             f"{', '.join(left)}")[:300]
 
 
+@dataclass
+class Trace:
+    """What the Check learns of a read's paging (docs/PRD.md 29.2): asked for by the Check alone (`run_recipe(trace=)`),
+    filled by the runner of a request or list-page recipe, never by the night's read or a recording. `min_pages` keeps
+    an `enough` read going until it has read that many pages; `probe_short` asks once for the page after a short first
+    page, to see whether the site gives fewer a page than the recipe says."""
+
+    min_pages: int = 1
+    probe_short: bool = False
+    #: Each page of the first search, as (rows on the page, rows not read before).
+    pages: list[tuple[int, int]] = field(default_factory=list)
+    #: The recipe's own end rule fired (a short or empty page, the last cursor, no next link).
+    ended: bool = False
+    #: The rows, and those not read before, on the page asked for past a short first page (None: not asked).
+    past_rows: int | None = None
+    past_short: int | None = None
+    requests: int = 0
+
+
+async def _probe_past_short(fetch: Fetcher, r: RequestRecipe, phrase: str | None, place: str | int | None,
+                            since: str | None, seen: set[str], base: str, guard: refusals.Guard,
+                            trace: Trace) -> None:
+    """Ask once for page two after a short first page and note how many of its rows are new (`Trace.past_short`). Never
+    retried, never added to the postings; an answer that is not rows counts as no rows."""
+    url, body = _request_of(r, 1, None, phrase, place, since)
+    if r.blanks() and not public_url(url):
+        return
+    sent_body: dict[str, Any] = {"json": body} if r.method == "POST" and body is not None else {}
+    reply = await fetch.request(r.method, url, **sent_body)
+    trace.requests += 1
+    rows: list[dict] = []
+    if reply.status_code == 200 and await guard.status(
+            reply.status_code, reply.text, refusals.final_url(reply)) != refusals.REST:
+        try:
+            answer = embedded.extract(reply.text, r.blob or "") if r.kind == "embedded" else reply.json()
+            found = _dig(answer, r.items) if answer is not None else None
+        except ValueError:
+            found = None
+        rows = [x for x in found if isinstance(x, dict)] if isinstance(found, list) else []
+    fresh = 0
+    for row in rows:
+        key = _row_posting(row, r.fields, base, r.transforms, r.apply)["ext_id"] or repr(
+            sorted(row.items(), key=lambda kv: kv[0]))[:200]
+        fresh += key not in seen
+    trace.past_rows, trace.past_short = len(rows), fresh
+
+
 async def _run_request(fetch: Fetcher, r: RequestRecipe, keep_bad: bool, enough: int | None = None,
-                       search: search_fill.Search | None = None) -> Listing:
+                       search: search_fill.Search | None = None, trace: Trace | None = None) -> Listing:
     """The data request, replayed: once, or a page at a time to the site's last page (a short page, an empty one, no
     cursor). A full page that brings nothing not already read means the site ignores the page number, the time running
     out ends it too, and so does the recipe's own request limit; each is said, and the listing is truncated.
@@ -1423,7 +1543,8 @@ async def _run_request(fetch: Fetcher, r: RequestRecipe, keep_bad: bool, enough:
     halted = False
     where = urlparse(r.url).hostname or ""
     guard = refusals.Guard(refusals.table_for(r.refusals, added.refusals_of(where)), where, SkillError, fetch)
-    for phrase, place in ((p, pl) for p in phrases for pl in places):
+    for n_search, (phrase, place) in enumerate((p, pl) for p in phrases for pl in places):
+        traced = trace if n_search == 0 else None  # the Check's trace is of the first search alone
         if requests:  # a later search: what ended the whole read ends it here
             if timeup(fetch):
                 stopped, halted = TIME_RAN_OUT, True
@@ -1435,6 +1556,7 @@ async def _run_request(fetch: Fetcher, r: RequestRecipe, keep_bad: bool, enough:
             break
         index = 0
         cursor: str | None = None
+        mine: set[str] = set()  # what this search's own pages listed: a page repeats when it adds nothing to these
         try:
             while True:
                 url, body = _request_of(r, index, cursor, phrase, place, since)
@@ -1442,9 +1564,12 @@ async def _run_request(fetch: Fetcher, r: RequestRecipe, keep_bad: bool, enough:
                     raise SkillError("the address the recipe makes with the search's words is not a public address")
                 sent_body: dict[str, Any] = {"json": body} if r.method == "POST" and body is not None else {}
                 reply = await fetch.request(r.method, url, **sent_body)
-                while await guard.status(reply.status_code) == refusals.REST:  # rested: the host is slowed, ask again
+                while await guard.status(reply.status_code, reply.text,
+                                         refusals.final_url(reply)) == refusals.REST:  # rested: slowed, ask again
                     reply = await fetch.request(r.method, url, **sent_body)
                 requests += 1
+                if traced is not None:
+                    traced.requests += 1
                 host = urlparse(url).hostname
                 if reply.status_code != 200:
                     raise SkillError(f"{host} answered {reply.status_code}", reply.status_code)
@@ -1474,10 +1599,12 @@ async def _run_request(fetch: Fetcher, r: RequestRecipe, keep_bad: bool, enough:
                 for row in rows:
                     posting = _row_posting(row, r.fields, base, r.transforms, r.apply)
                     key = posting["ext_id"] or repr(sorted(row.items(), key=lambda kv: kv[0]))[:200]
+                    if key not in mine:
+                        mine.add(key)
+                        fresh += 1
                     if key in seen:
                         continue
                     seen.add(key)
-                    fresh += 1
                     if not posting["title"] and not keep_bad:
                         dropped += 1
                         continue
@@ -1486,7 +1613,13 @@ async def _run_request(fetch: Fetcher, r: RequestRecipe, keep_bad: bool, enough:
                 if r.page and r.page.param == "cursor" and r.page.cursor_path:
                     following = _words(_dig(answer, r.page.cursor_path))
                 short = bool(r.page) and r.page.param != "cursor" and len(rows) < r.page.size
+                if traced is not None:
+                    traced.pages.append((len(rows), fresh))
                 if not r.page or not rows or short or (r.page.param == "cursor" and not following):
+                    if traced is not None:
+                        traced.ended = True
+                        if short and rows and traced.probe_short and index == 0:
+                            await _probe_past_short(fetch, r, phrase, place, since, seen, base, guard, traced)
                     break  # the only page, an empty one, a short one or the cursor's last: the site's end
                 if not fresh or (following is not None and following == cursor):
                     stopped = PAGE_REPEATED  # a full page of postings already read: the site ignores the page number
@@ -1494,7 +1627,8 @@ async def _run_request(fetch: Fetcher, r: RequestRecipe, keep_bad: bool, enough:
                 if timeup(fetch):
                     stopped, halted = TIME_RAN_OUT, True
                     break
-                if enough is not None and len(postings) >= enough:
+                if enough is not None and len(postings) >= enough and (
+                        traced is None or len(traced.pages) >= traced.min_pages):
                     stopped, halted = ENOUGH_READ, True
                     break
                 if allowed is not None and requests >= allowed:
@@ -1541,9 +1675,9 @@ async def read_detail(fetch: Fetcher, r: RequestRecipe | PostingRecipe, ext_id: 
         raise ValueError("this recipe has no detail request")
     d = r.detail
     url = detail_url(r, ext_id)
-    reply = await fetch.request("GET", url)
+    reply = await fetch.request("GET", url, posting=True)  # a bare 403 on the posting's call is a removed posting
     host = urlparse(url).hostname
-    if polite.gone(url, reply.status_code) is not None:
+    if polite.posting_gone(url, reply.status_code) is not None:
         return DetailRead(ext_id, None, reply, url)
     if reply.status_code != 200:
         raise SkillError(f"{host} answered {reply.status_code}", reply.status_code)
@@ -1617,7 +1751,8 @@ def _same_host(a: str, b: str) -> bool:
     return (urlparse(a).hostname or "") == (urlparse(b).hostname or "")
 
 
-async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enough: int | None = None) -> Listing:
+async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enough: int | None = None,
+                         trace: Trace | None = None) -> Listing:
     """The list pages, read from the first and on through each `next_pattern` link to the last. A page that brings no
     link not already read ends it: with no link at all it is the end, with links all read before the pages are going
     round in circles, and the time running out ends it too; both are said, and the listing is truncated."""
@@ -1653,7 +1788,12 @@ async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enou
                         and (budget.search(next_re, href) or budget.search(next_re, words)):
                     following = href
                     break
+        if trace is not None:
+            trace.requests += 1
+            trace.pages.append((matched, len(found) - before))
         if not following:
+            if trace is not None:
+                trace.ended = True
             break
         if len(found) == before:  # no link not read already: past the last page, or going round in circles
             stopped = PAGE_REPEATED if matched else None
@@ -1661,7 +1801,7 @@ async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enou
         if timeup(fetch):
             stopped = TIME_RAN_OUT
             break
-        if enough is not None and len(found) >= enough:
+        if enough is not None and len(found) >= enough and (trace is None or len(trace.pages) >= trace.min_pages):
             stopped = ENOUGH_READ
             break
         page_url = following
@@ -1677,23 +1817,60 @@ async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enou
     return Listing(postings, stopped is not None, "; ".join(notes) or None)
 
 
-def reparse_item(recipe: Any, raw: Any) -> dict | None:
-    """The plain posting this recipe makes of one raw item (a row of a data request, a link of a list page, an adapter
-    recipe's list item), with no fetch; None when the recipe leaves it out or has no list item to read. Raises
-    ValueError for a recipe that is not valid."""
-    r = recipe if isinstance(recipe, BaseModel) else parse_recipe(recipe)
-    if isinstance(r, AdapterRecipe):
-        return ADAPTERS[r.ats].parse_item(raw, dict(r.board))
-    if isinstance(r, RequestRecipe) and isinstance(raw, dict):
-        posting = _row_posting(raw, r.fields, r.url_prefix or r.url, r.transforms, r.apply)
-        return posting if posting["title"] else None
-    if isinstance(r, ListPageRecipe) and isinstance(raw, dict) and raw.get("title"):
-        return _posting(raw=raw, ext_id=raw["url"], title=raw["title"], url=raw["url"], apply_url=raw["url"])
-    return None
+#: The kinds `run_recipe` does not run through the fetcher, each with what it says: the one list the reader and the
+#: scout's doors share (`TRY_KINDS`, `refuse_untried`). A `page` recipe is run by the night in the page browser.
+_NOT_FETCHED: dict[str, str] = {
+    "browser": "a browser skill is the browser's to run: the night's read leaves this site alone",
+    "posting": "a posting recipe reads one posting's page, not a site's listing",
+    "page": "a page recipe is run in the page browser (`page_recipe.run`), not through the fetcher",
+    "html_posting": "an html posting recipe reads one posting's page, not a site's listing",
+}
+#: The kinds `skill.try` can run.
+TRY_KINDS = tuple(k for k in KINDS if k not in _NOT_FETCHED)
+
+
+def recipe_page_only(recipe: Any) -> bool:
+    """Whether a parsed recipe reads a job system that is read only in the page browser: nothing plain is sent to it, so
+    the recipe is neither tried nor checked by a plain request (the owner, 2026-11-30: "move them all to browser based
+    reads tonight."). An adapter recipe asks its reader's `page_only`; the others ask the host of each address they
+    hold. A browser recipe is never tried here. Pure: no network, no database."""
+    from app.jobsearch.fetch import robots_kept  # lazily: robots_kept reads the registry, which reads these recipes
+
+    kind = getattr(recipe, "kind", None)
+    if kind == "browser":
+        return False
+    if kind == "adapter":
+        return bool(getattr(ADAPTERS.get(recipe.ats), "page_only", False))
+    for name in ("url", "url_prefix", "search_url", "fragment_url"):
+        address = getattr(recipe, name, None)
+        if not isinstance(address, str) or not address:
+            continue
+        try:
+            host = urlsplit(_PLACEHOLDER.sub("0", address)).hostname
+        except ValueError:
+            continue
+        if host and robots_kept.page_only(host):
+            return True
+    return False
+
+
+def refuse_untried(parsed: Any) -> None:
+    """PlanEngineError for a recipe the scout's doors (`skill.try`, `task.complete`, `act.complete`) must not take: a
+    browser recipe (the owner's browser session writes it) or any kind `skill.try` cannot run."""
+    from app.sites.base import PlanEngineError  # the loop's error type; imported here to keep skills free of the loop
+
+    if parsed.kind == "browser":
+        raise PlanEngineError(*BROWSER_REFUSAL)
+    if parsed.kind not in TRY_KINDS:
+        raise PlanEngineError(
+            f"a {parsed.kind} recipe is not one you write: skill.try cannot run it",
+            "write one of adapter, request, embedded or list_page (doc.read(site.skill) gives their shapes in "
+            "recipe_shapes); a site that only a browser can read is task.escalate needs_browser")
 
 
 async def run_recipe(fetch: Fetcher, recipe: Any, *, keep_bad: bool = False, enough: int | None = None,
-                     search: search_fill.Search | None = None) -> Listing:
+                     search: search_fill.Search | None = None, most_pages: int = SITE_READ_PAGES,
+                     trace: Trace | None = None) -> Listing:
     """Read a site through its recipe (a dict, or a parsed `Recipe`) and hand back the postings in the shape every job
     system gives. Raises ValueError for a recipe that is not valid, SkillError when the site no longer answers the way
     the recipe reads it, and `polite.Refused` when the site asks not to be read (the caller decides what that means).
@@ -1701,29 +1878,24 @@ async def run_recipe(fetch: Fetcher, recipe: Any, *, keep_bad: bool = False, eno
     A posting always has a title, unless `keep_bad` (the Check's read, which counts what is missing). With `enough`, a
     list read stops after the page that brings that many postings (a test of a recipe needs no more). A request recipe
     with search blanks is filled from `search` (the owner's Search settings, read by the caller each night), never from
-    anything it stores."""
+    anything it stores. `most_pages` is the owner's most pages for one site's read (an html recipe's). `trace` is the
+    Check's alone: the paging of a request or list-page recipe, noted as it is read (`Trace`)."""
     r = recipe if isinstance(recipe, BaseModel) else parse_recipe(recipe)
     if isinstance(r, AdapterRecipe):
         try:
             return await ADAPTERS[r.ats].read(fetch, dict(r.board))
         except AdapterError as e:
-            raise SkillError(str(e)) from e
+            raise SkillError(str(e), e.status) from e
     if isinstance(r, RequestRecipe):
-        return await _run_request(fetch, r, keep_bad, enough, search)
+        return await _run_request(fetch, r, keep_bad, enough, search, trace)
     if isinstance(r, ListPageRecipe):
-        return await _run_list_page(fetch, r, keep_bad, enough)
-    if isinstance(r, BrowserRecipe):
-        raise SkillError("a browser skill is the browser's to run: the night's read leaves this site alone")
-    if isinstance(r, PostingRecipe):
-        raise SkillError("a posting recipe reads one posting's page, not a site's listing")
-    if isinstance(r, PageRecipe):
-        raise SkillError("a page recipe is run in the app's own Chrome (`page_recipe.run`), not through the fetcher")
-    if isinstance(r, HtmlPostingRecipe):
-        raise SkillError("an html posting recipe reads one posting's page, not a site's listing")
+        return await _run_list_page(fetch, r, keep_bad, enough, trace)
+    if (kind := getattr(r, "kind", None)) in _NOT_FETCHED:
+        raise SkillError(_NOT_FETCHED[kind])
     if isinstance(r, HtmlRecipe):
         from app.jobsearch.browser.recipes import html_run as html_recipe  # it reads the whole job-search side
 
-        return await html_recipe.run(fetch, r, enough=enough, search=search)
+        return await html_recipe.run(fetch, r, enough=enough, search=search, most_pages=most_pages)
     raise SkillError(f"{type(r).__name__} is not a recipe the app can run")
 
 
@@ -1742,10 +1914,13 @@ async def current_skill(session: AsyncSession, site_id: uuid.UUID | None) -> Sit
 
 async def save_skill(
     session: AsyncSession, owner: str, site_id: uuid.UUID, recipe: Any, project_id: uuid.UUID | None = None,
+    *, watch: bool = True,
 ) -> SiteSkill:
     """Check a recipe and keep it as the site's next version. ValueError for a recipe that is not valid or a site that
     is not this owner's. Retires nothing: every earlier version stays, as the history of what was tried. A site that
-    is off and that nobody has decided about is switched on by its runbook (`where.runbook_saved`)."""
+    is off and that nobody has decided about is switched on by its runbook (`where.runbook_saved`), unless `watch` is
+    False: a skill kept for an employer a waiting role depends on (PRD 32.3e) is kept and the site's switch, and so the
+    nightly watch, is left as it is."""
     from app.sites import where  # where reads this module's skills, so it is imported here
 
     parsed = parse_recipe(recipe)
@@ -1759,7 +1934,12 @@ async def save_skill(
     )
     session.add(skill)
     await session.flush()
-    await where.runbook_saved(session, site_id)
+    if last is not None:  # the runbook is drawn up again: the site's robots.txt is read afresh (robots_kept)
+        from app.jobsearch.fetch import robots_kept
+
+        await robots_kept.forget(session, owner, urlsplit(site.url).hostname or "")
+    if watch:
+        await where.runbook_saved(session, site_id)
     return skill
 
 
@@ -1780,13 +1960,14 @@ async def keep_skill(session: AsyncSession, project, recipe: Any) -> SiteSkill:
     if project.site_id is None:
         raise PlanEngineError("this project has no site, so there is no skill to keep")
     try:
-        browser = parse_recipe(recipe).kind == "browser"
+        refuse_untried(parse_recipe(recipe))
     except ValueError:
-        browser = False  # `save_skill` names what is wrong with it
-    if browser:
-        raise PlanEngineError(*BROWSER_REFUSAL)
+        pass  # `save_skill` names what is wrong with it
+    from app.sites import autostart  # the module that starts the projects; imported here, never at the top
+
     try:
-        skill = await save_skill(session, project.owner, project.site_id, recipe, project.id)
+        skill = await save_skill(session, project.owner, project.site_id, recipe, project.id,
+                                 watch=project.outcome != autostart.WAITING_OUTCOME)
     except ValueError as exc:
         raise PlanEngineError(f"`skill` isn't a recipe the app can run: {exc}") from exc
     for old in (await session.scalars(select(SiteSkill).where(
@@ -1796,11 +1977,21 @@ async def keep_skill(session: AsyncSession, project, recipe: Any) -> SiteSkill:
     return skill
 
 
-async def retire_skill(session: AsyncSession, skill: SiteSkill) -> SiteSkill:
-    """A version that broke or was replaced: kept, not deleted, and no longer the one the app runs."""
+async def retire_skill(
+    session: AsyncSession, skill: SiteSkill, *, reason: str = "replaced", cause: str | None = None,
+    whose: str | None = None,
+) -> SiteSkill:
+    """A version that broke or was replaced: kept, not deleted, and no longer the one the app runs. One night line
+    says which (`skill.retire`): the site's host, the version, the reason code (`broke`, `replaced`, `unread_system`)
+    and, for a version that broke, the failure's class (`cause`) and whose fault the read said it was (`whose`, a
+    `fault.Whose` value: another column, never another word for the cause). Never a URL."""
     if skill.retired_at is None:
         skill.retired_at = datetime.now(UTC)
         await session.flush()
+        site = await session.get(Site, skill.site_id)
+        records.say("skill.retire", host=records.host_of(site.url if site is not None else None),
+                    version=skill.version, kind=(skill.recipe or {}).get("kind"), reason=reason, cause=cause,
+                    whose=whose)
     return skill
 
 

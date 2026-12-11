@@ -11,12 +11,12 @@ it is ranked, its newest Haiku rank as the ranker wrote it once it is ranked, an
 (`scoring.queue_percent`: the owner's share of the graded requirements' match, the rest their other asks) once it is
 read, so a newer read replaces the rank even when it is lower and the role drops. There is no map between the two: the
 rank is the rank. Second Impression holds only roles Sonnet has read, the next N after Ready to Launch by that number
-(N is the owner's Second Impression size, `Settings.second_impression_size`, else `DAILY_DEFAULT`). Sonnet reads from
+(N is the owner's Second Impression size, `Settings.second_impression_size`, else 15). Sonnet reads from
 the top of First Impression (`line.startable`: a role marked `line.READ_NEXT`, which stays in First Impression
 while it is read): the best unread roles by the number that beat the weakest on deck, or any while the deck is not full.
 A read role enters Second Impression when it beats the weakest or there is room, and the lowest goes back to First
 Impression showing its number. Ready to Launch is the top M read roles (M is the owner's Ready to Launch size,
-`Settings.ready_to_launch_size`, else `DAILY_DEFAULT`): a newly read role that beats the weakest takes its place and
+`Settings.ready_to_launch_size`, else 15): a newly read role that beats the weakest takes its place and
 the displaced role drops to Second Impression. The two sizes are the owner's, each its own (2026-10-28). Unread roles
 at the top of the list hold no Ready place until Sonnet has read them. There is no lowest score for Ready to Launch: it
 is the top M read roles, whatever they score (the owner, 2026-11-06). No role without a Second Impression that graded
@@ -24,19 +24,28 @@ its posting holds a Ready place, whoever put it there (the owner, 2026-11-03, do
 nothing never takes one on its number (`reaches`), and a role the owner asked for there before it was read takes its
 place once it is (`favorites.place_asked`, `_Plan.placed`).
 A role a gate closes, at any stage, leaves; a role at an employer applied to within the gap takes no place; a role Go
-opened keeps its Ready place, and a favorite (`favorites.py`) takes one once it is read and holds it while it is
+opened keeps its Ready place, and so does a role Go skipped (every role in Ready to Launch holds a seat, the owner,
+2026-11-21: "either they are valid psotings or they aren't", which replaces the rule of 2026-10-22 that a skipped role
+holds no place); a role with no link the chosen browser can open (`launch_link`, `Settings.launch_browser`) takes no
+Ready place, and one already there goes back to Second Impression (the owner, 2026-11-21: "If we don't have a link, it
+shouldn't be in ready to launch."); and a favorite (`favorites.py`) takes one once it is read and holds it while it is
 starred. A role is never closed on its score. Nothing builds a packet for a Ready role until the owner presses Go
 (`apply_go`) or Build now (`packets`), or stars it (a favorite runs First and Second Impression first, and its packet
 is asked once it is read).
 
 **A board role is looked up first** (the owner, 2026-11-05, docs/PRD.md 32.3): an unread board role holds
 the board's text, which ranks it, and no employer posting, and Sonnet reads the employer's. So the walk down the best
-estimates (`_decide`) gives a board role with no source no read place: it marks the ones it passes before the places
-are full, at most the deck's size at once, for their employer's posting to be looked up (`models.SOURCE_NEXT`, which
-makes the browser's source item: `models.wants_sourcing`), and the read places go to the roles below them. A role
-becomes read next (`READ_NEXT`) only once it is Sourced. A role the browser gave up on (its note is set) is out of the
-walk and the count until the note clears, and no new lookup starts while the board is stopped. Roles from other boards
-are marked to be read as before. A board role whose employer's posting could not be read (its site refused the app,
+estimates (`_decide`) gives a board role with no source no read place: it marks every one it passes, with no cap on how
+many (the owner, 2026-11-28, docs/PRD.md 24.15b), for their employer's posting to be looked up (`models.SOURCE_NEXT`,
+which makes the browser's source item: `models.wants_sourcing`), and the read places go to the roles below them. A role
+takes a read place only once it is Sourced. A role from another board that is not Sourced is marked `READ_NEXT` all the
+same (the owner, 2026-11-25, docs/PRD.md 24.22): the mark is its request to be sourced (`models.wants_sourcing`, code
+sources it at once), it takes no read place and counts toward no read until it is Sourced, and one the browser gave up
+on keeps its mark and note and holds no place, so the read places go to the Sourced roles below it.
+A role the browser gave up on (its note is set) carries that as its reason until the note clears (`ledger`), and a
+lookup mark goes on while the board is stopped, as a mark costs no request: the role's reason says the board is stopped
+and until when. Roles from other boards are marked to be read as before.
+A board role whose employer's posting could not be read (its site refused the app,
 the posting is gone, the lookup found none) is given the board's copy as its description by the step before the stages
 (the board's copy hook, the owner, 2026-11-05) and Sourced to the board's posting, so it is no lookup but an
 ordinary Sourced role, read like any other.
@@ -71,30 +80,34 @@ lanes the page shows.
 Services flush; the caller commits."""
 
 import contextlib
+import enum
 import math
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any, NamedTuple
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import defer, load_only
 
-from app import db
+from app import db, jsonsql
 from app.jobsearch import as_read, off_turn, stages
+from app.jobsearch.browser import launch_link
 from app.jobsearch.fetch import host_stops
 from app.jobsearch.fit import freshness, scoring
 from app.jobsearch.gating import check as gating
-from app.jobsearch.gating import sift, stated_place
+from app.jobsearch.gating import posting_terms, sift, stated_place
 from app.jobsearch.models import (
+    POSTING_NOT_FOUND,
     SOURCE_NEXT,
     Opportunity,
     RoleRank,
     is_on_followed_board,
     is_read_first,
+    posting_still_sought,
     source_next_marked,
 )
 from app.jobsearch.pipeline import built_out, favorites, lifecycle, placement
@@ -119,8 +132,6 @@ from app.sites import registry
 from app.timeutil import aware, owner_today, utc_now
 from app.trail import service as trail
 
-#: How many roles Second Impression and Ready to Launch each hold when the owner sets none (`Settings`).
-DAILY_DEFAULT = 15
 # The queue's numbers are the owner's settings (`Settings.stale_days`, `stale_penalty`, `golden_hours`, `golden_bonus`
 # and `research_start_multiple`, the owner, 2026-10-28; docs/PRD.md 39.32). `STALE_DAYS` and the others, imported above
 # from `profile`, are only what each is until the owner sets it: 30 days, 21 points, 72 hours, 20 points and 3 times.
@@ -145,8 +156,11 @@ DEFAULT_RULES = QueueRules()
 
 
 def queue_rules_of(settings: Settings) -> QueueRules:
-    """The queue's numbers out of the owner's Settings."""
-    return QueueRules(settings.stale_days, settings.stale_penalty, settings.golden_hours, settings.golden_bonus,
+    """The queue's numbers out of the owner's Settings. An unticked row (`stale_on`, `golden_on`; docs/PRD.md 30.12)
+    counts zero: no stale penalty, or no first hours and no bonus. The stored numbers stay in Settings."""
+    golden = settings.golden_on
+    return QueueRules(settings.stale_days, settings.stale_penalty if settings.stale_on else 0,
+                      settings.golden_hours if golden else 0, settings.golden_bonus if golden else 0,
                       settings.research_start_multiple)
 
 
@@ -166,16 +180,12 @@ class StageSizes(NamedTuple):
     ready: int
 
 
-def sized(value: int | None) -> int:
-    """A stage size the owner set, or `DAILY_DEFAULT` when they set none (blank, 0 or less)."""
-    return value if value is not None and value > 0 else DAILY_DEFAULT
-
-
 async def stage_sizes(session: AsyncSession, owner: str) -> StageSizes:
-    """The owner's two sizes (`Settings.second_impression_size`, `ready_to_launch_size`), each `DAILY_DEFAULT` when
-    unset. A version saved with the one daily number it used to be reads as that number for both."""
+    """The owner's two sizes (`Settings.second_impression_size`, `ready_to_launch_size`), as the
+    version holds them (a stored blank reads as the setting's default, 15). A version saved with the one daily number it
+    used to be reads as that number for both."""
     settings = (await profile_store.current(session, owner)).settings
-    return StageSizes(sized(settings.second_impression_size), sized(settings.ready_to_launch_size))
+    return StageSizes(settings.second_impression_size, settings.ready_to_launch_size)
 
 
 class _Newest(NamedTuple):
@@ -211,7 +221,9 @@ def _one_a_role(rows) -> list:
 
 async def _newest(session: AsyncSession, owner: str, ids: Collection[uuid.UUID] | None = None) -> list[_Newest]:
     """Each role's newest Haiku rank (0 to 100): the one for the newest short profile, the latest of those. `ids`
-    narrows it to these roles (a row asks for its own one)."""
+    narrows it to these roles (a row asks for its own one). A role whose posting text the app does not hold has no
+    rank here, whatever rows it has (the owner, 2026-11-30: "I don't understand how its getting any kind of score
+    with just a title"; docs/PRD.md 24.24): its rows stay as history and nothing reads them."""
     ordinary = and_(Opportunity.status.in_(stages.PRE_READY), Opportunity.favorited_at.is_(None),
                     Opportunity.ready_asked_at.is_(None), Opportunity.go_opened_at.is_(None))
     where = [RoleRank.owner == owner]
@@ -221,6 +233,7 @@ async def _newest(session: AsyncSession, owner: str, ids: Collection[uuid.UUID] 
     rows = await off_turn.rows_in_slices(session, (
         select(RoleRank.role_id, RoleRank.fit, ranker.gate_zero(), ordinary)
         .join(Opportunity, Opportunity.id == RoleRank.role_id).join(latest, newest_version).where(*where)
+        .where(posting_text.role_holds_posting_text_sql())
         .order_by(RoleRank.role_id, RoleRank.created_at.desc(), RoleRank.id)))
     return [_Newest(*row) for row in _one_a_role(rows)]
 
@@ -254,11 +267,17 @@ async def ranks(session: AsyncSession, owner: str, ids: Collection[uuid.UUID] | 
     return {n.role_id: n.fit for n in await _newest(session, owner, ids)}
 
 
-async def ranked_ids(session: AsyncSession, owner: str) -> set[uuid.UUID]:
+async def ranked_ids(session: AsyncSession, owner: str, statuses: Collection[str] | None = None) -> set[uuid.UUID]:
     """The roles that have a Haiku rank: the keys of `ranks` for the owner, without the rank's number (which needs the
-    newest version of each role's ranks to be found). A rank row of a role that is gone has no role to move."""
+    newest version of each role's ranks to be found). A rank row of a role that is gone has no role to move, and one of
+    a role whose posting text the app does not hold counts for nothing (`_newest`). `statuses` narrows it to the roles
+    in those stages (`advance` asks for the ones `lifecycle.settle` tests, a few thousand of the owner's roles, not the
+    gated out and gone quiet that hold ranks too)."""
+    where = [RoleRank.owner == owner, posting_text.role_holds_posting_text_sql()]
+    if statuses is not None:
+        where.append(Opportunity.status.in_(statuses))
     return set(await off_turn.scalars_in_slices(session, select(RoleRank.role_id).join(
-        Opportunity, Opportunity.id == RoleRank.role_id).where(RoleRank.owner == owner).distinct()))
+        Opportunity, Opportunity.id == RoleRank.role_id).where(*where).distinct()))
 
 
 async def gate_reasons(session: AsyncSession, owner: str, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, str]:
@@ -413,7 +432,7 @@ async def advance(session: AsyncSession, owner: str) -> int:
     role the owner moved by hand stays while it is where they put it, as does one Launch opened (`placement`).
     Returns how many moved."""
     async with off_turn.reading(session) as reader:  # the ranks of every role: read before `settle` takes any turn
-        has_rank = await ranked_ids(reader, owner)
+        has_rank = await ranked_ids(reader, owner, lifecycle.LOOKED_AT)
     return await lifecycle.settle(session, owner, has_rank)
 
 
@@ -431,9 +450,13 @@ async def gate(session: AsyncSession, owner: str) -> int:
     # only the roles to be closed or judged on their place are locked, as they were read (`lifecycle.STANDS`), and
     # written.
     async with off_turn.reading(session) as reader:
+        rules: gating.Rules | None = await gating.rules(reader, owner)
+        # A terms gate searches the posting's text (`posting_terms`): the descriptions are loaded only when the profile
+        # holds one, and the role is judged on the text the app holds (`posting_text.held`), as the gate-facts step is.
+        reads_text = rules.profile.gates.searches_text()
         roles = (await reader.scalars(select(Opportunity).where(
             Opportunity.owner == owner, Opportunity.status.in_((stages.CLEANSED_DATA, *stated_place.DECIDED_STAGES)))
-            .options(defer(Opportunity.description)))).all()
+            .options(*(() if reads_text else (defer(Opportunity.description),))))).all()
         if not roles:
             return 0
         places = await placement.load(reader, owner, roles, placement.Purpose.GATES)
@@ -450,7 +473,7 @@ async def gate(session: AsyncSession, owner: str) -> int:
             held = await cleansed.copies(reader, owner, [current[r.id] for r in new if r.id in current])
             copies = {r.id: held[current[r.id]] for r in new if current.get(r.id) in held}
             days = await freshness.posted_by_role(reader, owner, new)
-        rules: gating.Rules | None = None
+        texts = await posting_terms.texts_of(reader, owner, new) if reads_text and new else {}
         # In role order: a role to close on a gate (with its stop), or a Ready to Launch role whose copy moves its place
         # (with the copy, and no stop).
         plan: list[tuple[Opportunity, gating.Stop | None, Any]] = []
@@ -461,17 +484,17 @@ async def gate(session: AsyncSession, owner: str) -> int:
                 continue
             if role.status in stated_place.DECIDED_STAGES:
                 copy = await cleansed.gate_copy_of(reader, owner, role.id)
-                if stated_place.copy_moves_place(role, copy):
+                # judged only when the copy's place fails the rule: a copy naming another place that passes changes
+                # nothing, and locking the role every turn to find that out writes nothing (deep review 2, item 51)
+                if stated_place.copy_moves_place(role, copy) and stated_place.fails_known_place(role, rules, copy):
                     plan.append((role, None, copy))
                 continue
-            rules = rules or await gating.rules(reader, owner)
             employer = rules.index.of(role.employer_id, role.company)
-            stop = gating.check(gating.role_subject(role, employer, copies.get(role.id), days.get(role.id)), rules)
+            stop = gating.check(gating.role_subject(role, employer, copies.get(role.id), days.get(role.id),
+                                                    text=texts.get(role.id) or None), rules)
             if stop is not None:
                 plan.append((role, stop, None))
-        if any(stop is None for _, stop, _ in plan):
-            rules = rules or await gating.rules(reader, owner)
-    if not plan or rules is None:
+    if not plan:
         return 0
     locked = await as_read.lock(session, Opportunity, [read for read, _, _ in plan], stands=lifecycle.STANDS,
                                 defer=(Opportunity.description,))
@@ -531,6 +554,103 @@ def _mark_key(state: str | None, again: bool) -> str | None:
     return line.READ_NEXT if state in (None, analysis.WAITING) else None
 
 
+class Why(enum.StrEnum):
+    """What a challenger is doing, or why it is not (`Challenge.code`): the one reason a card, the browser's order and
+    the deck's marks all read (docs/PRD.md 24.15b, the owner, 2026-11-28). `NO_ITEM` is a defect state: a challenger the
+    browser has no item for, which the card says nothing of; nothing here produces it."""
+
+    READING = "reading"  # a session has its read
+    READ_NEXT = "read_next"  # marked to be read: Sourced, with its text
+    LOOKUP_NEXT = "lookup_next"  # marked to have its employer's posting looked up
+    BOARD_STOPPED = "board_stopped"  # its lookup is marked and waits for the followed board's stop to end
+    EMPLOYER_GAP = "employer_gap"  # its employer has two applications within the gap
+    WAITING_FOR_FACT = "waiting_for_fact"  # a Must waits for a fact (`placement.Standing.off_deck`)
+    WAITING_FOR_RANKING = "waiting_for_ranking"  # Second Impression has open seats and most roles are not ranked
+    GIVEN_UP = "given_up"  # the browser or the analyst gave up on its posting
+    NO_ITEM = "no_item"
+
+
+#: The reasons that mean the role cannot be worked now: it takes no read, lookup or sourcing place, is not marked, and
+#: never stops the next challenger being taken (docs/PRD.md 24.15b, 4). A stopped board's lookup is marked all the same:
+#: a mark costs no request.
+HELD = frozenset({Why.BOARD_STOPPED, Why.EMPLOYER_GAP, Why.WAITING_FOR_FACT, Why.WAITING_FOR_RANKING, Why.GIVEN_UP,
+                  Why.NO_ITEM})
+
+
+#: The reasons whose role holds no seat in the window of open seats (it cannot fill one now, and so never stops the next
+#: challenger being taken): a role waiting for the ranking is the one held role that keeps its seat.
+NO_SEAT = HELD - {Why.WAITING_FOR_RANKING}
+
+
+class Challenge(NamedTuple):
+    """One challenger: an unread, ranked First Impression role whose number (`points`, the card's) is above the bar, the
+    one `code` that says what is happening to it, and `until` when its hold ends (None: no time is known)."""
+
+    role_id: uuid.UUID
+    points: int
+    code: Why
+    until: datetime | None = None
+
+
+class Bar(NamedTuple):
+    """The number a challenger must beat, and how many seats Second Impression has open. `number` is the weakest Second
+    Impression number once that stage is full, else None: with no bar only the best `open` unread roles are
+    challengers (docs/PRD.md 24.15b, 1)."""
+
+    number: int | None
+    open: int
+
+
+def bar_of(numbers: Collection[int | None], size: int) -> Bar:
+    """The one bar: from the numbers of the roles on deck (the card's number, `points`) and the number of seats `size`.
+    Full is `size` roles each with a number; the bar is then the weakest. A role on deck with no number holds
+    no seat."""
+    held = [n for n in numbers if n is not None]
+    if size <= 0:
+        return Bar(None, 0)
+    return Bar(min(held) if len(held) >= size else None, max(size - len(held), 0))
+
+
+def _waiting_for_ranking(unranked: int, first: int, deck_size: int, multiple: int, bar_number: int | None) -> bool:
+    """Whether a challenger waits for the ranking instead of being read (docs/PRD.md 24.15b): roles still wait for their
+    rank, First Impression holds fewer than `multiple` roles for each deck seat, and the deck has no bar yet (it is not
+    full of numbered roles). The one definition the walk (`_decide`) and the card (`ledger_of_stored`) both read."""
+    return bool(unranked) and first < multiple * deck_size and bar_number is None
+
+
+class _RoleFacts(NamedTuple):
+    """What `_why` is told of a role beyond the role: the facts of its hold, read once per turn."""
+
+    off_deck: str | None = None
+    not_found: bool = False
+    waiting: bool = False
+    source_marked: bool = False
+    board_stop: tuple[str, datetime | None] | None = None
+
+
+def _why(role: Opportunity, f: _RoleFacts) -> tuple[Why, datetime | None]:
+    """The one reason for an unread, ranked, not-gate-zero First Impression role that is a challenger, and when its hold
+    ends: the single function the walk (`_decide`) and the card (`ledger_of_stored`) both read, so they cannot
+    disagree."""
+    if _in_progress(role):
+        return Why.READING, None
+    if f.off_deck:
+        return (Why.EMPLOYER_GAP if f.off_deck == placement.GAP_WORDS else Why.WAITING_FOR_FACT), None
+    if role.analysis_state == analysis.FAILED or _given_up(role):
+        return Why.GIVEN_UP, None
+    if _is_lookup(role) and _may_look_up(role):
+        if f.waiting and not f.source_marked:
+            return Why.WAITING_FOR_RANKING, None
+        if f.board_stop is not None:
+            return Why.BOARD_STOPPED, f.board_stop[1]
+        return Why.LOOKUP_NEXT, None
+    if f.waiting:
+        return Why.WAITING_FOR_RANKING, None
+    if _unsourced_next(role):
+        return Why.LOOKUP_NEXT, None
+    return Why.READ_NEXT, None
+
+
 @dataclass
 class _Snapshot:
     """What `rebalance` read, to decide from with no transaction open."""
@@ -556,8 +676,15 @@ class _Snapshot:
     again: set[uuid.UUID]
     #: The roles that carry the mark that says their employer's posting is looked up next (`SOURCE_NEXT`).
     source_marks: set[uuid.UUID]
-    #: Whether the board is stopped (`host_stops`): no lookup starts there while it is.
+    #: Whether the board is stopped (`host_stops`): the card says so; its lookups are still marked.
     board_stopped: bool
+    #: The roles waiting for their text that the app gave up on (`models.POSTING_NOT_FOUND`).
+    not_found: set[uuid.UUID] = field(default_factory=set)
+    #: Every stop in force, as the record says, by key (`host_stops.stops_in_force`): what a held role's reason and time
+    #: are read from, once per turn.
+    stops: dict[str, tuple[str, datetime | None]] = field(default_factory=dict)
+    #: The stop that holds the followed board's lookups, if one does (the reason and when it ends).
+    board_stop: tuple[str, datetime | None] | None = None
 
 
 class _Move(NamedTuple):
@@ -593,6 +720,9 @@ class _Plan:
     placed: list[Opportunity]
     moves: list[_Move]
     marks: list[_Mark]
+    #: The one bar this turn worked to, and every challenger with its reason (`Why`), best number first.
+    bar: Bar = Bar(None, 0)
+    ledger: list[Challenge] = field(default_factory=list)
 
 
 async def _deck_roles(session: AsyncSession, owner: str, light: bool = False) -> list[Opportunity]:
@@ -660,7 +790,6 @@ async def _read_snapshot(session: AsyncSession, owner: str, known: list[Opportun
     deck_size, ready_size = await stage_sizes(session, owner)
     qrules = await queue_rules(session, owner)
     span = scoring.bounds(await profile_store.current(session, owner))
-    ranks_now = await ranked(session, owner)
     roles = known if known is not None else await _deck_roles(session, owner)
     if not roles:
         return None
@@ -669,6 +798,8 @@ async def _read_snapshot(session: AsyncSession, owner: str, known: list[Opportun
         for placed in await stated_place.settle_places(session, owner, roles):
             if placed.status == stages.GATED_OUT:
                 roles.remove(placed)
+    # `_decide` asks `rank_of` of the deck roles alone, so only their ranks are read
+    ranks_now = await ranked(session, owner, [r.id for r in roles])
     today, now = owner_today(), utc_now()
     stands = await placement.gather(session, owner, roles, placement.Purpose.QUEUE, today=today)
     posted = await freshness.posted_by_role(session, owner, roles)
@@ -681,8 +812,13 @@ async def _read_snapshot(session: AsyncSession, owner: str, known: list[Opportun
     board_stopped = False
     for domain in _followed_board_domains():
         board_stopped = await host_stops.refresh(session, owner, domain, now) is not None or board_stopped
+    stops = await host_stops.stops_in_force(session, owner, now)
+    board_stop = next((stop for domain in _followed_board_domains() if (stop := host_stops.stop_of(domain, stops))),
+                      None)
+    not_found = set(await session.scalars(select(Opportunity.id).where(
+        Opportunity.owner == owner, Opportunity.analysis_state == analysis.NO_TEXT, ~posting_still_sought())))
     return _Snapshot(deck_size, ready_size, qrules, span, ranks_now.estimates, ranks_now.gate_zeros, roles, today, now,
-                     stands, posted, unranked, marks, again, source_marks, board_stopped)
+                     stands, posted, unranked, marks, again, source_marks, board_stopped, not_found, stops, board_stop)
 
 
 def _followed_board_domains() -> tuple[str, ...]:
@@ -692,6 +828,12 @@ def _followed_board_domains() -> tuple[str, ...]:
                                if r.kind == "board" and r.follow_to_employer for h in r.hosts))
 
 
+def _no_link_line(role: Opportunity) -> str:
+    """The history line of a role that goes back from Ready to Launch for want of a link."""
+    return (f"{role.title} at {role.company} is back on deck: {launch_link.LEFT_READY_WORDS}, and Launch opens only a "
+            "role's own link.")
+
+
 def _is_lookup(role: Opportunity) -> bool:
     """Whether the role is one whose employer's posting is looked up before it is read: in First Impression, found on
     the board and not Sourced. Its text is the board's, which ranks it, and there is no employer posting for Sonnet to
@@ -699,12 +841,23 @@ def _is_lookup(role: Opportunity) -> bool:
     return role.status == stages.FIRST_IMPRESSION and role.sourced_at is None and is_on_followed_board(role)
 
 
+def _unsourced_next(role: Opportunity) -> bool:
+    """Whether the role is one the deck marks to be read next before it is Sourced (the owner, 2026-11-25): in First
+    Impression, not Sourced, not found on the followed board (`_is_lookup`), and nobody has it in the analyst's line or
+    asked for it. The mark is its request to be sourced (`models.wants_sourcing`: code sources it at once from the
+    link it holds, else the browser looks the posting up); it takes no read place until it is Sourced, as a board role
+    waiting for its lookup takes none, so a role that can never be sourced never holds one."""
+    return (role.status == stages.FIRST_IMPRESSION and role.sourced_at is None and not _is_lookup(role)
+            and _may_look_up(role))
+
+
 def _given_up(role: Opportunity) -> bool:
     """Whether the browser gave up looking for the role's employer posting (three tries used, a stop, a time-out: each
     leaves a note on the role, `Opportunity.browser_note`, and its card says it). Such a role is neither a challenger
     nor counted among the lookups: it stays in First Impression with its estimate and the note, as a Haiku gate zero
-    does, and rejoins when the note clears (its stuck item dropped, or the role Sourced)."""
-    return _is_lookup(role) and bool(role.browser_note)
+    does, and rejoins when the note clears (its stuck item dropped, or the role Sourced). Any role not Sourced that the
+    deck marked for sourcing is one (`_unsourced_next`), a followed-board role or not."""
+    return (_is_lookup(role) or _unsourced_next(role)) and bool(role.browser_note)
 
 
 def _may_look_up(role: Opportunity) -> bool:
@@ -731,20 +884,25 @@ def _decide(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None 
     def scored(r: Opportunity) -> bool:
         return has_score(r, rank_of.get(r.id), span, r.id in read_ids)
 
+    # A role with no link the chosen browser can open takes no Ready to Launch place (the owner, 2026-11-21): Go only
+    # opens a role's own link. One Go opened keeps its place until Applied whatever its addresses are.
+    no_link = {r.id for r in roles if r.go_opened_at is None and not launch_link.has_link(r)}
     # A favorite holds a Ready to Launch place while it is starred and read (`favorites.py`): one still below it goes up
     # now. One not read yet runs its impressions first (the owner, 2026-10-28) and competes like any other role.
-    starred = [r for r in roles if places[r.id].held is placement.Hold.STAR]
+    starred = [r for r in roles if places[r.id].held is placement.Hold.STAR and r.id not in no_link]
     # A role the owner asked for in Ready to Launch before it was read takes its place as soon as it has a read that
     # graded its posting (`favorites.place_asked`), and holds it there as any role the owner moved by hand does.
     asked = [r for r in roles if r.ready_asked_at is not None and r.status in stages.PRE_READY
-             and r.id in graded_ids and places[r.id].held is not placement.Hold.STAR]
+             and r.id in graded_ids and places[r.id].held is not placement.Hold.STAR and r.id not in no_link]
     asked_ids = {r.id for r in asked}
     # The places that are taken: a star, a role Go opened and a role the owner placed at Ready count toward the Ready
     # size, once each; an opened role keeps its Ready place and its seat until it is Applied (by the owner, or by the
     # mail sync's confirmation) or closes (PRD 24.20); a role the owner placed on deck counts toward the deck's. A role
-    # Launch skipped stays in Ready to Launch with its reason but holds no place: the next role moves up in its stead
-    # (the owner, 2026-10-22).
-    fixed_ready = [r for r in roles if places[r.id].seat == stages.READY_TO_LAUNCH or r.id in asked_ids]
+    # Launch skipped stays in Ready to Launch with its reason and holds its seat like the rest (the owner, 2026-11-21:
+    # "either they are valid psotings or they aren't"), so the column holds the owner's size. A role with no link
+    # takes none of these seats (`no_link`).
+    fixed_ready = [r for r in roles if (places[r.id].seat == stages.READY_TO_LAUNCH or r.id in asked_ids)
+                   and r.id not in no_link]
     fixed_deck = [r for r in roles if places[r.id].seat == stages.SECOND_IMPRESSION]
     free = [r for r in roles if places[r.id].free and r.id not in asked_ids]
     # A place the owner's own data gave (an imported tracker's Ready or on-deck role), or one whose read is under way,
@@ -763,50 +921,72 @@ def _decide(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None 
     # takes a Ready place on a read that graded nothing of its posting (the owner, 2026-11-03): it waits on deck for a
     # read that did. Unread roles, whatever they rank, are not in the pool: they hold no place until Sonnet has read
     # them.
-    reaches = [r for r in read_pool if r.id in graded_ids]
+    reaches = [r for r in read_pool if r.id in graded_ids and r.id not in no_link]
     ready = reaches[:ready_cap]
     ready_ids = {r.id for r in ready}
     read_pool = [r for r in read_pool if r.id not in ready_ids]
     deck_cap = max(deck_size - len(fixed_deck), 0)
     deck = read_pool[:deck_cap]
     contenders = [r for r in contenders if r.id not in ready_ids]
-    full = len(deck) >= deck_cap
-    weakest_fit = min((pts(r) for r in deck), default=None) if full else None
+    # The bar is the card's: every role on deck counts, one the owner placed there too (PRD 24.15b, 2).
+    # A role on deck with no number holds no seat (the one definition of `bar_of`: deep review 2, item 48).
+    bar_now = bar_of([pts(r) if scored(r) else None for r in (*fixed_deck, *deck)], deck_size)
+    weakest_fit = bar_now.number
 
-    # Sonnet reads from the top of First Impression: the best numbers that beat the weakest on deck, N at a time.
-    # While most roles still wait for their rank no new read starts: the best of the few ranked so far is not yet the
-    # best of all, so no Sonnet read is spent early.
+    # Sonnet reads from the top of First Impression (docs/PRD.md 24.15b, the owner, 2026-11-28: "i would expect first
+    # impression to continue to send roles to try to land in second impression until there are none left to
+    # challenge it"). A challenger is a ranked, unread, not-gate-zero role whose number beats the weakest on deck; while
+    # the deck has open seats there is no bar, and only as many of the best as there are seats. Every challenger is
+    # worked, best number first, with no cap on how many, and carries one reason (`_why`): a role that cannot be worked
+    # now (a stopped board, a resting host, the employer gap, no text, given up) is held, takes no place and is not
+    # marked, and never stops the next one. While most roles still wait for their rank no new read starts, but only
+    # while the deck has open seats: the best of the few ranked so far is not yet the best of all.
     first = sum(1 for r in roles if r.status == stages.FIRST_IMPRESSION)
-    waiting = bool(snap.unranked) and first < qrules.research_start_multiple * deck_size
+    waiting = _waiting_for_ranking(snap.unranked, first, deck_size, qrules.research_start_multiple, weakest_fit)
     taken = [r for r in contenders if _in_progress(r) and r.id not in read_ids]  # a session has them: they stay queued
     # A role the ranker ruled out on a gate is never picked for a read (`ranked`): the owner's hand, a star or a move,
-    # lifts it out of the rule and it competes like any other. A role with a rank has a number (`scored`).
-    challengers = order([r for r in contenders if r.id in rank_of and r.id not in read_ids and not _in_progress(r)
-                         and (weakest_fit is None or pts(r) > weakest_fit)
-                         and r.id not in snap.gate_zeros and not _given_up(r)],
-                        rank_of, today, now, posted, span, rules=qrules)
-    # The walk down the best estimates. A role with an employer posting to read (Sourced, or from another board) takes a
-    # read place; a board role with none takes none and, if the walk passes it before the places are full, is marked
-    # for its lookup, at most the deck's size of them at once (a role the browser gave up on is out of the walk and out
-    # of the count; one Sourced is a read like any other). No new lookup starts while most roles wait for their rank,
-    # as no read does, or while the board is stopped; the ones already marked go on.
-    room = 0 if waiting else max(deck_size - len(taken), 0)
+    # lifts it out of the rule and it competes like any other. A role with a rank has a number (`scored`). A role the
+    # employer gap holds (`places[...].off_deck`) is not a contender but is a challenger, held, with its reason.
+    contender_ids = {r.id for r in contenders}
+    held_off = [r for r in free if r.id not in contender_ids and r.id not in asked_ids and places[r.id].off_deck
+                and r.status == stages.FIRST_IMPRESSION]
+    walk = order([r for r in (*contenders, *held_off) if r.id in rank_of and r.id not in read_ids
+                  and not _in_progress(r) and r.id not in snap.gate_zeros
+                  and (pts(r) > 0 or rank_of[r.id] == 0)  # a number of 0 is no challenge, a gate zero apart
+                  and not (_is_lookup(r) and is_read_first(r))],  # the owner's own lookup is theirs, not the walk's
+                 rank_of, today, now, posted, span, rules=qrules)
     queue: list[Opportunity] = []
     looking: list[Opportunity] = []
-    for r in challengers:
-        if len(queue) >= room and not waiting:
+    sourcing: list[Opportunity] = []  # marked to be read next but not Sourced: asked for, no read place yet
+    ledger = [Challenge(r.id, pts(r), Why.READING) for r in taken]
+    room = max(bar_now.open - len(taken), 0)  # with no bar: the seats still open
+    worked = 0
+    for r in walk:
+        if weakest_fit is not None:
+            if pts(r) <= weakest_fit:
+                break  # the walk is by number: every role after this one is lower
+        elif worked >= room:
             break
-        if not _is_lookup(r):
-            if not waiting:
+        code, until = _why(r, _RoleFacts(
+            off_deck=places[r.id].off_deck, not_found=r.id in snap.not_found, waiting=waiting,
+            source_marked=r.id in snap.source_marks, board_stop=snap.board_stop))
+        ledger.append(Challenge(r.id, pts(r), code, until))
+        if code not in NO_SEAT:
+            worked += 1
+        if code in HELD and code is not Why.BOARD_STOPPED:
+            continue  # held, or waiting for the ranking: no mark; a stopped board's lookup is marked all the same
+        if code is Why.READ_NEXT:
+            if not _is_lookup(r):
                 queue.append(r)
-        elif (len(looking) < deck_size and _may_look_up(r)
-              and (r.id in snap.source_marks or not (waiting or snap.board_stopped))):
+        elif _is_lookup(r):
             looking.append(r)
-    queued = {r.id for r in (*taken, *queue)}
+        elif code is Why.LOOKUP_NEXT:
+            sourcing.append(r)
+    queued = {r.id for r in (*taken, *queue, *sourcing)}
     looking_ids = {r.id for r in looking}
     # A lookup the browser gave up on keeps its mark: its item is stuck with the note, and taking the mark off would
     # drop the item and clear the note, and the role would be looked up again for ever.
-    parked = {r.id for r in roles if r.id in snap.source_marks and _given_up(r)}
+    parked = {r.id for r in roles if (r.id in snap.source_marks or r.id in snap.marks) and _given_up(r)}
     taken_ids = {x.id for x in taken}
     deck_ids = {r.id for r in deck}
 
@@ -822,10 +1002,15 @@ def _decide(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None 
             target = stages.FIRST_IMPRESSION
         if r.status == target:
             continue
+        if r.status == stages.READY_TO_LAUNCH and r.id in no_link:
+            target = stages.SECOND_IMPRESSION  # it can have no Ready place, so it waits on deck
         if target == stages.READY_TO_LAUNCH:
             event = "ready_to_launch"
             sentence = (f"{r.title} at {r.company} is read line by line and among the best "
                         f"{ready_size} read roles by number ({pts(r)}): Ready to Launch.")
+        elif target == stages.SECOND_IMPRESSION and r.status == stages.READY_TO_LAUNCH and r.id in no_link:
+            event = "no_link"
+            sentence = _no_link_line(r)
         elif target == stages.SECOND_IMPRESSION:
             event = "on_deck"
             sentence = (f"{r.title} at {r.company} is on deck: its number of {pts(r)} is among the next "
@@ -840,6 +1025,11 @@ def _decide(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None 
                         f"{' showing its number' if r.id in read_ids else ''}: {why}.")
         plan.moves.append(_Move(r, r.status, target, event, sentence))
 
+    # A role held in Ready to Launch (a star, a hand move, a skip, a role asked for) with no link goes back too.
+    moving = {m.role.id for m in plan.moves}
+    for r in roles:
+        if r.status == stages.READY_TO_LAUNCH and r.id in no_link and r.id not in moving:
+            plan.moves.append(_Move(r, r.status, stages.SECOND_IMPRESSION, "no_link", _no_link_line(r)))
     # The mark that says the analyst reads a role next goes on the queue and off every other role. A role that holds it
     # and is marked for its lookup instead loses it as that mark goes on.
     new_lookups = {r.id for r in looking if r.id not in snap.source_marks}
@@ -848,7 +1038,7 @@ def _decide(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None 
             if _mark_key(r.analysis_state, r.id in snap.again) is not None:
                 plan.marks.append(_Mark(r, True, f"{r.title} at {r.company} is next to be read: its estimate of "
                                                  f"{pts(r)} is among the best waiting in First Impression."))
-        elif r.id in snap.marks and r.id not in queued and r.id not in new_lookups:
+        elif r.id in snap.marks and r.id not in queued and r.id not in new_lookups and r.id not in parked:
             plan.marks.append(_Mark(r, False, ""))
     # The mark that says a board role's employer posting is looked up next goes on the roles the walk passed and off
     # every other (a role Sourced meanwhile takes the read mark above, which takes this one off as it goes on).
@@ -861,6 +1051,7 @@ def _decide(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None 
     for r in roles:
         if r.id in snap.source_marks and r.id not in looking_ids and r.id not in parked and r.id not in read_on:
             plan.marks.append(_Mark(r, False, "", SOURCE_NEXT))
+    plan.bar, plan.ledger = bar_now, ledger
     return plan
 
 
@@ -965,6 +1156,186 @@ async def rebalance(session: AsyncSession, owner: str) -> tuple[int, int]:
     return await _apply(session, owner, _decide(snapshot, places))
 
 
+def bar(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None = None) -> Bar:
+    """The one bar of a turn (docs/PRD.md 24.15b, 2): the weakest Second Impression number once that stage is full, and
+    the seats open. The sourcing of the employer's own site, the marks and the card all read this number."""
+    return _decide(snap, places).bar
+
+
+def ledger(snap: _Snapshot, places: dict[uuid.UUID, placement.Standing] | None = None) -> list[Challenge]:
+    """Every challenger of a turn, best number first, each with its one reason and the time its hold ends."""
+    return _decide(snap, places).ledger
+
+
+async def bar_for(session: AsyncSession, owner: str) -> Bar:
+    """`bar` for a caller that works out no queue (the browser's refresh every thirty seconds, the page): the numbers of
+    the roles on deck are the card's (`shown`), read for these few roles alone, and the bar is the one function of
+    `bar_of`, as `_decide` reaches it. Reads only."""
+    deck_size, _ = await stage_sizes(session, owner)
+    on_deck = list((await session.scalars(select(Opportunity).where(
+        Opportunity.owner == owner, Opportunity.status == stages.SECOND_IMPRESSION)
+        .options(defer(Opportunity.description)))).all())
+    if not on_deck:
+        return bar_of([], deck_size)
+    ids = [r.id for r in on_deck]
+    span = scoring.bounds(await profile_store.current(session, owner))
+    rules = await queue_rules(session, owner)
+    today, now = owner_today(), utc_now()
+    deck_ranks, read, posted = (await ranks(session, owner, ids), await analysis.reads(session, ids),
+                                await freshness.posted_by_role(session, owner, on_deck))
+    return bar_of([shown(r, deck_ranks.get(r.id), span, r.id in read, today, now, posted.get(r.id), rules)
+                   for r in on_deck], deck_size)
+
+
+async def beating(session: AsyncSession, owner: str, roles: Collection[Opportunity]) -> dict[uuid.UUID, int]:
+    """Among these unread First Impression roles, the challengers by number, each with its card number (`points`):
+    ranked, not a gate zero, and above the bar (`bar_for`); with no bar, only as many of the best as Second
+    Impression has open seats. The number is the card's, so a role the first hours' bonus holds on deck sets the bar
+    as it does in the walk. No queue is worked out and nothing is written: the places and holds a role takes are the
+    walk's and the ledger's (`ledger_of_stored`), only its number against the bar is asked here. `postings/sourced` asks
+    it to source from the board page the app already holds the roles the deck wants (PRD 32.3f) and for the
+    employer's own site (PRD 32.3b)."""
+    roles = list(roles)
+    if not roles:
+        return {}
+    ranked_now = await ranked(session, owner, [r.id for r in roles])
+    roles = [r for r in roles if r.id in ranked_now.estimates and r.id not in ranked_now.gate_zeros]
+    if not roles:
+        return {}
+    span = scoring.bounds(await profile_store.current(session, owner))
+    rules = await queue_rules(session, owner)
+    today, now = owner_today(), utc_now()
+    the_bar = await bar_for(session, owner)
+    if the_bar.number is not None:  # a number is its rank plus at most the bonus: most are out with no posted day read
+        roles = [r for r in roles if ranked_now.estimates[r.id] + rules.golden_bonus > the_bar.number]
+    posted = await freshness.posted_by_role(session, owner, roles)
+    numbered = sorted(((points(r, ranked_now.estimates[r.id], span, False, today, now, posted.get(r.id), rules), r.id)
+                       for r in roles), key=lambda n: -n[0])
+    if the_bar.number is not None:
+        return {role_id: n for n, role_id in numbered if n > the_bar.number}
+    return {role_id: n for n, role_id in numbered[:the_bar.open]}
+
+
+async def own_site_challengers(session: AsyncSession, owner: str) -> list[tuple[Opportunity, int]]:
+    """The unsourced First Impression roles from the followed board that are challengers (PRD 32.3b, 24.15b): ranked,
+    not a gate zero, their text can be read, the browser did not give up on them, and their card number is above the
+    bar (`beating`), so their employers' own sites are tried for each (`postings/sourced.source_held`), each with that
+    number (the order their employers' careers pages are learned in, PRD 32.3e). Reads only; the roles come as the model
+    has them."""
+    # The board's host is asked of the two links in Python, on the few columns that hold them: the query takes only the
+    # roles that could be one, and no role is loaded whole until it is (the host test is the registry's, whichever
+    # reader holds it).
+    links = (await session.scalars(select(Opportunity).options(load_only(Opportunity.url, Opportunity.board_url)).where(
+        Opportunity.owner == owner, Opportunity.status == stages.FIRST_IMPRESSION, Opportunity.sourced_at.is_(None),
+        Opportunity.analysis_state.is_(None), Opportunity.browser_note.is_(None),
+        exists().where(RoleRank.role_id == Opportunity.id)))).all()
+    ids = [r.id for r in links if is_on_followed_board(r)]
+    roles: list[Opportunity] = []
+    for at in range(0, len(ids), as_read.STATEMENT_ROWS):
+        roles += (await session.scalars(
+            select(Opportunity).where(Opportunity.id.in_(ids[at:at + as_read.STATEMENT_ROWS]))
+            .options(defer(Opportunity.description)))).all()
+    roles = [r for r in roles if not is_read_first(r)]
+    numbers = await beating(session, owner, roles)
+    return [(r, numbers[r.id]) for r in roles if r.id in numbers]
+
+
+async def own_site_candidates(session: AsyncSession, owner: str) -> list[Opportunity]:
+    """`own_site_challengers` without the numbers."""
+    return [role for role, _number in await own_site_challengers(session, owner)]
+
+
+#: The role columns `ledger_of_stored` loads: what the reasons (`_why`) and a role's standing (`placement.load`) read,
+#: and no more (not `analysis` or `description`: the two flags of the research are read as SQL).
+LEDGER_COLUMNS = (
+    Opportunity.id, Opportunity.owner, Opportunity.status, Opportunity.company, Opportunity.title,
+    Opportunity.favorited_at, Opportunity.ready_asked_at, Opportunity.analysis_state, Opportunity.analysis_claimed_at,
+    Opportunity.sourced_at, Opportunity.browser_note, Opportunity.url, Opportunity.board_url, Opportunity.source_url,
+    Opportunity.source_kind,
+    # what `placement.load` reads of a role (its gates, its place, its gate facts): a column left out is a
+    # lazy load, which a page's session cannot make (found by the live update of 2.39.0: /board answered 500)
+    Opportunity.location, Opportunity.move_type, Opportunity.comp, Opportunity.posted, Opportunity.found,
+    Opportunity.target_role, Opportunity.employer_id, Opportunity.gate_facts, Opportunity.origin,
+    Opportunity.go_opened_at, Opportunity.go_skip)
+
+
+async def ledger_of_stored(session: AsyncSession, owner: str, numbers: dict[uuid.UUID, int],
+                           looked: Any = None) -> dict[uuid.UUID, Challenge]:
+    """The ledger rows (`Challenge`) of the challengers whose stored numbers are `numbers` (`takeable.challengers`: the
+    unread First Impression roles above the bar, by id, with the number the card and the list sort by), for the card of
+    a page: the same reasons as the walk (`_why`), with the number as the stored one, so the page reads no posting date,
+    rank or bar again. A role that has been read, or whose read is not its own to start (`is_read_first`), is not in the
+    answer. `looked` (`takeable.Looked`) is what `takeable.challengers` already read about these roles: the roles, their
+    standing and the reads, used as they are when it holds every role asked about. Reads only."""
+    if not numbers:
+        return {}
+    known = looked if looked is not None and all(i in looked.roles for i in numbers) else None
+    if known is not None:
+        roles = [known.roles[i] for i in numbers if known.roles[i].status == stages.FIRST_IMPRESSION]
+    else:
+        roles = list((await session.scalars(select(Opportunity).where(
+            Opportunity.owner == owner, db.among(Opportunity.id, numbers),
+            Opportunity.status == stages.FIRST_IMPRESSION).options(load_only(*LEDGER_COLUMNS)))).all())
+    roles = [r for r in roles if not is_read_first(r)]
+    if not roles:
+        return {}
+    reads = known.read if known is not None else await analysis.reads(session, [r.id for r in roles])
+    roles = [r for r in roles if r.id not in reads]
+    if not roles:
+        return {}
+    flags = {i: (bool(not_found), bool(marked)) for i, not_found, marked in (await session.execute(
+        select(Opportunity.id, jsonsql.has(Opportunity.analysis, POSTING_NOT_FOUND),
+               jsonsql.has(Opportunity.analysis, SOURCE_NEXT)).where(db.among(Opportunity.id, [r.id for r in roles]))
+    )).all()}
+    now = utc_now()
+    deck_size, _ = await stage_sizes(session, owner)
+    stops = await host_stops.stops_in_force(session, owner, now)
+    board_stop = next((stop for domain in _followed_board_domains() if (stop := host_stops.stop_of(domain, stops))),
+                      None)
+    standing = (known.standing if known is not None
+                else await placement.load(session, owner, roles, placement.Purpose.QUEUE))
+    off_deck = {i: p.off_deck for i, p in standing.items() if p.off_deck and i in {r.id for r in roles}}
+    # The walk's definition of waiting, from the stored numbers: the bar is the weakest stored number once the deck
+    # holds `deck_size` numbered roles (a role with no number holds no seat), one statement.
+    held_n, weakest = (await session.execute(select(func.count(), func.min(Opportunity.queue_points)).where(
+        Opportunity.owner == owner, Opportunity.status == stages.SECOND_IMPRESSION,
+        Opportunity.queue_points > 0))).one()
+    bar_number = weakest if deck_size > 0 and held_n >= deck_size else None
+    rules = await queue_rules(session, owner)
+    unranked = await session.scalar(select(func.count()).select_from(Opportunity).where(
+        Opportunity.owner == owner, Opportunity.status == stages.CLEANSED_DATA)) or 0
+    first = await session.scalar(select(func.count()).select_from(Opportunity).where(
+        Opportunity.owner == owner, Opportunity.status == stages.FIRST_IMPRESSION)) or 0
+    waiting = _waiting_for_ranking(unranked, first, deck_size, rules.research_start_multiple, bar_number)
+    out: dict[uuid.UUID, Challenge] = {}
+    for r in roles:
+        not_found, source_marked = flags.get(r.id, (False, False))
+        code, until = _why(r, _RoleFacts(
+            off_deck=off_deck.get(r.id), waiting=waiting, not_found=not_found,
+            source_marked=source_marked, board_stop=board_stop))
+        out[r.id] = Challenge(r.id, numbers[r.id], code, until)
+    return out
+
+
+async def gap_held_reads(session: AsyncSession, owner: str, numbers: dict[uuid.UUID, int],
+                         skip: Collection[uuid.UUID] = ()) -> dict[uuid.UUID, Challenge]:
+    """The ledger rows of the First Impression roles in `numbers` (`takeable.challengers`) that were already read, are
+    not in `skip` (the unread ones `ledger_of_stored` answered) and are held back by the employer gap: a read above the
+    bar that is not offered a place (docs/PRD.md 24.15b, 24.18: a card above the bar never says nothing). Reads only."""
+    ids = [i for i in numbers if i not in set(skip)]
+    if not ids:
+        return {}
+    roles = list((await session.scalars(select(Opportunity).where(
+        Opportunity.owner == owner, db.among(Opportunity.id, ids), Opportunity.status == stages.FIRST_IMPRESSION,
+        Opportunity.analysis_state == analysis.DONE).options(load_only(*LEDGER_COLUMNS)))).all())
+    roles = [r for r in roles if not is_read_first(r)]
+    if not roles:
+        return {}
+    held = await placement.load(session, owner, roles, placement.Purpose.QUEUE)
+    return {r.id: Challenge(r.id, numbers[r.id], Why.EMPLOYER_GAP, None)
+            for r in roles if held[r.id].off_deck == placement.GAP_WORDS}
+
+
 async def _current(session: AsyncSession, role: Opportunity, now: staleness.Now) -> bool:
     """Whether the role's research is a Second Impression made under the inputs in force now: it counts
     (`analysis.counts`) and no master line it cites, sentence rule, ask or analyst instruction it was made under has
@@ -977,10 +1348,12 @@ async def mark_for_reads(session: AsyncSession, owner: str) -> int:
     inputs in force (the old full analysis, or research under an older master or analyst) is marked to be read again
     (`analysis.REANALYSE`; its old packets are kept); one in Ready to Launch keeps its place on its fit until the new
     read replaces it. Returns how many were marked."""
-    roles = (await session.scalars(select(Opportunity).where(
-        Opportunity.owner == owner, Opportunity.analysis_state == analysis.DONE,
-        Opportunity.status.in_((stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH)))
-        .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
+    read = (Opportunity.owner == owner, Opportunity.analysis_state == analysis.DONE,
+            Opportunity.status.in_((stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH)))
+    if await off_turn.no_role(session, *read):  # a look on a reader: nothing to look at, no turn
+        return 0
+    roles = (await session.scalars(select(Opportunity).where(*read)
+                                   .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
     if not roles:
         return 0
     now = await staleness.Now.load(session, owner)
@@ -1002,8 +1375,9 @@ async def mark_for_reads(session: AsyncSession, owner: str) -> int:
 
 
 async def _settle_limit(session: AsyncSession, owner: str) -> tuple[int, int]:
-    """Hold the deck roles at an employer with two open applications and return the held ones where room is back
-    (`employer_limit.settle`), before the deck is filled. Returns how many were held and how many returned."""
+    """Hold the deck roles at an employer with the owner's number of open applications and return the held ones where
+    room is back (`employer_limit.settle`), before the deck is filled. Returns how many were held and how many
+    returned."""
     from app.jobsearch.pipeline import employer_limit  # it reads the stages this module names
 
     done = await employer_limit.settle(session, owner)
@@ -1017,6 +1391,9 @@ async def check_ready_entries(session: AsyncSession, owner: str) -> int:
     to Launch with its reason; the result shows on the role. Returns how many were checked."""
     from app.jobsearch.browser import go_checks  # it reads the stages this module names
 
+    async with off_turn.reading(session) as reader:  # a look on a reader: none entered, no turn
+        if not await go_checks.entered_unchecked(reader, owner, 1):
+            return 0
     return await go_checks.check_entered(session, owner)
 
 
@@ -1030,10 +1407,13 @@ async def employers_for_deck(session: AsyncSession, owner: str) -> int:
     # or researched meanwhile is skipped, and takes no statement at all when none needs research.
     async with off_turn.reading(session) as reader:
         days = int((await missions.standing(reader, owner, missions.RESEARCH)).settings["again_after_days"])
-        ids = await employer_research.deck_research_ids(reader, owner, days)
+        # The followed board's roles above the bar wait to be found on the employer's own site: an employer of one
+        # with no job system known is researched too, so its address is found (PRD 32.3b, 2.36.1).
+        unsourced = {r.employer_id for r in await own_site_candidates(reader, owner) if r.employer_id}
+        ids = await employer_research.deck_research_ids(reader, owner, days, unsourced=unsourced)
     if not ids:
         return 0
-    return await employer_research.queue_for_deck(session, owner, days, only=ids)
+    return await employer_research.queue_for_deck(session, owner, days, only=ids, unsourced=unsourced)
 
 
 async def stop_waiting(session: AsyncSession, owner: str) -> int:
@@ -1041,11 +1421,12 @@ async def stop_waiting(session: AsyncSession, owner: str) -> int:
     the top N only. A role a session has taken is left to finish, and so is one that was researched before and sent
     back for new research (taking it out would drop its done state and it would never be researched again). Returns how
     many left the line."""
-    roles = (await session.scalars(select(Opportunity).where(
-        Opportunity.owner == owner, line.Standing.where(line.Standing.FREE),
-        Opportunity.status != stages.SECOND_IMPRESSION,
-        ~line.marked_next())
-        .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
+    leaving = (Opportunity.owner == owner, line.Standing.where(line.Standing.FREE),
+               Opportunity.status != stages.SECOND_IMPRESSION, ~line.marked_next())
+    if await off_turn.no_role(session, *leaving):  # a look on a reader: nothing to take out, no turn
+        return 0
+    roles = (await session.scalars(select(Opportunity).where(*leaving)
+                                   .order_by(Opportunity.id).execution_options(populate_existing=True))).all()
     # `line.OFF_DECK` spares the roles a Ready to Launch role waits for the analyst because Go sent its stale research
     # back: taking it out would leave it unwritten and asked again at every Go. A role
     # researched before is back for new research (`requeue.reanalyse_stale`), so those are not taken out either.
@@ -1096,8 +1477,7 @@ async def run(session: AsyncSession, owner: str) -> dict[str, Any]:
     """Every stage's turn, until nothing moves: a posting nobody has filtered meets the code gates first (the night's
     read does it too, but a read cut short before its filter step left them unseen by every stage), then the postings
     that passed the gates become roles (a batch, newest first:
-    `role_from_posting`), a role holding only a snippet takes its posting's whole text (`posting_text.take_whole`),
-    the roles are advanced, those at Cleansed Data meet the hard gates,
+    `role_from_posting`), the roles are advanced, those at Cleansed Data meet the hard gates,
     the old wait is stopped, the best researched roles go up to Ready to Launch and the deck is filled behind them, and
     a role that came into Ready to Launch has its posting checked. Returns what moved. All in the caller's transaction;
     the app's own turn runs it step by step (`run_in_steps`)."""
@@ -1151,7 +1531,6 @@ async def _stages(owner: str, within: Callable[[Callable[[AsyncSession], Awaitab
     if "make_roles" not in left_to_queue:
         done["made"] = await covered(
             "make_roles", queue.POSTING_ROLES, lambda s: role_from_posting.make_roles(s, owner))
-    await covered("take_whole", queue.ROLE_SETTLE, lambda s: posting_text.take_whole(s, owner))
     # A role whose employer's own posting cannot be read is given the board's copy of it where its board page was read
     # (the owner, 2026-11-05): the board's copy hook. Before the next step, which marks a role that holds no text.
     board_copy = registry.board_reader("copy")

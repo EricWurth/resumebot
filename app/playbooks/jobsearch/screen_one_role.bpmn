@@ -2,8 +2,8 @@
 <!-- Job search: "Screen one role", called once for each new role from the search round (playbooks/jobsearch/search_round.bpmn).
      The owner's hard gates are the conditions on the decisions below, compared with the gates the owner sets in their
      profile (backend/app/jobsearch/profile/views.py, engine_gates): change one there and the next search uses it. A gate the
-     owner hasn't turned on lets every role through. Order is cheapest first: an excluded
-     employer, then work location, then pay, then staleness. A role is kept or dropped with
+     owner hasn't turned on lets every role through. The reason shown follows the stage each row is checked in (found, read, researched),
+     then the row order (PRD 30.12). A role is kept or dropped with
      its reason, the gate's own sentence; nothing here asks a model anything. A gate passes until it is proven failed:
      a place that isn't stated and pay that isn't posted are kept. The facts the conditions compare (age in days,
      whether the place is acceptable, the figure the pay gives) are worked out by

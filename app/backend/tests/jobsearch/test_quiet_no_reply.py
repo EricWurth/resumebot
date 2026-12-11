@@ -103,7 +103,7 @@ async def test_with_30_days_a_role_applied_31_or_30_days_ago_moves_and_one_29_da
         old, edge, young = (await _applied(session, "old", 31), await _applied(session, "edge", 30),
                             await _applied(session, "young", 29))
         result = await quiet.run(session, OWNER, today=TODAY)
-        assert (result.went, result.silent, result.days) == (0, 2, 30)
+        assert (result.silent, result.days) == (2, 30)
         assert await _state(session, old) == ("gone_quiet", "no_reply")
         assert await _state(session, edge) == ("gone_quiet", "no_reply")
         assert await _state(session, young) == ("applied", None)
@@ -133,7 +133,7 @@ async def test_with_the_number_blank_zero_or_negative_nothing_moves(js, blank):
         await _number(session, blank)
         role = await _applied(session, "a", 400)
         result = await quiet.run(session, OWNER, today=TODAY)
-        assert (result.went, result.silent, result.days) == (0, 0, None)
+        assert (result.silent, result.days) == (0, None)
         assert await _state(session, role) == ("applied", None)
         assert await _lines(session, role) == []
 
@@ -236,7 +236,7 @@ async def test_another_owners_applied_role_is_not_touched(js):
         assert await _state(session, theirs) == ("applied", None)
 
 
-async def test_a_role_rule_1_moved_that_night_is_not_moved_again_by_rule_2(js):
+async def test_a_closed_posting_ends_no_role_here_and_the_no_reply_days_still_do(js):
     async with db.session_factory()() as session:
         await _number(session, 30)
         role = await _applied(session, "a", 90)
@@ -244,14 +244,17 @@ async def test_a_role_rule_1_moved_that_night_is_not_moved_again_by_rule_2(js):
             owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id="p", company="Acme", title=TITLE,
             match_key="acme|p", first_seen=_ago(80), last_seen=_ago(10), closed_at=_ago(5), links=[],
             opportunity_id=role.id, url="https://boards.example.test/acme/jobs/1"))
-        other = await _applied(session, "b", 90)
+        young = await _applied(session, "b", 10)
+        session.add(JobPosting(
+            owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id="q", company="Acme", title=TITLE,
+            match_key="acme|q", first_seen=_ago(8), last_seen=_ago(8), closed_at=_ago(1), links=[],
+            opportunity_id=young.id, url="https://boards.example.test/acme/jobs/2"))
         await session.flush()
         result = await quiet.run(session, OWNER, today=TODAY)
-        assert (result.went, result.silent) == (1, 1), "each role is ended once, for the better evidence"
-        assert await _state(session, role) == ("gone_quiet", "posting_gone")
-        assert await _state(session, other) == ("gone_quiet", "no_reply")
-        assert await _lines(session, role) == [] and len(await _lines(session, role, "posting_went")) == 1
-        assert len(await _lines(session, other)) == 1
+        assert result.silent == 1, "the posting that closed is no evidence: only the days are"
+        assert await _state(session, role) == ("gone_quiet", "no_reply")
+        assert await _state(session, young) == ("applied", None)
+        assert len(await _lines(session, role)) == 1 and await _lines(session, role, "posting_went") == []
 
 
 async def test_days_are_the_owners_days_not_utc_days(js, monkeypatch):
@@ -302,13 +305,12 @@ async def test_asking_for_a_packet_is_not_word_from_the_employer(js):
 
 
 def test_the_report_names_rule_2s_moves_on_a_line_of_its_own_and_prints_nothing_for_none():
-    assert quiet.report_lines({"went": 0, "silent": 2, "days": 30}) == [
+    assert quiet.report_lines({"silent": 2, "days": 30}) == [
         "2 Applied roles moved to Gone Quiet: no word in 30 days."]
-    assert quiet.report_lines({"went": 0, "silent": 1, "days": 1}) == [
+    assert quiet.report_lines({"silent": 1, "days": 1}) == [
         "1 Applied role moved to Gone Quiet: no word in 1 day."]
-    assert quiet.report_lines({"went": 3, "silent": 0, "days": 30}) == [], "rule 1 has no line"
-    assert quiet.report_lines({"went": 0, "silent": 2, "days": None}) == [], "no number, no line"
-    assert quiet.report_lines({"went": 0, "silent": 2, "days": 0}) == []
+    assert quiet.report_lines({"silent": 2, "days": None}) == [], "no number, no line"
+    assert quiet.report_lines({"silent": 2, "days": 0}) == []
     assert quiet.report_lines({}) == [] and quiet.report_lines(None) == []
     assert quiet.report_lines({"silent": 0, "days": 30}) == []
 
@@ -324,10 +326,10 @@ async def test_the_result_carries_what_the_step_did_and_the_watch_is_settled_onc
         await _applied(session, "a", 45)
         await _applied(session, "b", 45)
         result = await quiet.run(session, OWNER, today=TODAY)
-        assert result == quiet.Result(went=0, silent=2, days=30)
-        assert quiet.report_lines({"went": result.went, "silent": result.silent, "days": result.days}) == [
+        assert result == quiet.Result(silent=2, days=30)
+        assert quiet.report_lines({"silent": result.silent, "days": result.days}) == [
             "2 Applied roles moved to Gone Quiet: no word in 30 days."]
-        assert await quiet.run(session, OWNER, today=TODAY) == quiet.Result(went=0, silent=0, days=30)
+        assert await quiet.run(session, OWNER, today=TODAY) == quiet.Result(silent=0, days=30)
     assert settled == [OWNER], "once for the run, not once for each role, and not on a run that moved nothing"
 
 
@@ -335,12 +337,12 @@ async def test_a_run_that_moves_nothing_does_not_settle_the_watch(js, settled):
     async with db.session_factory()() as session:
         await _number(session, 30)
         await _applied(session, "a", 3)
-        assert await quiet.run(session, OWNER, today=TODAY) == quiet.Result(went=0, silent=0, days=30)
+        assert await quiet.run(session, OWNER, today=TODAY) == quiet.Result(silent=0, days=30)
     assert settled == []
 
 
 async def test_with_no_profile_saved_nothing_moves_and_nothing_fails(js):
     async with db.session_factory()() as session:
         role = await _applied(session, "a", 400)
-        assert await quiet.run(session, OWNER, today=TODAY) == quiet.Result(went=0, silent=0, days=None)
+        assert await quiet.run(session, OWNER, today=TODAY) == quiet.Result(silent=0, days=None)
         assert await _state(session, role) == ("applied", None)

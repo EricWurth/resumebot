@@ -13,6 +13,8 @@ EEO = "We are an equal opportunity employer and do not discriminate on any basis
 BENEFITS = "We offer health insurance, dental, vision and a 401k plan to every employee here."
 APPLY = "To apply, send your resume to the careers page."
 SELLING = "Own the sales pipeline for new business and hit the revenue target set each quarter."
+#: Made-up terms of a Leads business development gate (the code holds no list: PRD 30.12).
+BD_WORDS = ["sales", "new business", "bookings", "quotas"]
 
 HEAD = ["Programs Lead", "Location: Oakfield, ST", "Work type: Hybrid", "Pay range: $90,000 - $115,000 per year", "",
         "About the job", *DUTIES[:4], SELLING]
@@ -70,7 +72,7 @@ def test_the_facts_a_plain_posting_states_are_read_with_their_lines():
     assert facts.degree_preferred == pf.Found("master", "A Master's degree is preferred.")
     assert facts.clearance == pf.Found("preferred", "Active secret clearance required, and a polygraph is a plus.")
     assert facts.travel_percent == pf.Found("25", "This role may require up to 25% travel.")
-    assert pf.bd_candidates(clean, "Programs Lead") == [SELLING]
+    assert pf.bd_candidates(clean, "Programs Lead", BD_WORDS) == [SELLING]
 
 
 def test_a_posting_with_odd_spaces_capitals_look_alike_letters_and_a_see_more_ending_is_cleansed_as_it_always_was():
@@ -95,7 +97,7 @@ def test_the_facts_a_posting_with_look_alike_letters_states_are_read_with_their_
     assert facts.degree_required is None
     assert facts.degree_preferred == pf.Found("master", DEGREES_CAPS)
     assert facts.clearance == pf.Found("required", CLEARANCE_CAPS)
-    assert pf.bd_candidates(clean, "Programs Lead") == [LOOK_ALIKES, DOTLESS]
+    assert pf.bd_candidates(clean, "Programs Lead", BD_WORDS) == [LOOK_ALIKES, DOTLESS]
 
 
 def _normalized_through_a_table(text: str | None) -> str:

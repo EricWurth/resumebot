@@ -7,18 +7,15 @@ that goes with a save. What stays is a count (how many roles, how many example t
 and a request's whole size. Synthetic data only."""
 
 import hashlib
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app import db
-from app.jobsearch.doors import scout as mcp_server
 from app.jobsearch.profile import schema as p
 from app.sites.models import Site
 from app.timeutil import utc_now
-from tests.builders import MINUTE, parse_runner
-from tests.support import FIVE, OWNER, PROFILE, TOKEN, bare
+from tests.support import FIVE, OWNER, PROFILE, bare
 
 LONG = 20_000
 
@@ -123,35 +120,3 @@ async def test_the_database_keeps_a_20000_character_site_address_once_for_an_own
         session.add(Site(owner=OWNER, url=address, kind="job_board", created_at=utc_now()))
         with pytest.raises(IntegrityError):
             await session.flush()
-
-
-@pytest.fixture
-def door(scout_token):
-    return SimpleNamespace(headers={"authorization": f"Bearer {TOKEN}"})
-
-
-async def test_a_posting_pasted_into_paste_a_job_posting_has_no_most_and_the_agent_is_handed_all_of_it(
-        client, door, knocks):
-    await parse_runner(seen=MINUTE)
-    posting = _words("posting", 120_000)
-    res = await client.post("/api/v1/profile/parse", json={"text": posting, "role_id": "builders"})
-    assert res.status_code == 200, res.text
-    handed = await mcp_server.jobs_parse_next(door)
-    assert handed["text"] == posting and len(handed["text"]) == 120_000
-    assert [reason for _id, reason in knocks] == ["parse_asked"]
-
-
-async def test_a_posting_pasted_into_check_my_roles_has_no_most_and_the_agent_is_handed_all_of_it(
-        client, door, knocks):
-    await client.put("/api/v1/profile/criteria", json={"data": PROFILE["criteria"]})
-    # Check my roles reads the wall clock for Claude's peak hours (`role_check.start` passes its own `now`, which the
-    # suite's off-peak clock does not replace), so the box is unticked here and the test holds at any hour of the day.
-    unticked = await client.patch("/api/v1/missions/numbers", json={"values": {"avoid_peak": False}})
-    assert unticked.status_code == 200, unticked.text
-    await parse_runner(seen=MINUTE)
-    posting = _words("posting", 120_000)
-    res = await client.post("/api/v1/profile/check", json={"scope": "posting", "text": posting})
-    assert res.status_code == 200, res.text
-    batch = await mcp_server.jobs_match_next(door)
-    assert batch["items"] == [{"id": "1", "text": posting}], "the whole posting, not the start of it"
-    assert [reason for _id, reason in knocks] == ["check_asked"]

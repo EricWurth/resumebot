@@ -24,6 +24,7 @@ from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select
@@ -34,11 +35,26 @@ from app.agents import roster
 from app.agents.security import reject_secrets
 from app.harness import HarnessError
 from app.harness import instructions as harness_files
-from app.jobsearch.fetch import polite
-from app.jobsearch.work import hand_outs, instruction_files
+from app.jobsearch.fetch import groups, host_stops, polite
+from app.jobsearch.fetch.fault import Whose, judge
+from app.jobsearch.work import functions, hand_outs, instruction_files
 from app.models.agent import AgentConnection
 from app.planengine.budget import AGENT_PAYLOAD_BUDGET_CHARS, fit_rows
-from app.sites import addresses, agent_calls, asks, compact, connections, failures, skills, unreadable, where
+from app.sites import (
+    addresses,
+    agent_calls,
+    asks,
+    compact,
+    connections,
+    failures,
+    oversight,
+    paging_check,
+    records,
+    search_fill,
+    skills,
+    unreadable,
+    where,
+)
 from app.sites.base import (
     OPEN_STATUSES,
     PLAN_ACTIONS,
@@ -56,7 +72,7 @@ from app.sites.models import (
     Project,
     Site,
 )
-from app.sites.plan_check import _plan_checks
+from app.sites.plan_check import _plan_checks, resting_projects
 from app.sites.records import _record_activity, report_for_version
 from app.sites.task_context import task_view
 from app.textutil import one_line, squash
@@ -74,6 +90,7 @@ NOTHING_TO_HAND_OUT = {
     "paused": "you are paused, so nothing is handed out",
     "none_left": "no task is free for you right now",
     "review_in_progress": "the app is checking this round",
+    "review_elsewhere": "a stronger agent's review is for another session",
     "act_ready": "the round was checked and Act is ready",
     "plan_ready": "the next plan is ready to write",
     "plan_approved": "the plan was approved and its items are ready",
@@ -188,12 +205,23 @@ async def _checks_due(session: AsyncSession, project: Project, plan_id: uuid.UUI
     return not await _plan_checks(session, project.id, plan_id)
 
 
-async def waiting_projects(session: AsyncSession, owner: str, own: frozenset[uuid.UUID] = frozenset()) -> list[dict]:
+def _scan_reads(url: str) -> bool:
+    """Whether the night's scan has the group of this site's address (`groups.scan_reading`)."""
+    host = urlsplit(url or "").hostname
+    return bool(host) and groups.scan_reading(groups.group_of_host(host))
+
+
+async def waiting_projects(session: AsyncSession, owner: str, own: frozenset[uuid.UUID] = frozenset(),
+                           session_id: str | None = None, now: datetime | None = None) -> list[dict]:
     """The owner's open projects with work for the scout, in the projects list's own order: a plan to write, items to
     do, Act to run, or checks to make. Each is `{project, waiting}`; `waiting` names what, in the order it comes. A
     project claimed for a session that has not started on it (`hand_outs.py`, path 47) is left out, except for the
-    session whose claim it is (`own`)."""
-    claimed = await hand_outs.held_uuids(session, owner, hand_outs.SITE) - own
+    session whose claim it is (`own`). A project a live session has taken is left out too, for every other session
+    (`hand_outs.held_taken`: one session per site, docs/PRD.md 47.4); `session_id` is the asking session's own."""
+    claimed = await hand_outs.held_uuids(session, owner, hand_outs.SITE)
+    claimed |= await hand_outs.held_taken_uuids(session, owner, hand_outs.SITE, now,
+                                                      except_session=session_id)
+    claimed -= own
     query = select(Project).where(Project.owner == owner, Project.stopped_at.is_(None), Project.finished_at.is_(None))
     if claimed:
         query = query.where(Project.id.not_in(claimed))
@@ -202,6 +230,23 @@ async def waiting_projects(session: AsyncSession, owner: str, own: frozenset[uui
     # and cost a session. The owner's Try again puts it back.
     held = await failures.held_projects(session, owner, [p.id for p in open_projects])
     open_projects = [p for p in open_projects if p.id not in held]
+    # A project whose site's host is stopped or resting (a bot check, a refusal, a rest) is not offered either: every
+    # read it makes is refused, so a session would only find the stop again and cost its price. It is offered again when
+    # the stop ends (the host's state changes); the project stays as it is.
+    if open_projects:
+        sites = {s.id: s for s in (await session.scalars(
+            select(Site).where(Site.id.in_([p.site_id for p in open_projects if p.site_id])))).all()}
+        open_projects = [p for p in open_projects if p.site_id is None or p.site_id not in sites
+                         or host_stops.stopped_reason(sites[p.site_id].url) is None]
+        # The night's scan is reading this site's job system or host: a session would only be turned away; it is offered
+        # again once the scan is done with it (a no-op in the page program, which has no night).
+        open_projects = [p for p in open_projects if p.site_id is None or p.site_id not in sites
+                         or not _scan_reads(sites[p.site_id].url)]
+    # A project whose round failed only because its site did not answer rests to the next night (`plan_check.
+    # resting_projects`): the site was down a moment ago, and a session would only find it down again.
+    if open_projects:
+        resting = await resting_projects(session, owner, [p.id for p in open_projects])
+        open_projects = [p for p in open_projects if p.id not in resting]
     if not open_projects:
         return []
     ids = [p.id for p in open_projects]
@@ -238,9 +283,28 @@ async def free(session: AsyncSession, owner: str, now=None, *, mine: Collection[
     work waiting (`waiting_projects`), leaving out the ones claimed for another session and keeping the caller's own
     claim (`mine`). What makes `site` the answer to "which work waits" (`jobsearch/work/session_kinds.py`) and what a
     claim
-    holds."""
-    return hand_outs.claimed_first([w["project"].id for w in await waiting_projects(session, owner, frozenset(mine))],
-                                   mine)
+    holds. While reading is paused (this app's own connection looks down) none is offered unless the owner started the
+    kind lately: a session would be told to stop at once (`pool.automatic_browser_held`)."""
+    from app.agents import roster
+    from app.jobsearch.pool import core as pool  # the pool reads the whole job-search side
+
+    if await pool.automatic_browser_held(session, owner, roster.SITE, now):
+        return []
+    waiting = await waiting_projects(session, owner, frozenset(mine), now=now)
+    return hand_outs.claimed_first([w["project"].id for w in waiting], mine)
+
+
+async def _without_review_for_others(session: AsyncSession, waiting: list[dict]) -> list[dict]:
+    """`waiting` without the Act of a project whose review is for another session (`oversight.may_take`): the caller is
+    told nothing waits there, and the usual session stops. A project with nothing else waiting is left out."""
+    out = []
+    for entry in waiting:
+        review = await oversight.open_review(session, entry["project"])
+        if review is not None and not oversight.may_take(review):
+            entry = {**entry, "waiting": [w for w in entry["waiting"] if w != "act"]}
+        if entry["waiting"]:
+            out.append(entry)
+    return out
 
 
 async def work_next(session: AsyncSession, owner: str, claim: str | None = None,
@@ -250,7 +314,7 @@ async def work_next(session: AsyncSession, owner: str, claim: str | None = None,
     await _scout(session, owner)
     taken = await hand_outs.take(session, owner, hand_outs.SITE, claim, session_id)
     mine = frozenset(uuid.UUID(i) for i in taken or [])
-    waiting = await waiting_projects(session, owner, mine)
+    waiting = await waiting_projects(session, owner, mine, session_id)
     if mine:
         waiting = [w for w in waiting if w["project"].id in mine]
     sites = {
@@ -258,6 +322,7 @@ async def work_next(session: AsyncSession, owner: str, claim: str | None = None,
             select(Site).where(Site.id.in_([w["project"].site_id for w in waiting if w["project"].site_id])))
         ).all()
     } if waiting else {}
+    waiting = await _without_review_for_others(session, waiting)
     rows = [
         {
             "project_id": str(w["project"].id), "title": one_line(w["project"].title, 120),
@@ -376,6 +441,21 @@ async def plan_revise(
 # --- task.complete, skill.try -------------------------------------------------------------------------------------
 
 
+def _parsed(recipe: Any, lead: str):
+    """The recipe, checked, for a scout's door: every problem in one refusal (not the first alone), pointing to the
+    shapes sent beside the template, and refused when it is a kind the night's fetcher cannot run."""
+    try:
+        parsed = skills.parse_recipe(recipe)
+    except ValueError as exc:
+        problems = skills.recipe_problems(recipe) or [str(exc)]
+        raise PlanEngineError(
+            f"{lead}: {'; '.join(problems)}",
+            "doc.read('site.skill') gives every field and its allowed values in `recipe_shapes`",
+        ) from exc
+    skills.refuse_untried(parsed)
+    return parsed
+
+
 async def _keep_recipe(session: AsyncSession, project: Project, task: PlanTask, outcome: str, recipe: Any) -> int:
     """The recipe a site.read item built, kept as the site's next version of its skill (the version before it is
     retired), so the item's Check, which runs the site's newest skill, reads it. The same recipe as the newest version
@@ -389,14 +469,7 @@ async def _keep_recipe(session: AsyncSession, project: Project, task: PlanTask, 
             "a recipe is kept only with a done item", "finish the item `done`, or leave `recipe` out",
         )
     addresses.reject_recipe_secrets(recipe)
-    try:
-        parsed = skills.parse_recipe(recipe)
-    except ValueError as exc:
-        raise PlanEngineError(
-            f"`recipe` isn't a recipe the app can run: {exc}", "doc.read('site.skill') shows each kind of recipe",
-        ) from exc
-    if parsed.kind == "browser":
-        raise PlanEngineError(*skills.BROWSER_REFUSAL)
+    parsed = _parsed(recipe, "`recipe` isn't a recipe the app can run")
     current = await skills.current_skill(session, project.site_id)
     if current is not None and current.recipe == parsed.model_dump(mode="json", by_alias=True):
         return current.version
@@ -439,50 +512,88 @@ async def task_complete(
     return _wakes(reply, project, list(done.wakes))
 
 
+@functions.tagged(functions.LEARNING_SITES, explicit=True)
 async def skill_try(session: AsyncSession, owner: str, task_id: str, recipe: dict[str, Any]) -> dict:
     """Run a candidate recipe once, as the app would, and say what came back: the count and the first titles. Nothing is
     kept and no check result is written (Check is code, run later on the skill the item hands over)."""
     task = await _task(session, owner, task_id)
+    task_project = await _project(session, owner, task.project_id)
     conn = await _scout(session, owner)
     with _held_refusal():
         await agent_calls.require_held(session, task, conn.id)
-    if task.action != PlanItemAction.do or task.kind != SKILL_KIND:
+    # the stronger agent's review (an Act) tries the recipe it writes
+    reviewing = task.action == PlanItemAction.act and bool((task.data or {}).get("oversight"))
+    if not reviewing and (task.action != PlanItemAction.do or task.kind != SKILL_KIND):
         raise PlanEngineError(
             f"skill.try is for the item that builds the site's skill (kind {SKILL_KIND})", "call it from that task",
         )
     addresses.reject_recipe_secrets(recipe)
-    try:
-        parsed = skills.parse_recipe(recipe)
-    except ValueError as exc:
+    parsed = _parsed(recipe, "not a recipe the app can run")
+    if skills.recipe_page_only(parsed):  # nothing plain is sent to a job system read only in the page browser
         raise PlanEngineError(
-            f"not a recipe the app can run: {exc}", "doc.read('site.skill') shows each kind of recipe",
-        ) from exc
-    if parsed.kind == "browser":
-        raise PlanEngineError(*skills.BROWSER_REFUSAL)
+            "that site's job system is read only in the app's page browser, so the app sends it no plain request and "
+            "cannot try this recipe; the site has not refused",
+            "finish the item off_plan with that reason: the board reader reads this job system in the page browser; "
+            "write no recipe for it")
+    search = await search_fill.read(session, owner)  # a recipe that searches is tried with the owner's titles
+    site = await session.get(Site, task_project.site_id) if task_project.site_id is not None else None
+    host = records.host_of(site.url if site is not None else None)
     await db.release(session)  # nothing is kept: the site is read with no transaction open
-    fetch = polite.give_time(polite.make(), skills.TRY_SECONDS)  # a try is a quick look: a long site is cut short
+    fetch = polite.learning_fetcher(skills.TRY_SECONDS)  # a try is a quick look: a long site is cut short
     try:
-        listing = await skills.run_recipe(fetch, parsed, enough=skills.VERIFY_ROWS)
+        listing = await skills.run_recipe(fetch, parsed, enough=skills.TRIAL_ROWS, search=search)
     except polite.Refused as exc:
+        verdict = judge(exc)
+        if verdict.no_answer:
+            records.say("skill.try", host=host, result="not_read", cause=type(exc).__name__, whose=verdict.whose.value)
+            # the app was busy, the site is resting or stopped on record, or this app is offline: the site refused
+            # nothing
+            raise PlanEngineError(
+                f"the app could not read the site just now ({one_line(exc, 200)}); the site has not refused",
+                "try again later; the recipe is not at fault",
+            ) from exc
+        if verdict.whose is Whose.OUR_CODE:
+            records.say("skill.try", host=host, result="not_public", cause=type(exc).__name__,
+                        whose=verdict.whose.value)
+            raise PlanEngineError(
+                f"the app does not read that address ({one_line(exc, 200)}); the site has not refused",
+                "use the site's public address in the recipe",
+            ) from exc
+        if not isinstance(exc, polite.RobotsRefused) and host and host_stops.stop_ends(host) is not None:
+            # a first refusal only pauses the host for a day (a second would stop it for good, and a robots.txt that
+            # forbids the path is a different thing): the site is not to be given up on for one 4xx (review 2, item 12)
+            records.say("skill.try", host=host, result="paused", cause=type(exc).__name__, whose=verdict.whose.value)
+            raise PlanEngineError(
+                f"the site refused this read once ({one_line(exc, 200)}); the app pauses it for a day, and the site is "
+                "not given up on for one refusal",
+                "try again later, after the pause; the recipe is not at fault",
+            ) from exc
+        records.say("skill.try", host=host, result="refused", cause=type(exc).__name__, whose=verdict.whose.value)
         raise PlanEngineError(
             f"the site asks not to be read ({one_line(exc, 200)})",
             "call task.escalate with the reason cannot_be_read (resumebot switches the site off and tells the owner); "
             "never look for a way round it",
         ) from exc
     except skills.SkillError as exc:
+        records.say("skill.try", host=host, result="failed", cause=type(exc).__name__,
+                    whose=judge(exc).whose.value, status=getattr(exc, "status", None))
         raise PlanEngineError(f"the recipe read nothing: {one_line(exc, 300)}", "fix the recipe and try again") from exc
     except httpx.HTTPError as exc:
+        records.say("skill.try", host=host, result="no_answer", cause=type(exc).__name__, whose=judge(exc).whose.value)
         raise PlanEngineError(
             f"the site did not answer ({type(exc).__name__})", "try again once; if it still fails, finish off_plan",
         ) from exc
     finally:
         await fetch.close()
     postings = listing.postings
+    if not postings or records.try_said(host):  # a good try is told for a host's first three in an hour
+        records.say("skill.try", host=host, result="ok" if postings else "empty", count=len(postings),
+                    truncated=bool(listing.truncated))
     reply: dict[str, Any] = {
         "ok": True, "count": len(postings),
         "titles": [one_line(p.get("title"), TRY_TITLE_CHARS) for p in postings[:TRY_TITLES]],
         "links": [p.get("url") for p in postings[:2] if p.get("url")],
-        "truncated": bool(listing.truncated),
+        "truncated": bool(listing.truncated), "way": paging_check.way(parsed),
     }
     if listing.note:
         reply["note"] = one_line(listing.note, 300)
@@ -529,6 +640,14 @@ def _options(options: Any) -> list[dict]:
     return out
 
 
+async def _say_escalate(session: AsyncSession, project: Project, reason: str, route: str) -> None:
+    """One night line for a `task.escalate`: the site's host, the reason code and where it went (`owner`, `app_answers`,
+    `browser`, `off`). Never the scout's words."""
+    site = await session.get(Site, project.site_id) if project.site_id is not None else None
+    records.say("task.escalate", host=records.host_of(site.url if site is not None else None), reason=reason,
+                route=route)
+
+
 async def task_escalate(
     session: AsyncSession, owner: str, task_id: str, question: str, checked: list[str], reason: str,
     options: list[dict[str, Any]] | None = None, recommended: str | None = None,
@@ -559,6 +678,7 @@ async def task_escalate(
         )
     lines = _checked(checked)
     if reason in (unreadable.NEEDS_BROWSER, unreadable.CANNOT_BE_READ):
+        await _say_escalate(session, project, reason, "browser" if reason == unreadable.NEEDS_BROWSER else "off")
         return await _server_cannot_read(session, project, reason, text, lines)
     if reason == "only_you_decide":
         choices = _options(options)
@@ -572,6 +692,9 @@ async def task_escalate(
         **{f"checked_{i}": line for i, line in enumerate(lines)},
         **{f"option_{o['id']}": f"{o['label']} {o['description']}" for o in choices},
     )
+    if not await asks.owner_may_be_asked(session, project):
+        await _say_escalate(session, project, reason, "app_answers")
+        return await _answered_by_the_app(session, project, task, reason, text, lines, choices, recommended)
     before = (task.data or {}).get("escalation")
     asked_times = int((before or {}).get("count") or (1 if before else 0)) + 1  # asked again after an answer
     task.data = {**(task.data or {}), "escalation": {
@@ -586,12 +709,61 @@ async def task_escalate(
         agent_text=text,
     )
     await session.flush()
+    await _say_escalate(session, project, reason, "owner")
     key = f"escalate-{task.id}" if asked_times == 1 else f"escalate-{task.id}-{asked_times}"
+    site = await session.get(Site, project.site_id) if project.site_id is not None else None
+    name = await where._name(session, site) if site is not None else ""
+    title = one_line(text, 200)
+    if name and name.lower() not in title.lower():  # the owner reads which site and employer it is about
+        title = one_line(f"{name}: {text}", 220)
     await asks.ask_owner(
-        session, project, card=ESCALATION_CARD, key=key, title=one_line(text, 200),
-        detail=f"Looked in: {'; '.join(lines)}.", options=choices, recommended=recommended, task=task,
+        session, project, card=ESCALATION_CARD, key=key, title=title,
+        detail=f"About {name or 'a site'} ({site.url if site is not None else 'no address'}). "
+               f"Looked in: {'; '.join(lines)}.", options=choices, recommended=recommended, task=task,
     )
     return {"ok": True, "asked": "the owner", "next": "the task waits for their answer. Stop now"}
+
+
+async def _answered_by_the_app(
+    session: AsyncSession, project: Project, task: PlanTask, reason: str, text: str, lines: list[str],
+    choices: list[dict], recommended: str | None,
+) -> dict:
+    """`task.escalate` on a site the app found or made: the owner is never asked (PRD 29.2; the owner, 2026-11-26:
+    "judge if its really worth having that notification at all"). A choice (`only_you_decide`) takes the scout's own
+    recommended option, as the owner's answer would, and the task is handed out again with it. A fact or a step only
+    a person could give means the project cannot finish: it ends and the site is switched off with the reason on Where
+    to look (`unreadable.site_given_up`), with no notification. A scout that escalates the same task again after the app
+    answered it is going round in a circle (the owner's answer used to break it): the second time ends the project and
+    switches the site off too. What was asked stays on the Activity page."""
+    before = (task.data or {}).get("escalation") or {}
+    if reason != "only_you_decide" or before.get("answer"):
+        _record_activity(
+            session, project, "agent", "task_escalated",
+            f"The scout needed something only a person could give for “{one_line(task.title, 80)}”; the owner was not "
+            "asked.", agent_text=text,
+        )
+        await session.flush()
+        await unreadable.site_given_up(session, project)
+        return {"ok": True, "site_turned_off": True,
+                "next": "resumebot ended the project and switched the site off; the owner was not asked. Stop now"}
+    chosen = next(o for o in choices if o["id"] == recommended)
+    task.data = {**(task.data or {}), "escalation": {
+        "reason": reason, "question": text, "checked": lines, "options": choices, "recommended": recommended,
+        "count": 1, "asked_at": datetime.now(UTC).isoformat(),
+        "answer": {"option": chosen["id"], "label": chosen["label"], "note": None},
+    }}
+    task.status = PlanTaskStatus.todo
+    task.checked_out_by = None
+    task.checked_out_at = None
+    _record_activity(
+        session, project, "agent", "task_escalated",
+        f"The scout asked about “{one_line(task.title, 80)}” and resumebot took its recommended answer: "
+        f"{one_line(chosen['label'], 80)}.", agent_text=text,
+    )
+    await session.flush()
+    reply = {"ok": True, "answered": f"resumebot took your recommended option ({chosen['label']})",
+             "next": "the task is handed to you again with that answer. Stop now"}
+    return _wakes(reply, project, [agent_calls.Wake("answered", str(task.mode or "do"))])
 
 
 async def _server_cannot_read(
@@ -713,6 +885,7 @@ async def doc_read(session: AsyncSession, owner: str, name: str) -> dict:
             doc = {"ok": True, "name": short, "type": label, "text": text}
             if short == "site.skill":
                 doc["job_systems"] = skills.adapter_systems()
+                doc["recipe_shapes"] = skills.recipe_shapes()
             if short == "projects.plan.response":
                 doc["template_version"] = plan_template(text)["version"]
             break
@@ -768,4 +941,6 @@ async def act_complete(
         outcome, wake = await agent_calls.complete_act(
             session, project, task, conn.id, summary=summary, resolution=resolution, skill=skill,
         )
-    return _wakes({"ok": True, **outcome}, project, [wake])
+    # The stronger agent's review is one call: its session ends once it has said what it learned.
+    ends = {"end_session": True} if (task.data or {}).get("oversight") else {}
+    return _wakes({"ok": True, **outcome, **ends}, project, [wake])

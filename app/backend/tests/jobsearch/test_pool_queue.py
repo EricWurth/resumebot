@@ -23,7 +23,7 @@ from app.jobsearch.work import hours as night
 from app.jobsearch.work import session_kinds
 from app.jobsearch.writing import packets
 from tests.builders import analysis_setup, save_documents
-from tests.support import OWNER
+from tests.support import OWNER, save_settings
 
 KINDS = "/api/v1/agent-kinds"
 
@@ -282,6 +282,16 @@ async def test_the_idle_gap_ends_after_the_default_or_the_scout_missions_every_n
         mission.schedule = {"kind": "every", "hours": 8}
         await session.flush()
         assert not await pool._round_can_start(session, OWNER), "the mission's own interval is longer"
+
+
+async def test_the_idle_gap_with_no_schedule_is_the_owners_gap_between_searches_and_a_changed_one_is_the_next_read(js):
+    await _ended_round(2)
+    async with db.session_factory()() as session:
+        assert not await pool._round_can_start(session, OWNER), "two hours is inside the default four"
+    await save_settings(OWNER, idle_search_gap_hours=1)
+    async with db.session_factory()() as session:
+        assert await pool._round_can_start(session, OWNER), "the owner's one hour has passed"
+        assert await pool._idle_gap(session, OWNER) == timedelta(hours=1)
 
 
 # --- a packet is built only when the owner asks (Build now) or Go does: the pool never queues one -------------------

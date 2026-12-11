@@ -13,7 +13,7 @@ from app import db
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import record
 from app.jobsearch.models import Mission, MissionRun
-from tests.support import OWNER, load_profile
+from tests.support import OWNER, load_profile, save_settings
 
 #: The kinds the module has so far; the last commit of the move makes this `record.KINDS`.
 MOVED = [key for key in record.KINDS if missions.kind_of(key) is not None]
@@ -72,6 +72,20 @@ async def test_go_gives_a_morning_up_after_its_grace_and_starts_inside_it(js):
     assert kind.first(None).checked_at is not None, "it counts from now: made in the afternoon, it first runs next day"
 
 
+async def test_go_gives_a_morning_up_after_the_owners_minutes_and_a_changed_number_is_the_next_read(js):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await missions.ensure(session, OWNER)
+        await session.commit()
+    await save_settings(OWNER, morning_tabs_late_minutes=10)
+    async with db.session_factory()() as session:
+        go = await session.scalar(select(Mission).where(Mission.owner == OWNER, Mission.key == record.GO))
+        kind = missions.kind_of(record.GO)
+        due_at = datetime(2026, 10, 7, 6, 30, tzinfo=UTC)
+        assert await kind.hold(session, OWNER, go, due_at + timedelta(minutes=10), due_at) is None
+        assert await kind.hold(session, OWNER, go, due_at + timedelta(minutes=11), due_at) == "skip"
+
+
 def test_what_finishes_the_reads_night_is_said_with_its_limit_or_without():
     read = missions.kind_of(record.READ)
     assert read.done_when({"details_per_night": 150}) == "every known employer's board · up to 150 descriptions read"
@@ -113,7 +127,7 @@ def test_what_finishes_the_employer_researchs_night_is_said_with_its_limits_or_w
     assert research.done_when({"target": -1, "again_after_days": 1}) == (
         "every employer not researched lately · none again within 1 day")
     assert research.needs_claude and (research.agent, research.group) == ("analyst", "researcher")
-    assert research.defaults == {"target": 25, "again_after_days": 90, "finish_by": "06:45"}
+    assert research.defaults == {"target": 25, "again_after_days": 90, "finish_by": None}
     seed = research.first(None)
     assert seed.state == "paused" and seed.schedule == {"kind": "after", "mission": record.READ}
     assert seed.playbook == "jobsearch_research_employer" and seed.settings == research.defaults
@@ -129,7 +143,7 @@ def test_what_finishes_the_analysis_night_is_said_with_its_limit_or_without():
     assert analyse.done_when({"target": -1, "finish_by": "06:00"}) == "every role on deck researched · by 06:00"
     assert analyse.done_when({"target": -1}) == "every role on deck researched"
     assert analyse.needs_claude and (analyse.agent, analyse.group) == ("analyst", "researcher")
-    assert analyse.defaults == {"target": -1, "finish_by": "06:45"}
+    assert analyse.defaults == {"target": -1, "finish_by": None}
     seed = analyse.first(None)
     assert seed.state == "paused" and seed.schedule == {"kind": "after", "mission": record.SCOUT}
     assert seed.playbook == "jobsearch_analyse"
@@ -178,12 +192,21 @@ def test_the_table_is_whole():
 
     kinds = [missions.kind_of(key) for key in record.KINDS]
     assert None not in kinds, "one kind for each key (and in the page's order: `core._wired` raises when it is not)"
-    assert len(set(record.KINDS)) == len(record.KINDS) == 8
-    assert len({k.name for k in kinds}) == len({k.activity for k in kinds}) == 8
+    assert len(set(record.KINDS)) == len(record.KINDS) == 9
+    assert len({k.name for k in kinds}) == len({k.activity for k in kinds}) == 9
     assert {k.group for k in kinds} - {None} <= {a.key for a in AGENT_KINDS}
     assert {k.agent for k in kinds} <= {"scout", "analyst", None}
     assert {k.first(None).playbook for k in kinds} - {None} <= set(process.build_library().keys())
     assert {k.key for k in kinds if k.needs_claude} == {record.SCOUT, record.ANALYSE, record.RESEARCH, record.BROWSER}
+
+
+def test_follow_up_is_the_apps_own_code_on_its_grid_and_needs_no_claude_and_nothing_starts_it():
+    follow = missions.kind_of(record.FOLLOWUP)
+    assert follow.name == "Follow up" and follow.elsewhere and not follow.needs_claude
+    assert (follow.agent, follow.group, follow.defaults) == (None, None, {})
+    assert follow.done_when({}) == "every Followup needed role has its posting text or is closed"
+    assert follow.first(None).schedule == {"kind": "outside"} and follow.first(None).state == "on"
+    assert "{{" not in follow.purpose() and follow.purpose()
 
 
 async def test_ensure_makes_one_row_for_each_kind_and_a_row_of_no_kind_is_left_alone(js):
@@ -413,7 +436,7 @@ async def test_the_route_notes_the_owners_ask_by_committing_the_same_session(cli
 
 async def test_the_usage_limit_ends_a_running_night_of_the_scout_the_analysis_and_the_research_and_no_other_run(js):
     from app.jobsearch.browser import leases
-    from app.jobsearch.models import SearchRun
+    from app.jobsearch.missions import search_run
 
     async with db.session_factory()() as session:
         await _world(session)
@@ -434,8 +457,10 @@ async def test_the_usage_limit_ends_a_running_night_of_the_scout_the_analysis_an
         runs["catch_up"] = MissionRun(owner=OWNER, mission_id=analyse.id, started_by=record.IMPORT, outcome="running",
                                       summary="Starting.", started={"catch_up": {}}, started_at=now)
         session.add(runs["catch_up"])
-        search = SearchRun(owner=OWNER, status="open", started_by="manual", started_at=now)
-        session.add(search)
+        # Edited (2026-12-01, fd2314699, PRD 25.12): the search is started as the app starts one, with its process. A
+        # row with none is a process the engine does not know, which the closing writes now take for the app's own
+        # trouble and try again (the search stays open); old: the bare row was wound down.
+        search = await search_run.start_round(session, OWNER, started_by="manual")
         await session.flush()
         assert await missions.usage_limit_hit(session, OWNER, "You have hit your limit") == 3
         for key in (record.SCOUT, record.ANALYSE, record.RESEARCH):
@@ -504,7 +529,7 @@ async def test_the_list_and_the_detail_say_who_does_each_mission_and_when_its_ni
         for page in listed[:-1]:
             kind = missions.kind_of(page["key"])
             assert (page["needs_claude"], page["agent"]) == (kind.needs_claude, kind.agent), page["key"]
-            assert page["runs_elsewhere"] is (page["key"] == record.BROWSER), page["key"]
+            assert page["runs_elsewhere"] is (page["key"] in (record.BROWSER, record.FOLLOWUP)), page["key"]
             assert page["done_when"] == kind.done_when(page["settings"]), page["key"]
         by_key = {m["key"]: m for m in listed}
         assert by_key[record.SCOUT]["done_when"] == (
@@ -528,3 +553,82 @@ async def test_a_run_as_the_page_reads_it_carries_no_packets_key_since_no_missio
         entry = MissionRun(owner=OWNER, mission_id=mission.id, started_by="schedule", outcome="done", summary="",
                            started={"packets": ["old"]}, started_at=datetime.now(UTC))
         assert "packets" not in missions.run_view(entry, record.SWEEP)
+
+
+async def _read_mail_state(read_mail, step, *, owner_pause=False):
+    """Run the steps on a made mission and give back its state; `owner_pause` pauses it by hand, then connects."""
+    from app.jobsearch.actors import BY_OWNER
+
+    async with db.session_factory()() as session:
+        await missions.ensure(session, OWNER)
+        mission = (await session.scalars(select(Mission).where(Mission.key == record.READ_MAIL))).one()
+        await session.commit()
+        for name in step:
+            await getattr(read_mail, name)(session, OWNER)
+            await session.commit()
+            await session.refresh(mission)
+        if owner_pause:
+            await missions.pause(session, mission, by=BY_OWNER, why="not now")
+            await session.commit()
+            await read_mail.mailbox_connected(session, OWNER)
+            await session.commit()
+            await session.refresh(mission)
+        return mission.state
+
+
+async def test_reconnecting_a_mailbox_resumes_read_the_mail_after_the_app_paused_it_for_no_mailbox(js):
+    from app.jobsearch.missions.kinds import read_mail
+
+    async with db.session_factory()() as session:
+        await missions.ensure(session, OWNER)
+        mission = (await session.scalars(select(Mission).where(Mission.key == record.READ_MAIL))).one()
+        session.add(MissionRun(owner=OWNER, mission_id=mission.id, started_by="schedule", outcome="done"))
+        await session.commit()
+    state = await _read_mail_state(read_mail, ["mailbox_connected", "mailbox_removed", "mailbox_connected"])
+    assert state == "on"
+
+
+async def test_a_mailbox_connected_leaves_read_the_mail_paused_when_the_owner_paused_it_by_hand(js):
+    from app.jobsearch.missions.kinds import read_mail
+
+    assert await _read_mail_state(read_mail, ["mailbox_connected"], owner_pause=True) == "paused"
+
+
+async def test_a_first_connection_on_a_fresh_install_turns_read_the_mail_on(js):
+    from app.jobsearch.missions.kinds import read_mail
+
+    assert await _read_mail_state(read_mail, ["mailbox_connected"]) == "on"
+
+
+async def test_the_apply_tabs_morning_is_late_from_the_moment_its_drawn_start_came_not_from_the_top_of_the_hour(
+        js, monkeypatch):
+    """The audit of 2.48.0 (PRD 25.14): the lateness counted from the top of the hour, so a start drawn 35 minutes in
+    was skipped as late with a 10-minute grace. It counts from the drawn due time."""
+    from app.jobsearch.missions import start_offset
+    from tests.support import EVERY_HOUR
+
+    monkeypatch.setattr(start_offset, "draw", lambda: 35)
+    seen: list = []
+    kind = missions.kind_of(record.GO)
+    real = kind.hold
+
+    async def hold(session, owner, mission, now, due_at):
+        answer = await real(session, owner, mission, now, due_at)
+        seen.append((now, due_at, answer))
+        return "wait"  # start nothing: only what the pass asks of the kind is under test
+
+    monkeypatch.setattr(kind, "hold", hold)
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await session.commit()
+    await save_settings(OWNER, morning_tabs_late_minutes=10, **EVERY_HOUR)
+    top = datetime(2026, 11, 25, 6, tzinfo=UTC)
+    async with db.session_factory()() as session:
+        await missions.ensure(session, OWNER)
+        go = await session.scalar(select(Mission).where(Mission.owner == OWNER, Mission.key == record.GO))
+        go.state, go.checked_at = "on", top - timedelta(days=1)
+        await session.commit()
+        await missions.schedule_pass(session, OWNER, now=top + timedelta(minutes=36))
+        assert seen[-1] == (top + timedelta(minutes=36), top + timedelta(minutes=35), None), "one minute late: starts"
+        await missions.schedule_pass(session, OWNER, now=top + timedelta(minutes=50))
+        assert seen[-1][2] == "skip", "15 minutes after the due moment is later than the 10 allowed"

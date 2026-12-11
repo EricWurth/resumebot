@@ -18,10 +18,11 @@ from app.jobsearch.models import Opportunity, StageMove
 from app.jobsearch.pipeline import board, quiet
 from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.pipeline import row as role_row
+from app.jobsearch.profile import schema as profile_schema
 from tests.builders import counted
 from tests.jobsearch.test_go_checks import _add, _roles, _trail, fixture_internet, role
 from tests.jobsearch.test_go_posting_match import POSTING, SOURCE, TITLE
-from tests.support import OWNER, load_profile
+from tests.support import OWNER, load_profile, save_settings
 
 SITE = "https://careers.example.test"
 READY, SECOND = stages.READY_TO_LAUNCH, stages.SECOND_IMPRESSION
@@ -69,15 +70,10 @@ async def test_a_role_whose_posting_is_gone_leaves_ready_to_launch_with_its_reas
         "Checked on entering Ready to Launch: the posting is still open."], "only the open one says it is open"
 
 
-async def test_a_page_code_cannot_read_is_the_browsers_item_and_no_chrome_is_started_by_the_turn(js, monkeypatch):
+async def test_a_page_code_cannot_read_is_the_browsers_item(js, monkeypatch):
     """Old (2026-11-06, first build): a page that code could not tell about (`UNKNOWN`) was the browser's item too. New
     (docs/PRD.md 24.16): only a page that refuses the app or is a job board's (`UNREADABLE`) is."""
     monkeypatch.setattr(polite, "make", fixture_internet())
-
-    async def no_chrome() -> str:
-        raise AssertionError("the turn starts no Chrome: the browser's own item looks")
-
-    monkeypatch.setattr(go_checks, "start_browser", no_chrome)
     await _add(role("blocked", **at("blocked")))
     assert await _check() == 1
     got = await _roles()
@@ -106,14 +102,15 @@ async def test_a_page_the_app_could_not_tell_about_is_left_to_launch_and_never_s
         assert await go_checks.browser_checks(session, OWNER) == [], "no browser read is queued"
     assert await _check() == 0
     now = datetime.now(UTC)
+    within = timedelta(hours=profile_schema.POSTING_CHECK_FRESH_HOURS)
     assert not go_checks._fresh(Opportunity(go_check=go_checks.UNCLEAR, go_checked_at=now), now,
-                                go_checks.CHECKED_WITHIN), "Go does not take it as its own check: it looks itself"
+                                within), "Go does not take it as its own check: it looks itself"
 
 
 async def test_a_call_checks_a_deck_of_entries_at_most_and_the_next_takes_the_rest(js, monkeypatch):
     """Old: every entry was read in one step, each page up to 20 seconds, while the step held the pipeline's turn. New:
-    `ENTRIES_PER_CHECK` roles a call (in id order)."""
-    monkeypatch.setattr(go_checks, "ENTRIES_PER_CHECK", 2)
+    the owner's `postings_per_check` roles a call (in id order)."""
+    await save_settings(OWNER, postings_per_check=2)
     asked: list[str] = []
     monkeypatch.setattr(polite, "make", fixture_internet(asked))
     await _add(*(role(f"live{n}", **at("live")) for n in range(5)))
@@ -125,11 +122,11 @@ async def test_a_call_checks_a_deck_of_entries_at_most_and_the_next_takes_the_re
 
 async def test_the_turn_goes_on_to_the_rest_of_the_entries_and_asks_for_the_next_turn_when_it_stops_short(
         js, monkeypatch):
-    monkeypatch.setattr(go_checks, "ENTRIES_PER_CHECK", 1)
     monkeypatch.setattr(polite, "make", fixture_internet())
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
         await session.commit()
+    await save_settings(OWNER, postings_per_check=1)
     await _add(*(role(f"deck{n}", status=SECOND, **counted(), fit_breakdown={"math": 1, "percent": 50, "asks": []},
                       **at("live")) for n in range(4)))
     async with db.session_factory()() as session:
@@ -236,7 +233,7 @@ async def test_the_turn_checks_a_role_the_deck_just_put_in_ready_to_launch(js, m
 
 def test_go_takes_none_of_the_entry_checks_as_its_own_since_they_never_read_the_mail():
     now = datetime.now(UTC)
-    within = go_checks.CHECKED_WITHIN
+    within = timedelta(hours=profile_schema.POSTING_CHECK_FRESH_HOURS)
     for held in (go_checks.ENTERED, go_checks.LOOKING):
         assert not go_checks._fresh(Opportunity(go_check=held, go_checked_at=now), now, within), held
     assert go_checks._fresh(Opportunity(go_check=go_checks.BROWSER, go_checked_at=now), now, within)

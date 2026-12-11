@@ -9,11 +9,10 @@ from sqlalchemy import select
 
 from app import db
 from app.agents import roster
-from app.jobsearch.models import Opportunity, Packet
+from app.jobsearch.models import Packet
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.documents import Documents
 from app.jobsearch.writing import packets
-from app.models.work import Task
 from tests.builders import (
     ABOUT,
     FACTS_CLEAN,
@@ -60,25 +59,6 @@ async def test_a_packet_needs_a_master_resume_and_one_is_written_at_a_time(js):
     await _start(role_id)
     with pytest.raises(packets.PacketError, match="being written already"):
         await _start(role_id)
-
-
-async def test_a_packet_is_written_to_ready_and_the_role_is_marked_packet_complete(js):
-    role_id = await packet_setup()
-    packet_id = await _start(role_id)
-    await write_packet()
-    async with db.session_factory()() as session:
-        packet = await session.get(Packet, uuid.UUID(packet_id))
-        role = await session.get(Opportunity, role_id)
-        tasks = (await session.scalars(select(Task).where(Task.kind == "read_packet"))).all()
-    assert packet.status == "ready" and all(c["ok"] for c in packet.checks if c["blocking"])
-    printed = packet.resume["roles"][0]
-    assert (printed["employer"], printed["title"], printed["start"]) == ("Northwind Labs", "Senior Manager", "2022")
-    assert packet.resume["name"] == "Pat Example" and packet.resume["education"][0]["degree"] == "MS in Leadership"
-    # the app prints the contact line itself (the writer was never handed it)
-    assert packet.resume["contact"] == ["Oakfield, ST", "555-010-0199", "pat@example.test"]
-    assert packet.comp["ask"] > 0
-    assert role.status == "second_impression" and role.packet_complete is True, "a packet moves no role: Go does"
-    assert tasks == [], "no read-the-packet task: a packet that passes is ready (path 23.2)"
 
 
 def test_a_bullet_missing_its_full_stop_gets_one_and_a_sentence_that_ends_in_a_question_mark_is_left_alone():

@@ -11,6 +11,8 @@ from app.db import ReadSession, Session
 from app.errors import NotFound
 from app.jobsearch.pool import budget, cost_report
 from app.jobsearch.pool import core as pool
+from app.jobsearch.profile import agent_models
+from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import engine_calls
 from app.settings import settings
 
@@ -37,6 +39,13 @@ async def _listing() -> list[dict]:
 @router.get("/agent-kinds")
 async def agent_kinds(session: ReadSession) -> list[dict]:
     return await pool.listing(session, settings.owner)
+
+
+@router.get("/agent-kinds/models")
+async def agent_models_listing(session: ReadSession) -> dict:
+    """The model and effort each kind of agent runs on (Agent Settings): the choices, the defaults, and the owner's.
+    They are saved with the rest of Settings (`PUT /profile/settings`, the key `agent_models`)."""
+    return agent_models.listing((await profile_store.current(session, settings.owner)).settings)
 
 
 class ActiveSessionsIn(BaseModel):

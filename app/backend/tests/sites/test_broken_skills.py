@@ -17,7 +17,7 @@ from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher, Refused
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions.kinds import scout
-from app.jobsearch.models import Mission
+from app.jobsearch.models import Employer, Mission
 from app.jobsearch.postings import index as postings
 from app.sites import autostart, escalation, projects, skills, where, where_view
 from app.sites.models import PlanTask, Project, Site, SiteSkill
@@ -85,7 +85,11 @@ async def _state(session, site):
 
 
 async def _read(session):
-    return await actions.read_boards(session, None, {"owner": OWNER})
+    read = await actions.read_boards(session, None, {"owner": OWNER})
+    # the read's two parts write in sessions of their own, so the employers this session holds are stale
+    for held in [o for o in session.identity_map.values() if isinstance(o, Employer)]:
+        await session.refresh(held)
+    return read
 
 
 async def _scout_mission(session) -> Mission:
@@ -144,27 +148,33 @@ async def test_a_read_that_breaks_a_skill_retires_it_and_only_the_next_scout_mis
         assert await scout.start_sites(session, OWNER) == [], "and while it is open, no second one"
 
 
-async def test_a_read_that_returns_nothing_where_it_had_roles_or_is_refused_retires_the_skill(js, board):
-    board.answers = {"echo": [3, 0], "foxtrot": [3, Refused("foxtrot.example refused the request (403)")]}
+async def test_a_read_that_returns_nothing_where_it_had_roles_retires_the_skill_and_a_first_refusal_does_not(js, board):
+    # a third site of the same job system keeps reading: one pass never retires a whole system's skills (PRD 29.4)
+    board.answers = {"echo": [3, 0], "foxtrot": [3, Refused("foxtrot.example refused the request (403)")],
+                     "whiskey": [3, 3]}
     async with db.session_factory()() as session:
-        world = await _watched(session, "Echo", "Foxtrot")
+        world = await _watched(session, "Echo", "Foxtrot", "Whiskey")
+        world.pop("Whiskey")
         await _read(session)
         for employer in world.values():
             assert (await skills.current_skill(session, (await _site(session, employer)).id)).version == 1
         second = await _read(session)
         assert {f["employer"]: f["kind"] for f in second["faults"]} == {"Echo": "empty", "Foxtrot": "refused"}
-        for employer in world.values():
-            site = await _site(session, employer)
-            assert await skills.current_skill(session, site.id) is None and await _state(session, site) == "waiting"
+        echo = await _site(session, world["Echo"])
+        assert await skills.current_skill(session, echo.id) is None and await _state(session, echo) == "waiting"
+        # a refusal with no stop for good behind it is a pause (PRD 29.4): the skill stays
+        foxtrot = await _site(session, world["Foxtrot"])
+        assert (await skills.current_skill(session, foxtrot.id)).version == 1
         made = await autostart.ensure_projects(session, OWNER, limit=3, by_switch=True)
-        assert sorted(p.title for p in made) == ["Read echo.example.test", "Read foxtrot.example.test"]
+        assert sorted(p.title for p in made) == ["Read echo.example.test"]
 
 
 async def test_five_sites_a_night_start_their_projects_and_the_rest_wait_for_the_next_night(js, board):
     names = ("Golf", "Hotel", "India", "Juliet", "Kilo", "Lima", "Mike", "Oscar")
-    board.answers = {n.lower(): [adapters.AdapterError("changed shape")] for n in names}
+    board.answers = {n.lower(): [adapters.AdapterError("changed shape")] for n in names} | {"papa": [3]}
     async with db.session_factory()() as session:
-        world = await _watched(session, *names)
+        world = await _watched(session, *names, "Papa")  # a ninth site of the system reads: not the whole system
+        world.pop("Papa")
         assert (await _read(session))["failed"] == 8
         for employer in world.values():
             assert await skills.current_skill(session, (await _site(session, employer)).id) is None
@@ -214,3 +224,73 @@ async def test_only_a_skill_in_force_on_a_switched_on_site_is_retired_and_other_
         project = await projects.create_project(
             session, OWNER, (await _site(session, world["Mike"])).id, "Read it", "Read it", created_by="you")
         assert project.id and await autostart.ensure_projects(session, OWNER, by_switch=True) == []
+
+
+def test_a_failure_of_the_apps_own_is_no_answer_of_the_sites_and_breaks_no_skill():
+    """A read that fails for the app's reason (a busy database, a lock wait, a cancelled read, a closed instance, an
+    engine restart) says nothing about the site (docs/PRD.md 29.4; found 2026-11-23: a read ended on `NotWaiting`
+    and 65 skills were retired in the same second)."""
+    import asyncio
+
+    from process_engine.errors import NotWaiting
+    from sqlalchemy.exc import OperationalError
+
+    from app.errors import Busy
+
+    own = [Busy(), NotWaiting("this instance has already cancelled"), asyncio.CancelledError(), TimeoutError(),
+           OperationalError("insert", {}, Exception("database is locked")), ConnectionResetError("reset")]
+    for exc in own:
+        kind = postings.fault_kind(exc)
+        assert kind not in postings.BREAKS, f"{type(exc).__name__} is the app's own failure, not the site's answer"
+
+
+def test_a_host_that_is_already_stopped_is_no_new_answer_and_breaks_no_skill():
+    """The app's own record had stopped the host before this read asked it anything (`polite._page`): no refusal came
+    back tonight, so the skill that works stays (found 2026-11-23: 55 skills of one job system retired on one stop)."""
+    assert issubclass(polite.Stopped, Refused), "every reader that ends a read on a Refused ends it on this"
+    assert postings.fault_kind(polite.Stopped("a.example is stopped: a bot check")) == "network"
+    assert postings.fault_kind(Refused("a.example refused the request (403)")) == "refused", "a real 403 still breaks"
+
+
+async def test_a_pass_that_would_retire_every_skill_of_a_job_system_retires_none_of_them(js, board):
+    """One failed pass never retires a whole job system's skills (docs/PRD.md 29.4): a site's own change shows on that
+    site, so the same fault on every site of a system is the pass's or the system's, not theirs."""
+    board.answers = {"alpha": [adapters.AdapterError("The board changed shape")],
+                     "bravo": [adapters.AdapterError("The board changed shape")]}
+    async with db.session_factory()() as session:
+        world = await _watched(session, "Alpha", "Bravo")
+        sites = {n: await _site(session, e) for n, e in world.items()}
+        read = await _read(session)
+        assert [f["kind"] for f in read["faults"]] == ["shape", "shape"]
+        for name in world:
+            assert (await skills.current_skill(session, sites[name].id)).version == 1, f"{name} keeps its skill"
+
+
+async def test_a_job_systems_skills_of_sites_the_pass_cannot_read_do_not_count_as_still_in_force(js, board):
+    """The sixth site of a system is switched off, so the pass read five and all five broke: that is the whole of what
+    was read, so none is retired (site-learning-10; the guard counted the unread sixth and retired all five)."""
+    names = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
+    board.answers = {n.lower(): [adapters.AdapterError("The board changed shape")] for n in names[:5]}
+    async with db.session_factory()() as session:
+        world = await _watched(session, *names)
+        sites = {n: await _site(session, e) for n, e in world.items()}
+        sites["Foxtrot"].on = False
+        await session.flush()
+        read = await _read(session)
+        assert [f["kind"] for f in read["faults"]] == ["shape"] * 5
+        for name in names:
+            assert (await skills.current_skill(session, sites[name].id)).version == 1, f"{name} keeps its skill"
+
+
+async def test_a_pause_of_the_apps_own_connection_is_no_answer_of_the_site_and_retires_no_skill(js):
+    """Three pings of different sites failed (`light_check`): nothing was read and no host refused, so the skill that
+    works stays (found 2026-12-01 night diagnosis: a light-check pause retired 68 skills the night before)."""
+    assert issubclass(polite.OwnConnectionDown, Refused)
+    exc = polite.OwnConnectionDown("this app's own connection looks down")
+    assert postings.fault_kind(exc) == "network" and postings.fault_kind(exc) not in postings.BREAKS
+    async with db.session_factory()() as session:
+        world = await _watched(session, "Oscar")
+        site = await _site(session, world["Oscar"])
+        fault = {"employer_id": str(world["Oscar"].id), "employer": "Oscar", "kind": postings.fault_kind(exc)}
+        assert await where.retire_broken(session, OWNER, [fault]) == []
+        assert (await skills.current_skill(session, site.id)).version == 1

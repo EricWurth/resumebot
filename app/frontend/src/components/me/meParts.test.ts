@@ -1,5 +1,6 @@
 import type { Resume, Writing } from "../../api/types/me";
 import { QA_PART, linesOf, preview, pruneResume, pruneWriting, settle, withStyleSwitch, wordCount } from "./meParts";
+import { WRITING_SETTINGS } from "./writingSettingsFixture";
 
 describe("linesOf", () => {
   it("counts a line for each break and one for each 80 characters, and nothing for nothing", () => {
@@ -62,6 +63,23 @@ describe("pruneResume", () => {
     education: [], projects: [], awards: [], notes: [{ id: "n", text: "kept", source: "" }],
   };
 
+  it("keeps a role with no title and no employer that holds a bullet or other text, and drops a fully blank one (resume-r2-3)", () => {
+    const blank = resume.roles[0];
+    const withBullet = { ...blank, id: "~new-20", bullets: [{ id: "~new-21", text: "Ran the office", group: "", note: "" }] };
+    const withDates = { ...blank, id: "~new-22", start: "2012", end: "2015" };
+    const withTool = { ...blank, id: "~new-23", tools: ["Visio"] };
+    const withEvidence = { ...blank, id: "~new-24", evidence: [{ id: "~new-25", title: "Deck", text: "" }] };
+    const out = pruneResume({ ...resume, roles: [blank, withBullet, withDates, withTool, withEvidence] });
+    expect(out.roles).toHaveLength(4);
+    expect(out.roles[0].bullets.map((b) => b.text)).toEqual(["Ran the office"]);
+    for (const r of out.roles) expect(r.id).toMatch(/^[a-z0-9][a-z0-9-]*$/);
+  });
+
+  it("settles an added summary variant's id and drops a blank one (resume-r3-1)", () => {
+    const out = pruneResume({ ...resume, summary_variants: [{ id: "v", text: "Kept", note: "" }, { id: "~new-30", text: "Fresh words here", note: "" }, { id: "~new-31", text: " ", note: "" }] });
+    expect(out.summary_variants.map((v) => v.id)).toEqual(["v", "fresh-words-here"]);
+  });
+
   it("leaves out lines that were added and never written, and keeps everything else as it was", () => {
     const out = pruneResume(resume);
     expect(out.achievements.map((a) => a.id)).toEqual(["did-it"]);
@@ -77,7 +95,7 @@ describe("pruneResume", () => {
 describe("pruneWriting: the rules for the resume and the cover letter", () => {
   const empty = {
     voice_rules: [], ats_rules: [], interview_rules: [], resume_global: [], resume_header: [], resume_summary: [], resume_competencies: [],
-    resume_achievements: [], resume_experience: [], resume_education: [], role_rules: {}, page_margin_inches: null,
+    resume_achievements: [], resume_experience: [], resume_education: [], role_rules: {}, page_margin_inches: null, ...WRITING_SETTINGS,
     letter_global: [], letter_header: [], letter_greeting: [], letter_opening: [], letter_body: [], letter_closing: [], letter_signoff: [],
     letter_role_rules: {}, banned: [], legacy_patterns: [], review_steps: [], drift_patterns: [], review_flags: [], humanizing: [],
     style_off: [], credentials: [], notes: [],

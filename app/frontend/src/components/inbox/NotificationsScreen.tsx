@@ -13,6 +13,8 @@ import { asksToday, needsYou, useInbox, useInboxStore } from "../../state/inboxS
 import GrowingText from "../primitives/GrowingText";
 import { AgentIcon, AskIcon, BellIcon, CheckIcon } from "../focus/icons";
 import { FactStrip, ListHead, Pane, PaneHead, Rail, RailEntry, RailGroup, Row } from "../focus/parts";
+import MailLookback from "./MailLookback";
+import MailTabs from "./MailTabs";
 import { agentItems, linkTo, matching, needsItems, noteItems, ordered, PARTS, pastItems, putOffWords, shortAge, type Item } from "./model";
 
 /** How long a folded row takes to leave (the Pipeline's roll). */
@@ -306,6 +308,8 @@ export default function NotificationsScreen() {
               </button>
             </p>
           )}
+          {part === "notifications" && <MailLookback />}
+          {part === "notifications" && <MailTabs />}
         </ListHead>
         {loading ? (
           <p className="fi-empty">Loading…</p>

@@ -4,9 +4,9 @@ was last imported and no longer read).
 
 `opportunities` holds the tracker's 25 columns (snake_case here, the tracker's own names on export: `tracker.py`)
 and four more: `screened_out_reason`, `source_run`, `origin` (`tracker` for a row imported from the owner's
-spreadsheet, `scout` for one a search found, `owner` for a job the owner added by its link) and `posted` (the
-posting's own date when the scout could read it, else the age is counted from `found`). `match_key` (lowercased
-`company|title`) is unique per owner: the same role
+spreadsheet, `scout` for one a search found, `owner` for a job the owner added by its link, `email` for a role a
+mail made) and `posted` (the posting's own date when the scout could read it, else the age is counted from `found`).
+`match_key` (lowercased `company|title`) is unique per owner: the same role
 on two boards is one role, whichever board it came from. Whether a role is one the owner already has is asked wider than
 that key, of the company and title in any writing and of the posting's link (`same_role.py`).
 """
@@ -29,6 +29,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -40,6 +41,7 @@ from sqlalchemy import (
     func,
     inspect,
     or_,
+    select,
     text,
     true,
 )
@@ -52,6 +54,7 @@ from app import jsonsql
 from app.database import Base, one_of
 from app.jobsearch.stages import (
     ACTIVE_DISCUSSION,
+    APPLIED,
     ENDED,
     FIRST_IMPRESSION,
     FOLLOWUP_NEEDED,
@@ -86,7 +89,6 @@ from app.jobsearch.states import (
     StartedBy,
     StopGate,
     StopStep,
-    TabKind,
     TagJobStatus,
 )
 from app.sites import registry
@@ -117,12 +119,26 @@ def _owner_day_of(column: str):
 STATUSES = STAGES
 
 ORIGIN_TRACKER, ORIGIN_SCOUT, ORIGIN_OWNER = "tracker", "scout", "owner"
+#: A role a mail made (`mail/create.py`, docs/PRD.md path 57): an interview, a confirmation, an offer or a
+#: recruiter wrote about a job the app did not have. Its source is the mail (`Opportunity.board` says "Email" and the
+#: mail row names the role) until the app finds the employer's own posting. Not the owner's own data (`OWN_ORIGINS`): it
+#: is read like any find, though the noise rule leaves it open (`postings/noise.py`).
+ORIGIN_EMAIL = "email"
 #: The origins of a role that is the owner's own data (imported from their tracker, or added by their link): the app
 #: never closes such a role as noise.
 OWN_ORIGINS = (ORIGIN_TRACKER, ORIGIN_OWNER)
 #: The employer of a role the owner added by pasting its link (`add_link.py`) until research reads the posting and names
 #: it (`analysis.submit`): the role's title is the link meanwhile. It is not an employer, and no record is made for it.
 ADDED_LINK = "Added link"
+
+
+#: The expressions of `ix_js_opportunities_owner_read` (migration 0215), written as the statements write them
+#: (`jsonsql`, `analysis.graded_something`): SQLite uses an expression index only for the same text.
+READ_GRADED_REQUIRED = "(coalesce(json_extract(analysis, '$.required'), '[]') != '[]')"
+READ_GRADED_PREFERRED = "(coalesce(json_extract(analysis, '$.preferred'), '[]') != '[]')"
+READ_GRADED_DUTIES = "(coalesce(json_extract(analysis, '$.responsibilities'), '[]') != '[]')"
+READ_PLACE = "CAST(json_extract(analysis, '$.place') AS VARCHAR)"
+READ_WHERE = "analysis_state = 'done' AND CAST(json_extract(analysis, '$.deck_read') AS BOOLEAN) IS 1"
 
 
 class Opportunity(Base):
@@ -145,6 +161,12 @@ class Opportunity(Base):
               "queue_day", "created_at", "id"),
         # Covers the employer merge pass's counts and "via" reads, which need only these columns (0157).
         Index("ix_js_opportunities_owner_employer_company", "owner", "employer_id", "company"),
+        # Covers the Employers open count, which needs the status too (0187).
+        Index("ix_js_opportunities_owner_employer_status", "owner", "employer_id", "status"),
+        # The roles that take their text from a posting, by the posting (migration 0208): what deleting a posting asks
+        # (`postings/text.py`, `delete_posting`), 73 times in one employer merge; it read every role each time.
+        Index("ix_js_opportunities_text_posting", "owner", "text_posting_id",
+              sqlite_where=text("text_posting_id IS NOT NULL"), postgresql_where=text("text_posting_id IS NOT NULL")),
         Index("ix_js_opportunities_owner_ranked_number", "owner", text("queue_points DESC"),
               sqlite_where=text("status IN ('first_impression', 'second_impression', 'ready_to_launch')")),
         Index("ix_js_opportunities_owner_queue_until", "owner", "queue_until",
@@ -155,6 +177,19 @@ class Opportunity(Base):
         Index("ix_js_opportunities_owner_search", "owner", text("created_at DESC"), "id", "title", "company",
               "location", "screened_out_reason", "status", "ended_reason",
               sqlite_where=text("owner <> ''"), postgresql_where=text("owner <> ''")),
+        # The links of every kept role, newest first (migration 0192): where Where to look finds a role was found, so
+        # that read is covered and reads no role row (`sites/where_view.py`, `roles_by_source`).
+        Index("ix_js_opportunities_owner_links", "owner", "status", text("created_at DESC"), "id", "board_url", "url",
+              "apply_url", sqlite_where=text("owner > ''"), postgresql_where=text("owner > ''")),
+        # What the turn asks of a read role's research without parsing it (migration 0215): whether it graded
+        # something of the posting and the place the analyst stated, from the index alone
+        # (`research/analysis.graded_something`, `deck_read_flag`, `pipeline/placement._place_said`). The index holds
+        # each expression as the statements write it.
+        Index("ix_js_opportunities_owner_read", "owner", "id", text(READ_GRADED_REQUIRED), text(READ_GRADED_PREFERRED),
+              text(READ_GRADED_DUTIES), text(READ_PLACE), sqlite_where=text(READ_WHERE)),
+        # The roles whose posting the app gave up on (migration 0215), about twenty of 77,000 (`posting_still_sought`).
+        Index("ix_js_opportunities_owner_not_found", "owner", "analysis_state",
+              sqlite_where=text("json_extract(analysis, '$.posting_not_found') IS NOT NULL")),
         one_of("js_opportunities", "status", STATUSES),
         one_of("js_opportunities", "screened_out_by", StopGate),
         one_of("js_opportunities", "screened_out_step", StopStep),
@@ -224,6 +259,11 @@ class Opportunity(Base):
     #: The posting's text as it was read, kept after the posting comes down, and when it was read.
     description: Mapped[str | None] = mapped_column(Text)
     description_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: The posting whose current cleansed copy is this role's text, once the role's own `description` is cleared
+    #: because it repeated that copy (`postings/text.py`: `has_text` asks `bool(description) or text_posting_id`). No
+    #: foreign key, like `JobPosting.current_cleansed_id`: a posting that is deleted leaves a pointer to nothing, and a
+    #: pointer to nothing is no text. None for a role that holds its own description.
+    text_posting_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     #: Whose copy the description is, when it is not the posting's own source's text (the owner, 2026-11-05, docs/PRD.md
     #: 48.14 f): `board` when the employer's own posting could not be read and a job board's copy of it stands in
     #: (the board's copy hook). None for every other description. The employer's text, when it comes, replaces a
@@ -239,6 +279,10 @@ class Opportunity(Base):
     #: When a session first took the role from the analyst's line (jobs.analysis): the stuck sweep's clock for a role
     #: that is with the analyst. None while it waits in line, however long (`analysis.settle_stuck`).
     analysis_claimed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: The asks the owner said yes to on this role's role page (docs/PRD.md 43.11): the normalized text of each AI-aimed
+    #: posting ask he chose to include (`pipeline/posting_asks.normalize`). Kept here, not in `analysis`, because a new
+    #: research writes the whole `analysis` dict again. None or empty: no yes.
+    posting_asks_yes: Mapped[list | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
     analysed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     #: The versions of the inputs the research was made from, kept when it was taken (`staleness.stamp_analysis`):
     #: {resume, criteria, gates, scoring, instructions}, each the version in force then. None for research kept before
@@ -263,6 +307,12 @@ class Opportunity(Base):
     #: board's move; `quiet.py`, a rule's move) and by the stage's own default (`stages.default_end_reason`) for a move
     #: made by anything else.
     ended_reason: Mapped[str | None] = mapped_column(String(20))
+    #: The packet the application sent: set once, when the role first moves to Applied (`_record_stage_moves`), to the
+    #: newest packet then Ready, else the newest Replaced; empty when it had none. The outcome read compares what wrote
+    #: it (`Packet.writer`). The packet's row going away empties it. (The owner, 2026-12-02.)
+    applied_packet_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("js_packets.id", ondelete="SET NULL", name="fk_js_opportunities_applied_packet_id",
+                         use_alter=True), index=True)
 
     # --- path 32 ---
     #: The job board link the role was found at (any job board, or any site in Where to look), kept for good, even
@@ -286,8 +336,8 @@ class Opportunity(Base):
     source_url: Mapped[str | None] = mapped_column(Text)
     source_kind: Mapped[str | None] = mapped_column(String(10))
     sourced_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
-    #: Why the browser gave up on this role after its tries (`browser_pace.TRIES`: "no posting on the employer's site"),
-    #: shown on its card while it stays where it is; None while the browser is still trying, or never had to.
+    #: Why the browser gave up on this role after the owner's `unreadable_tries` ("no posting on the employer's
+    #: site"), shown on its card while it stays where it is; None while the browser is still trying, or never had to.
     browser_note: Mapped[str | None] = mapped_column(Text)
     #: What the gate-facts step read of the role's posting before anyone was paid to analyse it (`gate_facts.py`): the
     #: fingerprint of what it read, the facts it took (place, way of working, posted pay, travel, the employer the
@@ -431,13 +481,16 @@ def posting_still_sought() -> ColumnElement[bool]:
 #: The key of `Opportunity.analysis` that says the deck has picked a followed-board role for its employer's posting to
 #: be looked up (the owner, 2026-11-05, docs/PRD.md 32.3): a role in First Impression that holds the board's text and no
 #: source, which the walk of the best estimates passed (`pipeline/deck._decide`). It is a place in line for the
-#: browser's source item, never a place in line for a read: a role is marked `line.READ_NEXT` only once it is
+#: browser's source item, never a place in line for a read: a board role is marked `line.READ_NEXT` only once it is
 #: Sourced, and the deck's turn takes this mark off when it is. Like `READ_NEXT` it lives in the role's research and
 #: goes with the next research that is taken.
 SOURCE_NEXT = "source_next"
 
 #: What `Opportunity.description_from` says of a description that is a job board's copy of the posting.
 DESCRIPTION_BOARD = "board"
+#: What `Opportunity.description_from` says of a description the owner pasted from the posting (`role.add`, docs/PRD.md
+#: 24.10a): the posting's own text, kept as the owner gave it. (The column is a String(10); SQLite does not cut it.)
+DESCRIPTION_OWNER_PASTE = "pasted"
 #: What `Opportunity.source_kind` says of a role Sourced to a job board's own posting of it because the employer's could
 #: not be read (the board's copy hook, `registry.board_reader("copy")`): a source the role will leave when the
 #: employer's posting comes. Not `board` itself, which says the board's own listing is the only posting (an Easy Apply).
@@ -539,13 +592,18 @@ def wants_sourcing() -> ColumnElement[bool]:
     either); a role in Followup needed (2026-11-03): it has no usable text of its posting, so it is never ranked or
     put on deck, and its original posting is where its text is; and a followed-board role in First Impression that the
     deck has picked for its employer's posting to be looked up (`SOURCE_NEXT`, 2026-11-05): it holds the board's text,
-    which ranks it, and Sonnet reads the employer's, so the posting is looked for at the read-next mark and not before.
+    which ranks it, and Sonnet reads the employer's, so the posting is looked for at the read-next mark and not before;
+    and any First Impression role carrying the read-next mark (`line.READ_NEXT`) that is not Sourced (the owner,
+    2026-11-25: a marked role could not be read, and was sourced only at the nightly sweep, 16 hours later on average).
     Every role in Followup needed is here: `chase.wanted` leaves out the ones too old to be worth the chase (the owner,
     2026-11-04), which SQL cannot, as a role's age is worked out from its postings. Whether it is Sourced already, and
     has a link to open, are the caller's to ask."""
     first = and_(read_first(), Opportunity.status.in_(PRE_APPLY))
     looked_up = and_(source_next_marked(), on_followed_board())
-    return or_(Opportunity.status.in_((SECOND_IMPRESSION, FOLLOWUP_NEEDED)), first, looked_up)
+    from app.jobsearch.research import line  # it reads this module
+
+    return or_(Opportunity.status.in_((SECOND_IMPRESSION, FOLLOWUP_NEEDED)), first, looked_up,
+               and_(line.marked_next(), Opportunity.sourced_at.is_(None)))
 
 
 def posting_of_a_role_given_up() -> ColumnElement[bool]:
@@ -655,6 +713,10 @@ class Packet(Base):
     instance_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
     written_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: What wrote this version, kept once (the owner, 2026-12-02: the outcome read): `files` (each instruction file and
+    #: template the writer's seats are sent, `kind/name` -> sha and version in force), `app` (the app's version) and,
+    #: once filed, `models` (seat element -> model). `{}` for a packet made before the stamp.
+    writer: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict, server_default="{}")
 
 
 #: How an employer works, as its postings and policy say.
@@ -697,6 +759,9 @@ class Employer(Base):
     ai_native: Mapped[bool | None] = mapped_column(Boolean)
     #: Dated events: [{kind: "layoff" | ..., date: "YYYY-MM", note, source}].
     events: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    #: The employer's own stated mission and values, as research quoted them from its own site:
+    #: {mission?, values: [{name, definition?}]}. None until found (docs/PRD.md 36.2).
+    values: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
     #: On the owner's watchlist: its own careers page is checked directly.
     #: Roles from this employer are gated out (the owner's switch on its page), with the owner's reason and when.
     gated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
@@ -724,6 +789,9 @@ class Employer(Base):
     #: fingerprint no longer matches; between those nights it is asked only for what is new (docs/PRD.md 39.5, 39.24).
     read_full_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     read_asked: Mapped[str | None] = mapped_column(String(40))
+    #: The validator a job system's host sent with this board's list (`{url, etag, modified, at}`): sent back the next
+    #: nights until the next full read, so a host that says "not modified" sends nothing (docs/PRD.md 28.8b).
+    read_validator: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
     #: Where each fact came from: {field: {source, at, by}}. Beside the facts, the app's marks of its dealings with the
     #: scout (`doors/tools.py`): `board_asked` {at}, when the scout answered for its job board (the mark stands until
     #: the app's reading of the employer's site fails for good: `employers.core.ask_scout_again`), and `board_offered`
@@ -848,29 +916,6 @@ class HandOut(Base):
     taken_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
 
 
-class OpenTab(Base):
-    """A tab the app's Chrome has open for the app (docs/PRD.md path 52, `browser/tabs.py`): its DevTools target id,
-    whose it is (a browser session's id, a code job's name, or `go`), the kind, the role of a Launch tab, and when it
-    was opened. The bridge and the app's own code write a row when a tab opens and delete it when the tab closes;
-    cleanup follows the rows."""
-
-    __tablename__ = "js_open_tabs"
-    __table_args__ = (
-        Index("ix_js_open_tabs_owner_id", "owner_id"),
-        Index("ix_js_open_tabs_role_id", "role_id"),
-        one_of("js_open_tabs", "kind", TabKind),
-    )
-
-    target_id: Mapped[str] = mapped_column(String(80), primary_key=True)
-    owner: Mapped[str] = mapped_column(String(80))
-    owner_id: Mapped[str] = mapped_column(String(120))
-    kind: Mapped[str] = mapped_column(String(10))
-    role_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("js_opportunities.id", ondelete="SET NULL", name="fk_js_open_tabs_role_id"))
-    opened_at: Mapped[datetime] = mapped_column(
-        UtcDateTime, default=lambda: datetime.now(UTC))
-
-
 class MissionChange(Base):
     """Every change to a mission (paused, resumed, schedule or settings changed), with who and why."""
 
@@ -896,6 +941,10 @@ class StageMove(Base):
         # The moves of one role (migration 0145): where a gate sent it from, when it became Applied, when the owner's
         # line was last overtaken by a move. Without it each of those read every move of the owner's.
         Index("ix_js_stage_moves_role_at", "role_id", "at"),
+        # The moves that count as an application, 78 of 312,000 (migration 0215): the employer gap reads them by role
+        # (`browser/go_checks._gap`), which read every move of the owner's to find them.
+        Index("ix_js_stage_moves_applications", "role_id", "at",
+              sqlite_where=text("to_status IN ('applied', 'active_discussion')")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -910,6 +959,20 @@ class StageMove(Base):
 #: A key of a session's `info`: while it holds a time, the stage moves the hook below records are stamped with it
 #: instead of the clock at each row (the tracker import's moves share its one time; the next import knows them by it).
 STAGE_MOVES_AT = "stage_moves_at"
+
+
+def _packet_sent(session: OrmSession, role_id: uuid.UUID):
+    """The packet an application is taken to have sent: the role's newest Ready one, else its newest Replaced one.
+    A scalar subquery, so the hook reads nothing inside the flush; None-valued when the role has none."""
+    sent = (
+        select(Packet.id).where(Packet.role_id == role_id, Packet.status == PacketState.READY.value)
+        .order_by(Packet.version.desc()).limit(1).scalar_subquery()
+    )
+    older = (
+        select(Packet.id).where(Packet.role_id == role_id, Packet.status == PacketState.REPLACED.value)
+        .order_by(Packet.version.desc()).limit(1).scalar_subquery()
+    )
+    return func.coalesce(sent, older)
 
 
 @event.listens_for(OrmSession, "before_flush")
@@ -939,6 +1002,8 @@ def _record_stage_moves(session: OrmSession, _flush_context, _instances) -> None
                     from app.jobsearch.research import role_summary  # it reads this module
 
                     role_summary.want(obj)  # a researched role with no current summary is asked for one, once
+                if history.added[0] == APPLIED and obj.applied_packet_id is None:
+                    obj.applied_packet_id = _packet_sent(session, obj.id)
                 if history.added[0] == ACTIVE_DISCUSSION:
                     obj.landed_interview = True  # only ever set here: a later move out of the stage leaves it true
                 # An Ended role says why it ended (docs/PRD.md 31.7); one that is back in play no longer does.
@@ -1012,6 +1077,11 @@ class JobPosting(Base):
         Index("ix_js_postings_owner_stopped", "owner", "stop_gate_id",
               sqlite_where=text("opportunity_id IS NULL AND stop_gate_id IS NOT NULL"),
               postgresql_where=text("opportunity_id IS NULL AND stop_gate_id IS NOT NULL")),
+        # The postings a night's report counts as screened out by a gate (migration 0193; `night.summary`): the stopped
+        # postings with no role, by owner and first seen, holding the gate and the judge so the count reads this index
+        # alone. With no statistics SQLite chose the by-role index and read every posting without a role.
+        Index("ix_js_postings_owner_night_stopped", "owner", "first_seen", "stop_gate", "judged_by",
+              sqlite_where=text("opportunity_id IS NULL AND filtered_at IS NOT NULL AND filtered_by IS NOT NULL")),
         # The postings of roles that have a current copy, with the copy: what `postings/cleansed.py` reads for every
         # role without opening the table (a posting with no role, the many a search finds, is not in it).
         Index("ix_js_postings_owner_role_copy", "owner", "opportunity_id", "current_cleansed_id", "id",
@@ -1021,6 +1091,16 @@ class JobPosting(Base):
         # (a long read for each of a board's eight lanes). This one holds both columns, and
         # only the postings that have a role (migration 0155).
         Index("ix_js_postings_owner_role", "owner", "opportunity_id", sqlite_where=text("opportunity_id IS NOT NULL")),
+        # The postings of roles, by owner and employer (migration 0184): the Employers read counts, per employer, the
+        # postings that became a role (`sites/where_view.py`, `_postings_of`), a long read of the owner's whole table
+        # without it. It holds only the postings that have a role.
+        Index("ix_js_postings_owner_employer_role", "owner", "employer_id",
+              sqlite_where=text("opportunity_id IS NOT NULL")),
+        # What the Where to look read selects of the postings that became a role (migration 0192): the role, its
+        # employer or site, its job system and whether it closed, so the read is covered and reads no posting row.
+        Index("ix_js_postings_owner_role_source", "owner", "opportunity_id", "employer_id", "ats", "closed_at",
+              sqlite_where=text("opportunity_id IS NOT NULL AND owner > ''"),
+              postgresql_where=text("opportunity_id IS NOT NULL AND owner > ''")),
         # The postings of roles that no target role claims, by owner and first seen (migration 0163): what "Fits none of
         # my roles" counts for this week (`jobs/fits_none.py`), reading the week's unclaimed postings only.
         Index("ix_js_postings_owner_week_unclaimed", "owner", "first_seen", "opportunity_id",
@@ -1059,8 +1139,6 @@ class JobPosting(Base):
     url: Mapped[str | None] = mapped_column(Text)
     apply_url: Mapped[str | None] = mapped_column(Text)
     department: Mapped[str | None] = mapped_column(Text)
-    #: The description as plain text; empty until its detail is read, for systems whose list leaves it out.
-    text: Mapped[str | None] = mapped_column(Text)
     detail_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     first_seen: Mapped[datetime] = mapped_column(UtcDateTime)
     #: The owner's local day `first_seen` falls on (the day the app first saw the posting), stored when the posting is
@@ -1072,9 +1150,8 @@ class JobPosting(Base):
     #: When the posting was marked Not checked (docs/PRD.md 39.8): the board it came from is no longer read (the owner
     #: switched the employer, the site or its job system off, the app turned the site off, or the employer is gated), so
     #: nothing is checking whether the employer still lists it. It is not closed either: nothing says the employer took
-    #: it down, and `last_seen` still says the day it was last seen. A read of the board that sees it again leaves it
-    #: open, and a whole read that does not see it closes it; either way this goes (`postings.store`). No stage works a
-    #: posting that has it set (`is_open`).
+    #: it down. A read of the board that sees it again leaves it open; this goes with that read (`postings.store`). No
+    #: stage works a posting that has it set (`is_open`).
     not_checked_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     links: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     #: The role it became once it passed the owner's filter, or the rule that stopped it and when. Indexed: the browser
@@ -1128,6 +1205,22 @@ class JobPosting(Base):
     #: (`cleansed.repoint` works it out from the rows themselves). No foreign key: the copy's raw row names this
     #: posting, and SQLite cannot add a key that closes the circle. A pointer to a copy that is gone is no copy.
     current_cleansed_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    #: When the text this posting held was let go (`postings/text.py` `let_go`: it was not the role's posting), so a
+    #: posting whose text was taken away on purpose is told from one that never had any. None for every other posting.
+    text_let_go_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: The time a job system's list last said the posting changed (`Read.updated`), for a system whose list carries no
+    #: text. A later one than the last read of the list marks the text stale (`text_stale_at`).
+    listed_updated_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: When the list said the posting changed after its text was read: the text is read again, whatever it holds and
+    #: whenever it was last tried (`postings.needing_text`), and this is cleared by the read, whatever it gave.
+    text_stale_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: How many plain reads of the posting's text in a row gave none, for a reason that means the page holds no posting
+    #: (`no_page_data`, `gone`). At `postings.index.TEXT_LETGO_AFTER` the posting is left out of the owed texts for
+    #: `TEXT_LETGO_DAYS`; a read that gave text, or a refusal or timeout, clears it. None: no such read.
+    no_text_reads: Mapped[int | None] = mapped_column(Integer)
+    #: Words for the role's Followup needed note once it is left out: its posting gave no text twice, and when it is
+    #: tried next. Cleared with the count.
+    no_text_note: Mapped[str | None] = mapped_column(Text)
 
     @hybrid_property
     def is_open(self) -> bool:
@@ -1482,6 +1575,9 @@ class GoRun(Base):
 
     owner: Mapped[str] = mapped_column(String(80), primary_key=True)
     state: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    #: The records of the last runs (`{"runs": [...]}`: the times and counts of each, `browser/go.py` `new_kpi`), kept
+    #: beside the status and never shown with it (the owner, 2026-12-01: "yes, add the KPIs"; `launch.kpis`).
+    kpi: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=lambda: datetime.now(UTC))
 
@@ -1498,6 +1594,9 @@ class BrowserItem(Base):
         UniqueConstraint("owner", "kind", "target", name="uq_js_browser_items_owner_kind_target"),
         Index("ix_js_browser_items_owner_state", "owner", "state"),
         Index("ix_js_browser_items_role_id", "role_id"),
+        # The items that name a posting (migration 0208): deleting a posting looks for them (the cascade), and without
+        # the index each delete read the whole table.
+        Index("ix_js_browser_items_posting_id", "posting_id"),
         one_of("js_browser_items", "kind", BrowserKind),
         one_of("js_browser_items", "state", BrowserState),
     )
@@ -1534,7 +1633,7 @@ class BrowserItem(Base):
     #: The session that holds it, and until when (renewed by each of its calls); None while nobody does.
     leased_by: Mapped[str | None] = mapped_column(String(80))
     lease_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
-    #: When a session's hold runs past the item's time box (`browser_pace.TIMEBOX`); None while nobody holds it, for a
+    #: When a session's hold runs past the item's time box (`browser_pace.timebox`); None while nobody holds it, for a
     #: hold of the app's own code, and always for a map.
     due_by: Mapped[datetime | None] = mapped_column(UtcDateTime)
     #: When the app's own code last tried it before any session (`browser/code.py`); None: not since it was opened or
@@ -1571,6 +1670,32 @@ class BrowserAttempt(Base):
     note: Mapped[str | None] = mapped_column(Text)
 
 
+class BoardRead(Base):
+    """One board's read, as the night log's `board.read` line tells it (3.0.0; the owner, 2026-12-09: "Yeah, add tools
+    to measure this."): the board's job system group, the owner's day, how long it took, what it found, and what the
+    day's order said of it when it was drawn: the board's days unread (`NULL` for one never read) and its place in its
+    group's order. The door's `boards.reads` and the morning verdict read it; nothing else does."""
+
+    __tablename__ = "js_board_reads"
+    __table_args__ = (Index("ix_js_board_reads_owner_day", "owner", "owner_day"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    employer_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    job_system: Mapped[str] = mapped_column(String(80))
+    owner_day: Mapped[date] = mapped_column(Date)
+    started_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    ended_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    result: Mapped[str] = mapped_column(String(20))
+    listed: Mapped[int] = mapped_column(Integer, default=0)
+    new: Mapped[int] = mapped_column(Integer, default=0)
+    closed: Mapped[int] = mapped_column(Integer, default=0)
+    read_s: Mapped[float | None] = mapped_column(Float)
+    turn_wait_s: Mapped[float | None] = mapped_column(Float)
+    days_unread: Mapped[float | None] = mapped_column(Float)
+    position: Mapped[int] = mapped_column(Integer)
+
+
 class BrowserDomain(Base):
     """The pace the app keeps on one registrable domain, shared by every worker: no page before `next_page_at`, and
     none at all before `cool_until` after a block (`blocks` in a row: an hour, then eight)."""
@@ -1584,18 +1709,96 @@ class BrowserDomain(Base):
     next_page_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     cool_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
     blocks: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    #: How the app's own fetch of a posting page here last went (`browser/code.py`): `text` (the page's HTML holds the
-    #: posting), `shell` (a page with no usable text: it draws itself with script, so the next read goes straight to
-    #: the browser) or `refused` (the site said no). None: not tried yet. `page_read_at`: when that was seen.
+    #: The natural pace's state here (`fetch/natural.py`): the pages loaded since the domain's last break, and the count
+    #: after which the next break is due (0: not drawn yet).
+    pages_since_break: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    break_after: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    #: What the app's own read of this host last saw: `robots` (its robots.txt refused the route a reader reads,
+    #: `sites/robots_refused.py`). None: nothing noted. `page_read_at`: when that was seen.
     page_read: Mapped[str | None] = mapped_column(String(10))
     page_read_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
-    #: A refusal or bot check stopped this domain for good (`host_stops.py`; "a refusal is a stop"): when, and what
-    #: answered. A 429 or a rate-limit page is no stop, only a rest (`cool_until`).
+    #: A refusal or bot check stopped this domain (`host_stops.py`; the owner, 2026-11-19: two refusals): when, and what
+    #: answered. The first pauses it until the owner's next off hours start (`stopped_until`), the second, after that
+    #: pause, stops it for good. A 429 or a rate-limit page is no stop, only a rest (`cool_until`).
     stopped_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     stopped_for: Mapped[str | None] = mapped_column(String(400))
     #: When the stop ends, for the one domain whose stop does (a board's: the owner's next off hours start, PRD
     #: 48.14 d); None is for good, as every other domain's is. A stop whose end has come is no stop.
     stopped_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: The refusals counted at this domain since its last successful read: 0, 1 (the stop above is a pause that ends) or
+    #: 2 (the stop is for good). A site whose runbook says its stop ends each night never counts: its refusals stay 0.
+    refusals: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
+
+
+class ReadGroup(Base):
+    """The page pace of one read group (the owner, 2026-11-20: "we just change the sequence ... blend them within job
+    systems"): a job system's sites share one, any other site has its own (`fetch/groups.py`). No page before
+    `next_page_at`; the natural pace's state (`fetch/natural.py`) counts the pages loaded since its last break; and
+    `last_requests` is how many requests the group's reads made the last night, which the next night spreads over its
+    window (`groups.expected_requests`). Kept per group, never per host."""
+
+    __tablename__ = "js_read_groups"
+    __table_args__ = (UniqueConstraint("owner", "group_key", name="uq_js_read_groups_owner_group"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    group_key: Mapped[str] = mapped_column(String(300))
+    next_page_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    pages_since_break: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    break_after: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_requests: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    #: How many boards the last night's read finished: with `last_requests` it says what a board takes, and the next
+    #: night plans the boards it owes at that (`Night.expect`).
+    last_boards: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
+class BotCheck(Base):
+    """One bot check (a challenge, CAPTCHA or Cloudflare-style page) a host showed the app: the host, when, and which
+    way the app was reading it (`fetch/bot_checks.py`). A row is never changed; Where to look counts a site's hosts'
+    rows of the last 14 days."""
+
+    __tablename__ = "js_bot_checks"
+    __table_args__ = (Index("ix_js_bot_checks_owner_at", "owner", "at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    host: Mapped[str] = mapped_column(String(300))
+    at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
+    #: `code` (the app's code reading a page), `recipe` (a recipe replayed or recorded), `session` (an agent's browser
+    #: session) or `board_browser` (the board's own browser).
+    via: Mapped[str] = mapped_column(String(20))
+
+
+class CloudflareHost(Base):
+    """A host seen behind Cloudflare (a `cf-ray` header, or `server: cloudflare`, on an answer the app already had), and
+    when it was last seen so (`fetch/cloudflare.py`). One row for each host; Where to look says it on the site's row."""
+
+    __tablename__ = "js_cloudflare_hosts"
+    __table_args__ = (UniqueConstraint("owner", "host", name="uq_js_cloudflare_hosts_owner_host"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    host: Mapped[str] = mapped_column(String(300))
+    last_seen_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
+
+
+class RobotsCopy(Base):
+    """One host's robots.txt, read once and kept with the date (the owner, 2026-11-27: "we read it ONCE when we draw up
+    the runbook for the site. not every time."; `fetch/robots_kept.py`). `body` is the file as the site gave it, or None
+    when the site answered that it has none (404). Only those two answers are kept. It is asked for again only when the
+    site's runbook is drawn up again (`sites/skills.save_skill`)."""
+
+    __tablename__ = "js_robots_copies"
+    __table_args__ = (UniqueConstraint("owner", "host", name="uq_js_robots_copies_owner_host"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    host: Mapped[str] = mapped_column(String(300))
+    body: Mapped[str | None] = mapped_column(Text)
+    read_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
+    #: Set instead of a kept answer when the file could not be read (a 429, a 5xx, a page in place of the file): the
+    #: day's mark that it was asked, so a restart does not ask again (`robots_kept.mark_unread`). A kept copy has none.
+    unread_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
 
 
 class MailLogin(Base):
@@ -1695,6 +1898,50 @@ class AgentSpend(Base):
         UtcDateTime, default=lambda: datetime.now(UTC))
 
 
+class ClaudeApiRequests(Base):
+    """What Claude Code's own telemetry said one lane's sessions of one kind asked of one model in one hour: the count
+    of API requests and the sums of their tokens, cost and time (`pool/claude_otel.py`; the engine's `/otlp` door). The
+    key is (owner, hour, lane, kind, model); no prompt, answer, account or session identity is kept."""
+
+    __tablename__ = "js_claude_api_requests"
+    __table_args__ = (
+        UniqueConstraint("owner", "hour", "lane", "kind", "model", name="uq_js_claude_api_requests_key"),
+        Index("ix_js_claude_api_requests_owner_hour", "owner", "hour"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    hour: Mapped[datetime] = mapped_column(UtcDateTime)
+    lane: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    kind: Mapped[str] = mapped_column(String(40), default="unknown", server_default="unknown")
+    model: Mapped[str] = mapped_column(String(40), default="unknown", server_default="unknown")
+    requests: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    input_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    output_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    cache_read_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    cache_creation_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    duration_ms: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+
+
+class PacketFolder(Base):
+    """Which role a folder in the owner's packet folder was made for (docs/PRD.md path 10, 2.58.1): one row for each
+    (owner, packet folder, folder name), so two roles never share a folder. The app's own record: nothing is read back
+    from the packet folder on disk (the hidden `.role_folders.json` it replaced is read once, to carry it over)."""
+
+    __tablename__ = "js_packet_folders"
+    __table_args__ = (UniqueConstraint("owner", "root", "folder", name="uq_js_packet_folders_key"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    #: The packet folder the owner named, as the app used it.
+    root: Mapped[str] = mapped_column(Text)
+    #: The role's folder inside it.
+    folder: Mapped[str] = mapped_column(Text)
+    #: The role the folder was made for (its id).
+    role_key: Mapped[str] = mapped_column(String(64))
+
+
 class StoryLibrary(Base):
     """One version of the owner's story library (`writing/library.py`): short resume
     lines
@@ -1744,6 +1991,10 @@ class SeatRun(Base):
     cost_usd: Mapped[float | None] = mapped_column(Float)
     input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     output_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    #: Of `input_tokens`, the part read from the cache and the part written to it (the owner, 2026-12-01: Launch's
+    #: KPIs); 0 when the runner did not say (`seats._spend`).
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class StructuredRecord(Base):
@@ -1795,10 +2046,12 @@ class RawPosting(Base):
     __mapper_args__ = {"eager_defaults": True}
     __table_args__ = (
         UniqueConstraint("owner", "source_id", "ext_id", "kind", "body_sha256", name="uq_js_raw_postings_body"),
-        Index("ix_js_raw_postings_owner_source_ext", "owner", "source_id", "ext_id"),
         #: A posting's newest raw row is the first of its address in this order, and the id comes with it: the current
         #: copy (`cleansed._CURRENT`) reads them with no sort and no table access (0133).
         Index("ix_js_raw_postings_newest", "owner", "source_id", "ext_id", text("seq DESC")),
+        #: The rows that name a posting (migration 0208): deleting a posting (a merge folding two reads of it into one)
+        #: sets them free, and without the index each delete read every raw row, a quarter of a second apiece.
+        Index("ix_js_raw_postings_posting_id", "posting_id"),
         CheckConstraint("kind IN ('item', 'detail', 'legacy')", name="ck_js_raw_postings_kind"),
         {"sqlite_autoincrement": True},
     )
@@ -1828,11 +2081,16 @@ class RawPosting(Base):
     fetched_at: Mapped[datetime] = mapped_column(UtcDateTime)
     http_status: Mapped[int | None] = mapped_column(Integer)
     content_type: Mapped[str | None] = mapped_column(String(120))
-    #: The bytes, deflated (zlib); `body_sha256` is the hash of the bytes as they were.
+    #: The bytes, deflated (zlib), of a row written before the database plan's W5; a new row holds `b""` (the page's
+    #: body is not stored). `body_sha256` is the hash, and `body_bytes` the size, of the bytes as they were fetched.
     body: Mapped[bytes] = mapped_column(LargeBinary)
     body_sha256: Mapped[str] = mapped_column(String(64))
     body_bytes: Mapped[int] = mapped_column(Integer)
     parsed: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    #: The posting's extracted description, kept once (a new row; migration 0186). A new row's `parsed` does not repeat
+    #: it, and the loaders put it back (`raw_copies.restored`); a row written before holds it in `parsed` and this is
+    #: NULL.
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
     no_raw: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
 
@@ -2031,7 +2289,7 @@ class Todo(Base):
 class EngineFact(Base):
     """One thing the engine knows that the page must show, kept as a row so that the page reads it and the engine's
     memory holds nothing the owner sees (the split of the app into a page and an engine, the owner's point 3). A fact is
-    a short text under a key, for one owner: `night_left`, `browser_down`, `asked:<kind>` and the rest (`facts.py` lists
+    a short text under a key, for one owner: `night_left`, `asked:<kind>` and the rest (`facts.py` lists
     the keys and who writes them). One row for an owner and a key; a write replaces the text and the time. Never a copy
     of another table's rows. Portable types only: no foreign keys, no JSON, no partial index."""
 

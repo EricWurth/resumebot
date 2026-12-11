@@ -5,9 +5,14 @@ made up."""
 import asyncio
 import contextlib
 import io
+import os
+import pickle
 import re
 import shutil
 import sqlite3
+import sys
+import tempfile
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +25,8 @@ from sqlalchemy import create_engine, event, func, not_, select, text
 
 from app import db
 from app.jobsearch.imports.tracker import COLUMNS
+from app.jobsearch.models import HandOut
+from app.jobsearch.profile.schema import RUN_MISSIONS, WEEKDAYS
 from app.sites import registry
 
 #: The owner the app acts for in most tests (the `client` fixture sets `settings.owner` to it).
@@ -30,6 +37,40 @@ OWNER = "tester"
 EXAMPLE_SYSTEM = next(
     runbook.key for runbook in registry.current().runbooks
     if runbook.kind == "job_system" and registry.current().verdict(runbook.hosts[0]) in ("allows", "silent"))
+
+#: Every cell of every mission's "When it runs" grid ticked (`Settings(**EVERY_HOUR)`): the schedule holds nothing
+#: back.
+EVERY_HOUR = {"run_hours": {m: {d: list(range(24)) for d in WEEKDAYS} for m in RUN_MISSIONS}}
+
+
+def asked_by_profile_store() -> bool:
+    """True when the `off_turn.reading` being spied on is `profile.store.in_force`'s own look (plan item 1C: the profile
+    in force is read on a reader). A spy of a stage's reads leaves that look out, so its list stays the stage's own."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_globals.get("__name__") == "app.jobsearch.profile.store":
+            return True
+        frame = frame.f_back
+    return False
+
+
+async def hand_out_count(session, owner: str, kind: str | None = None) -> int:
+    """How many claims (`js_hand_outs`) are on record for the owner, of one kind or all."""
+    q = select(func.count(HandOut.id)).where(HandOut.owner == owner)
+    return int(await session.scalar(q.where(HandOut.kind == kind) if kind else q) or 0)
+
+
+def ticked_except(*missions: str):
+    """A stand-in for `hours.in_ticked` for a test of one mission's hours: the clock reads a ticked hour for every
+    mission but those named, whatever the time (`monkeypatch.setattr(night, "in_ticked", ticked_except("a_mission"))`).
+    A gate over several missions (a tuple) is open when any of them is not named."""
+
+    def in_ticked(settings, mission, now=None) -> bool:
+        keys = (mission,) if isinstance(mission, str) else tuple(mission)
+        return any(key not in missions for key in keys)
+
+    return in_ticked
+
 
 #: The setting's default owner, the one the scout's tools act for in the tests that call its door straight.
 DEFAULT_OWNER = "owner"
@@ -104,8 +145,8 @@ LAKESIDE = {"id": "lakeside", "name": "Lakeside, IL"}
 LOCATIONS = ["Oakfield", "Riverton", "Maple Heights", "Springdale", "Lakeside, IL"]
 PROFILE = {
     "criteria": {
-        "positioning": "A director who builds programs.",
         "company": "A mid-sized public agency or nonprofit, run by a small board.",
+        "search_locations": LOCATIONS,
         "target_roles": [{
             "id": "builders", "name": "Builders", "titles": ["Director of Programs"],
             "description": "Builds and runs programs: plans them, staffs them and reports on them.",
@@ -133,16 +174,13 @@ PROFILE = {
         ],
         # The scale roles scored before asks were shown on: the base score ran 1 to 4, the modifiers took it to 0 to 5.
         "old_scale": {"low": 0, "high": 5},
-        "notes": [{
-            "id": "old-base-score", "source": "the earlier scoring",
-            "text": "The base score ran 1 to 4: 4: building is the job; 1: neither. Every role's score began there, "
-                    "and the modifiers added to it or took from it.",
-        }],
     },
     # Peak hours off, so a test's outcome never depends on the time of day it runs (tests of the blackout turn it on).
     # The pay method's rounding and range in dollars, and the sentence it assumes, so the numbers tests expect don't
     # move with the defaults (a new install's are a share of the ask and no sentence: tests/jobsearch/test_comp.py).
-    "settings": {"avoid_peak": False, "comp_round_to": 5000, "comp_range_width": 10000,
+    # Every hour of every mission's grid ticked (`EVERY_HOUR`), so what the schedule starts never depends on the hour of
+    # the day a test runs at; a test of "When it runs" saves the grids it wants (`save_settings(run_hours=...)`).
+    "settings": {**EVERY_HOUR, "avoid_peak": False, "comp_round_to": 5000, "comp_range_width": 10000,
                  "comp_assumptions": "standard benefits; any bonus is separate"},
 }
 
@@ -153,6 +191,14 @@ def gate_says() -> dict[str, str]:
     from app.jobsearch.profile import views as pv
 
     return pv.engine_gates(p.Profile.model_validate(PROFILE)).says
+
+
+#: A role named and titled with generic words only, and no search plan (`title_screen.GENERIC`): the title screen reads
+#: all of the owner's search words, so it has no word to go on and passes every title. A test of the other gates, or of
+#: what happens to a posting that passes them, merges this into its criteria (`{**PROFILE["criteria"], **NO_SCREEN}`)
+#: so its made-up titles need not share a word with the target's.
+NO_SCREEN = {"target_roles": [{**PROFILE["criteria"]["target_roles"][0], "name": "Director", "titles": ["Director"]}],
+             "search_plan": []}
 
 
 async def load_profile(session, owner: str, **parts) -> None:
@@ -243,6 +289,35 @@ async def go_that_leaves_nothing_running():
             for task in left:
                 task.cancel()
             await asyncio.gather(*left, return_exceptions=True)
+
+
+async def _end_page_browser_loops() -> None:
+    """Cancels, and waits for, every loop of a shared page browser still on the running event loop."""
+    from app.jobsearch.browser import camoufox
+
+    loops = {camoufox.SharedBrowser._sampling.__code__, camoufox.SharedBrowser._watching.__code__,
+             camoufox.SharedBrowser._close_when_idle.__code__}
+    left = [task for task in asyncio.all_tasks()
+            if not task.done() and getattr(task.get_coro(), "cr_code", None) in loops]
+    for task in left:
+        task.cancel()
+    await asyncio.gather(*left, return_exceptions=True)
+
+
+@contextlib.asynccontextmanager
+async def page_browser_loops_that_end_with_the_block():
+    """A shared page browser (`browser/camoufox.py`, `SharedBrowser`) runs three loops of its own while one is up: the
+    5-minute sample, the 30-second memory look and the idle close. A test that leaves its fake browser up left them on
+    the run's one event loop, and one that woke inside a later test whose `asyncio.sleep` returns at once spun there for
+    good: the whole check hung in a teardown at 99% (found 2026-12-07, release 2.58.1; about 180 tests left them). Every
+    such loop still on the event loop is cancelled and waited for when the block ends, and when it begins too: a tab a
+    test left held is let go only when its generator is collected, after the test, and that starts an idle close. The
+    `page_browsers_leave_nothing_running` fixture (tests/conftest.py) wraps every test in it."""
+    await _end_page_browser_loops()
+    try:
+        yield
+    finally:
+        await _end_page_browser_loops()
 
 
 #: Noon on 4 November 2026: the moment `the_clock_says_noon` (conftest.py) pins the app's clock at. Noon in UTC is the
@@ -404,14 +479,22 @@ def migration_head() -> str:
     return _scripts().get_current_head()
 
 
-@pytest.fixture(scope="session")
-def schema_template(tmp_path_factory) -> Path:
-    """One SQLite file with every table the app owns, made once for the worker by `db.create_schema` (a second and a
-    half: it is why a test does not make its own). Each test works on a copy of it (`js`). The file is left in
+def make_schema_file(path: Path) -> Path:
+    """Make one SQLite file with every table the app owns at `path`, by `db.create_schema`, stamped at head, left in
     write-ahead log mode with the log emptied into it, so a copy is the whole database and starts in the mode the app
-    asks for."""
-    path = tmp_path_factory.mktemp("template") / "app.db"
+    asks for. The one builder of a head-shaped file for the tests (`schema_template`, the night layer)."""
     maker = create_engine(f"sqlite:///{path.as_posix()}")
+
+    @event.listens_for(maker, "connect")
+    def _no_syncs(dbapi_connection, _record):
+        # The file is a throwaway made in a single pass: each of the ~350 DDL statements would otherwise wait on the
+        # disk's flush (2.5 s alone, 5 s with eight builds at once, more on a busy disk), and that wait landed on
+        # whichever test ran first on the worker.
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA synchronous=OFF")
+        cursor.execute("PRAGMA journal_mode=MEMORY")
+        cursor.close()
+
     try:
         with maker.begin() as conn:
             db.create_schema(conn)
@@ -428,6 +511,13 @@ def schema_template(tmp_path_factory) -> Path:
     finally:
         kept.close()
     return path
+
+
+@pytest.fixture(scope="session")
+def schema_template(tmp_path_factory) -> Path:
+    """One SQLite file with every table the app owns, made once for the worker by `make_schema_file` (a second and a
+    half: it is why a test does not make its own). Each test works on a copy of it (`js`)."""
+    return make_schema_file(tmp_path_factory.mktemp("template") / "app.db")
 
 
 async def empty_the_tables(conn) -> None:
@@ -479,42 +569,18 @@ async def js(schema_template, tmp_path_factory):
 OPEN_GO_PAGE = "<html><body><h1>Product Lead</h1>" + "<p>Lead the product. Apply below.</p>" * 20 + "</body></html>"
 
 
-def fake_go_window(opened: list[str], pages: dict | None = None, kept: list | None = None):
-    """Stands in for Go's window in the app's Chrome (`apply_go.go_window`): records each link a tab opens (in
-    `opened`), shows `pages[link]` (a `browser_code.Page`; else `OPEN_GO_PAGE`, which counts as open), and
-    puts the links of the tabs it hands to the owner in `kept`."""
-    from app.jobsearch.browser import code as browser_code
+def fake_open_links(opened: list[str], calls: list | None = None, windows: list | None = None):
+    """Stands in for Go's browser launch (`apply_go.go_launch`): records the links it is asked to open (in `opened`),
+    each call as `(browser, links)` (in `calls`) and whether each call asked for a new window or a new tab of the last
+    one (in `windows`: `"window"` or `"tab"`), opens nothing, has no note."""
 
-    class FakeGoWindow:
-        def __init__(self) -> None:
-            self.tabs: dict[str, str] = {}
-
-        async def open(self) -> None:
-            return None
-
-        async def tab(self, url: str, role_id=None) -> str:
-            opened.append(url)
-            self.tabs[f"tab-{len(opened)}"] = url
-            return f"tab-{len(opened)}"
-
-        async def read(self, target: str, url: str):
-            return (pages or {}).get(url) or browser_code.Page(url=url, status=200, html=OPEN_GO_PAGE)
-
-        async def close_tab(self, target: str) -> None:
-            self.tabs.pop(target, None)
-
-        async def keep(self) -> None:
-            if kept is not None:
-                kept.extend(self.tabs.values())
-
-    return FakeGoWindow
-
-
-def fake_open_links(opened: list[str]):
-    """Stands in for Go's browser launch: records the links, opens nothing, has no note."""
-
-    async def open_links(links: list[str], pause: float | None = None) -> None:
+    async def open_links(links: list[str], pause: float | None = None, browser: str = "chrome",
+                         new_window: bool = True) -> None:
         opened.extend(links)
+        if calls is not None:
+            calls.append((browser, list(links)))
+        if windows is not None:
+            windows.append("window" if new_window else "tab")
 
     return open_links
 
@@ -529,6 +595,27 @@ async def committed(call, *args, **kwargs):
     return out
 
 
+async def save_settings(owner: str = DEFAULT_OWNER, **changes) -> None:
+    """The owner's Settings with these fields changed, saved as the next version and committed: how a test sets what the
+    owner sets on a screen (the reader then reads it at its next read)."""
+    from app.jobsearch.profile import store as profile_store
+
+    async with db.session_factory()() as session:
+        current = (await profile_store.current(session, owner)).settings.model_dump(mode="json")
+        await profile_store.save(session, owner, "settings", {**current, **changes}, by="test")
+        await session.commit()
+
+
+async def save_criteria(owner: str = DEFAULT_OWNER, **changes) -> None:
+    """The owner's What to look for with these fields changed, saved as the next version and committed."""
+    from app.jobsearch.profile import store as profile_store
+
+    async with db.session_factory()() as session:
+        current = (await profile_store.current(session, owner)).criteria.model_dump(mode="json")
+        await profile_store.save(session, owner, "criteria", {**current, **changes}, by="test")
+        await session.commit()
+
+
 async def forget_asks(owner: str) -> None:
     """Drop every Run now ask of `owner` (the facts `asked:<kind>` and `owner_asked:<kind>`), committed: a test that
     goes on to a second case starts it unasked."""
@@ -539,3 +626,115 @@ async def forget_asks(owner: str) -> None:
             for key in await facts.get_many(session, owner, prefix):
                 await facts.drop(session, owner, key)
         await session.commit()
+
+
+#: A page a host shows in place of its own to a visitor it takes for a bot (a bot check): a 403 that carries it is a
+#: refusal; a bare 403 with no such page on one posting's address is the posting taken down (docs/PRD.md 28.5).
+CHECK_PAGE = ("<html><body><h1>Just a moment...</h1>"
+              "<p>Checking your browser before accessing the site.</p></body></html>")
+
+
+# --- a page as a scripted DevTools-style connection ----------------------------------------------------------------
+
+
+class DevToolsBackend:
+    """A tab of a scripted connection (`tools`: `call`, `events`, `open`, `close`, answering the DevTools-style commands
+    the recipe code speaks), as `page_run.Tab` drives it: the page's own look at itself, with no browser."""
+
+    def __init__(self, tools, sid: str) -> None:
+        self.tools, self.sid = tools, sid
+
+    async def load(self, url: str) -> None:
+        from app.jobsearch.browser.recipes import record as recipe_record
+
+        await self.tools.call("Page.navigate", {"url": url}, self.sid)
+        await recipe_record._wait_loaded(self.tools, self.sid)
+
+    async def arrive(self) -> None:
+        raise NotImplementedError("a scripted connection opens no tab in the background")
+
+    async def settle(self, seconds: float) -> None:
+        from app.jobsearch.browser.recipes import record as recipe_record
+
+        await recipe_record._settle(self.tools, self.sid, seconds)
+
+    async def answer_consent(self) -> bool:
+        from app.jobsearch.browser.recipes import interact as recipe_interact
+
+        return await recipe_interact.accept_consent(self.tools, self.sid)
+
+    async def scroll(self, sleep) -> int:
+        from app.jobsearch.browser import dwell
+
+        return await dwell.scroll(self.tools, self.sid, sleep=sleep)
+
+    def requests(self) -> list[dict]:
+        from app.jobsearch.browser.recipes import record as recipe_record
+
+        return recipe_record.assemble(self.tools.events or [])
+
+
+def scripted_tab(monkeypatch, fake):
+    """The page browser's tab (`page_run.tab`) is a tab of the scripted connection `fake`: its Target and Network
+    commands are made as the page browser's tab makes them, and the page it shows is what the script says. Returns
+    `fake`."""
+    from contextlib import asynccontextmanager
+
+    from app.jobsearch.browser import code as browser_code
+    from app.jobsearch.browser.recipes import page_run
+
+    @asynccontextmanager
+    async def tab(host: str = ""):
+        fake.events = []
+        await fake.open()
+        target, sid = await browser_code.open_tab(fake)
+        try:
+            await fake.call("Network.enable", {}, sid)
+            yield page_run.Tab(DevToolsBackend(fake, sid))
+        finally:
+            await fake.call("Target.closeTarget", {"targetId": target})
+            await fake.close()
+
+    monkeypatch.setattr(page_run, "_camoufox_tab", tab)
+    return fake
+
+
+def made_once_for_the_run(key: str, make, *, wait: float = 300.0):
+    """`make()`, made once for the whole pytest run and not once for each xdist worker: a value that costs seconds and
+    is the same on every worker (a night played on the virtual clock, `tests/night`). The first worker to ask makes it
+    and leaves it pickled in a folder named for the run (`PYTEST_XDIST_TESTRUNUID`, which xdist gives every worker);
+    a worker that asks meanwhile waits for the file, and makes it itself if it is not there after `wait` seconds (the
+    maker died). With no xdist (one process, a test run by hand) it is just `make()`. Keep a result of `make` that
+    does not pickle out of this: it is made again where it cannot be kept."""
+    run_id = os.environ.get("PYTEST_XDIST_TESTRUNUID")
+    if not run_id:
+        return make()
+    folder = Path(tempfile.gettempdir()) / f"resumebot-shared-{run_id}"
+    if not folder.exists():
+        for old in folder.parent.glob("resumebot-shared-*"):  # the folders of runs a day or more gone
+            if time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+    folder.mkdir(exist_ok=True)
+    done, lock = folder / f"{key}.pickle", folder / f"{key}.lock"
+    give_up = time.monotonic() + wait
+    while True:
+        if done.exists():
+            return pickle.loads(done.read_bytes())
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            if time.monotonic() > give_up:
+                return make()
+            time.sleep(0.2)  # another worker is making it; a wait for a file, not for a clock the code under test reads
+            continue
+        try:
+            value = make()
+            try:
+                partial = folder / f"{key}.{os.getpid()}.part"
+                partial.write_bytes(pickle.dumps(value))
+                os.replace(partial, done)  # whole or not there at all
+            except (pickle.PicklingError, TypeError, AttributeError, OSError):
+                pass  # not keepable: the workers that wait make it themselves, after the wait
+            return value
+        finally:
+            lock.unlink(missing_ok=True)

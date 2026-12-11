@@ -1,8 +1,8 @@
 <!-- Used by: the job-search app's scout agent in a coach session, as the shape of one `jobs.coach_submit` call for a Find Gaps job (handed over in the `jobs.coach` reply).
      Loaded: by jobs.coach (backend/app/jobsearch/gap_coach.py); named by playbooks/jobsearch/clarify_gaps.bpmn.
-     Placeholders: none. Context keys: none. -->
+     Placeholders: {{coach_questions_per_theme}} (the owner's most questions for a theme, Agent Settings, Missions). Context keys: none. -->
 id: "the job's id from jobs.coach"
-questions:                                # mode clarify_ask: one or two for every theme in the task, none for any other
+questions:                                # mode clarify_ask: up to {{coach_questions_per_theme}} for every theme in the task, none for any other
   - theme: "governance-and-risk"          # the theme's id, exactly as the task gave it
     question: "Your resume says you led the risk working group. Did that include reviewing a program's risks for a board or a client, and what changed because of it?"
   - {theme: "budget-ownership", question: "Have you owned a budget anywhere, in any job or project? How large, and who signed it off?"}

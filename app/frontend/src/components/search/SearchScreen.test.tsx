@@ -8,7 +8,6 @@ import { render } from "../../test-utils";
 import { ToastProvider } from "../toast/ToastProvider";
 import { LIMIT_WARNING } from "./limitWarning";
 import SearchScreen from "./SearchScreen";
-import { ApiError } from "../../api/client";
 import clientSource from "../../api/client.ts?raw";
 
 // Search Settings on a made-up store: the rail's six parts, a field that saves itself when it is left (with Undo and a
@@ -51,11 +50,11 @@ function setup(overrides: Partial<SearchApi> = {}) {
 }
 
 describe("Search Settings", () => {
-  it("has the six parts in its rail, the one the address names pressed", async () => {
+  it("has the seven parts in its rail, the one the address names pressed", async () => {
     const { Screen } = setup();
     render(<Screen />, { hash: "#/profile/criteria" });
     const rail = await screen.findByRole("navigation", { name: "Search Settings" });
-    expect(within(rail).getAllByRole("button").map((b) => b.textContent)).toEqual(["Where to look", "What to look for", "Hard pass", "Prioritization", "Also sent to agents", "About"]);
+    expect(within(rail).getAllByRole("button").map((b) => b.textContent)).toEqual(["Where to look", "Schedule", "What to look for", "Hard pass", "Prioritization", "About"]);
     expect(within(rail).getByRole("button", { name: "What to look for" })).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -63,7 +62,7 @@ describe("Search Settings", () => {
     const { Screen, api } = setup();
     render(<Screen />, { hash: "#/profile/criteria" });
     fireEvent.click(await screen.findByRole("button", { name: "Company" }));
-    const box = await screen.findByLabelText("The kind of employer you want");
+    const box = await screen.findByLabelText(/^The kind of employer you want \[read with every title and posting Claude judges\]$/);
     fireEvent.focus(box);
     fireEvent.change(box, { target: { value: "A different made-up kind." } });
     expect(api.saveProfile).not.toHaveBeenCalled();
@@ -82,7 +81,23 @@ describe("Search Settings", () => {
     fireEvent.click(within(within(pane).getByRole("status")).getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(2));
     expect(vi.mocked(api.saveProfile).mock.calls[1][1]).toMatchObject({ company: "A made-up kind of employer." });
-    await waitFor(() => expect(screen.getByLabelText("The kind of employer you want")).toHaveValue("A made-up kind of employer."));
+    await waitFor(() => expect(screen.getByLabelText(/^The kind of employer you want/)).toHaveValue("A made-up kind of employer."));
+  });
+
+  it("has a Locations to search field under the kind of employer, with its hint, that saves what is typed, one place to a semicolon", async () => {
+    const { Screen, api } = setup();
+    render(<Screen />, { hash: "#/profile/criteria" });
+    fireEvent.click(await screen.findByRole("button", { name: "Company" }));
+    const pane = await screen.findByRole("region", { name: "Company" });
+    const box = within(pane).getByLabelText("Locations to search [used as search places]");
+    expect(box).toHaveValue("");
+    expect(within(pane).getByText(/Each title is searched in each place\. Remote searches remote-only roles/)).toBeInTheDocument();
+    expect(within(pane).getByText(/Empty: titles are searched with no place\./)).toBeInTheDocument();
+    fireEvent.focus(box);
+    fireEvent.change(box, { target: { value: "Remote; Madeup Town ;; " } });
+    fireEvent.blur(box);
+    await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(api.saveProfile).mock.calls[0][1]).toMatchObject({ search_locations: ["Remote", "Madeup Town"] });
   });
 
   it("opens a target role with its roles found this week, its fields, and the posting and check actions", async () => {
@@ -90,74 +105,101 @@ describe("Search Settings", () => {
     render(<Screen />, { hash: "#/profile/criteria" });
     const pane = await screen.findByRole("region", { name: "Builders" });
     await waitFor(() => expect(within(pane).getByText("6 found this week")).toBeInTheDocument());
-    expect(within(pane).getByLabelText("Example titles, separated by semicolons")).toHaveValue("Builder");
+    expect(within(pane).getByLabelText(/^Example titles, separated by semicolons \[used as search terms; a title that holds one word for word is matched to this role\]$/)).toHaveValue("Builder");
     for (const name of ["Paste a job posting", "Check my roles", "Delete role"]) expect(within(pane).getByRole("button", { name })).toBeInTheDocument();
-    expect(within(pane).getByRole("heading", { name: /History/ })).toBeInTheDocument();
+    // Moved under PRD 30.13 (the owner, 2026-11-18): the history is no longer in the pane; it is the foot of the list.
+    expect(within(pane).queryByRole("heading", { name: /History/ })).not.toBeInTheDocument();
   });
 
-  it("says the count of example titles beside the box, and refuses an eleventh before anything is sent", async () => {
+  it("shows What to look for's history once, after its rows, in the middle column and not in the pane", async () => {
+    const { Screen } = setup();
+    render(<Screen />, { hash: "#/profile/criteria" });
+    await screen.findByRole("button", { name: "Company" });
+    const list = screen.getAllByRole("region", { name: "What to look for" })[0];
+    const heading = await within(list).findByRole("heading", { name: /History/ });
+    expect(screen.getAllByRole("heading", { name: /History/ })).toHaveLength(1);
+    const rows = within(list).getAllByRole("button", { name: "Company" })[0];
+    expect(rows.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  // Edited under PRD 30.5 (the owner, 2026-11-19: no caps on what the owner types). Old: the page said "Up to 10 example
+  // titles", refused an eleventh before anything was sent, said "Target roles (up to 20)" and offered no Add a role at
+  // twenty, and turned the server's refusal of too many into a sentence. New: none of that; any number is saved.
+  it("saves every example title typed, however many, with no count or refusal beside the box", async () => {
     const { Screen, api } = setup();
     render(<Screen />, { hash: "#/profile/criteria" });
     const pane = await screen.findByRole("region", { name: "Builders" });
-    expect(within(pane).getByText("Up to 10 example titles (1 now).")).toBeInTheDocument();
-    const box = within(pane).getByLabelText("Example titles, separated by semicolons");
+    expect(within(pane).queryByText(/Up to \d+ example titles/)).not.toBeInTheDocument();
+    const box = within(pane).getByLabelText(/^Example titles, separated by semicolons \[used as search terms; a title that holds one word for word is matched to this role\]$/);
     fireEvent.focus(box);
-    fireEvent.change(box, { target: { value: Array.from({ length: 11 }, (_, i) => `Title ${i}`).join("; ") } });
-    fireEvent.blur(box);
-    expect(await within(pane).findByRole("alert")).toHaveTextContent("A role holds up to 10 example titles, and you wrote 11. Remove some, then leave the box again.");
-    expect(api.saveProfile).not.toHaveBeenCalled();
-    fireEvent.focus(box);
-    fireEvent.change(box, { target: { value: "A; B" } });
+    fireEvent.change(box, { target: { value: Array.from({ length: 25 }, (_, i) => `Title ${i}`).join("; ") } });
     fireEvent.blur(box);
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
+    expect(within(pane).queryByRole("alert")).not.toBeInTheDocument();
+    const saved = vi.mocked(api.saveProfile).mock.calls[0][1] as { target_roles: { titles: string[] }[] };
+    expect(saved.target_roles[0].titles).toHaveLength(25);
   });
 
-  it("says the count of roles, and offers no Add a role once there are twenty", async () => {
-    const roles = Array.from({ length: 20 }, (_, i) => ({ id: `r${i}`, name: `Role ${i}`, titles: [], description: "", responsibilities: "", qualifications: "", preferred: "", compensation: "" }));
+  it("offers Add a role however many roles there are, and names no most", async () => {
+    const roles = Array.from({ length: 25 }, (_, i) => ({ id: `r${i}`, name: `Role ${i}`, titles: [], description: "", responsibilities: "", qualifications: "", preferred: "", compensation: "" }));
     const base = profileOf();
     const { Screen } = setup({ profile: vi.fn(async () => ({ ...base, criteria: { ...base.criteria, target_roles: roles } })) as unknown as SearchApi["profile"] });
     render(<Screen />, { hash: "#/profile/criteria" });
-    expect(await screen.findByText("Target roles (up to 20)")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Add a role" })).toBeDisabled();
+    expect(await screen.findByText("Target roles")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add a role" })).toBeEnabled();
   });
 
-  it("offers Add a role while there is room", async () => {
-    const { Screen } = setup();
-    render(<Screen />, { hash: "#/profile/criteria" });
-    expect(await screen.findByRole("button", { name: "Add a role" })).toBeEnabled();
-  });
-
-  it("turns the server's refusal of too many titles into one plain sentence on the Saved line", async () => {
-    const refusal = "the criteria don't fit: target_roles.0.titles: Value error, a target role holds at most 10 example titles; it has 11";
-    const { Screen } = setup({ saveProfile: vi.fn(async () => { throw new ApiError(refusal, 422); }) as unknown as SearchApi["saveProfile"] });
-    render(<Screen />, { hash: "#/profile/criteria" });
-    const pane = await screen.findByRole("region", { name: "Builders" });
-    const box = within(pane).getByLabelText("Role name");
-    fireEvent.focus(box);
-    fireEvent.change(box, { target: { value: "Other" } });
-    fireEvent.blur(box);
-    await waitFor(() => expect(within(pane).getByRole("status")).toHaveTextContent("A role holds up to 10 example titles, and this one has 11. Remove some, then save again."));
-    expect(within(pane).getByRole("status")).not.toHaveTextContent("Value error");
-  });
-
-  it("lists each hard pass with what it stopped, and a box in work location saves at once", async () => {
+  it("has Posted within and Most roles one search run keeps under Locations to search, at their defaults, saving what is typed", async () => {
     const { Screen, api } = setup();
+    render(<Screen />, { hash: "#/profile/criteria" });
+    fireEvent.click(await screen.findByRole("button", { name: "Company" }));
+    const pane = await screen.findByRole("region", { name: "Company" });
+    const days = within(pane).getByLabelText("Posted within, in days [how far back every search looks, on every job board and site]");
+    const most = within(pane).getByLabelText("Most roles one search run keeps [roles past it are left out, and the run's report says how many]");
+    expect([days, most]).toEqual([expect.objectContaining({ value: "2" }), expect.objectContaining({ value: "400" })]);
+    fireEvent.focus(days);
+    fireEvent.change(days, { target: { value: "9" } });
+    fireEvent.blur(days);
+    await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(api.saveProfile).mock.calls[0][1]).toMatchObject({ posted_within_days: 9 });
+    fireEvent.focus(most);
+    fireEvent.change(most, { target: { value: "5000" } });
+    fireEvent.blur(most);
+    await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.saveProfile).mock.calls[1][1]).toMatchObject({ max_roles_per_run: 5000 });
+  });
+
+  it("saves neither number when what is typed is under one or is not a whole number", async () => {
+    const { Screen, api } = setup();
+    render(<Screen />, { hash: "#/profile/criteria" });
+    fireEvent.click(await screen.findByRole("button", { name: "Company" }));
+    const pane = await screen.findByRole("region", { name: "Company" });
+    const days = within(pane).getByLabelText(/^Posted within, in days/);
+    for (const bad of ["0", "-3", "1.5", ""]) {
+      fireEvent.focus(days);
+      fireEvent.change(days, { target: { value: bad } });
+      fireEvent.blur(days);
+    }
+    expect(api.saveProfile).not.toHaveBeenCalled();
+  });
+
+  // Edited under PRD 30.4 (the owner, 2026-11-17/18). Old: the list was grouped under seven section switches and the first pane
+  // was the work location, whose box saved at once. New: one checklist of rows, each with its tick and what it stopped; a work
+  // location is a row added with Add a gate (its save is tested in HardPassRows.test.tsx).
+  it("lists each row of Hard pass with its tick and what it stopped", async () => {
+    const { Screen } = setup();
     render(<Screen />, { hash: "#/profile/gates" });
     const travel = (await screen.findByRole("button", { name: "Travel is under a quarter of the time." })).closest("li")!;
     expect(travel).toHaveTextContent("Stopped 4");
-    const pane = await screen.findByRole("region", { name: "Work location" });
-    fireEvent.click(within(pane).getByRole("checkbox", { name: "Remote" }));
-    await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(api.saveProfile).mock.calls[0][0]).toBe("gates");
-    expect(vi.mocked(api.saveProfile).mock.calls[0][1]).toMatchObject({ location: { remote: { on: true } } });
+    expect(within(travel).getByRole("checkbox", { name: "On: Travel is under a quarter of the time." })).toBeChecked();
   });
 
-  it("limits an employer to two open applications, on, and shows the owner's warning before it is turned off", async () => {
+  it("limits an employer to its set number of open applications, on, and shows the owner's warning before it is turned off", async () => {
     const { Screen, api } = setup();
     render(<Screen />, { hash: "#/profile/gates" });
-    fireEvent.click(await screen.findByRole("button", { name: /At most two open applications at one employer/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "At most 2 open applications at one employer" }));
     const pane = await screen.findByRole("region", { name: "Open applications" });
-    const toggle = within(pane).getByRole("switch", { name: "At most two open applications at one employer" });
+    const toggle = within(pane).getByRole("switch", { name: "At most 2 open applications at one employer" });
     expect(toggle).toHaveAttribute("aria-checked", "true");
 
     fireEvent.click(toggle);
@@ -177,15 +219,30 @@ describe("Search Settings", () => {
     expect(vi.mocked(api.saveProfile).mock.calls[0][1]).toMatchObject({ employer_limit: false });
   });
 
+  it("sets the number of open applications in the sentence and saves it through Hard pass", async () => {
+    const { Screen, api } = setup();
+    render(<Screen />, { hash: "#/profile/gates" });
+    fireEvent.click(await screen.findByRole("button", { name: "At most 2 open applications at one employer" }));
+    const pane = await screen.findByRole("region", { name: "Open applications" });
+    const box = within(pane).getByRole("spinbutton", { name: "Open applications allowed at one employer" });
+    expect(box).toHaveValue(2);
+    fireEvent.change(box, { target: { value: "3" } });
+    fireEvent.blur(box);
+    await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(api.saveProfile).mock.calls[0][0]).toBe("gates");
+    expect(vi.mocked(api.saveProfile).mock.calls[0][1]).toMatchObject({ employer_limit: true, employer_limit_count: 3 });
+    expect(await screen.findByRole("button", { name: "At most 3 open applications at one employer" })).toBeInTheDocument();
+  });
+
   it("turns the limit back on with no warning", async () => {
     const { Screen, api } = setup();
     render(<Screen />, { hash: "#/profile/gates" });
-    fireEvent.click(await screen.findByRole("button", { name: /At most two open applications at one employer/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "At most 2 open applications at one employer" }));
     const pane = await screen.findByRole("region", { name: "Open applications" });
-    fireEvent.click(within(pane).getByRole("switch", { name: "At most two open applications at one employer" }));
+    fireEvent.click(within(pane).getByRole("switch", { name: "At most 2 open applications at one employer" }));
     fireEvent.click(within(await screen.findByRole("group", { name: "Before you turn this off" })).getByRole("button", { name: "Turn it off" }));
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
-    const again = await within(await screen.findByRole("region", { name: "Open applications" })).findByRole("switch", { name: "At most two open applications at one employer" });
+    const again = await within(await screen.findByRole("region", { name: "Open applications" })).findByRole("switch", { name: "At most 2 open applications at one employer" });
     await waitFor(() => expect(again).toHaveAttribute("aria-checked", "false"));
     fireEvent.click(again);
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(2));
@@ -193,14 +250,17 @@ describe("Search Settings", () => {
     expect(vi.mocked(api.saveProfile).mock.calls[1][1]).toMatchObject({ employer_limit: true });
   });
 
-  it("puts the match weight first in Prioritization, saves it when let go and says it is re-ranking", async () => {
+  it("puts the requirements match first in Prioritization, saves it when let go and says it is re-ranking", async () => {
+    // Edited under PRD 30.6 (the owner, 2026-11-17/18): the first line said "Match weight" and the ends "Can I do it" and "Does it
+    // fit"; it now says what the requirements match counts of a role's place, and the ends name the match and the rows below.
     const { Screen, api } = setup();
     render(<Screen />, { hash: "#/profile/scoring" });
     const slider = await screen.findByRole("slider");
     const rows = screen.getByRole("region", { name: "Prioritization" });
-    expect(within(rows).getAllByRole("listitem")[0]).toHaveTextContent("Match weight");
+    // PRD 30.12 (the owner, 2026-11-18): old, the match line was the first item; new, the two queue rows come first and it is the third; the 2026-11-21 fresh row is a third queue row, so it is the fourth.
+    expect(within(rows).getAllByRole("listitem")[3]).toHaveTextContent("Requirements match counts 50% of a role's place; the rows below count the rest.");
     fireEvent.change(slider, { target: { value: "70" } });
-    expect(screen.getByText("Can I do it 70%")).toBeInTheDocument();
+    expect(screen.getByText("Requirements match 70%")).toBeInTheDocument();
     expect(api.saveProfile).not.toHaveBeenCalled();
     await act(async () => {
       fireEvent.pointerUp(slider);
@@ -304,5 +364,64 @@ describe("Search Settings", () => {
     await screen.findByRole("heading", { level: 2, name: "How the search works" });
     expect(screen.getByText(/No role sits in Ready to Launch until its Second Impression has read and graded its posting/)).toBeInTheDocument();
     expect(screen.getByText(/If you move a role there before it is read, it is read first, as a star is/)).toBeInTheDocument();
+  });
+
+  it("names what each Fits no role button does, and Gate this role gates the title and takes the row off the list", async () => {
+    const item = { id: "r1", kind: "role", title: "Made Up Title", company: "Example Co", stage: "second_impression", stage_label: "Second Impression", found_at: null };
+    let gated = false;
+    const fitsNone = vi.fn(async () => ({ pursued: { count: gated ? 0 : 1, items: gated ? [] : [item] }, this_week: { count: 0, items: [] } }));
+    const gateFitsNone = vi.fn(async () => {
+      gated = true;
+      return { id: "r1", kind: "role", title: "Made Up Title", added: true, gated: true, pursued: 0, this_week: 0 };
+    });
+    const { Screen, api } = setup({ fitsNone, gateFitsNone } as unknown as Partial<SearchApi>);
+    render(<Screen />, { hash: "#/profile/criteria" });
+    fireEvent.click(await screen.findByRole("button", { name: /Fits no role/ }));
+    const add = await screen.findByRole("button", { name: "Add this role to search" });
+    expect(add).toHaveAttribute("title", "Makes a new role from this title, with its own tab: its titles are searched and roles like it are matched to it.");
+    const gate = screen.getByRole("button", { name: "Gate this role" });
+    expect(gate).toHaveAttribute("title", "Adds this title to your Hard pass title rule: this role and every future role with this title are gated out. You can remove it on Hard pass.");
+    expect(screen.queryByRole("button", { name: "Fine" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Make this a role" })).toBeNull();
+    fireEvent.click(gate);
+    await waitFor(() => expect(gateFitsNone).toHaveBeenCalledWith("r1"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Gate this role" })).toBeNull());
+    expect(api.profile).toHaveBeenCalledTimes(2);
+  });
+
+  it("says in words when Gate this role added the title to a Title words line that is switched off", async () => {
+    const item = { id: "r1", kind: "role", title: "Made Up Title", company: "Example Co", stage: "second_impression", stage_label: "Second Impression", found_at: null };
+    const fitsNone = vi.fn(async () => ({ pursued: { count: 1, items: [item] }, this_week: { count: 0, items: [] } }));
+    const gateFitsNone = vi.fn(async () => ({ id: "r1", kind: "role", title: "Made Up Title", added: true, gated: false, pursued: 1, this_week: 0 }));
+    const { Screen } = setup({ fitsNone, gateFitsNone } as unknown as Partial<SearchApi>);
+    render(<Screen />, { hash: "#/profile/criteria" });
+    fireEvent.click(await screen.findByRole("button", { name: /Fits no role/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Gate this role" }));
+    expect(await screen.findByText("Added to Title words on Hard pass, but that rule is switched off, so nothing was gated.")).toBeInTheDocument();
+  });
+
+  it("says in words when the title was already on a Title words line that is switched off", async () => {
+    const item = { id: "r1", kind: "role", title: "Made Up Title", company: "Example Co", stage: "second_impression", stage_label: "Second Impression", found_at: null };
+    const fitsNone = vi.fn(async () => ({ pursued: { count: 1, items: [item] }, this_week: { count: 0, items: [] } }));
+    const gateFitsNone = vi.fn(async () => ({ id: "r1", kind: "role", title: "Made Up Title", added: false, gated: false, pursued: 1, this_week: 0 }));
+    const { Screen } = setup({ fitsNone, gateFitsNone } as unknown as Partial<SearchApi>);
+    render(<Screen />, { hash: "#/profile/criteria" });
+    fireEvent.click(await screen.findByRole("button", { name: /Fits no role/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Gate this role" }));
+    expect(await screen.findByText("That title is already in Title words on Hard pass, but that rule is switched off, so nothing was gated.")).toBeInTheDocument();
+  });
+
+  it("ends each What to look for field's label with how the field is used", async () => {
+    const { Screen } = setup();
+    render(<Screen />, { hash: "#/profile/criteria" });
+    const pane = await screen.findByRole("region", { name: "Builders" });
+    for (const name of [
+      "Role name [names this role's tab; searched only when there are no example titles]",
+      "Description [used to match new titles to this role]",
+      "Responsibilities [read at Second Impression; turns on the duties-match score question]",
+      "Qualifications [read at Second Impression]",
+      "Preferred [read at Second Impression]",
+      "Benefits / Compensation [read at Second Impression; scores nothing, the pay floor is on Hard pass]",
+    ]) expect(within(pane).getByLabelText(name)).toBeInTheDocument();
   });
 });

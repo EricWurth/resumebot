@@ -1,3 +1,4 @@
+import { createContext, useContext } from "react";
 import type { Ask } from "../../api/types/profile";
 import { DECIDER_WORDS, EMPLOYER_START, factName } from "./profileSpec";
 
@@ -11,8 +12,12 @@ const FACT_WORDS: Record<string, string> = {
   local: "local",
   work_style: "work style",
   years_since_layoff: "layoffs",
-  layoffs_in_2_years: "layoffs in the last 2 years",
 };
+
+/** The owner's layoff window in days (`Settings.layoff_window_days`), which the layoff count's label reads; unset reads as
+ * the default, two years. */
+export const LayoffWindowContext = createContext<number | undefined>(undefined);
+const DEFAULT_LAYOFF_WINDOW_DAYS = 730;
 
 /** Whether the app decides an ask from the employer's record: it holds a fact to test (and says it is the app's, or is a
  * reader's ask the app answers once the record has the fact). */
@@ -33,11 +38,13 @@ export const canChooseWhoDecides = (ask: Ask): boolean =>
  * how the ask behaves, so it is the owner's edit, made on the page with their own number: nothing converts an ask by itself, and
  * the number starts blank, which decides nothing until it is typed. A draft until the page's one Save. */
 export default function AskDecidedBy({ ask, name, onChange }: { ask: Ask; name: string; onChange: (next: Ask) => void }) {
+  const days = useContext(LayoffWindowContext) ?? DEFAULT_LAYOFF_WINDOW_DAYS;
   if (!canChooseWhoDecides(ask)) return null;
   const byRecord = byEmployerRecord(ask);
+  const factWords: Record<string, string> = { ...FACT_WORDS, layoffs_in_2_years: `layoffs in the last ${days} ${days === 1 ? "day" : "days"}` };
   return (
     <p className="fi-ss-decider">
-      {byRecord ? `${DECIDER_WORDS.record} (${FACT_WORDS[ask.fact ?? ""] ?? factName(ask.fact ?? "").toLowerCase()})` : DECIDER_WORDS.claude}{" "}
+      {byRecord ? `${DECIDER_WORDS.record} (${factWords[ask.fact ?? ""] ?? factName(ask.fact ?? "").toLowerCase()})` : DECIDER_WORDS.claude}{" "}
       {!byRecord && (
         <button type="button" className="fi-link" aria-label={`${DECIDER_WORDS.toApp}: ${name}`} onClick={() => onChange({ ...ask, checked_by: "app", ...EMPLOYER_START })}>
           {DECIDER_WORDS.toApp}

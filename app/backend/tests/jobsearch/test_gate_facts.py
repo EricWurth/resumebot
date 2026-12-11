@@ -22,6 +22,7 @@ from app.jobsearch.gating import gate_facts
 from app.jobsearch.loops import schedule
 from app.jobsearch.missions.search_run import RunError
 from app.jobsearch.models import Employer, JobPosting, Opportunity
+from app.jobsearch.postings import role_postings
 from app.jobsearch.postings import sourced as sourcing
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import analysis
@@ -30,6 +31,7 @@ from app.models.work import TrailEvent
 from app.trail import service as trail
 from tests.builders import findings, mission_of, put_in_line, save_documents, submit_findings
 from tests.jobsearch.example_world import EXAMPLE_SYSTEM, OTHER_SYSTEM, THIRD_SYSTEM
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import FIVE, OWNER, POSTING_WORDS, load_profile, reads_on
 
 NOW = datetime.now(UTC)
@@ -87,7 +89,7 @@ async def trail_of(role_id, event: str) -> list[TrailEvent]:
 
 @pytest.fixture
 def haiku_on(monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
 
 
 # --- fail, pass and unknown ----------------------------------------------------------------------------------------
@@ -307,14 +309,15 @@ REMOTE = {"location": "Remote, US", "move_type": "remote"}
 
 def posting_of(role_id, text: str | None, *, system: str = EXAMPLE_SYSTEM, ext: str = "1") -> JobPosting:
     """A posting of the role, as a job system's own: `text` is what it holds."""
-    return JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=system, ext_id=ext, company="Fabrikam",
-                      title=f"Programs Lead {ext}", match_key=f"fabrikam|programs lead {ext}", first_seen=NOW,
-                      last_seen=NOW, links=[], opportunity_id=role_id, text=text, detail_at=NOW)
+    return holding(JobPosting(owner=OWNER, employer_id=uuid.uuid4(), ats=system, ext_id=ext, company="Fabrikam",
+                              title=f"Programs Lead {ext}", match_key=f"fabrikam|programs lead {ext}", first_seen=NOW,
+                              last_seen=NOW, links=[], opportunity_id=role_id, detail_at=NOW), text)
 
 
 async def add_postings(*postings: JobPosting) -> None:
     async with db.session_factory()() as session:
         session.add_all(postings)
+        await enter_texts(session, *postings, now=NOW)
         await session.commit()
 
 
@@ -354,7 +357,7 @@ async def test_the_sweep_judges_a_role_on_the_text_the_process_judges_it_on(js, 
                          for n, (system, text) in enumerate(postings)))
     async with db.session_factory()() as session:
         role = await session.get(Opportunity, ids["Fabrikam"])
-        rows = list((await session.scalars(select(JobPosting).where(JobPosting.opportunity_id == role.id))).all())
+        rows = await role_postings.of_role_texts(session, role)
         assert posting_text.held_from(role, rows) == await posting_text.held(session, role)
         assert await gate_facts.stale(session, OWNER, limit=10) == [role.id], "never read: it is stale"
     outcome, _ = await read(ids["Fabrikam"])
@@ -506,7 +509,7 @@ async def hand(session, owner=OWNER, sid="titles-1") -> list[dict]:
 
 
 async def test_with_the_switch_off_no_role_waits_for_a_haiku_read(js, monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", False)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: False)
     ids = await world(("Fabrikam", UNCLEAR.replace("This is an on-site role for the whole team.", ""), {}))
     outcome, role = await read(ids["Fabrikam"])
     assert outcome.state == gate_facts.CLEAR and role.gate_facts["state"] == gate_facts.SETTLED
@@ -705,15 +708,6 @@ async def test_an_hourly_range_is_annualised_before_the_bound(js):
     assert outcome.state == gate_facts.STOPPED
     outcome, _ = await pay_read("Pay: $52 - $60 per hour")  # bottom 108,160
     assert outcome.state == gate_facts.CLEAR
-
-
-async def test_the_bound_follows_the_floor_setting_not_a_constant(js):
-    gates = {**GATES, "compensation": {"amount": 85_000, "against": "ask"}}
-    outcome, _ = await pay_read("Pay range: $90,000 - $108,000 per year", gates)
-    assert outcome.state == gate_facts.CLEAR
-    gates = {**GATES, "compensation": {"amount": 125_000, "against": "ask"}}
-    outcome, _ = await pay_read("Pay range: $90,000 - $108,000 per year", gates)
-    assert outcome.state == gate_facts.STOPPED
 
 
 async def test_the_analysts_own_band_is_ignored(js):

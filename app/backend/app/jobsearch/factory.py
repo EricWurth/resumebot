@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from app import db, errors, notice, program, web
+from app import db, errors, notice, program, stopping, web
 from app.http_guard import HttpGuard
 from app.settings import APP_NAME, VERSION
 
@@ -80,6 +80,10 @@ def build_app(
     errors.install(app)
     # Every call (the MCP doors, which are mounted below, included) passes the Host and Origin checks first.
     app.add_middleware(HttpGuard)
+    # A door's standing event stream (a client's GET, open for as long as it lives) ends when a stop is requested, so a
+    # stop does not wait for a client that never hangs up (`app.stopping`).
+    app.add_middleware(stopping.EndStreamsOnStop,
+                       prefixes=tuple(path for path, *_ in MOUNTS if serves_mount(path, role)))
     if role != "engine":
         # The page, the security headers and the cache rules (app/web.py). Added after the guard, so the headers are
         # outside it and its refusals carry them too, and the guard still stands in front of every route and the page.

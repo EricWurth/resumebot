@@ -34,15 +34,17 @@ PARTS = {
     "catch_up": ("app.jobsearch.missions.catch_up", "hand_on"),
     "queued": ("app.jobsearch.work.session_kinds", "pull"),
     "claims": ("app.jobsearch.work.hand_outs", "expire"),
-    "tabs": ("app.jobsearch.browser.tabs", "expired"),
 }
 
 
 @pytest.fixture
 def parts(monkeypatch) -> list[tuple[str, dict]]:
-    """Every call a housekeeping part makes, by name and by the halves asked for, recorded in place of being made."""
+    """Every call a housekeeping part makes, by name and by the halves asked for, recorded in place of being made. Every
+    part is owed here: the looks that let a part with nothing owed begin no turn (`housekeeping._checks`) are left out,
+    so each part runs as the pass ran them all before the looks were made."""
     import importlib
 
+    monkeypatch.setattr(housekeeping, "_checks", lambda owner: {})
     calls: list[tuple[str, dict]] = []
     for name, (module, attr) in PARTS.items():
         def make(name=name):
@@ -68,7 +70,7 @@ async def settle(parts_to_run=None) -> dict[str, int]:
 
 
 OLD_ORDER = ["search_steps", "jobs.parse", "jobs.master_claims", "jobs.master_record", "jobs.check", "jobs.runs",
-             "jobs.drafts", "jobs.coach", "browser.leases", "tagging", "catch_up", "queued", "claims", "tabs"]
+             "jobs.drafts", "jobs.coach", "browser.leases", "tagging", "catch_up", "queued", "claims"]
 
 
 # --- the old pass ---------------------------------------------------------------------------------------------------
@@ -77,7 +79,7 @@ OLD_ORDER = ["search_steps", "jobs.parse", "jobs.master_claims", "jobs.master_re
 async def test_the_default_pass_does_all_eight_parts_in_the_old_order(js, parts):
     did = await settle()
     assert names(parts) == OLD_ORDER
-    assert list(did) == ["search_steps", "jobs", "browser", "tagging", "catch_up", "queued", "claims", "tabs"]
+    assert list(did) == ["search_steps", "jobs", "browser", "tagging", "catch_up", "queued", "claims"]
     assert all(kwargs == {} for _, kwargs in parts), "no half is left out for a caller that asked for none"
 
 
@@ -99,10 +101,10 @@ async def test_the_minute_parts_notice_the_clock_and_leave_the_old_rows_and_the_
     assert all(kwargs == {"drop_old": False} for n, kwargs in parts if n.startswith("jobs."))
 
 
-async def test_the_hour_parts_drop_the_old_rows_make_the_masters_jobs_again_and_tidy_claims_and_tabs(js, parts):
+async def test_the_hour_parts_drop_the_old_rows_make_the_masters_jobs_again_and_tidy_claims(js, parts):
     did = await settle(housekeeping.HOUR)
     assert names(parts) == ["jobs.parse", "jobs.master_claims", "jobs.master_record", "jobs.check", "jobs.runs",
-                            "jobs.drafts", "jobs.coach", "claims", "tabs"]
+                            "jobs.drafts", "jobs.coach", "claims"]
     assert list(did) == list(housekeeping.HOUR)
     assert all(kwargs == {"fail_late": False} for n, kwargs in parts if n.startswith("jobs.") and "master" not in n)
 
@@ -216,7 +218,7 @@ async def test_the_hour_tick_runs_the_hour_parts_says_what_was_handled_and_posts
     d.table = {**d.table, **{t: handlers.HANDLERS[t] for t in swept}}
     assert await d.pass_once() == 1
     assert names(parts) == ["jobs.parse", "jobs.master_claims", "jobs.master_record", "jobs.check", "jobs.runs",
-                            "jobs.drafts", "jobs.coach", "claims", "tabs"]
+                            "jobs.drafts", "jobs.coach", "claims"]
     assert ["work-queue handled in the last hour: posting.sift=3 (waited at most 12s)"] == [
         m for m in caplog.messages if "handled in the last hour" in m]
     async with db.session_factory()() as session:

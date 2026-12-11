@@ -10,7 +10,7 @@ container, so it runs the same on Windows, macOS and Linux.
     py -3 app/scripts/dev.py lock [--upgrade]
     py -3 app/scripts/dev.py worktree-remove PATH
 
-`check` is the gate: Ruff, basedpyright (new findings only), pytest on one worker for each core (at most eight), the
+`check` is the gate: Ruff, basedpyright (new findings only), pytest on one worker for each core (at most twelve), the
 process engine's own tests, the scout's node tests, typecheck, ESLint (new findings only), vitest, ShellCheck (new
 findings only, over bump-version.sh) and this folder's own lint and tests. It runs every step it can and says at the end
 what passed. Its five sides (backend, runner, frontend, shell, scripts) run at the same time, each line marked with
@@ -115,6 +115,23 @@ class Stop(Exception):
 #: What a thread that runs one side of a check at the same time as the others puts before each line it prints, so the
 #: interleaved output stays readable (`say`, `warn` and `run` read it; the main thread has none).
 _LINES = threading.local()
+
+#: The longest each stage of the check may run, in seconds, and the one for a stage not named here. Taken from measured
+#: times (the whole check's budget is 10 minutes); a stage past its deadline is ended with its processes and fails by
+#: name, and the check goes on to the next. (The environment build and `npm ci` run outside any stage and have none.)
+STAGE_DEADLINES: dict[str, float] = {
+    "backend: pytest": 900,
+    "backend: basedpyright": 300,
+    "backend: ruff": 120,
+    "runner: the scout's node tests": 480,  # 145 s alone, over 300 s beside pytest on 12 workers (2.53.0 gate)
+    "scripts: migrations only go forward": 60,
+    "scripts: install rehearsal, fast tier": 300,
+}
+DEFAULT_STAGE_DEADLINE: float = 600
+
+
+def stage_deadline(name: str) -> float:
+    return STAGE_DEADLINES.get(name, DEFAULT_STAGE_DEADLINE)
 _PRINT_LOCK = threading.Lock()
 
 
@@ -139,30 +156,52 @@ def run(
     cmd: Sequence[object], *, cwd: Path | None = None, env: dict[str, str] | None = None, quiet: bool = False
 ) -> int:
     """Run a command and return its exit status. Its output goes straight to the screen; when `quiet` it is kept and
-    shown only if the command failed."""
+    shown only if the command failed. When the stage it runs in has a deadline (`Gate.step` sets it), a command still
+    running at the deadline is ended with everything it started, and the stage stops with a plain sentence."""
     argv = [str(part) for part in cmd]
+    deadline: float | None = getattr(_LINES, "deadline", None)
+    prefix = _prefix()
+    piped = quiet or bool(prefix)
+    flags: dict[str, object] = {} if os.name == "nt" else {"start_new_session": True}
+    if piped:
+        flags.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    expired = threading.Event()
+    timer: threading.Timer | None = None
     try:
-        if quiet:
-            done = subprocess.run(
-                argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-            )
-            if done.returncode != 0:
-                print(done.stdout, end="", flush=True)
-            return done.returncode
-        prefix = _prefix()
-        if not prefix:
-            return subprocess.run(argv, cwd=cwd, env=env).returncode
-        # One of several sides running at once: its output is read line by line and printed with the side's name in
-        # front, so two sides' lines do not run into each other.
-        with subprocess.Popen(
-            argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace",
-        ) as child:
-            assert child.stdout is not None
-            for line in child.stdout:
-                with _PRINT_LOCK:
-                    print(f"{prefix}{line.rstrip()}", flush=True)
+        with subprocess.Popen(argv, cwd=cwd, env=env, **flags) as child:  # type: ignore[call-overload]
+            if deadline is not None:
+
+                def end_it() -> None:
+                    expired.set()
+                    stop_process_tree(child.pid)
+
+                timer = threading.Timer(deadline, end_it)
+                timer.daemon = True
+                timer.start()
+            try:
+                if quiet:
+                    text, _ = child.communicate()
+                    if child.returncode != 0 and not expired.is_set():
+                        print(text, end="", flush=True)
+                elif prefix:
+                    # One of several sides running at once: its output is read line by line and printed with the
+                    # side's name in front, so two sides' lines do not run into each other.
+                    assert child.stdout is not None
+                    for line in child.stdout:
+                        with _PRINT_LOCK:
+                            print(f"{prefix}{line.rstrip()}", flush=True)
+                    child.wait()
+                else:
+                    child.wait()
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                    timer.join()  # a cancelled timer's thread ends a moment later; wait, so none is left behind
+        if expired.is_set():
+            stage = getattr(_LINES, "stage", "this stage")
+            message = f"stage '{stage}' passed its {deadline:g}s deadline and its processes were ended"
+            warn(message)
+            raise Stop(message)
         return child.returncode
     except FileNotFoundError as exc:
         raise Stop(f"cannot run {argv[0]}: {exc.strerror or exc}") from exc
@@ -399,6 +438,13 @@ def venv_executable(venv: Path, name: str) -> Path:
     return venv / "bin" / name
 
 
+def real_path(path: str) -> str:
+    """`path` with every link in it resolved. uv's managed Python is reached through a junction on Windows, and every
+    file access through that junction leaves kernel memory that is never freed (the 2026-11-25 finding), so an
+    environment is made from, and started by, the real path. Where nothing is a link this returns the path unchanged."""
+    return os.path.realpath(os.fsdecode(path))
+
+
 def find_python() -> str:
     """A Python 3.12 to build the environments with: uv's own build when uv has one (its SQLite is a current one), else
     the one running this script if it is 3.12, else the launcher's or the PATH's. A newer Python is no use: the lock
@@ -408,9 +454,9 @@ def find_python() -> str:
     if uv:
         managed = output([uv, "python", "find", "--managed-python", tag]).strip()
         if managed and Path(managed).is_file():
-            return managed
+            return real_path(managed)
     if sys.version_info[:2] == PYTHON and sys.executable:
-        return sys.executable
+        return real_path(sys.executable)
     candidates: list[list[str]] = []
     if os.name == "nt" and shutil.which("py"):
         candidates.append(["py", f"-{tag}"])
@@ -422,7 +468,7 @@ def find_python() -> str:
             continue
         found = output([exe, *candidate[1:], "-c", probe]).splitlines()
         if len(found) == 2 and tuple(int(n) for n in found[1].split()) == PYTHON:
-            return found[0]
+            return real_path(found[0])
     raise Stop(
         f"Python {tag} was not found. The app's dependencies are locked for it. Install it (python.org, or "
         f"`uv python install {tag} --upgrade`) and run this again; it is used only to build a private environment."
@@ -474,6 +520,15 @@ def prune_environments(parent: Path, keep: Path, days: int = 30) -> None:
                 remove_tree(old)
 
 
+def interpreter_for_key() -> str:
+    """The real path of the Python the environments are built with, for their cache key; blank when there is none (a
+    built environment still runs, and the build says so)."""
+    try:
+        return find_python()
+    except Stop:
+        return ""
+
+
 def app_python(tree: Tree) -> Path:
     """The Python the app's checks run in: built from this tree's requirements-dev.lock, once for each lock file, and
     shared by every checkout and worktree that has the same one. pip checks every file's hash and installs nothing
@@ -481,7 +536,9 @@ def app_python(tree: Tree) -> Path:
     if not tree.lock.exists():
         raise Stop(f"{tree.lock} is missing")
     version = f"python{PYTHON[0]}.{PYTHON[1]}"
-    key = sha256_of(version, ENVIRONMENT_FORMAT, tree.lock.read_text(encoding="utf-8"))[:12]
+    # The resolved interpreter is in the key: an environment made from a junction path (or an older build) is left
+    # behind and built again from the real one.
+    key = sha256_of(version, ENVIRONMENT_FORMAT, interpreter_for_key(), tree.lock.read_text(encoding="utf-8"))[:12]
     parent = dev_home() / "venvs"
     path = parent / key
     install = ["--only-binary=:all:", "--require-hashes", "--no-deps", "-r", str(tree.lock)]
@@ -499,7 +556,7 @@ class Tools:
 def tools() -> Tools:
     """uv and ShellCheck, at the versions pinned above, in an environment of their own."""
     pins = [f"uv=={UV_VERSION}", f"shellcheck-py=={SHELLCHECK_VERSION}"]
-    key = sha256_of(f"python{PYTHON[0]}.{PYTHON[1]}", ENVIRONMENT_FORMAT, *pins)[:12]
+    key = sha256_of(f"python{PYTHON[0]}.{PYTHON[1]}", ENVIRONMENT_FORMAT, interpreter_for_key(), *pins)[:12]
     parent = dev_home() / "tools"
     path = parent / key
     environment(path, ["--only-binary=:all:", *pins], "the tools (uv and ShellCheck)")
@@ -589,13 +646,15 @@ def once(func):
     """`func`, called once however many steps ask: each gets the same result, or the same Stop (a step that cannot
     get its environment is not a reason to try again, for a minute, in each step after it)."""
     cache = []
+    lock = threading.Lock()  # steps of one side may run at the same time
 
     def wrapper():
-        if not cache:
-            try:
-                cache.append((func(), None))
-            except Stop as exc:
-                cache.append((None, exc))
+        with lock:
+            if not cache:
+                try:
+                    cache.append((func(), None))
+                except Stop as exc:
+                    cache.append((None, exc))
         value, error = cache[0]
         if error is not None:
             raise error
@@ -692,10 +751,13 @@ class Gate:
         self.results: list[Result] = []
         self.started = time.monotonic()
 
-    def step(self, name: str, func: Callable[[], int], note: str = "") -> None:
-        """Run one step. A `note` is said again in the summary, beside the result: what a passing step did not cover."""
+    def step(self, name: str, func: Callable[[], int], note: str = "", deadline: float | None = None) -> None:
+        """Run one step. A `note` is said again in the summary, beside the result: what a passing step did not cover.
+        The commands it runs end at its `deadline` (seconds; the stage's own from `STAGE_DEADLINES` when not given)."""
         say(name)
         began = time.monotonic()
+        _LINES.deadline = deadline if deadline is not None else stage_deadline(name)
+        _LINES.stage = name
         try:
             code = func()
         except Stop as exc:
@@ -704,7 +766,33 @@ class Gate:
         except Exception:  # a bug in this script is one failed step, not the end of the others
             traceback.print_exc()
             code = 1
+        finally:
+            _LINES.deadline = None
         self.results.append(Result(name, "ok" if code == 0 else "FAILED", time.monotonic() - began, note))
+
+    def together(self, steps: Sequence[tuple[str, str, Callable[[], int]]]) -> None:
+        """Run steps of one side at the same time, each in a thread of its own with its lines marked by its label
+        (`(name, label, func)`), and keep their results in the order given. For steps that share no state: the
+        backend's pytest, basedpyright and the process engine's tests."""
+        parent = _prefix()
+        done: list[list[Result]] = [[] for _ in steps]
+
+        def work(index: int, name: str, label: str, func: Callable[[], int]) -> None:
+            _LINES.prefix = f"{parent}[{label}] "
+            side = Gate()
+            side.step(name, func)
+            done[index] = side.results
+
+        threads = [
+            threading.Thread(target=work, args=(i, name, label, func), name=f"step-{label}")
+            for i, (name, label, func) in enumerate(steps)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for results in done:
+            self.results.extend(results)
 
     def skip(self, name: str, why: str) -> None:
         say(f"{name}: skipped, {why}")
@@ -728,8 +816,10 @@ def seconds_text(seconds: float) -> str:
     return f"{whole // 60}m {whole % 60:02d}s" if whole >= 60 else f"{whole}s"
 
 
-#: The most workers the backend's suite is given (more were no faster).
-MAX_TEST_WORKERS = 8
+#: The most workers the backend's suite is given. Measured on 16 cores over `tests/jobsearch` (13511 tests, same run,
+#: alone): 8 workers 424 s, 12 workers 356 s, 16 workers 371 s with three more tests failing on timing. The other stages
+#: of the check run beside pytest, so the count stays under the core count.
+MAX_TEST_WORKERS = 12
 
 #: How the workers are dealt their tests. xdist's default (`load`) hands each worker one block of the tests in file
 #: order at the start and one test at a time after that. The migration tests sit side by side in `tests/core`, so one
@@ -739,14 +829,15 @@ TEST_DISTRIBUTION = "worksteal"
 
 
 def worker_count(cores: int | None = None) -> int:
-    """How many pytest workers the backend's suite runs on: one for each core, at most eight."""
+    """How many pytest workers the backend's suite runs on: one for each core, at most twelve."""
     return max(1, min(MAX_TEST_WORKERS, cores if cores is not None else (os.cpu_count() or 1)))
 
 
 def pytest_command(python: Path, extra: Sequence[str], *, workers: bool) -> list[str]:
     """pytest as the check runs it (quiet, no cache folder, `worker_count()` workers dealt their tests as
     `TEST_DISTRIBUTION` says, and the 15 slowest listed for the app's suite)."""
-    command = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    # A test still running after 120 seconds is a hang: pytest prints every thread's stack (it ends nothing).
+    command = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "faulthandler_timeout=120"]
     if workers:
         command += ["-n", str(worker_count()), "--dist", TEST_DISTRIBUTION, "--durations=15"]
     return command + list(extra)
@@ -774,26 +865,41 @@ def check_backend(gate: Gate, tree: Tree, plan: Plan) -> None:
         # first on the PATH, which is not this one.
         return run([py(), "-m", "basedpyright", "--pythonpath", py()], cwd=tree.backend, env=env)
 
-    if plan.app_tests:
-        gate.step("backend: ruff", ruff)
-        gate.step("backend: basedpyright", basedpyright)
-
-    def tests(name: str, folder: Path, extra: Sequence[str], *, workers: bool) -> None:
+    def tests(folder: Path, extra: Sequence[str], *, workers: bool) -> Callable[[], int]:
         def go() -> int:
             command = pytest_command(py(), extra, workers=workers)
             return run(command, cwd=folder, env=backend_env(tree, [tree.scripts]))
 
-        gate.step(name, go)
+        return go
 
+    # All at the same time: they share no state (ruff and basedpyright read the sources; the two pytest runs make
+    # databases of their own), so the side takes as long as pytest alone, not the sum. Ruff's result shows as soon
+    # as it finishes, a few seconds in, so a lint error still shows early. Step names and the summary's order are
+    # as they were.
+    rest: list[tuple[str, str, Callable[[], int]]] = []
     if plan.app_tests:
+        rest.append(("backend: ruff", "ruff", ruff))
+        rest.append(("backend: basedpyright", "basedpyright", basedpyright))
         # The copier's tests need a Postgres server this gate no longer starts: `dev.py check --copier` runs them.
         left_out = [f"--ignore={path}" for path in COPIER_TESTS]
         # Both trees go to one pytest call (one set of workers, one list of the slowest); with no restricted tests
         # (the exported tree, or --shipped-only) pytest's own default, `tests`, stands.
         trees = ["tests", RESTRICTED_TESTS] if restricted and not plan.py_paths else []
-        tests("backend: pytest", tree.backend, [*left_out, *plan.py_paths, *trees], workers=True)
+        rest.append(
+            ("backend: pytest", "pytest", tests(tree.backend, [*left_out, *plan.py_paths, *trees], workers=True))
+        )
     if plan.engine_tests:
-        tests("backend: the process engine's own tests", tree.engine, [], workers=False)
+        rest.append(("backend: the process engine's own tests", "engine", tests(tree.engine, [], workers=False)))
+    if len(rest) == 1:
+        gate.step(rest[0][0], rest[0][2])  # one step: its output goes straight to the screen, as it always did
+    else:
+        gate.together(rest)
+
+
+#: How many of the scout's test files node runs at once. Its default is one fewer than the cores, and each file starts
+#: runners, fake sessions and servers of its own, so beside the backend's workers they took cores pytest needed (the
+#: backend is the check's longest side). The scout has nine test files and the longest is far under the backend's time.
+NODE_TEST_FILES_AT_ONCE = 4
 
 
 def check_runner(gate: Gate, tree: Tree) -> None:
@@ -801,7 +907,11 @@ def check_runner(gate: Gate, tree: Tree) -> None:
 
     def node_tests() -> int:
         node = tool("node", "The scout's tests need Node (nodejs.org).")
-        return run([node, "--test"], cwd=tree.scout)
+        # No test may reach the live app: the address settings point at a port nothing listens on, for any runner a test
+        # starts without naming an app (2026-12-03: the nightly check sent the live page real heartbeats).
+        dead = "http://127.0.0.1:9"
+        env = {**os.environ, "RESUMEBOT_APP_URL": dead, "RESUMEBOT_MCP_URL": f"{dead}/mcp", "RESUMEBOT_API_URL": dead}
+        return run([node, "--test", f"--test-concurrency={NODE_TEST_FILES_AT_ONCE}"], cwd=tree.scout, env=env)
 
     gate.step(name, node_tests)
 
@@ -907,12 +1017,18 @@ def check_scripts(gate: Gate, tree: Tree) -> None:
         command = [sys.executable, "-m", "unittest", "discover", "-s", tree.root / "scripts", "-p", "test_*.py"]
         return run(command, cwd=tree.root, env=dict(os.environ, PYTHONUTF8="1"))
 
+    def migrations() -> int:
+        """Migrations only go forward (the owner, 2026-12-07): the check against origin/main, in this one home."""
+        command = [sys.executable, tree.root / "scripts" / "check_migrations.py", "origin/main"]
+        return run(command, cwd=tree.root, env=dict(os.environ, PYTHONUTF8="1"))
+
     def rehearsal() -> int:
         return rehearse(tree, [])
 
     gate.step("scripts: ruff", lint)
     gate.step("scripts: this folder's own tests", tests)
     gate.step("scripts: the repository's scripts/ tests", repo_tests)
+    gate.step("scripts: migrations only go forward", migrations)
     gate.step("scripts: install rehearsal, fast tier", rehearsal)
 
 

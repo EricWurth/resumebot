@@ -30,6 +30,7 @@ from app.jobsearch.missions import boards_night
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import Mission, MissionRun, Opportunity, Packet, SearchRun
+from app.jobsearch.profile import schema as profile_schema
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
 from app.jobsearch.work.door import UNEXPECTED
@@ -318,7 +319,7 @@ async def test_a_read_marked_running_for_too_long_at_start_up_was_cut_short_by_t
         other = await session.scalar(select(Mission).where(Mission.owner == OWNER, Mission.key == missions.GO))
         cut = MissionRun(owner=OWNER, mission_id=read.id, started_by="schedule", outcome="running",
                          summary="Reading the employers' boards.", started={"reading": True},
-                         started_at=utc_now() - timedelta(hours=boards_night.RESUME_HOURS, minutes=1))
+                         started_at=utc_now() - timedelta(hours=profile_schema.BOARD_READ_RESUME_HOURS, minutes=1))
         going = MissionRun(owner=OWNER, mission_id=other.id, started_by="schedule", outcome="running",
                            summary="Asked for 1 packet.", started={"packets": []})
         session.add_all([cut, going])

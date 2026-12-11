@@ -9,10 +9,13 @@ seat's place in line, so the order of work stays in the process file. Code here 
 the answer (`answer`), whose result completes the step.
 
 The runner takes a seat over HTTP (`runner_routes`: take, then answer): it runs one Claude turn with the seat's text as
-the whole system prompt, no tools and prompt caching off (a one-turn call never reads its cache back), and sends the
-reply text back with what the turn cost. Each try is a `SeatRun`: its claim while it runs (`LEASE`), and its cost and
-how it ended. A reply that can't be used is a failed try; after `MAX_TRIES` failed tries the process is closed as
-failed by its own handler (`on_fail`).
+the whole system prompt and no tools, and sends the reply text back with what the turn cost. Prompt caching is on: a
+packet's builders hand the owner's text, the same for every role, as the stable part of the system prompt and what is
+particular to the role as the prompt (the variable part), so the packets of one owner read the stable part from the
+cache (`Built`). The cache's read and written tokens are kept with each run (`SeatRun.cache_read_tokens`,
+`cache_write_tokens`). Each try is a `SeatRun`: its claim while it runs (`LEASE`), and its cost and how it ended. A
+reply that can't be used is a failed try; after `MAX_TRIES` failed tries the process is closed as failed by its own
+handler (`on_fail`).
 
 A stop of the app ends the lanes and their sessions with no word of the end, so a run can be left open under a session
 that is gone. The app's start notes the open runs and the runner each one's session was on (`note_restart`); such a run
@@ -40,14 +43,16 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import DomainError
+from app.harness import instructions as files
 from app.jobsearch import process
 from app.jobsearch.models import SeatRun
+from app.jobsearch.profile import agent_models
+from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import hand_outs, instruction_files
 from app.models.agent import AgentRunner, RunnerState
 
 log = logging.getLogger(__name__)
 
-OPUS, SONNET = "opus", "sonnet"
 #: How long a run holds its seat without answering: past it the seat is free for another session (a library build's
 #: largest seat takes about ten minutes).
 LEASE = timedelta(minutes=30)
@@ -57,6 +62,15 @@ MAX_TRIES = 3
 STOPPED = "the app was stopped while this ran and its session ended with it; not a failed try"
 #: What the runner tells the model with the seat's text as its system prompt.
 PROMPT = "Do the task in your instructions with the inputs given there. Reply with JSON only."
+#: The same for a seat whose inputs come in two parts (`Built`): the stable ones are in its instructions, the others
+#: follow.
+PROMPT_SPLIT = ("Do the task in your instructions with the inputs given there and the inputs for this role below. "
+                "Reply with JSON only.")
+#: How long Launch's other packets wait after the first packet's compose seat starts (the owner, 2026-12-01: "Yes, in
+#: 2.48.0" to caching, with Launch building packets together): the first writes the stable part to the cache and the
+#: others
+#: read it, instead of each writing it. Not a setting.
+LAUNCH_STAGGER = timedelta(seconds=30)
 
 
 class SeatError(DomainError):
@@ -67,7 +81,13 @@ class ReplyError(Exception):
     """The seat's reply can't be used: a failed try, with why."""
 
 
-Build = Callable[[AsyncSession, str, ProcInstance], Awaitable[str]]
+#: What a seat is handed: one text (all of it goes into the system prompt), or `(stable, variable)`: the stable text
+#: is the
+#: owner's, byte for byte the same for every role (it goes into the system prompt, after the instructions, so it is
+#: cached),
+#: the variable text is the role's (it is the prompt).
+Built = str | tuple[str, str]
+Build = Callable[[AsyncSession, str, ProcInstance], Awaitable[Built]]
 Answer = Callable[[AsyncSession, str, ProcInstance, dict], Awaitable[dict]]
 Check = Callable[[AsyncSession, str, ProcInstance], Awaitable[bool]]
 Fail = Callable[[AsyncSession, str, ProcInstance, str], Awaitable[None]]
@@ -79,18 +99,19 @@ class Seat:
 
     process: str
     element: str
-    model: str
     label: str
     build: Build
     answer: Answer
-    #: The `--effort` the turn runs at; None leaves it to the CLI.
-    effort: str | None = None
     #: Whether the seat can be taken now (a packet's compose waits for its story library).
     ready: Check | None = None
     #: Whether it is the owner's own work (asked for, or Launch's), which the pool hands out at any hour.
     owners: Check | None = None
     #: Whether Launch in Browser asked for it: those go first.
     launched: Check | None = None
+    #: Whether Launch's packets at this seat start one after another (`LAUNCH_STAGGER`), so the later ones read the
+    #: cache
+    #: the first wrote.
+    staggered: bool = False
 
 
 SEATS: dict[tuple[str, str], Seat] = {}
@@ -206,7 +227,8 @@ async def _free(session: AsyncSession, owner: str, now: datetime | None = None) 
     and ready."""
     moment = _now(now)
     claimed = await hand_outs.held(session, owner, hand_outs.SEAT, moment)
-    found = [o for o in await _open(session, owner) if str(o.wait.id) not in claimed]
+    opened = await _open(session, owner)
+    found = [o for o in opened if str(o.wait.id) not in claimed]
     runs = await _runs(session, [o.wait.id for o in found])
     out = []
     for o in found:
@@ -215,8 +237,25 @@ async def _free(session: AsyncSession, owner: str, now: datetime | None = None) 
             continue
         if o.seat.ready is not None and not await o.seat.ready(session, owner, o.instance):
             continue
+        if o.seat.staggered and not await _first_has_started(session, owner, o, opened, moment):
+            continue
         out.append(o)
     return out
+
+
+async def _first_has_started(session: AsyncSession, owner: str, o: Open, opened: list[Open], moment: datetime) -> bool:
+    """Whether Launch's packet `o` may start its seat now: it is the first of Launch's packets waiting at that seat (the
+    oldest), or the first has started it at least `LAUNCH_STAGGER` ago, so what it wrote to the cache can be read. A
+    seat
+    Launch did not ask for is never held."""
+    if o.seat.launched is None or not await o.seat.launched(session, owner, o.instance):
+        return True
+    same = [x for x in opened if x.seat is o.seat and await o.seat.launched(session, owner, x.instance)]
+    first = min(same, key=lambda x: (x.wait.created_at, str(x.wait.id)))
+    if first is o:
+        return True
+    started = [r.started_at for r in (await _runs(session, [first.wait.id])).get(first.wait.id, [])]
+    return bool(started) and moment >= min(started) + LAUNCH_STAGGER
 
 
 async def _ordered(session: AsyncSession, owner: str, now: datetime | None = None, *, mine: Collection = (),
@@ -255,15 +294,41 @@ async def _file(session: AsyncSession, owner: str, kind: str, name: str | None) 
     return _COMMENT.sub("", await instruction_files.read(session, owner, kind, name)).strip()
 
 
-async def system_text(session: AsyncSession, owner: str, o: Open) -> str:
-    """The seat's whole system prompt: its instruction file, its reply shape and what it is handed."""
+def writing_numbers(writing: Any) -> dict[str, object]:
+    """The numbers the writer's files name as `{{placeholders}}`, from the owner's settings: the line lengths (Resume
+    Rules), the shape of a letter and the "I" check's two numbers (Cover Letter Rules). A file never carries them as
+    text."""
+    lines, letter = writing.line_lengths, writing.letter_shape
+    held = writing.limits
+    return {"bullet_most": lines.bullet_most, "achievement_most": lines.achievement_most,
+            "i_in_a_row": held.i_in_a_row, "i_share_percent": held.i_share_percent,
+            "scope_most": lines.scope_most, "fewest_words": lines.fewest,
+            "block_words_fewest": letter.block_words_fewest, "block_words_most": letter.block_words_most,
+            "blocks_fewest": letter.blocks_fewest, "blocks_most": letter.blocks_most,
+            "letter_words_fewest": letter.words_fewest, "letter_words_most": letter.words_most,
+            "competency_rows_fewest": letter.competency_rows_fewest,
+            "competency_rows_most": letter.competency_rows_most}
+
+
+async def system_text(session: AsyncSession, owner: str, o: Open) -> tuple[str, str]:
+    """The seat's system prompt and its prompt. The system prompt is its instruction file, its reply shape and what
+    it is
+    handed; for a seat whose inputs come in two parts (`Built`) it holds the stable part and the prompt carries the
+    variable one, so the system prompt is the same for every role and Claude's cache serves it."""
     payload = o.wait.payload or {}
     instructions = await _file(session, owner, "instructions", payload.get("instructions"))
     template = await _file(session, owner, "templates", payload.get("template"))
-    inputs = await o.seat.build(session, owner, o.instance)
+    if files.placeholders(instructions) | files.placeholders(template):
+        numbers = writing_numbers((await profile_store.owner_documents(session, owner)).writing)
+        instructions, template = files.render(instructions, numbers), files.render(template, numbers)
+    built = await o.seat.build(session, owner, o.instance)
+    stable, variable = (built, "") if isinstance(built, str) else built
     shape = (f"\n\n## Your reply\n\nReply with JSON only: the object this shape describes (written here as YAML, with "
              f"notes after #):\n\n{template}") if template else ""
-    return f"{instructions}{shape}\n\n# The inputs\n\n{inputs}".strip()
+    system = f"{instructions}{shape}\n\n# The inputs\n\n{stable}".strip()
+    if isinstance(built, str):
+        return system, PROMPT
+    return system, f"{PROMPT_SPLIT}\n\n# The inputs for this role\n\n{variable}".strip()
 
 
 async def take(session: AsyncSession, owner: str, session_id: str = "", now: datetime | None = None, *,
@@ -279,14 +344,19 @@ async def take(session: AsyncSession, owner: str, session_id: str = "", now: dat
     if not ordered:
         return {"seat": None}
     o = ordered[0]
+    # The step's model and effort are the owner's (Agent Settings), else the step's default (`agent_models.KINDS`).
+    model, effort = agent_models.choice(
+        (await profile_store.current(session, owner)).settings.agent_models,
+        agent_models.seat_key(o.instance.process_key, o.wait.element_id))
     run = SeatRun(owner=owner, wait_id=o.wait.id, instance_id=o.instance.id, process_key=o.instance.process_key,
-                  element=o.wait.element_id, model=o.seat.model, session_id=(session_id or "")[:80],
+                  element=o.wait.element_id, model=model, session_id=(session_id or "")[:80],
                   started_at=moment)
     session.add(run)
     await session.flush()
-    text = await system_text(session, owner, o)
-    return {"seat": {"id": str(run.id), "model": o.seat.model, "effort": o.seat.effort, "label": o.seat.label,
-                     "system": text, "prompt": PROMPT}}
+    system, prompt = await system_text(session, owner, o)
+    return {"seat": {"id": str(run.id), "model": model, "effort": agent_models.effort_or_none(effort),
+                     "label": o.seat.label,
+                     "system": system, "prompt": prompt}}
 
 
 async def runner_heard(session: AsyncSession, owner: str, now: datetime | None = None) -> None:
@@ -354,6 +424,9 @@ def _spend(run: SeatRun, body: dict) -> None:
     run.cost_usd = float(cost) if isinstance(cost, int | float) else None
     run.input_tokens = int(spend.get("input_tokens") or 0)
     run.output_tokens = int(spend.get("output_tokens") or 0)
+    # The runner may say how much of the input was cache (read, written): the packet's KPIs split it (`launch_kpis`).
+    run.cache_read_tokens = int(spend.get("cache_read_tokens") or 0)
+    run.cache_write_tokens = int(spend.get("cache_write_tokens") or 0)
 
 
 async def answer(session: AsyncSession, owner: str, run_id: str, body: dict, now: datetime | None = None) -> dict:
@@ -370,6 +443,13 @@ async def answer(session: AsyncSession, owner: str, run_id: str, body: dict, now
         return {"ok": False, "taken": False, "reason": "this run was closed already"}
     run.ended_at = moment
     _spend(run, body)
+    if body.get("no_try"):
+        # The session ended at Claude's usage limit (the runner's own word, never the owner's): closed like a stop, so
+        # no try is counted and the step is handed out again.
+        why = str(body.get("error") or "")[:300]
+        run.ok, run.error = None, why if "usage limit" in why.lower() else f"usage limit: {why}".strip()
+        await session.flush()
+        return {"ok": False, "taken": False, "reason": run.error}
     wait = await session.get(ProcWait, run.wait_id)
     instance = await session.get(ProcInstance, run.instance_id)
     seat = SEATS.get((run.process_key, run.element))
@@ -479,6 +559,8 @@ async def cost_of(session: AsyncSession, instance_ids: list[uuid.UUID]) -> dict[
     ended = [r.ended_at for r in rows if r.ended_at]
     return {"cost_usd": round(sum(r.cost_usd or 0 for r in rows), 4),
             "input_tokens": sum(r.input_tokens for r in rows), "output_tokens": sum(r.output_tokens for r in rows),
+            "cache_read_tokens": sum(r.cache_read_tokens for r in rows),
+            "cache_write_tokens": sum(r.cache_write_tokens for r in rows),
             "runs": [{"element": r.element, "model": r.model, "ok": r.ok, "cost_usd": r.cost_usd,
                       "seconds": round((r.ended_at - r.started_at).total_seconds(), 1) if r.ended_at else None}
                      for r in rows],

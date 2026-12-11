@@ -114,6 +114,13 @@ class TrailEvent(Base):
         # owner's moves of a role (`placement._hand_lines`, `quiet.hand_since`) read every line of the owner's.
         Index("ix_trail_events_person_lines", "owner", "event", "link_id", "at",
               sqlite_where=text(_PERSON_LINES_ABOUT_A_ROLE)),
+        # The lines about an employer, by the employer (migration 0208): a merge points the lines of the record it
+        # deletes at the one it keeps (`employers/records._repoint`), and it read every line of the history to find
+        # them. It holds only the lines that name an employer.
+        Index("ix_trail_events_employer_lines", "owner", "link_id", sqlite_where=text("link_kind = 'employer'")),
+        # The lines about a role, by the role (migration 0215): a role's page reads its history
+        # (`pipeline/page.timeline`), which read every line of the table.
+        Index("ix_trail_events_role_lines", "owner", "link_id", "at", sqlite_where=text("link_kind = 'opportunity'")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)

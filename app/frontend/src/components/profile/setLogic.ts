@@ -3,8 +3,7 @@
 // by itself. The words on the screens never say "group". (The file is not named for ScoringSets.tsx: the two names would differ
 // only in case, which a case-insensitive disk cannot tell apart.)
 
-import type { Ask, Group, GroupKind, SectionId, Suggestion } from "../../api/types/profile";
-import { newId } from "../../lib/ids";
+import type { Ask, Group, GroupKind, SectionId } from "../../api/types/profile";
 import { tabOf } from "./scope";
 
 /** The kinds of row the page has: "first match" (`best`) and "any of" (`any`). An "all of" row was dropped, so a group of any
@@ -12,11 +11,6 @@ import { tabOf } from "./scope";
 export const SET_KINDS: readonly GroupKind[] = ["best", "any"];
 
 export const isSet = (g: Group): boolean => SET_KINDS.includes(g.kind);
-
-/** A suggestion to put asks in one row (not one to remove asks). */
-export type RowSuggestion = Suggestion & { kind: GroupKind };
-
-export const isRowSuggestion = (s: Suggestion): s is RowSuggestion => (SET_KINDS as readonly string[]).includes(s.kind);
 
 /** What an item sorts by within a part, highest first, kept from the last save so a row stays put while its numbers are
  * typed: an ask by its points; a first match row by its best statement; an "any of" row by the row's points. A row of
@@ -65,66 +59,4 @@ export function tidy(asks: readonly Ask[], groups: readonly Group[]): { asks: As
     }
   }
   return { asks: [...kept, ...single], groups: out };
-}
-
-/** Whether an ask is one the app decides: it names a way (an employer fact, a posting's age, a pay amount or the requirement
- * classes), or it is said to be the app's. Such an ask, and a reader's ask with a way the app uses once it holds the facts,
- * is not joined to a row by a suggestion. */
-export const decidedByApp = (a: Ask): boolean =>
-  a.checked_by === "app" || Boolean(a.fact) || (a.days !== null && a.days !== undefined) || (a.amount !== null && a.amount !== undefined) || Boolean(a.from_classes);
-
-/** An ask a row can hold: not counted for each item found, not the built-in one, not decided by the app. */
-const canJoin = (a: Ask): boolean => !a.per_item && !a.derived && !decidedByApp(a);
-
-/** A suggestion as the page can show it, with the owner's own asks it names. */
-export interface Card {
-  /** The asks, in the order proposed. */
-  members: Ask[];
-  /** The ones that sit in another part than the first ask's and would move into it. */
-  moves: Ask[];
-  /** The part the row would be in (the first ask's) and the tab (the first ask's). */
-  section: SectionId;
-  tab: string;
-}
-
-/** The suggestion, with the asks it names, when the page can still use it; null when it cannot: it is not one to put asks in a
- * row, it names fewer than two asks, an ask is gone (removed, or already in a row), has no sentence, or cannot join (counted
- * for each item, the built-in one, one the app decides), or the asks are not all on one tab. */
-export function cardOf(s: Suggestion, asks: readonly Ask[], roleIds: ReadonlySet<string>): Card | null {
-  if (!isRowSuggestion(s) || s.asks.length < 2 || new Set(s.asks).size !== s.asks.length) return null;
-  const members: Ask[] = [];
-  for (const id of s.asks) {
-    const found = asks.find((a) => a.id === id);
-    if (!found || found.says.trim() === "" || !canJoin(found)) return null;
-    members.push(found);
-  }
-  const tab = tabOf(members[0], roleIds);
-  if (tab === null || members.some((m) => tabOf(m, roleIds) !== tab)) return null;
-  const section = members[0].section;
-  return { members, moves: members.filter((m) => m.section !== section), section, tab };
-}
-
-/** The asks and groups with a suggestion used: the asks it names leave the flat list and join one new row, in the order
- * proposed, in the first ask's part and tab. Each keeps its id and its sentence (so the answers on record still count); in an
- * "any of" row the statements carry no points and the row takes the suggestion's. Nothing is saved by this. */
-export function applySuggestion(s: RowSuggestion, asks: readonly Ask[], groups: readonly Group[]): { asks: Ask[]; groups: Group[]; group: Group } {
-  const members = s.asks.flatMap((id) => asks.filter((a) => a.id === id));
-  const [first] = members;
-  const section = first.section;
-  const roles = [...(first.roles ?? [])];
-  const anyOf = s.kind === "any";
-  const group: Group = {
-    id: newId({ name: anyOf ? "any-of" : "row" }, idsOf(asks, groups)),
-    kind: s.kind,
-    section,
-    roles,
-    points: anyOf ? s.points : 0,
-    members: members.map((m) => ({ ...m, section, roles: [...roles], points: anyOf ? 0 : m.points })),
-  };
-  return { asks: asks.filter((a) => !s.asks.includes(a.id)), groups: [...groups, group], group };
-}
-
-/** The asks a suggestion to remove names that the page still has, in the order named; none when they are all gone. */
-export function overlapOf(s: Suggestion, asks: readonly Ask[]): Ask[] {
-  return s.asks.flatMap((id) => asks.filter((a) => a.id === id && a.says.trim() !== ""));
 }

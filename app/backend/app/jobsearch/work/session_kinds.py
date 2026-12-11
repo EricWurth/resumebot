@@ -12,7 +12,8 @@ the same transaction, `hand_outs.py`); `next_kind` says which kind would be next
 what a session's own take-next call gave (a session handed nothing holds its kind out of the order until what waits for
 it changes); `heard` is what a session's heartbeat does for its kind; `pull` starts one job for a free pool session when
 nothing is queued; `doing` says what a session is at, in the Agents page's words; `forget` drops the in-memory state
-(the tests, between cases). A decision is a claim: the ask walks `ORDER` (one rung for each way a kind is handed out),
+(the tests, between cases). A decision is a claim: the ask walks the owner's order of rungs (`RUNGS`: one for each way
+a kind is handed out),
 and the claim is what that same walk saw (`free`, below), under a try-lock per kind that never waits; the session's
 own take-next call decides under the same lock (`hand_outs.take_next`).
 
@@ -24,8 +25,9 @@ runner's words) at the top, so the roster, the pool, the job queue, the budget a
 without a cycle."""
 
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import db
 from app.agents import roster
 from app.jobsearch import off_turn
+from app.jobsearch.profile import work_order
 from app.jobsearch.work import engine_calls, hand_outs
 from app.jobsearch.work.hand_outs import (
     ANALYSIS,
@@ -123,9 +126,9 @@ class AgentKind:
 #: The names of the files a browser session is sent: the worker's instructions and the shape of a posting, and the
 #: Pathfinder's, the shape of its skill and the shape of its runbook. `browser_reader` reads them from here (it imports
 #: the world, so it cannot be where they are written).
-READER_INSTRUCTIONS, READER_TEMPLATE = "browser.reader", "browser.reader.postings"
+READER_INSTRUCTIONS, READER_TEMPLATE = "browser.reader.page", "browser.reader.postings"
 LEARNER_INSTRUCTIONS, SKILL_TEMPLATE, RUNBOOK_TEMPLATE = (
-    "browser.learner", "browser.learner.skill", "browser.pathfinder.runbook")
+    "browser.learner.page", "browser.learner.skill", "browser.pathfinder.runbook")
 
 #: The agent kinds, in the page's order.
 AGENT_KINDS: tuple[AgentKind, ...] = (
@@ -154,11 +157,12 @@ AGENT_KINDS: tuple[AgentKind, ...] = (
          ("templates", "jobsearch.mail.report"))),
     AgentKind(
         WRITER, "Writer", "Writes the tailored resume and cover letter for a role.",
-        (("instructions", "jobsearch.composer"), ("instructions", "jobsearch.facts"),
+        (("instructions", "jobsearch.planner"), ("instructions", "jobsearch.composer"),
+         ("instructions", "jobsearch.facts"),
          ("instructions", "jobsearch.fixer"), ("instructions", "jobsearch.arbitrator"),
          ("instructions", "jobsearch.library.lines"), ("instructions", "jobsearch.library.letters"),
          ("instructions", "jobsearch.library.check"), ("instructions", "jobsearch.library.fix"),
-         ("templates", "jobsearch.packet"), ("templates", "jobsearch.facts.report"),
+         ("templates", "jobsearch.plan"), ("templates", "jobsearch.packet"), ("templates", "jobsearch.facts.report"),
          ("templates", "jobsearch.fix"), ("templates", "jobsearch.arbitrator.report"),
          ("templates", "jobsearch.library.lines"), ("templates", "jobsearch.library.letters"),
          ("templates", "jobsearch.library.check"), ("templates", "jobsearch.library.fix"))),
@@ -190,35 +194,43 @@ class Rung:
 
 
 #: The gates. LAUNCH ignores peak hours, the writer's pause and the hold (the owner's own action). ASK is the owner at
-#: the screen: nothing pauses it, only the hold passes it over. NEED is work that runs on need at any hour. OWNERS is
-#: NEED with only the owner's own work unless the owner has started the kind lately. SCHEDULED is scheduled work: it
-#: keeps to the owner's off hours and the nightly budget (`spare`) unless the owner started the kind lately, and then
-#: only what the owner started is handed out. SPARE is work that runs only when there is room (`spare`).
-LAUNCH, ASK, OWNERS, SCHEDULED, NEED, SPARE = "launch", "ask", "owners", "scheduled", "need", "spare"
+#: the screen: nothing pauses it, only the hold passes it over. NEED is work that runs on need, in the ticked hours of
+#: its grid (`schedule_gate.RUNG_GRIDS`; docs/PRD.md 25.10) unless the owner started the kind lately. OWNERS is NEED
+#: with only the owner's own work unless the owner has started the kind lately. SCHEDULED is scheduled work: it keeps
+#: to the ticked hours of its grid and the nightly budget unless the owner started the kind lately, and then only what
+#: the owner started is handed out. SPARE is work that runs only in its ticked hours and when there is room in the
+#: budget. MAPS is the maps the app queued itself: they keep to the ticked hours of the searching grids and to the room
+#: in the nightly budget (`budget.hold`) unless the owner started the kind lately, and then only the owner's maps (a
+#: site they added, one they asked for) are handed out. While the owner pauses search activity
+#: (`schedule_gate.PAUSED`) no grid is open to any of them.
+LAUNCH, ASK, OWNERS, SCHEDULED, NEED, SPARE, MAPS = "launch", "ask", "owners", "scheduled", "need", "spare", "maps"
 
-#: The pool's order, the most rightward job first (the owner, 2026-10-15): Launch in Browser's own
-#: seats; the owner's asks (a posting to split, a check of their roles, Find Gaps); the owner's own seats (a packet they
-#: asked for, the story library their edit started: they go before the browser's backlog, which can stay non-empty for
-#: hours); the owner's mail (a short Haiku session, and the owner's own: it goes before the same backlog, so a
-#: message never waits behind a long run of browser items); the browser (map, then source,
-#: read and scan); site learning; packets; an interview's prep (it has a date); the short reads of a role's header lines
-#: (gates before an analyst's session, so a role a cheap gate stops is never analysed); the research of an employer, the
-#: research of a role; the search; and last the one-off tagging. Peak hours hold all of it but Launch
-#: (`availability.barred`).
-ORDER: tuple[Rung, ...] = (
-    Rung(SEAT, LAUNCH, "launch"),
-    Rung(PARSER, ASK), Rung(CHECKER, ASK), Rung(GAPS, ASK),
-    Rung(SEAT, OWNERS),
-    Rung(MAIL, NEED),
-    Rung(PATHFINDER, SCHEDULED), Rung(BROWSER_READER, SCHEDULED),
-    Rung(SITE, NEED),
-    Rung(SEAT, SCHEDULED),
-    Rung(COACH, NEED),
-    Rung(TITLES, NEED, "facts"),
-    Rung(RESEARCHER, NEED), Rung(ANALYSIS, NEED),
-    Rung(SEARCH, SCHEDULED),
-    Rung(TITLES, SPARE, "tagging"),
-)
+#: Every rung by the key the owner's order names it with (`profile/work_order.py`, Agent Settings: the order is the
+#: owner's, `Settings.work_order`; a test keeps this table and that list the same). The pool's default order, the most
+#: rightward job first (the owner, 2026-10-15): Launch in Browser's own seats; the owner's asks (a posting to split, a
+#: check of their roles, Find Gaps); the owner's own seats (a packet they asked for, the story library their edit
+#: started: they go before the browser's backlog, which can stay non-empty for hours); the owner's mail (a short Haiku
+#: session, and the owner's own: it goes before the same backlog, so a message never waits behind a long run of browser
+#: items); the browser (map, then source, read and scan); site learning; packets; an interview's prep (it has a date);
+#: the short reads of a role's header lines (gates before an analyst's session, so a role a cheap gate stops is never
+#: analysed); the research of an employer, the research of a role; the search; and last the one-off tagging. Peak hours
+#: hold all of it but Launch (`availability.barred`).
+RUNGS: dict[str, Rung] = {
+    "launch": Rung(SEAT, LAUNCH, "launch"),
+    "parse": Rung(PARSER, ASK), "check_roles": Rung(CHECKER, ASK), "gaps": Rung(GAPS, ASK),
+    "your_packets": Rung(SEAT, OWNERS),
+    "mail": Rung(MAIL, NEED),
+    "map": Rung(PATHFINDER, MAPS), "browser": Rung(BROWSER_READER, SCHEDULED),
+    "site_learning": Rung(SITE, NEED),
+    "night_packets": Rung(SEAT, SCHEDULED),
+    "coach": Rung(COACH, NEED),
+    "facts": Rung(TITLES, NEED, "facts"),
+    "employer_research": Rung(RESEARCHER, NEED), "analysis": Rung(ANALYSIS, NEED),
+    "search": Rung(SEARCH, SCHEDULED),
+    "tagging": Rung(TITLES, SPARE, "tagging"),
+}
+#: The default order, as the rungs (the order a new install and a stored version that says nothing run on).
+ORDER: tuple[Rung, ...] = tuple(RUNGS[k] for k in work_order.DEFAULT)
 
 #: How long a kind that was handed nothing is passed over when what waits for it does not change (`saw`).
 HOLD = timedelta(minutes=10)
@@ -318,6 +330,7 @@ def _wire() -> SimpleNamespace:
     from app.jobsearch.browser import leases as browser_leases
     from app.jobsearch.browser import pace as browser_pace
     from app.jobsearch.browser import queue as browser_queue
+    from app.jobsearch.browser import takeable
     from app.jobsearch.gaps import coach as gap_coach
     from app.jobsearch.gaps import runs as find_gaps
     from app.jobsearch.gaps import tools as gap_tools
@@ -327,7 +340,7 @@ def _wire() -> SimpleNamespace:
     from app.jobsearch.jobs import parse as role_parse
     from app.jobsearch.mail import haiku as mail_haiku
     from app.jobsearch.missions import search_run as run
-    from app.jobsearch.models import ParseJob
+    from app.jobsearch.models import GoRun, ParseJob
     from app.jobsearch.pool import budget
     from app.jobsearch.pool import core as pool
     from app.jobsearch.pool import pull as pool_pull
@@ -336,6 +349,7 @@ def _wire() -> SimpleNamespace:
     from app.jobsearch.research import employer as employer_research
     from app.jobsearch.work import availability, titles
     from app.jobsearch.work import hours as night
+    from app.jobsearch.work import schedule_gate as gate
     from app.jobsearch.writing import seats
     from app.sites import tools as site_tools
 
@@ -352,7 +366,15 @@ def _wire() -> SimpleNamespace:
         worker = browser_pace.PATHFINDER if name == PATHFINDER else browser_pace.WORKER
 
         async def free(session, owner, now=None, *, mine=(), scope=None) -> list:
-            return await browser_queue.free(session, owner, worker, now, mine=mine, scope=scope)
+            if await pool.automatic_browser_held(session, owner, name, now):
+                return []  # reading is paused: a session started on its own would be told to stop at once
+            found = await browser_queue.free(session, owner, worker, now, mine=mine, scope=scope)
+            if not found:
+                return []
+            # only what the session's own take would accept now (one source: `takeable`), so none is started for nothing
+            ok = await takeable.handable(session, owner, worker, now,
+                                         mine=[uuid.UUID(str(m)) for m in mine], scope=scope)
+            return [i for i in found if i in ok]
 
         return free
 
@@ -398,6 +420,15 @@ def _wire() -> SimpleNamespace:
         """The Coach's session that ends with a Find Gaps job it took still open does the same."""
         if state == "ended":
             await gap_coach.session_ended(session, owner)
+        return None
+
+    async def heard_site(session, owner, sid, state, claim) -> str | None:
+        """The project a site session took is its own while it says it is alive (`hand_outs.TAKEN_HOLD`), so no other
+        runner is handed it (docs/PRD.md 47.4), and is let go the moment it says it ended."""
+        if sid and state in ("started", "alive"):
+            await hand_outs.renew_taken(session, owner, SITE, sid)
+        elif sid and state == "ended":
+            await hand_outs.end_taken(session, owner, SITE, sid)
         return None
 
     async def heard_search(session, owner, sid, state, claim) -> str | None:
@@ -453,7 +484,7 @@ def _wire() -> SimpleNamespace:
         TITLES: _Adapter(titles.free, says("Judging titles"), batch=titles.PER_SESSION + gate_facts.BATCH),
         ANALYSIS: _Adapter(analysis.free, doing_analysis, heard=heard_analysis),
         RESEARCHER: _Adapter(employer_research.free, says_of(employer_research)),
-        SITE: _Adapter(site_tools.free, says("Mapping a site")),
+        SITE: _Adapter(site_tools.free, says("Mapping a site"), heard=heard_site),
         SEAT: _Adapter(seats.free, doing_seat, heard=heard_seat),
         COACH: _Adapter(coach.free, says_of(coach), heard=heard_coach),
         MAIL: _Adapter(mail_haiku.free, says("Reading the mail"), batch=mail_haiku.BATCH),
@@ -463,8 +494,8 @@ def _wire() -> SimpleNamespace:
                              signature=waiting_of_browser(PATHFINDER), heard=heard_browser),
     }
     _wired = SimpleNamespace(
-        adapters=adapters, availability=availability, budget=budget, night=night, pool=pool, pool_pull=pool_pull,
-        profile_store=profile_store, role_parse=role_parse, ParseJob=ParseJob)
+        adapters=adapters, availability=availability, budget=budget, night=night, gate=gate, pool=pool,
+        pool_pull=pool_pull, profile_store=profile_store, role_parse=role_parse, ParseJob=ParseJob, GoRun=GoRun)
     return _wired
 
 
@@ -478,28 +509,57 @@ class _Ctx:
 
     owner: str
     now: datetime | None
-    off_hours: bool
-    spare: bool
+    settings: Any
+    #: There is room in the nightly budget (`budget.hold` is None).
+    room: bool
+    #: The owner paused search activity (`schedule_gate.PAUSED`): no grid is open to the schedule until he resumes.
+    schedule_paused: bool
     paused: set[str]
     held: set[str]
-    #: The browser kinds nothing is handed out for now: the owner's own Chrome cannot be had, unless they asked for it.
-    down: set[str]
     #: The kinds of work the owner started lately (`pool.owners_running`), read once for the ask.
     running: set[str]
+    #: Of those, the kinds asked for themselves (Run now on the kind) and the missions started by hand
+    #: (`pool.owner_starts`).
+    kind_asks: set[str] = field(default_factory=set)
+    mission_asks: set[str] = field(default_factory=set)
 
     def owner_running(self, group: str | None) -> bool:
         return group is not None and group in self.running
 
+    def started_for(self, group: str | None, grids: tuple[str, ...] | None) -> bool:
+        """Whether the owner started the work of a rung or step whose grid is of these missions (`schedule_gate`,
+        None: no grid). A start of one mission of a group several missions share (the researcher group) is for that
+        mission's own work, not for the others' (the mail, the coach, the analysis, the employers' research); a start
+        of the kind itself, or one no mission wrote, is for the whole group."""
+        if not self.owner_running(group):
+            return False
+        if grids is None or group in self.kind_asks:
+            return True
+        from app.jobsearch.missions import core as missions  # it reaches this module through the pool
+
+        mine = {key for key in self.mission_asks if (k := missions.kind_of(key)) is not None and k.group == group}
+        return not mine or bool(mine & set(grids))
+
+    def open(self, rung: str) -> bool:
+        """The grid of the rung's work reads a ticked hour now and the schedule is not paused: what the schedule and
+        the pool start of their own may begin (the owner's own starts never ask)."""
+        return not self.schedule_paused and _wire().gate.rung_open(self.settings, rung, self.now)
+
+    @property
+    def spare(self) -> bool:
+        """The search may be started of the pool's own: its grid is open and the budget has room."""
+        return self.room and self.open("search")
+
 
 async def _ctx(session: AsyncSession, owner: str, settings, now: datetime | None) -> _Ctx:
     w = _wire()
-    off_hours = w.night.in_off_hours(settings, now)
     # The nightly budget (`budget.py`): spent or ahead of the clock, the pool hands out only what the owner started and
     # starts nothing of its own.
-    spare = off_hours and await w.budget.hold(session, owner, now) is None
-    down = {k for k in hand_outs.BROWSER_KINDS if await w.pool.browser_held(session, owner, k, now)}
-    return _Ctx(owner, now, off_hours, spare, await w.pool.paused_kinds(session, owner),
-                await _held_kinds(session, owner, now), down, await w.pool.owners_running(session, owner, now))
+    room = await w.budget.hold(session, owner, now) is None
+    kind_asks, mission_asks = await w.pool.owner_starts(session, owner, now)
+    return _Ctx(owner, now, settings, room, await w.gate.paused(session, owner),
+                await w.pool.paused_kinds(session, owner), await _held_kinds(session, owner, now),
+                await w.pool.owners_running(session, owner, now), kind_asks, mission_asks)
 
 
 def _note_pool_ask(owner: str, now: datetime) -> None:
@@ -523,11 +583,23 @@ def _post_ask_edge(session: AsyncSession, owner: str, now: datetime | None = Non
         queue.post(session, owner, queue.POOL_OWED, [""], cause="ask", now=now)
 
 
+async def _launch_prepares(session: AsyncSession, owner: str) -> bool:
+    """Whether a run of Launch in Browser is checking roles or building their packets now (its row, `GoRun`, which
+    the engine keeps and the page reads): only then are Launch's packets not held to the owner's limit on active
+    sessions."""
+    row = await session.get(_wire().GoRun, owner)
+    return row is not None and bool(row.state) and not row.state.get("done", False) and (
+        row.state.get("phase") in ("checking", "building"))
+
+
 async def _walk(session: AsyncSession, owner: str, runner: str | None, now: datetime | None, *,
                 peek: bool) -> tuple[str, str | None] | None:
-    """The kind of the next job and the scope it is for, or None: the rungs of `ORDER`, each under its own gate.
-    Launch's rung stands in front of the hold at any hour (a runner past the owner's limit on active sessions never gets
-    it); every other rung is passed over while anything holds the pool (`availability.standing`), and by day for a
+    """The kind of the next job and the scope it is for, or None: the rungs of the owner's order
+    (`Settings.work_order`), each under its own gate.
+    Launch's rung stands in front of the hold at any hour, and in front of the owner's limit on active sessions while a
+    run of Launch is checking or building (`_launch_prepares`; the owner, 2026-12-01: "use all 5 sessions for launch"),
+    so any free runner takes a Launch packet then; with no such run a runner past the limit never gets it. Every other
+    rung is passed over while anything holds the pool (`availability.standing`), and by day for a
     runner past the limit, and is otherwise tried under the gates of `_scope`. It only reads (the owner's ask for a
     browser job is used up by the claim, in `_hand_out`): a `peek` is not a free pool session asking (`_pool_asked`),
     which only a walk that gets past the hold and the limit to the rest of the order is."""
@@ -536,10 +608,12 @@ async def _walk(session: AsyncSession, owner: str, runner: str | None, now: date
     over = w.pool.over_limit(runner, settings.active_sessions)
     # One read answers both: the pool's hold, and Launch's, which is the same but for peak hours (the owner's own act).
     hold = await w.availability.standing(session, owner, w.availability.Question.POOL)
-    launch = not over and all(stop.reason is w.availability.Reason.PEAK for stop in hold)
+    launch = ((not over or await _launch_prepares(session, owner)) and
+              all(stop.reason is w.availability.Reason.PEAK for stop in hold))
     ctx: _Ctx | None = None
     stopped = False
-    for rung in ORDER:
+    for key in settings.work_order:
+        rung = RUNGS[key]
         adapter = w.adapters[rung.kind]
         if rung.gate == LAUNCH:
             if launch and await adapter.free(session, owner, now, scope=rung.scope):
@@ -548,45 +622,61 @@ async def _walk(session: AsyncSession, owner: str, runner: str | None, now: date
         if stopped:
             continue
         if ctx is None:
-            # the code-only work goes on in the pipeline's own turn (`schedule.pipeline_pass`), peak or not; a runner
-            # past the owner's limit by day finishes what it has, then is idle
-            if hold or (over and not w.night.in_off_hours(settings, now)):
+            # the code-only work goes on in the app's own turn (`queued_turn`; `schedule.pipeline_pass` is the
+            # whole turn for tests and tools), peak or not; a runner
+            # past the owner's limit by day (outside the ticked hours of the missions that search, `hours.DAY`: the
+            # grid replaced the clock window of 1 to 7 AM, which is what an install converted from it holds) finishes
+            # what it has, then is idle. Sessions are otherwise unchanged until the owner picks a design
+            if hold or (over and not w.night.in_ticked(settings, w.night.DAY, now)):
                 stopped = True
                 continue
             if not peek:
                 _note_pool_ask(owner, now or utc_now())  # a free pool session is there: `pull` may start work for it
             ctx = await _ctx(session, owner, settings, now)
-        go, scope = _scope(rung, ctx)
+        go, scope = _scope(rung, ctx, key)
         if go and await adapter.free(session, owner, now, scope=scope):
             return rung.kind, scope
     return None
 
 
-def _scope(rung: Rung, ctx: _Ctx) -> tuple[bool, str | None]:
-    """Whether this rung may be tried, and the scope it asks `free` for: the hold passes over a kind, a browser kind
-    that cannot run is passed over, and a paused agent kind passes over all its kinds but the owner's asks."""
-    if rung.kind in ctx.held or rung.kind in ctx.down:
+def _scope(rung: Rung, ctx: _Ctx, key: str | None = None) -> tuple[bool, str | None]:
+    """Whether this rung may be tried, and the scope it asks `free` for: the hold passes over a kind,
+    and a paused agent kind passes over all its kinds but the owner's asks. Every rung the schedule or the pool
+    starts of its own keeps to the ticked hours of its grid (`schedule_gate.RUNG_GRIDS`; `key` is the rung's key in
+    the owner's order) unless the owner started the kind lately; the owner's own rungs never ask."""
+    if rung.kind in ctx.held:
         return False, None
     group = _BY_NAME[rung.kind].group
     if rung.gate == ASK:
         return True, rung.scope
     if group in ctx.paused:
         return False, None
+    started = ctx.started_for(group, _wire().gate.RUNG_GRIDS.get(key) if key is not None else None)
     if rung.gate == OWNERS:
-        return True, None if ctx.owner_running(group) else "owners"
+        return True, None if started else "owners"
+    held = key is not None and not ctx.open(key)  # outside the rung's ticked hours, or paused
+    if rung.gate == MAPS:
+        return True, None if started or (ctx.room and not held) else "owners"
     if rung.gate == SCHEDULED:
-        return True, None if ctx.spare or ctx.owner_running(group) else "owners"
+        return True, None if started or (ctx.room and not held) else "owners"
     if rung.gate == SPARE:
-        return ctx.spare, rung.scope
+        return ctx.room and not held, rung.scope
+    if held and not started:
+        return False, None  # work on need still waits for its hours: what it waits for is handed out in the next
     return True, rung.scope
 
 
+def ask_began(owner: str) -> bool:
+    """Whether a free pool session's ask began a standing ask that has not yet asked for its pull (`_post_ask_edge`)."""
+    return owner in _ask_began
+
+
 async def next_kind(session: AsyncSession, owner: str, runner: str | None = None, *,
-                    now: datetime | None = None) -> str | None:
+                    now: datetime | None = None, asking: bool = False) -> str | None:
     """Which kind of session would be handed out next to this runner, or None: the decision alone. No lock, no row; it
     does not use up the owner's ask for a browser job and does not count as a free pool session asking; it reads only
     (`housekeeping.py`), so a caller that needs the app's own pass first runs `housekeeping.settle`."""
-    found = await _walk(session, owner, runner, now, peek=True)
+    found = await _walk(session, owner, runner, now, peek=not asking)  # `asking`: the dispatcher's look is an ask too
     return found[0] if found is not None else None
 
 
@@ -600,6 +690,11 @@ async def _reply(session: AsyncSession, row) -> dict:
         job = await session.get(w.ParseJob, uuid.UUID(row.items[0]))
         if job is not None and w.role_parse.is_sonnet(job):
             reply["model"] = "sonnet"
+    if row.kind == SITE:  # the claim the stronger agent's review waits for: its session runs on that model
+        from app.sites import oversight
+
+        if model := await oversight.claimed_model(session, row.id, row.items):
+            reply["model"] = model
     return reply
 
 
@@ -651,6 +746,10 @@ async def _hand_out(session: AsyncSession, owner: str, runner: str | None, now: 
     row = await hand_outs.claim(session, owner, name, ids, runner, now)
     if row is None:
         return {"next": None}  # what was waiting went to another ask in the meantime
+    if name == SITE:
+        from app.sites import oversight
+
+        await oversight.record_claim(session, owner, row)  # a review Act waiting for this project keeps the claim
     if name in hand_outs.BROWSER_KINDS:
         # The owner's Run now for this kind is answered by this job. The ask is a row (`pool.ask_browser`): it goes in
         # the claim's own transaction, here under the writer's turn; the walk above read on a reader and wrote nothing.
@@ -687,7 +786,9 @@ async def heard(session: AsyncSession, owner: str, word: str, sid: str | None, s
     try:
         async with session.begin_nested():
             return await adapter.heard(session, owner, sid, state, claim)
-    except Exception:  # the heartbeat has other things to say; the claim falls back to its lease or its silence
+    except Exception as exc:  # the heartbeat has other things to say; the claim falls back to its lease or its silence
+        if state == "ended" and db.is_busy(exc):  # the release of an ended word is sent again (the route answers 503)
+            raise
         log.exception("couldn't settle what the %s session %s said (%s)", word, sid, state)
         return None
 
@@ -720,8 +821,28 @@ async def _look(session: AsyncSession, owner: str) -> tuple[set[str], bool] | No
     ctx = await _ctx(session, owner, settings, None)
     if await _walk(session, owner, None, None, peek=True) is not None:
         return None
-    # A held kind is not queued again either: its sessions were just handed nothing.
-    return ctx.paused | {g for k in ctx.held if (g := _BY_NAME[k].group) is not None}, bool(ctx.spare)
+    # A held kind is not queued again either: its sessions were just handed nothing. A step of the pull whose grid is
+    # not ticked now (or search activity is paused) is not started either, unless the owner started the work lately.
+    closed = {f"{w.gate.STEP_PREFIX}{step}" for step in w.gate.STEP_GRIDS
+              if step != "search" and not ctx.started_for(RESEARCHER, w.gate.STEP_GRIDS[step])
+              and not await w.pool.owner_step_running(session, owner, step)
+              and (ctx.schedule_paused or not w.gate.step_open(settings, step, None))}
+    return (ctx.paused | closed | {x for k in ctx.held for x in _held_skips(k)}, bool(ctx.spare))
+
+
+#: The pull's steps a held kind of the researcher group stops: only its own. The group holds the mail and the coach too,
+#: which no step of the pull queues, so their hold stops none (`pool.pull._STEPS`).
+_RESEARCH_STEPS: dict[str, str] = {ANALYSIS: "research", RESEARCHER: "employer"}
+
+
+def _held_skips(name: str) -> set[str]:
+    """What the pull does not queue for a kind that was handed nothing: its group, or, for the researcher group's kinds,
+    the step that is its own (`_RESEARCH_STEPS`) and nothing for the others."""
+    group = _BY_NAME[name].group
+    if group != RESEARCHER:
+        return set() if group is None else {group}
+    step = _RESEARCH_STEPS.get(name)
+    return set() if step is None else {f"{_wire().gate.STEP_PREFIX}{step}"}
 
 
 # --- the backstop: a kind that was handed nothing is not offered again until what waits for it changes

@@ -7,7 +7,7 @@ nobody began when the finish time comes or Claude's usage runs out."""
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch import limits, process
@@ -16,8 +16,9 @@ from app.jobsearch.missions.kinds.base import Batch, Seed, Start, by_words, days
 from app.jobsearch.missions.record import READ, RESEARCH
 from app.jobsearch.models import Employer, Mission, MissionRun
 from app.jobsearch.research import employer as employer_research
-from app.jobsearch.work import engine_calls
+from app.jobsearch.work import engine_calls, hours
 from app.jobsearch.work.session_kinds import RESEARCHER
+from app.timeutil import utc_now
 
 
 class ResearchEmployers(Batch):
@@ -27,7 +28,7 @@ class ResearchEmployers(Batch):
     needs_claude = True
     agent = "analyst"
     group = RESEARCHER
-    defaults = {"target": 25, "again_after_days": 90, "finish_by": "06:45"}
+    defaults = {"target": 25, "again_after_days": 90, "finish_by": None}
 
     def first(self, last_search: datetime | None) -> Seed:
         # Paused at first, like the other missions that are Claude's work: the owner turns it on.
@@ -50,7 +51,15 @@ class ResearchEmployers(Batch):
         researcher."""
         target = int(mission.settings.get("target") or self.defaults["target"])
         again = int(mission.settings.get("again_after_days") or self.defaults["again_after_days"])
-        rows = await employer_research.picks(session, owner, None if limits.unlimited(target) else target, again)
+        number = None if limits.unlimited(target) else target
+        if number is not None and by == "schedule":
+            # The employers a night are the day's: a block's cut read is followed by another run the same day, and
+            # what the day's earlier runs sent counts against the number (deep review 2, item 25; the owner,
+            # 2026-12-07).
+            number = max(number - await self._sent_today(session, owner, mission), 0)
+            if number == 0:
+                return Start("done", "The day's employers are all sent to the researcher.", {})
+        rows = await employer_research.picks(session, owner, number, again)
         if not rows:
             return Start("done", "No employer is waiting for research.", {})
         for employer in rows:
@@ -61,6 +70,19 @@ class ResearchEmployers(Batch):
             "employers": [str(e.id) for e in rows],
             "instances": [str(e.research_instance_id) for e in rows if e.research_instance_id],
             "knock": [str(rows[0].id)], "reason": engine_calls.EMPLOYERS_ASKED, "target": target, "done": 0})
+
+    async def _sent_today(self, session: AsyncSession, owner: str, mission: Mission) -> int:
+        """How many employers this mission's runs of the owner's calendar day sent to the researcher and kept: one sent
+        back unbegun (`release`) is in no one's count."""
+        today = hours.day_of(utc_now())
+        runs = (await session.scalars(select(MissionRun).where(
+            MissionRun.mission_id == mission.id, MissionRun.owner == owner,
+            MissionRun.started_at >= hours.day_start(today), MissionRun.started_at < hours.day_end(today)))).all()
+        ids = [uuid.UUID(i) for run in runs for i in (run.started or {}).get("employers") or []]
+        if not ids:
+            return 0
+        return int(await session.scalar(select(func.count()).select_from(Employer).where(
+            Employer.id.in_(ids), Employer.research_state.is_not(None))) or 0)
 
     async def settle(self, session: AsyncSession, entry: MissionRun) -> None:
         """Over when every employer sent has been researched (or failed, or was merged into another record)."""

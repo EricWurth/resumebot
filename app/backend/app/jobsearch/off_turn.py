@@ -20,10 +20,10 @@ never a deferred one."""
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from sqlalchemy import Select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
@@ -38,16 +38,44 @@ def is_free(session: AsyncSession) -> bool:
 @contextlib.asynccontextmanager
 async def reading(session: AsyncSession, *, apart: bool = True) -> AsyncIterator[AsyncSession]:
     """A reader's session where `session` is free (`is_free`) and `apart`, else `session` itself. `apart` is False for a
-    caller that reads what it has just written in `session`, or plans in it (a dry run)."""
-    if apart and is_free(session):
+    caller that reads what it has just written in `session`, or plans in it (a dry run). A session that is already a
+    reader's (`db.is_reader`) reads in itself: a second reader would open a connection to take no turn it takes."""
+    if apart and is_free(session) and not db.is_reader(session):
         async with db.read_session_factory()() as reader:
             yield reader
     else:
         yield session
 
 
+async def no_role(session: AsyncSession, *where: Any) -> bool:
+    """Whether no role matches `where`, asked on a reader where `session` is free (`reading`): a step of the pipeline
+    that selects the roles it moves and returns at once when there are none asks this first, so a turn with nothing to
+    move takes no writer's turn. `where` is the step's own condition, so the look finds a role exactly when the step
+    would."""
+    from app.jobsearch.models import Opportunity  # late: the models do not read this module
+
+    async with reading(session) as reader:
+        return await reader.scalar(select(Opportunity.id).where(*where).limit(1)) is None
+
+
 #: How many rows `scalars_in_slices` builds before it gives the loop back.
 SLICE = 250
+
+
+async def _in_slices(
+    stream: Callable[..., Awaitable[Any]], stmt: Select[*tuple[Any, ...]], rows: int
+) -> list[Any]:
+    """Read `stmt` through `stream` (`session.stream_scalars` or `session.stream`) `rows` at a time, giving the loop
+    back after each part and closing the result however the read ends."""
+    res = await stream(stmt.execution_options(yield_per=rows))
+    out: list[Any] = []
+    try:
+        async for part in res.partitions(rows):
+            out.extend(part)
+            await asyncio.sleep(0)
+    finally:
+        await res.close()
+    return out
 
 
 async def scalars_in_slices(
@@ -56,15 +84,7 @@ async def scalars_in_slices(
     """The same list as `(await session.scalars(stmt)).all()`, in the same order, with the loop given back after each
     `rows` rows: building thousands of instances in one stretch holds the event loop (and so every other request) for
     the whole build. The stream is read to its end before this returns, so the caller sees no difference."""
-    res = await session.stream_scalars(stmt.execution_options(yield_per=rows))
-    out: list[Any] = []
-    try:
-        async for part in res.partitions(rows):
-            out.extend(part)
-            await asyncio.sleep(0)
-    finally:
-        await res.close()
-    return out
+    return await _in_slices(session.stream_scalars, stmt, rows)
 
 
 async def rows_in_slices(
@@ -73,12 +93,4 @@ async def rows_in_slices(
     """The same list as `(await session.execute(stmt)).all()` (rows of columns, not instances), in the same order, with
     the loop given back after each `rows` rows, as `scalars_in_slices` does for instances: decoding every row of a
     whole-table read (an id map) in one stretch holds the event loop for the whole decode."""
-    res = await session.stream(stmt.execution_options(yield_per=rows))
-    out: list[Any] = []
-    try:
-        async for part in res.partitions(rows):
-            out.extend(part)
-            await asyncio.sleep(0)
-    finally:
-        await res.close()
-    return out
+    return await _in_slices(session.stream, stmt, rows)

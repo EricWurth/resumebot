@@ -2,8 +2,9 @@
 the owner switches it off (`Writing.style_off`). The packet check holds the ones that are on against the words the
 writer prints, and the writer is told them with the rest of the QA settings (`documents.rules_for`).
 
-- **Shipped and read-only.** Each rule is an id, a name and a sentence in plain words (what the settings page shows) and
-  a finder: the words of one text that break it. They are the same for every user.
+- **Shipped.** Each rule is an id, a name and a sentence in plain words (what the settings page shows) and a finder:
+  the words of one text that break it. A rule that is a list of phrases starts with the app's list (`CONCEDING`, `WEAK`)
+  and reads the owner's own (`Writing.style_words`), which they edit on the page.
 - **Switches.** `Writing.style_off` lists the ids switched off. A writing document saved before there were switches has
   none, so every rule is on; an id this release does not know is kept and ignored.
 - **A phrase the owner already bans.** A starter phrase the owner's Never write holds too is left to the owner's rule,
@@ -25,8 +26,9 @@ if TYPE_CHECKING:
 #: The packet check these rules make up.
 PACKET_CHECK = "Your style rules"
 
-#: A finder: the words of one text that break its rule, given the starter phrases the owner's Never write already holds.
-Finder = Callable[[str, Collection[str]], list[str]]
+#: A finder: the words of one text that break its rule, given the starter phrases the owner's Never write already holds
+#: and the phrases the rule reads (the owner's list; a rule that is not a list of phrases is given none and reads none).
+Finder = Callable[[str, Collection[str], tuple[str, ...]], list[str]]
 
 
 @dataclass(frozen=True)
@@ -37,7 +39,8 @@ class StyleRule:
     #: The rule in a sentence: what the writer is told and what the page shows under the name.
     rule: str
     finder: Finder
-    #: The plain phrases of a rule that is a list of phrases, so the ones the owner already bans can be left to them.
+    #: The app's own plain phrases of a rule that is a list of phrases: what the owner's list starts as. The words a
+    #: check reads are `words`.
     phrases: tuple[str, ...] = ()
 
 
@@ -59,7 +62,7 @@ _DATE_BEFORE = re.compile(rf"(?:\b(?:19|20)\d\d|\b{_MONTHS}\.?|\bQ[1-4]|\b(?:pre
 _DATE_AFTER = re.compile(rf"(?:(?:19|20)\d\d|{_MONTHS}|Q[1-4]|present|current|now|today|ongoing)\b", re.I)
 
 
-def _dashes(text: str, held: Collection[str]) -> list[str]:
+def _dashes(text: str, held: Collection[str], phrases: tuple[str, ...] = ()) -> list[str]:
     """An em dash anywhere; a spaced en dash or hyphen, or two hyphens, between words. A dash between two dates
     ("2019 - 2022", "Jan 2019 - Mar 2021") and a hyphen inside a word ("long-term") are left alone."""
     found = [m.group(0) for m in _EM.finditer(text)]
@@ -85,7 +88,7 @@ _MARKUP = (
 )
 
 
-def _markup(text: str, held: Collection[str]) -> list[str]:
+def _markup(text: str, held: Collection[str], phrases: tuple[str, ...] = ()) -> list[str]:
     return [m.group(0) for pattern in _MARKUP for m in pattern.finditer(text)]
 
 
@@ -107,7 +110,7 @@ _WORD = re.compile(r"\w+")
 WITHIN_WORDS = 6
 
 
-def _year_by_degree(text: str, held: Collection[str]) -> list[str]:
+def _year_by_degree(text: str, held: Collection[str], phrases: tuple[str, ...] = ()) -> list[str]:
     """A year or "class of" within six words of a degree, in one sentence: the span from one to the other."""
     degrees = [m.span() for pattern in (_DEGREE_WORDS, _DEGREE_ABBREVIATIONS) for m in pattern.finditer(text)]
     marks = [m.span() for pattern in (_YEAR, _CLASS_OF) for m in pattern.finditer(text)]
@@ -144,16 +147,11 @@ WEAK = (
 )
 
 
-def _phrases(phrases: tuple[str, ...]) -> Finder:
-    """A finder for plain phrases, matched as the owner's Never write phrases are (`never_write.phrase_pattern`): case,
-    plural and -ed/-ing endings are caught. A phrase in `held` is the owner's to report."""
-    compiled = [(p, never_write.phrase_pattern(p)) for p in phrases]
-
-    def find(text: str, held: Collection[str]) -> list[str]:
-        return [m.group(0) for phrase, pattern in compiled if pattern is not None and phrase not in held
-                for m in pattern.finditer(text)]
-
-    return find
+def _phrases(text: str, held: Collection[str], phrases: tuple[str, ...]) -> list[str]:
+    """The plain phrases found in a text, matched as the owner's Never write phrases are (`never_write.phrase_pattern`):
+    case, plural and -ed/-ing endings are caught. A phrase in `held` is the owner's to report."""
+    return [m.group(0) for phrase in phrases if phrase not in held and (pattern := never_write.phrase_pattern(phrase))
+            is not None for m in pattern.finditer(text)]
 
 
 STYLE_RULES: tuple[StyleRule, ...] = (
@@ -166,18 +164,43 @@ STYLE_RULES: tuple[StyleRule, ...] = (
               "A year next to a degree tells a reader your age. Name the degree and the school.", _year_by_degree),
     StyleRule("no-pre-conceding", "No phrase that concedes a gap first",
               "Say nothing about a gap, or say one confident sentence. Never open with what you lack.",
-              _phrases(CONCEDING), CONCEDING),
+              _phrases, CONCEDING),
     StyleRule("no-weak-words", "No weak or inflated words",
               "Words like 'responsible for', 'various' and 'leveraged' say little and sound padded.",
-              _phrases(WEAK), WEAK),
+              _phrases, WEAK),
 )
 
 
-def told(rule: StyleRule) -> str:
+def default_words() -> dict[str, list[str]]:
+    """The app's list of each style rule that is a list of phrases, by id: what `Writing.style_words` starts as."""
+    return {r.id: list(r.phrases) for r in STYLE_RULES if r.phrases}
+
+
+def read_words(stored) -> dict[str, list[str]]:
+    """`Writing.style_words` from what was stored: every rule that is a list of phrases, the owner's list for one that
+    has a list of words stored (blanks dropped, repeats kept once), and the app's for one that has none or whose
+    stored value is no list of words. A rule this release does not have is left out."""
+    stored = stored if isinstance(stored, dict) else {}
+    out = default_words()
+    for rule_id in out:
+        got = stored.get(rule_id)
+        if isinstance(got, list) and all(isinstance(w, str) for w in got):
+            out[rule_id] = list(dict.fromkeys(w.strip() for w in got if w.strip()))
+    return out
+
+
+def words(rule: StyleRule, writing: "Writing") -> tuple[str, ...]:
+    """The phrases a rule reads for this owner: their own list, which starts as the app's. Empty for a rule that is
+    not a list of phrases."""
+    return tuple(writing.style_words.get(rule.id, ())) if rule.phrases else ()
+
+
+def told(rule: StyleRule, writing: "Writing") -> str:
     """The rule as the writer is handed it: its sentence and, for a rule that is a list of phrases, every phrase the
     check reads. The sentence on the settings page gives examples; the writer needs the whole list, or it learns which
     words the check holds only from a refusal."""
-    return f"{rule.rule} Every phrase the check reads: {', '.join(rule.phrases)}." if rule.phrases else rule.rule
+    listed = words(rule, writing)
+    return f"{rule.rule} Every phrase the check reads: {', '.join(listed)}." if listed else rule.rule
 
 
 def shipped() -> list[dict]:
@@ -212,8 +235,9 @@ def find_matches(writing: "Writing", texts: list[tuple[str, str]],
     owned = _owner_patterns(writing)
     found: list[never_write.Match] = []
     for rule in on(writing):
-        held = frozenset(p for p in rule.phrases if any(o.fullmatch(p) for o in owned))
+        listed = words(rule, writing)
+        held = frozenset(p for p in listed if any(o.fullmatch(p) for o in owned))
         for where, text in texts:
             if where not in exempt:
-                found += [never_write.Match(where, snippet, rule.name) for snippet in rule.finder(text, held)]
+                found += [never_write.Match(where, snippet, rule.name) for snippet in rule.finder(text, held, listed)]
     return found

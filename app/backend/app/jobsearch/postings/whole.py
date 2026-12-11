@@ -99,6 +99,14 @@ def thin_sql(column):
                 else_=func.length(func.trim(kept, _WHITE)) < cleansed.MIN_TEXT)
 
 
+def posting_thin_sql():
+    """Whether a posting's text is thin (SQL, over `JobPosting`): its current copy's (`cleansed.thin_sql`); a posting
+    with no copy has none, which is thin."""
+    from app.jobsearch.models import JobPosting
+
+    return cleansed.thin_sql(JobPosting.id, JobPosting.owner)
+
+
 def page_dump(text: str | None) -> bool:
     """Whether a text is a web page read whole rather than a posting: it holds markup (`<!DOCTYPE html>`, a tag), a
     "Skip to content" line, or a menu of languages beside a "Log in" line. "Whole and verbatim" is the whole posting,
@@ -162,10 +170,11 @@ def refusal(text: str | None, what: str) -> str | None:
     return why_not(text) or too_long(text, what)
 
 
-def of_posting(posting: "JobPosting") -> str:
-    """The text a posting holds when it is a posting's text, else "": from a source's own system (`ats.from_source`: a
-    job system the app knows, or an employer's own site), not a listing's snippet (`thin`), not a page read whole
-    (`page_dump`). A posting read in the owner's browser is never text, opened or not: what a listing showed is a
-    snippet, and what the owner's browser captured of the page is kept on the role it was captured for."""
-    kept = (posting.text or "").strip()
+def of_text(posting: "JobPosting", text: str | None) -> str:
+    """The text a posting holds when it is a posting's text, else "": `text` is what a reader holds of the posting (its
+    working copy, `role_postings.working_text`). It is from a source's own system (`ats.from_source`: a job system the
+    app knows, or an employer's own site), not a listing's snippet (`thin`), not a page read whole (`page_dump`). A
+    posting read in the owner's browser is never text, opened or not: what a listing showed is a snippet, and what the
+    owner's browser captured of the page is kept on the role it was captured for."""
+    kept = (text or "").strip()
     return kept if ats.from_source(posting.ats) and not thin(kept) and not page_dump(kept) else ""

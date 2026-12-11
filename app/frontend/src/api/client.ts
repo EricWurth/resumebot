@@ -4,12 +4,13 @@
 //
 // The calls are grouped by screen, each under its own heading.
 
-import type { AgentDetail, AgentKind, CostNight, AgentRunAllResult, AgentRunResult, AgentSummary, EditAgentIn, HarnessExample, HarnessFileReply, HarnessFileText, HarnessOverview, HarnessTaskSent, MailLogin, MailLoginTest, Mission, MissionDetail, MissionRun, MissionSchedule, PeakView, ProcessBpmn, ProcessEditCheck, ProcessHistory, ProcessRunDetail, ProcessVersionFile, TrailFilter, TrailPage } from "./types/agents";
+import type { AgentDetail, AgentKind, CostNight, AgentRunAllResult, AgentRunResult, AgentSummary, EditAgentIn, HarnessExample, HarnessFileReply, GapsView, HarnessFileText, HarnessOverview, HarnessTaskSent, MailLogin, MailLoginTest, Mission, MissionDetail, MissionRun, MissionSchedule, PeakView, SchedulePause, ProcessBpmn, ProcessEditCheck, ProcessHistory, ProcessRunDetail, ProcessVersionFile, TrailFilter, TrailPage } from "./types/agents";
 import type { Employer, EmployerMergePreview, EmployerMerged, EmployerPage, EmployerQuery, EmployerSplit, EmployerSplitPreview } from "./types/employers";
 import type { DecisionHistory, Inbox, Task, TaskList } from "./types/inbox";
 import type { DocumentPart, Documents, GapDashboard, GapDraft, GapJobOption, GapProposal, GapRunView, Me, Resume, RuleCheck, StoryLibrary, StyleRule } from "./types/me";
 import type { ApplyGo, Board, BoardCard, BoardColumn, FavoriteResult, Interview, InterviewInput, MoveResult, Packet, RoleAdded, RoleDetail, SearchPage } from "./types/pipeline";
-import type { AgentReady, CheckJob, CheckScope, CompExample, CompMethod, FitsNone, ParsedRole, ParseJob, Profile, ProfilePart, ProfileSaved, ProfileVersion, TargetRole, WherePage } from "./types/profile";
+import type { AgentReady, CheckJob, CheckScope, CompExample, CompMethod, FitsNone, ParsedRole, ParseJob, Profile, ProfilePart, ProfileSaved, ProfileVersion, ScheduleView, TargetRole, WherePage } from "./types/profile";
+import type { MeasureScreens } from "./types/measures";
 import type { RoleTrend, Site, SiteList, SiteReadBy, SiteRolesPage } from "./types/where";
 
 const BASE = "/api/v1";
@@ -158,13 +159,17 @@ export const api = {
 
   // --- Missions ---------------------------------------------------------------------------------------------------
 
-  missions: () => get<{ missions: Mission[]; peak: PeakView }>("/missions"),
+  missions: () => get<{ missions: Mission[]; peak: PeakView; gaps?: GapsView; schedule: SchedulePause }>("/missions"),
+
+  /** "Pause search activity" and its Resume (docs/PRD.md 25.10): nothing the schedule runs starts while it is paused. */
+  pauseSearch: () => post<SchedulePause>("/missions/schedule-pause"),
+  resumeSearch: () => post<SchedulePause>("/missions/schedule-resume"),
 
   /** Change the profile settings missions run with (the daily apply number, readers a night, peak hours). Each is a field
    * of the profile's Settings, so this is its next version, kept in the history with why. 422, in words, when a value
    * doesn't fit. `version` is null when nothing changed. */
   saveMissionNumbers: (values: Record<string, number | boolean | string | null>, why = "") =>
-    patch<{ saved: boolean; version: number | null; peak: PeakView }>("/missions/numbers", { values, why }),
+    patch<{ saved: boolean; version: number | null; peak: PeakView; gaps?: GapsView }>("/missions/numbers", { values, why }),
 
   mission: (id: string) => get<MissionDetail>(`/missions/${id}`),
 
@@ -183,6 +188,15 @@ export const api = {
    * gates run again. `said` is the line its history gained when that moved the role or changed its stop (39.14). */
   correctRequirement: (roleId: string, index: number, cls: string, why: string) =>
     post<{ said?: string }>(`/roles/${roleId}/requirements`, { index, class: cls, why }),
+
+  /** The owner's yes (or his taking it back) on one AI-aimed ask of a role's posting (docs/PRD.md 43.11), named by its
+   * words. Answers with the role's yes set. 422 for an ask the role's research does not list for an AI. */
+  setPostingAskYes: (roleId: string, ask: string, yes: boolean) =>
+    put<{ posting_asks_yes: string[] }>(`/roles/${roleId}/posting-asks/yes`, { ask, yes }),
+
+  // --- The measure lines of a screen (numbers; the screen words them) ----------------------------------------------
+
+  measureLines: <K extends keyof MeasureScreens>(screen: K) => get<MeasureScreens[K]>(`/measures/${screen}`),
 
   // --- Where to look: the sites the search reads (only the ones switched on) ------------------------------------
 
@@ -257,6 +271,9 @@ export const api = {
 
   profile: () => get<Profile>("/profile"),
 
+  /** What the Schedule tab reads besides the settings: the peak cells of this week. */
+  profileSchedule: () => get<ScheduleView>("/profile/schedule"),
+
   /** The pay method worked on a made-up posting (a range and a share of the job shown) with these numbers, saved or not:
    * the server's own `compute`, nothing saved read, nothing written. A blank step (`comp_round_to` null) is left out, so
    * it is the proportional rounding. 422, in words, when a number doesn't fit. */
@@ -324,10 +341,11 @@ export const api = {
       `/profile/fits-none${qs({ limit: opts.limit, pursued_offset: opts.pursuedOffset || undefined, this_week_offset: opts.thisWeekOffset || undefined })}`,
     ),
 
-  /** Call a role (or a posting from this week's list) fine as it is: it leaves what fits none. Answers with the new counts. */
-  dismissFitsNone: (id: string) =>
-    post<{ id: string; kind: string; dismissed: boolean; pursued: number; this_week: number }>(
-      `/profile/fits-none/${encodeURIComponent(id)}/dismiss`,
+  /** Gate this role: its title is added, as one whole phrase, to the Title words line of Hard pass (a new Hard pass version),
+   * the gates check the role at once, and the row leaves what fits none. Answers with the new counts. */
+  gateFitsNone: (id: string) =>
+    post<{ id: string; kind: string; title: string; added: boolean; gated: boolean; said?: string; pursued: number; this_week: number }>(
+      `/profile/fits-none/${encodeURIComponent(id)}/gate`,
     ),
 
   /** A target role drafted from a role or posting (its name, an example title, a description from its text). Not saved:
@@ -481,6 +499,9 @@ export const api = {
   setAgentSessions: (change: { count?: number; budget?: number | null }) =>
     put<AgentSessions>("/agent-kinds/sessions", change),
 
+  /** The models and efforts that can be chosen, and what each kind of agent runs on (Agent Settings). Saved with saveProfile("settings"). */
+  agentModels: () => get<AgentModels>("/agent-kinds/models"),
+
   runAllAgentKinds: () => post<AgentRunAllResult>("/agent-kinds/run-all"),
 
   // --- The mail login (Agent Settings) --------------------------------------------------------------------------
@@ -567,4 +588,13 @@ export interface AgentSessions {
   /** null: no limit */
   budget?: number | null;
   budget_line?: string | null;
+}
+
+/** What Agent Settings shows of the models: the models and efforts that can be chosen, and each kind of agent (the writer steps too, group writing) with its default and what it runs on now. */
+export interface AgentModels {
+  models: string[];
+  efforts: string[];
+  /** The kinds of work the pool hands out (the keys the order of work holds), each with what it hands out. */
+  work: { key: string; label: string; hint: string }[];
+  kinds: { key: string; label: string; hint: string; group: "agents" | "writing"; default: { model: string; effort: string }; model: string; effort: string }[];
 }

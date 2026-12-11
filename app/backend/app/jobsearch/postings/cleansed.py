@@ -154,6 +154,56 @@ def short_sql(column):
                 else_=func.length(column) < MIN_TEXT)
 
 
+def thin(copy: CleansedPosting | None) -> bool:
+    """Whether a posting's copy is too short to read as its text: none at all, or under `MIN_TEXT` characters
+    (`thin_sql` says the same in SQL)."""
+    return copy is None or len(copy.text_clean or "") < MIN_TEXT
+
+
+def whole(copy: CleansedPosting | None) -> bool:
+    """Whether a posting's copy is the whole text a role may take as its own (docs/PRD.md 58): non-empty, not thin by
+    `MIN_TEXT`, and not `partial` (`whole_sql` says the same in SQL)."""
+    return copy is not None and bool(copy.text_clean) and not thin(copy) and not copy.partial
+
+
+async def text_of(session: AsyncSession, owner: str, posting: JobPosting | None) -> str | None:
+    """The text of the posting's current cleansed copy (`JobPosting.current_cleansed_id`), as stored; None for a posting
+    whose pointer is empty or names a copy that is gone (no copy). Reads one row, whichever kind of session holds it."""
+    if posting is None or posting.current_cleansed_id is None:
+        return None
+    found = await copies(session, owner, [posting.current_cleansed_id])
+    copy = found.get(posting.current_cleansed_id)
+    return copy.text_clean if copy is not None else None
+
+
+def _pointed(posting_id, owner, *where: ColumnElement) -> ColumnElement[bool]:
+    """Whether the posting `posting_id` (a column of the statement, or a value) has a current copy for which `where`
+    holds (the copy is joined through the posting's pointer, never unpacked: a size is read from its header). `owner`
+    narrows the posting and the copy to one owner when given (a column or a value)."""
+    posting = aliased(JobPosting)
+    wanted = [posting.id == posting_id, _K.id == posting.current_cleansed_id, *where]
+    if owner is not None:
+        wanted += [posting.owner == owner, _K.owner == owner]
+    return exists(select(1).select_from(posting).join(_K, _K.id == posting.current_cleansed_id).where(*wanted))
+
+
+def has_text_sql(posting_id, owner=None) -> ColumnElement[bool]:
+    """The SQL of "the posting's current copy has some text": there is a copy and its text is not empty
+    (`bool(text_clean)` of `text_of`'s copy)."""
+    return _pointed(posting_id, owner, func.octet_length(_K.text_clean) > 0)
+
+
+def thin_sql(posting_id, owner=None) -> ColumnElement[bool]:
+    """The SQL of `thin`: the posting has no current copy, or its text has under `MIN_TEXT` characters (`short_sql`)."""
+    return ~_pointed(posting_id, owner, ~short_sql(_K.text_clean))
+
+
+def whole_sql(posting_id, owner=None) -> ColumnElement[bool]:
+    """The SQL of `whole`: a current copy that is non-empty, not under `MIN_TEXT` characters and not `partial`."""
+    return _pointed(posting_id, owner, func.octet_length(_K.text_clean) > 0, ~short_sql(_K.text_clean),
+                    _K.partial.is_(false()))
+
+
 async def short_ids(session: AsyncSession, ids: Iterable[uuid.UUID]) -> set[uuid.UUID]:
     """Of these cleansed copies, the ids of those with under `MIN_TEXT` characters of text: no real posting text yet."""
     wanted = list(ids)

@@ -6,7 +6,7 @@
 
 import { api as defaultApi, errorMessage } from "../api/client";
 import type { LiveConnection, LiveHandler, LiveTopic } from "../api/live";
-import { counted, createState, optimistic, storeContext, topicsOf, type OpenLive } from "./store";
+import { coalesced, counted, createState, optimistic, storeContext, topicsOf, type OpenLive } from "./store";
 import type {
   ApplyGo,
   Board,
@@ -50,7 +50,7 @@ export type PipelineApi = Pick<
   typeof defaultApi,
   | "board" | "favorites" | "role" | "roleRow" | "search" | "setFavorite" | "moveRole" | "moveBack" | "applyGo" | "applyGoProgress"
   | "askPacket" | "savePacketFiles" | "askSummary" | "profile" | "addRole" | "correctRequirement"
-  | "addInterview" | "editInterview" | "removeInterview" | "prepareInterview"
+  | "addInterview" | "editInterview" | "removeInterview" | "prepareInterview" | "setPostingAskYes"
 >;
 export type { OpenLive };
 /** What the Pipeline hears on the live stream. `changed` is read for Go's progress. */
@@ -63,6 +63,8 @@ export interface Lane {
   /** How many the lane holds on the server (its cards may be the first page of them). */
   count: number;
   page: number;
+  /** How many cards a page holds (what the first read gave), so Show more can ask for the page that starts at the cards held. */
+  step?: number;
   loadingMore: boolean;
 }
 
@@ -71,6 +73,8 @@ export interface SearchState {
   status: "idle" | "loading" | "ready" | "error";
   result: SearchPage | null;
   error: string | null;
+  /** The next page of matches is being read. */
+  loadingMore?: boolean;
 }
 
 export interface DetailState {
@@ -136,7 +140,7 @@ function cardOf<T extends BoardCard>(answer: T & { counts?: LaneCounts }): Board
   return card as BoardCard;
 }
 
-export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLive } = {}) {
+export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLive; coalesceMs?: number } = {}) {
   const api = opts.api ?? defaultApi;
   const openLive = opts.openLive ?? topicsOf(PIPELINE_TOPICS);
   const core = createState(initialState());
@@ -249,7 +253,7 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
   function lanesFrom(board: Board): Record<string, Lane> {
     const lanes: Record<string, Lane> = {};
     for (const c of board.columns) {
-      lanes[c.key] = { key: c.key, label: c.label, cards: c.cards, count: c.count, page: 1, loadingMore: false };
+      lanes[c.key] = { key: c.key, label: c.label, cards: c.cards, count: c.count, page: 1, step: Math.max(c.cards.length, 1), loadingMore: false };
     }
     return lanes;
   }
@@ -357,17 +361,28 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     const lane = current().lanes[key];
     if (!lane || lane.loadingMore || lane.cards.length >= lane.count || key === FAVORITES) return;
     set((s) => ({ lanes: { ...s.lanes, [key]: { ...lane, loadingMore: true } } }));
+    const seq = loadSeq;
     try {
-      const page = lane.page + 1;
+      // The page that starts at the cards held, not the last page asked for: a card taken out of the lane shifts the
+      // server's pages up, and the cards held are what the next page must follow (repeats are dropped by id).
+      const step = lane.step ?? Math.max(lane.cards.length, 1);
+      const page = Math.floor(lane.cards.length / step) + 1;
       const board = await api.board(key, current().targetRole?.id, undefined, undefined, page);
+      if (seq !== loadSeq) return; // a read of the whole board landed meanwhile and made the lane again
       const col = board.columns.find((c) => c.key === key);
+      let dead = false;
       set((s) => {
         const now = s.lanes[key];
         const have = new Set(now.cards.map((c) => c.id));
         const more = (col?.cards ?? []).filter((c) => !have.has(c.id));
-        return { lanes: { ...s.lanes, [key]: { ...now, cards: [...now.cards, ...more], count: col?.count ?? now.count, page, loadingMore: false } } };
+        const count = col?.count ?? now.count;
+        dead = more.length === 0 && now.cards.length < count;
+        return { lanes: { ...s.lanes, [key]: { ...now, cards: [...now.cards, ...more], count, page, loadingMore: false } } };
       });
+      // A page with nothing new while the lane holds fewer than it should: read the lane again, so Show more is not dead.
+      if (dead) void reload();
     } catch (err) {
+      if (seq !== loadSeq) return;
       set((s) => ({
         lanes: { ...s.lanes, [key]: { ...s.lanes[key], loadingMore: false } },
         notice: errorMessage(err, "Couldn't load more roles."),
@@ -528,11 +543,21 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
       if ((data as LiveEvents["changed"]).area === "go") void readLaunch();
     }
     else if (event === "resync") {
-      void reload();
-      void readLaunch();
-      Object.keys(current().details).forEach((id) => void loadDetail(id));
+      readDetailsToo = true;
+      readAgain.ask();
     }
   };
+
+  // What the stream's `resync` and a stream that came back ask for: the board, Launch's progress and each open role, read
+  // once for all the asks of a short wait (the engine's night makes many), not once for each. The owner's own actions and
+  // the screen's start read at once.
+  let readDetailsToo = false; // a `resync` also reads the open roles; a stream that came back does not
+  const readAgain = coalesced(() => {
+    void reload();
+    void readLaunch();
+    if (readDetailsToo) Object.keys(current().details).forEach((id) => void loadDetail(id));
+    readDetailsToo = false;
+  }, opts.coalesceMs);
 
   // --- actions ----------------------------------------------------------------------------------------------------
 
@@ -743,7 +768,7 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
       set({ search: { q, status: "idle", result: null, error: null } });
       return;
     }
-    set((s) => ({ search: { ...s.search, q, status: "loading", error: null } }));
+    set((s) => ({ search: { ...s.search, q, status: "loading", error: null, loadingMore: false } }));
     try {
       const result = await api.search(q, 1, 100);
       if (seq !== searchSeq) return;
@@ -751,6 +776,31 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     } catch (err) {
       if (seq !== searchSeq) return;
       set((s) => ({ search: { ...s.search, status: "error", error: errorMessage(err, "Couldn't search.") } }));
+    }
+  }
+
+  /** The next page of a search's matches, added to the rows held (a match twice is shown once). An older search's page is dropped. */
+  async function searchMore(): Promise<void> {
+    const have = current().search;
+    const result = have.result;
+    if (!result || have.loadingMore || result.items.length >= result.total) return;
+    const seq = searchSeq;
+    const q = have.q;
+    const size = result.size || 100;
+    set((s) => ({ search: { ...s.search, loadingMore: true } }));
+    try {
+      const next = await api.search(q, Math.floor(result.items.length / size) + 1, size);
+      if (seq !== searchSeq) return;
+      set((s) => {
+        const held = s.search.result;
+        if (!held) return { search: { ...s.search, loadingMore: false } };
+        const seen = new Set(held.items.map((r) => `${r.kind}:${r.id}`));
+        const items = [...held.items, ...next.items.filter((r) => !seen.has(`${r.kind}:${r.id}`))];
+        return { search: { ...s.search, result: { ...held, items }, loadingMore: false } };
+      });
+    } catch (err) {
+      if (seq !== searchSeq) return;
+      set((s) => ({ search: { ...s.search, loadingMore: false }, notice: errorMessage(err, "Couldn't load more matches.") }));
     }
   }
 
@@ -791,13 +841,12 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     const connection: LiveConnection = openLive(onEvent, (s) => {
       const back = s === "open" && current().live === "closed";
       set({ live: s });
-      if (back) {
-        void reload();
-        void readLaunch();
-      }
+      if (back) readAgain.ask();
     });
     void readLaunch();
     return () => {
+      readAgain.cancel();
+      readDetailsToo = false;
       connection.close();
     };
   });
@@ -815,6 +864,11 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
       void loadDetail(id);
       return said;
     },
+    /** The owner's yes, or his taking it back, on an AI-aimed ask of the posting; the role is read again after. */
+    setPostingAskYes: async (id: string, ask: string, yes: boolean) => {
+      await api.setPostingAskYes(id, ask, yes);
+      await loadDetail(id);
+    },
     loadMore,
     loadGroup,
     releaseGroup,
@@ -823,6 +877,7 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     moveBack,
     toggleFavorite,
     search,
+    searchMore,
     launch,
     addRole,
     setTargetRole,

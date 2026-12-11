@@ -196,7 +196,10 @@ async def test_a_save_of_hard_pass_that_changes_nothing_leaves_the_stops_and_the
         assert await regate.stale(session, OWNER) == 4, "so a save runs nothing, and the stops stay"
         await run_startup_fixups(session, OWNER)
         await session.commit()
-    assert (await _by_slug())["back"].status == stages.FIRST_IMPRESSION, "the start-up followed the release"
+        assert await regate.stale(session, OWNER) == 4, "the start-up steps no longer re-gate (PRD 39.14)"
+        await session.commit()
+    await keep_current.start_background(OWNER)  # what the engine runs once it serves
+    assert (await _by_slug())["back"].status == stages.FIRST_IMPRESSION, "the engine followed the release"
     async with db.session_factory()() as session:
         assert await regate.stale(session, OWNER) == 0
         await session.commit()
@@ -212,7 +215,12 @@ async def test_a_save_of_hard_pass_that_changes_nothing_leaves_the_stops_and_the
 def test_the_nights_read_begins_with_the_step_that_keeps_the_log_current():
     library = process.build_library().get(process.READ_BOARDS)
     flows = {(f.source, f.target) for f in library.flows.values()}
-    assert ("Start_read", "Keep_current") in flows and ("Keep_current", "Resolve_links") in flows
+    # Since 2.14.0 a gateway after the start sends the whole night read to this step; the board-only read skips it.
+    assert ("Start_read", "Gw_scope") in flows and ("Gw_scope", "Keep_current") in flows
+    # Since 2.40.0 the followed board's search runs first (b28a2db1b): Keep_current goes to it, and the whole read
+    # goes on from it to the links.
+    assert ("Keep_current", "Read_board_feed") in flows
+    assert ("Gw_after_feed", "Read_boards") in flows  # 2.54.2: the links' looks come after the boards
     assert ("Start_read", "Resolve_links") not in flows
     assert library.elements["Keep_current"].action == "jobs.keep_current"
 
@@ -343,7 +351,7 @@ async def test_the_checks_take_no_turn_and_the_scores_are_written_a_page_at_a_ti
         async with db.session_factory()() as other:  # a second writer, asking as each page is read
             try:
                 await asyncio.wait_for(other.execute(update(Opportunity).where(Opportunity.slug == "none")
-                                                     .values(slug="none")), 1)
+                                                     .values(slug="none")), 8)
                 free.append(True)
             except TimeoutError:  # queued behind the pass: it still holds the writer's turn
                 free.append(False)

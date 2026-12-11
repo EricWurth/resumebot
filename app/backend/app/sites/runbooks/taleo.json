@@ -204,7 +204,8 @@
       "size": 25,
       "total": "pagingData.totalCount",
       "counts": "kept",
-      "total_required": true
+      "total_required": true,
+      "newest_first": true
     },
     "items": "requisitionList",
     "unavailable": {

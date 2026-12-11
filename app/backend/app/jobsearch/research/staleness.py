@@ -10,7 +10,7 @@ The rules (each input is compared only as far as the result depends on it):
   dropped or its words changed since the version it was made under (read from that stored version). An edit to a line
   it does not cite changes nothing.
 - **What to look for (criteria).** Out of date when the company text or the target role the result was made for changed.
-  A change to another tab, or to the positioning, does not.
+  A change to another tab does not.
 - **Hard pass (gates).** Out of date when a sentence rule the analyst answers for the role was added or reworded. A pay
   floor, place or any other gate is decided in code from the stored facts (`regate.py`) and needs no new research.
 - **Prioritization (scoring).** Out of date when an ask a reader answers for the role was added or reworded. A change

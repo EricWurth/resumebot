@@ -29,6 +29,6 @@ async def test_the_local_door_runs_the_board_read_once_with_what_it_was_asked(mo
     run_id = uuid.uuid4()
     REAL_START(run_id, "someone", 7, True)
     assert len(boards_night._tasks) == 1, "the task is kept, so `stop_all` can cancel it"
-    await asyncio.gather(*list(boards_night._tasks))
+    await asyncio.gather(*list(boards_night._tasks.values()))
     assert ran == [(run_id, "someone", 7, True)]
     assert not boards_night._tasks

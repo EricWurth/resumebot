@@ -70,7 +70,7 @@ async def test_each_role_the_import_makes_has_a_posting_with_the_import_as_its_s
         "https://jobs.example.test/1", "https://apply.example.test/1", ["https://jobs.example.test/1"])
     assert (lead.location, lead.work_mode) == ("Oakfield, ST", "hybrid")
     assert lead.first_seen == lead.last_seen == datetime(2026, 9, 1, tzinfo=UTC), "the day the tracker says"
-    assert (lead.closed_at, lead.not_checked_at, lead.text) == (None, None, None)
+    assert (lead.closed_at, lead.not_checked_at) == (None, None)
     assert posts["Program Manager"].url is None and posts["Program Manager"].links == []
 
     second = await _import(*rows)
@@ -156,7 +156,7 @@ async def test_a_role_the_scout_reports_enters_the_log_as_a_posting_that_says_th
     assert (post.company, post.title, post.match_key) == ("Hooli Labs", "Programs Director", role.match_key)
     assert (post.url, post.apply_url) == (role.url, "https://apply.example.test/pd")
     assert (post.location, post.comp, str(post.posted)) == ("Remote", "$120,000 - $130,000", "2026-10-06")
-    assert post.text is None and post.detail_at is None, "the scout's reading is a summary: not kept as text"
+    assert post.detail_at is None, "the scout's reading is a summary: not kept as text"
     assert (post.closed_at, post.not_checked_at) == (None, None)
 
 

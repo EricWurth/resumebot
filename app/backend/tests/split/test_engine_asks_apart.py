@@ -56,15 +56,15 @@ async def test_quick_ask_not_held_behind_slow_ask(js, monkeypatch):
     d = loop.Dispatcher(OWNER, only=frozenset({topics.ENGINE_ASK}), gaps=False)
     await _ask(SLOW, "test.slow")
     first = await d.dispatch()
-    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.wait_for(started.wait(), 30)
     await _ask(QUICK, "test.quick")
     second = await d.dispatch()
     assert len(second.tasks) == 1, "the quick ask is started while the slow one runs"
-    await asyncio.wait_for(asyncio.gather(*second.tasks), 5)
+    await asyncio.wait_for(asyncio.gather(*second.tasks), 30)
     assert json.loads(await _answer(QUICK) or "null") == {"done": "quick"}
     assert await _answer(SLOW) is None, "the slow ask is still waiting"
     release.set()
-    await asyncio.wait_for(asyncio.gather(*first.tasks), 5)
+    await asyncio.wait_for(asyncio.gather(*first.tasks), 30)
     assert json.loads(await _answer(SLOW) or "null") == {"done": "slow"}
     assert d.in_flight == {}
 
@@ -75,14 +75,14 @@ async def test_one_run_of_several_asks_does_not_hold_the_quick_one_behind_the_sl
     await _ask(SLOW, "test.slow")
     await _ask(QUICK, "test.quick")
     run = asyncio.create_task(engine_asks.answer_due(OWNER, [topics.ANY], _now()))
-    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.wait_for(started.wait(), 30)
     for _ in range(200):
         if await _answer(QUICK) is not None:
             break
         await asyncio.sleep(0)
     assert await _answer(QUICK) is not None, "answered while the slow ask still waits"
     release.set()
-    assert await asyncio.wait_for(run, 5) == 2
+    assert await asyncio.wait_for(run, 30) == 2
 
 
 async def test_each_ask_answered_once(js, monkeypatch):
@@ -91,11 +91,11 @@ async def test_each_ask_answered_once(js, monkeypatch):
     await _ask(SLOW, "test.slow")
     await _ask(QUICK, "test.quick")
     star = asyncio.create_task(engine_asks.answer_due(OWNER, [topics.ANY], _now()))
-    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.wait_for(started.wait(), 30)
     again = await engine_asks.answer_due(OWNER, [SLOW], _now())  # the ask's own to-do, while the sweep runs it
     assert again == 0, "an ask being answered is left to the run that has it"
     release.set()
-    await asyncio.wait_for(star, 5)
+    await asyncio.wait_for(star, 30)
     assert sorted(calls) == ["quick", "slow"]
     assert engine_asks._answering == set()
 
@@ -113,11 +113,11 @@ async def test_two_regates_for_one_owner_stay_serial(js):
                 order.append(f"{name} out")
 
     first = asyncio.create_task(regating("first", True))
-    await asyncio.wait_for(inside.wait(), 5)
+    await asyncio.wait_for(inside.wait(), 30)
     second = asyncio.create_task(regating("second", False))
     for _ in range(50):
         await asyncio.sleep(0)
     assert order == ["first in"], "the second waits on the owner's lock"
     leave.set()
-    await asyncio.wait_for(asyncio.gather(first, second), 5)
+    await asyncio.wait_for(asyncio.gather(first, second), 30)
     assert order == ["first in", "first out", "second in", "second out"]

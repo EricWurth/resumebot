@@ -17,27 +17,12 @@ export const ROLE_PARTS = [
   { key: "compensation", group: "more", title: "Benefits / Compensation", help: CRITERIA_HELP.compensation },
 ] as const;
 
-/** The counts the server holds (`MAX_TITLES` and `MAX_TARGET_ROLES` in profile/schema.py, docs/PRD.md 30.5): the page
- * says them and offers nothing past them, so a save is never refused for them. */
-export const MAX_TITLES = 10;
-export const MAX_TARGET_ROLES = 20;
-
 /** The count of example titles in what the owner typed into the titles box (separated by semicolons). */
 export function titlesTyped(text: string): string[] {
   return text
     .split(";")
     .map((t) => t.trim())
     .filter(Boolean);
-}
-
-/** The server's refusal of too many titles or roles, as one plain sentence; any other message comes back as it was. */
-export function plainRefusal(error: string | null | undefined): string | null | undefined {
-  if (!error) return error;
-  const titles = /at most (\d+) example titles; it has (\d+)/.exec(error);
-  if (titles) return `A role holds up to ${titles[1]} example titles, and this one has ${titles[2]}. Remove some, then save again.`;
-  const roles = /at most (\d+) roles; it has (\d+)/.exec(error);
-  if (roles) return `You can have up to ${roles[1]} target roles, and this makes ${roles[2]}. Delete one, then add again.`;
-  return error;
 }
 
 /** A role with nothing written yet: a new install, or a role just added, starts empty. */
@@ -65,13 +50,12 @@ export function newRoleId(name: string, taken: { id: string }[]): string {
   return newId({ name }, taken);
 }
 
-/** Titles from both lists, the first list's first, each once (the same words in any case count as one), up to the
- * most a role holds. */
+/** Titles from both lists, the first list's first, each once (the same words in any case count as one). A role holds as
+ * many as its owner writes. */
 function mergeTitles(have: string[], found: string[]): string[] {
   const seen = new Set(have.map((t) => t.toLowerCase()));
   const merged = [...have];
   for (const raw of found) {
-    if (merged.length >= MAX_TITLES) break;
     const title = raw.trim();
     if (title && !seen.has(title.toLowerCase())) {
       seen.add(title.toLowerCase());

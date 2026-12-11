@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Employer } from "../../api/types/employers";
-import { dateInWords, dateTimeInWords, daysBetween, isBefore, ownerToday, shortDateInWords } from "../../lib/dates";
+import { dateInWords, dateTimeInWords, isBefore, shortDateInWords } from "../../lib/dates";
 import { safeHref } from "../../lib/links";
 import { roleAddress } from "../../lib/route";
 import { stageFor } from "../../lib/stages";
@@ -202,7 +202,9 @@ function FieldInput({ field, value, onChange }: { field: Field; value: string; o
 /** Every fact, as a form: Save sends only what changed (each becomes the owner's). */
 function FactsForm({ employer, onDone }: { employer: Employer; onDone: () => void }) {
   const store = useEmployersStore();
-  const [draft, setDraft] = useState(() => draftOf(employer));
+  // What the form started from: a live update to the row is not the owner's edit and is never sent back as one.
+  const [was] = useState(() => draftOf(employer));
+  const [draft, setDraft] = useState(was);
   const [busy, setBusy] = useState(false);
   return (
     <form
@@ -211,7 +213,7 @@ function FactsForm({ employer, onDone }: { employer: Employer; onDone: () => voi
       onSubmit={(ev) => {
         ev.preventDefault();
         setBusy(true);
-        void store.editFacts(employer.id, changesOf(employer, draft)).then((ok) => {
+        void store.editFacts(employer.id, changesOf(was, draft)).then((ok) => {
           setBusy(false);
           if (ok) onDone();
         });
@@ -255,17 +257,10 @@ function stripOf(e: Employer): Fact[] {
   ];
 }
 
-/** Whether its board has been counted for less than the span the figures cover. */
-function countingSince(h: NonNullable<Employer["hiring"]>, today: string = ownerToday()): boolean {
-  return h.since !== null && daysBetween(h.since, today) < h.days;
-}
-
 function HiringLine({ hiring: h }: { hiring: NonNullable<Employer["hiring"]> }) {
-  const young = countingSince(h);
   return (
     <p className="fi-emp-line">
-      {h.open} open now
-      {young ? `; counting since ${dateInWords(h.since!)}, ${h.closed} closed so far` : `; ${h.opened} opened and ${h.closed} closed in the last ${h.days} days`}
+      {h.found > 0 && h.newest ? `${h.found} found in the last ${h.days} days, newest on ${dateInWords(h.newest)}` : `None found in the last ${h.days} days`}
       <span className="fi-emp-quiet"> (counted from its board)</span>.
     </p>
   );

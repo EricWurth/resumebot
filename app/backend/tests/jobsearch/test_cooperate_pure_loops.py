@@ -1,7 +1,6 @@
-"""The quiet rules' unlinked-posting loop and the employer pairs' index and pair loops are pure work over thousands of
-rows; each gives the event loop back (`postings.coop.Cooperate`) instead of holding it for seconds, and a search's end
-warms the roles index before the process steps ask for it. Same results as before. Synthetic
-data only."""
+"""The employer pairs' index and pair loops are pure work over thousands of rows; each gives the event loop back
+(`postings.coop.Cooperate`) instead of holding it for seconds, and a search's end warms the roles index before the
+process steps ask for it. Same results as before. Synthetic data only."""
 
 
 import pytest
@@ -10,10 +9,8 @@ from app import db
 from app.jobsearch import process
 from app.jobsearch.employers import pairs as employer_pairs
 from app.jobsearch.missions import search_run as run
-from app.jobsearch.pipeline import quiet
 from app.jobsearch.postings import same_role
-from tests.employer_builders import make_employer, make_posting, make_role
-from tests.jobsearch.test_quiet_posting_went import _employer
+from tests.employer_builders import make_employer
 from tests.support import OWNER, load_profile, reported
 
 
@@ -32,21 +29,6 @@ class Counting:
 def counting():
     Counting.calls = 0
     return Counting
-
-
-async def test_the_quiet_rules_give_the_loop_back_for_each_unlinked_posting_and_find_the_same_postings(js, monkeypatch,
-                                                                                                         counting):
-    monkeypatch.setattr(quiet, "Cooperate", counting)
-    async with db.session_factory()() as session:
-        acme = await _employer(session)
-        role = make_role(acme, "Analyst", url="https://boards.example.test/acme/jobs/7")
-        session.add(role)
-        postings = [make_posting(acme, f"p{n}", url=f"https://boards.example.test/acme/jobs/{n}") for n in range(40)]
-        session.add_all(postings)
-        await session.flush()
-        got = await quiet._speaking_postings(session, OWNER, [role])
-        assert counting.calls == 40
-        assert list(got[role.id]) == [postings[7].id], "only the posting carrying the role's link speaks"
 
 
 async def test_the_pairs_give_the_loop_back_in_the_index_and_for_each_record_and_find_the_same_pairs(js, monkeypatch,

@@ -29,8 +29,11 @@ reads whatever the owner's pass says.
 Reads the database and nothing else. Services flush; nothing here commits."""
 
 import asyncio
+import math
 import uuid
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, and_, exists, false, func, not_, or_, select
@@ -69,6 +72,94 @@ def fresh_after(lines: Iterable[Gate], age: int | None, margin: int) -> bool:
         elif scoring.dial_gate(line, {"posted_days": later})[0] == "fail":
             return False
     return True
+
+
+#: What a Followup needed role is told when the queue leaves it unchased because the roles ahead of it would take longer
+#: than it has left (`reachable`). The queue sets it and takes it off again; no other code writes it.
+AGING_NOTE = "not chased: it would be over the freshness limit before its turn"
+
+#: How many days of settled items a group's rate is read from.
+RATE_DAYS = 3
+
+
+def reachable(lines: Iterable[Gate], age: int | None, margin: int, ahead: int,
+              rate_per_day: float | None) -> bool:
+    """Whether a Followup needed role will still be fresh when the queue reaches it (the owner, 2026-12-03: "yes" to not
+    spending reads on roles that cannot be reached in time): its age plus the days the `ahead` items before it take at
+    `rate_per_day` items a day, plus the chase's margin, must still pass the freshness lines (`fresh_after`). With no
+    rate (`None`, or none above 0: the group has no history) every role is reachable, as with no lines or no known age:
+    nothing is skipped on a guess. With nothing ahead it is `fresh_after` itself."""
+    if not rate_per_day or rate_per_day <= 0:
+        return True
+    return fresh_after(lines, age, margin + (math.ceil(ahead / rate_per_day) if ahead > 0 else 0))
+
+
+async def settled_rates(session: AsyncSession, owner: str, now: datetime) -> dict[str, float]:
+    """Items the app's code settled a day, by read group, over the last `RATE_DAYS` days: the attempts on code-only
+    items whose outcome is not `no_result` (a lease that ran out settled nothing), divided by the days that had any.
+    A group that settled nothing in that time is not in the answer: its rate is unknown (`reachable`)."""
+    from app.jobsearch.browser import pace
+    from app.jobsearch.fetch import groups
+    from app.jobsearch.models import BrowserAttempt, BrowserItem
+
+    day = func.date(BrowserAttempt.at)
+    rows = (await session.execute(
+        select(BrowserItem.domain, day, func.count()).join(BrowserItem, BrowserItem.id == BrowserAttempt.item_id)
+        .where(BrowserAttempt.owner == owner, BrowserAttempt.at >= now - timedelta(days=RATE_DAYS),
+               BrowserAttempt.outcome != pace.NO_RESULT, BrowserItem.code_only.is_(True))
+        .group_by(BrowserItem.domain, day))).all()
+    settled: dict[str, int] = defaultdict(int)
+    days: dict[str, set[str]] = defaultdict(set)
+    for domain, when, n in rows:
+        group = groups.group_of_host(domain)
+        settled[group] += n
+        days[group].add(str(when))
+    return {g: n / len(days[g]) for g, n in settled.items()}
+
+
+async def unreachable(session: AsyncSession, owner: str, entries: Iterable[tuple[uuid.UUID, str, tuple]],
+                      now: datetime, held: "HeldOnce | None" = None) -> set[uuid.UUID]:
+    """Of these Followup needed roles, each as `(role id, read group, sort key)` (the key is the one the queue hands its
+    items out by, `takeable._order`), the ones that `reachable` says will be over the freshness limit before their turn:
+    each group is walked in order, and a role counts as ahead of the next only while it is reachable itself (a role left
+    unchased takes no turn). Reads only."""
+    entries = list(entries)
+    if not entries:
+        return set()
+    rates = await settled_rates(session, owner, now)
+    if not rates:  # no history anywhere: nothing is skipped on a guess
+        return set()
+    profile = await profile_store.current(session, owner)
+    ids = [role_id for role_id, _, _ in entries]
+    rows: list[Any] = []
+    for start in range(0, len(ids), IDS_AT_ONCE):
+        rows += (await session.execute(select(
+            Opportunity.id, Opportunity.status, Opportunity.favorited_at, Opportunity.ready_asked_at,
+            Opportunity.target_role, Opportunity.posted, Opportunity.found, Opportunity.board_url)
+            .where(Opportunity.owner == owner, Opportunity.id.in_(ids[start:start + IDS_AT_ONCE])))).all()
+        await asyncio.sleep(0)
+    posted = await (held.posted_by_role(session, owner, rows) if held is not None
+                    else freshness.posted_by_role(session, owner, rows))
+    by_id = {r.id: r for r in rows}
+    today = owner_today()
+    walk: dict[str, list[tuple[tuple, uuid.UUID]]] = defaultdict(list)
+    for role_id, group, key in entries:
+        if role_id in by_id:
+            walk[group].append((key, role_id))
+    skipped: set[uuid.UUID] = set()
+    for group, ordered in walk.items():
+        rate = rates.get(group)
+        ahead = 0
+        for _, role_id in sorted(ordered, key=lambda pair: pair[0]):
+            role = by_id[role_id]
+            if reachable(freshness_lines(profile.gates, role.target_role),
+                         age_in_days(posted[role_id].posted, posted[role_id].found, today),
+                         profile.settings.chase_fresh_days, ahead, rate):
+                ahead += 1
+            else:
+                skipped.add(role_id)
+        await asyncio.sleep(0)
+    return skipped
 
 
 def listed(owner: str) -> ColumnElement[bool]:

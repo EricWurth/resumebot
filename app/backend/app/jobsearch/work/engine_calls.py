@@ -19,11 +19,13 @@ moment it is called, so a test that replaces `wake.knock` (the `knocks` fixture)
 the backend; `install(None)` puts `Local` back. This module imports nothing of the app at the top, so a module that
 only needs a reason's name, or the door, does not bring the engine in with it.
 
-The reasons are the values of the `wake` module's own (`test_engine_calls.py` pins that they are equal); they live
-here so that a module which needs only a name need not import the wake."""
+The reasons are defined here, and `wake` imports them (each is still readable as `wake.<NAME>`), so that a module
+which needs only a name need not import the wake."""
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import socket
 import uuid
@@ -281,6 +283,21 @@ def _nothing_listens() -> bool:
     return True
 
 
+#: Set by `ask_apart` for the one `ask` it makes: the caller reads no answer, so in one program the function runs apart.
+_apart_ask: contextvars.ContextVar[bool] = contextvars.ContextVar("engine_calls_apart_ask", default=False)
+
+
+async def ask_apart(session: AsyncSession, owner: str, name: str, args: dict[str, Any]) -> None:
+    """Ask the engine for work whose answer nobody reads (`site.learn`) and do not wait: `ask` with no wait, and in the
+    whole app in one process (`program.PROGRAM == "all"`) the registered function runs apart, as a task in a session of
+    its own (`engine_asks.run_apart`), so the request is not held up as it would not be by the engine's own pace."""
+    token = _apart_ask.set(True)
+    try:
+        await ask(session, owner, name, args, 0.0)
+    finally:
+        _apart_ask.reset(token)
+
+
 async def ask(session: AsyncSession, owner: str, name: str, args: dict[str, Any], wait_s: float) -> Any:
     """Ask the engine to do the work called `name` (`engine_asks.register`) with `args` (plain data), and wait up to
     `wait_s` seconds for its answer. Returns the answer (what the engine's function returned, as JSON read back), or
@@ -300,7 +317,8 @@ async def ask(session: AsyncSession, owner: str, name: str, args: dict[str, Any]
 
     In the whole app in one process (`program.PROGRAM == "all"`: the test seam and `resumebot serve`) there is no other
     program to ask, so when a function is registered under `name` it runs here and now in the caller's session
-    (`engine_asks.run_here`), no row is written, and the answer is what it returned, as JSON read back."""
+    (`engine_asks.run_here`), no row is written, and the answer is what it returned, as JSON read back. A caller that
+    reads no answer and must not be held up uses `ask_apart`."""
     from app import db, notice, program
     from app.jobsearch import facts
     from app.jobsearch.work import queue
@@ -314,6 +332,10 @@ async def ask(session: AsyncSession, owner: str, name: str, args: dict[str, Any]
         from app.jobsearch.work import engine_asks
 
         if engine_asks.is_registered(name):
+            if _apart_ask.get():
+                await db.release(session)
+                engine_asks.run_apart(owner, name, args)
+                return None
             return await engine_asks.run_here(session, owner, name, args)
 
     ask_id = _new_id()
@@ -322,13 +344,25 @@ async def ask(session: AsyncSession, owner: str, name: str, args: dict[str, Any]
     await facts.put(session, owner, f"ask:{ask_id}", asked, now=now)
     queue.post(session, owner, topics.ENGINE_ASK, [ask_id], cause=topics.ASK, now=now)
     waiter = notice.waiters.wait_for(ASK_KIND, [ask_id])
+    waiter_is_first = True
     try:
         await db.release(session)
         nudge()
-        if not _nothing_listens():  # the engine is stopped: no wait; the ask is kept and answered when it next runs
-            await waiter.wait(wait_s)
-        async with db.read_session_factory()() as reader:
-            answer = await facts.get(reader, owner, f"answer:{ask_id}")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_s
+        listening = not _nothing_listens()  # the engine is stopped: no wait; the ask is kept and answered when it runs
+        while True:
+            if listening:
+                await waiter.wait(wait_s if waiter_is_first else max(0.0, deadline - loop.time()))
+            waiter_is_first = False
+            # A wake of every waiter (the engine restarted: "read your row") may come with no answer yet. The next
+            # waiter is made before the read, so a notice that comes during it is kept (deep review 2, item 65).
+            waiter.close()
+            waiter = notice.waiters.wait_for(ASK_KIND, [ask_id])
+            async with db.read_session_factory()() as reader:
+                answer = await facts.get(reader, owner, f"answer:{ask_id}")
+            if answer is not None or not listening or loop.time() >= deadline:
+                break
     finally:
         waiter.close()
     return None if answer is None else json.loads(answer)

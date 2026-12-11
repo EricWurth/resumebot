@@ -119,16 +119,25 @@ async def add(session: AsyncSession, owner: str, role_id: uuid.UUID, *, when: An
     return interview
 
 
+async def at_that_time(session: AsyncSession, owner: str, role_id: uuid.UUID, when: datetime) -> Interview | None:
+    """The role's interview that starts at exactly `when`, if there is one (a second mail about the same slot is that
+    interview, not another; a changed time is a new one)."""
+    return await session.scalar(select(Interview).where(
+        Interview.owner == owner, Interview.role_id == role_id, Interview.when_at == _when(when)).limit(1))
+
+
 async def add_from_mail(session: AsyncSession, owner: str, role_id: uuid.UUID, *, when: datetime, round_kind: str,
                         people: Iterable[str], place: str, link: str, source: str) -> Interview:
     """Add the interview a mail (a calendar invite read in code, or the mail reader's reading of the text) asks for
     (`mail/act.py`, docs/PRD.md 14.6): the same record as one added by hand, with the History saying it came from the
     mail, not that the owner added it. The people are names; the place and link go in the notes. A round the mail did
     not say is `other`. `source` is where the time came from ("mail"). Prep starts as for any interview whose time is
-    ahead."""
+    ahead. A second mail about a slot the role already has (the same start) adds nothing and returns that interview."""
     role = await _role(session, owner, role_id)
     if role.status != stages.ACTIVE_DISCUSSION:
         raise NotInDiscussion(NOT_IN_DISCUSSION)
+    if (known := await at_that_time(session, owner, role_id, when)) is not None:
+        return known
     notes = " ".join(p for p in ("From a mail.", f"Place: {place}." if place else "",
                                  f"Link: {link}" if link else "") if p)
     interview = Interview(owner=owner, role_id=role.id, when_at=_when(when),

@@ -12,27 +12,24 @@ What a session reports is the resume's words, never rewritten: `summary`, `achie
 document), not a part of the resume itself. A role's evidence is not a part of a resume, so a session never fills
 it.
 
-No text has a most: a line, a summary or a bullet is as long as the resume has it, and a report that shortened one
-would be the resume rewritten (the character-limits sweep). What is counted is how many entries a field has, which no
-resume comes near; and the resume's own size is bounded only by what an agent can be sent with the answer shape
-(`parse_routes.py`, `owner_text.py`).
+Nothing has a most: a line, a summary or a bullet is as long as the resume has it, and a field holds as many entries
+as the resume does (the owner, 2026-11-19: the owner's own resume is never refused for being long). A report that
+shortened a line, or dropped entries, would be the resume rewritten. The resume's own size is bounded only by what an
+agent can be sent with the answer shape (`parse_routes.py`, `owner_text.py`).
 """
 
+import re
+import unicodedata
 from typing import Any
 
 #: The fewest characters a resume's text can have.
 MIN_CHARS = 50
 
-#: What a session reports, in the order the Me page holds them, and how many entries each holds.
+#: What a session reports, in the order the Me page holds them.
 TEXT_FIELDS = ("summary", "philosophy")
 LINE_FIELDS = ("achievements", "awards", "projects")
 FIELDS = (
     "summary", "achievements", "competencies", "roles", "education", "philosophy", "awards", "projects", "contact")
-MAX_LINES = {"achievements": 40, "awards": 50, "projects": 40}
-MAX_COMPETENCIES, MAX_TERMS = 30, 60
-MAX_ROLES, MAX_BULLETS = 40, 40
-MAX_EDUCATION = 15
-MAX_LINKS = 10
 
 ROLE_SHORT = ("employer", "title", "location", "start", "end", "descriptor")
 ROLE_FIELDS = (*ROLE_SHORT, "intro", "bullets")
@@ -74,28 +71,23 @@ class Problems:
             return ""
         return value.strip()
 
-    def lines(self, where: str, value: Any, most: int, each: str = "line") -> list[str]:
-        """A list of text lines: trimmed, empty ones left out, at most `most` of them."""
+    def lines(self, where: str, value: Any, each: str = "line") -> list[str]:
+        """A list of text lines: trimmed, empty ones left out, however many there are."""
         if value is None:
             return []
         if not isinstance(value, list):
             self.add(f"{where} must be a list of text, one {each} each")
             return []
         kept = [self.text(f"{where}[{i}]", item) for i, item in enumerate(value)]
-        kept = [k for k in kept if k]
-        if len(kept) > most:
-            self.add(f"{where} has {len(kept)}; at most {most}")
-        return kept
+        return [k for k in kept if k]
 
-    def objects(self, where: str, value: Any, most: int) -> list[tuple[int, dict]]:
+    def objects(self, where: str, value: Any) -> list[tuple[int, dict]]:
         """A list of objects, each with its place in the list; anything else is a problem."""
         if value is None:
             return []
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             self.add(f"{where} must be a list of objects")
             return []
-        if len(value) > most:
-            self.add(f"{where} has {len(value)}; at most {most}")
         return list(enumerate(value))
 
     def known(self, where: str, raw: dict, allowed: tuple[str, ...]) -> None:
@@ -107,11 +99,11 @@ class Problems:
 
 def _competencies(p: Problems, value: Any) -> list[dict]:
     out = []
-    for i, raw in p.objects("competencies", value, MAX_COMPETENCIES):
+    for i, raw in p.objects("competencies", value):
         where = f"competencies[{i}]"
         p.known(where, raw, COMPETENCY_FIELDS)
         area = p.text(f"{where}.area", raw.get("area"))
-        items = p.lines(f"{where}.items", raw.get("items"), MAX_TERMS, "term")
+        items = p.lines(f"{where}.items", raw.get("items"), "term")
         if area or items:
             out.append({"area": area, "items": items})
     return out
@@ -119,12 +111,12 @@ def _competencies(p: Problems, value: Any) -> list[dict]:
 
 def _roles(p: Problems, value: Any) -> list[dict]:
     out = []
-    for i, raw in p.objects("roles", value, MAX_ROLES):
+    for i, raw in p.objects("roles", value):
         where = f"roles[{i}]"
         p.known(where, raw, ROLE_FIELDS)
         role = {key: p.text(f"{where}.{key}", raw.get(key)) for key in ROLE_SHORT}
         role["intro"] = p.text(f"{where}.intro", raw.get("intro"))
-        role["bullets"] = p.lines(f"{where}.bullets", raw.get("bullets"), MAX_BULLETS, "bullet")
+        role["bullets"] = p.lines(f"{where}.bullets", raw.get("bullets"), "bullet")
         if any(role.values()):
             out.append(role)
     return out
@@ -132,7 +124,7 @@ def _roles(p: Problems, value: Any) -> list[dict]:
 
 def _education(p: Problems, value: Any) -> list[dict]:
     out = []
-    for i, raw in p.objects("education", value, MAX_EDUCATION):
+    for i, raw in p.objects("education", value):
         where = f"education[{i}]"
         p.known(where, raw, EDUCATION_FIELDS)
         entry = {key: p.text(f"{where}.{key}", raw.get(key)) for key in EDUCATION_FIELDS}
@@ -152,14 +144,67 @@ def _contact(p: Problems, value: Any) -> dict:
     p.known("contact", value, CONTACT_FIELDS)
     for key in CONTACT_SHORT:
         out[key] = p.text(f"contact.{key}", value.get(key))
-    out["links"] = p.lines("contact.links", value.get("links"), MAX_LINKS, "link")
+    out["links"] = p.lines("contact.links", value.get("links"), "link")
     return out
 
 
-def check(raw: Any) -> tuple[dict, list[str]]:
+def _folded(value: str) -> str:
+    """Only the words of `value`, lower case and one space apart: case, punctuation and spacing are folded away."""
+    return " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", value).casefold()))
+
+
+def _lines_of(fields: dict) -> list[tuple[str, str]]:
+    """Every line a checked report holds, each with its place in the report."""
+    found: list[tuple[str, str]] = []
+
+    def add(where: str, value: str) -> None:
+        if value:
+            found.append((where, value))
+
+    for key in TEXT_FIELDS:
+        add(key, fields[key])
+    for key in LINE_FIELDS:
+        for i, line in enumerate(fields[key]):
+            add(f"{key}[{i}]", line)
+    for i, entry in enumerate(fields["competencies"]):
+        add(f"competencies[{i}].area", entry["area"])
+        for j, term in enumerate(entry["items"]):
+            add(f"competencies[{i}].items[{j}]", term)
+    for i, role in enumerate(fields["roles"]):
+        for key in (*ROLE_SHORT, "intro"):
+            add(f"roles[{i}].{key}", role[key])
+        for j, bullet in enumerate(role["bullets"]):
+            add(f"roles[{i}].bullets[{j}]", bullet)
+    for i, entry in enumerate(fields["education"]):
+        for key in EDUCATION_FIELDS:
+            add(f"education[{i}].{key}", entry[key])
+    for key in CONTACT_SHORT:
+        add(f"contact.{key}", fields["contact"][key])
+    for j, link in enumerate(fields["contact"]["links"]):
+        add(f"contact.links[{j}]", link)
+    return found
+
+
+def not_in_text(fields: dict, text: str) -> list[str]:
+    """The lines of a checked report whose words are not in the resume's own text, one problem each naming the line.
+    A line is there when its words, in order, are a run of the text's words, whatever the case, punctuation or
+    spacing, and a word the text breaks with a hyphen at a line end or a soft hyphen counts as one word (the text is
+    also folded with those joined): the import copies the owner's words and never writes any of its own."""
+    mended = re.sub(r"-[^\S\n]*\n\s*", "", text.replace("\u00ad", ""))
+    haystacks = (f" {_folded(text)} ", f" {_folded(mended)} ")
+    out = []
+    for where, line in _lines_of(fields):
+        words = _folded(line)
+        if words and not any(f" {words} " in hay for hay in haystacks):
+            out.append(f"{where} is not in the resume's text: {line!r}")
+    return out
+
+
+def check(raw: Any, text: str | None = None) -> tuple[dict, list[str]]:
     """The master resume's fields as a session reported them, tidied (text trimmed, lines and entries with nothing in
     them left out, every field there, empty when the resume does not have it), and every problem with the report
-    named at once, so the session can fix it and send it again."""
+    named at once, so the session can fix it and send it again. With the resume's `text`, a line whose words are not
+    in it is a problem too (`not_in_text`); without it only the shape is checked."""
     if not isinstance(raw, dict):
         return {}, ["fields must be an object: {" + ", ".join(FIELDS) + "}"]
     p = Problems()
@@ -168,12 +213,15 @@ def check(raw: Any) -> tuple[dict, list[str]]:
     for key in TEXT_FIELDS:
         out[key] = p.text(key, raw.get(key))
     for key in LINE_FIELDS:
-        out[key] = p.lines(key, raw.get(key), MAX_LINES[key])
+        out[key] = p.lines(key, raw.get(key))
     out["competencies"] = _competencies(p, raw.get("competencies"))
     out["roles"] = _roles(p, raw.get("roles"))
     out["education"] = _education(p, raw.get("education"))
     out["contact"] = _contact(p, raw.get("contact"))
-    return {key: out[key] for key in FIELDS}, p.found
+    fields = {key: out[key] for key in FIELDS}
+    if text is not None and not p.found:
+        p.found.extend(not_in_text(fields, text))
+    return fields, p.found
 
 
 def is_empty(fields: dict) -> bool:

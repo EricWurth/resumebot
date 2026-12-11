@@ -19,6 +19,7 @@ class Provider:
     port: int
     strip_spaces: bool
     steps: tuple[str, ...]
+    search: str = ""  # the server's own search language (`x_gm_raw`), or empty for the general IMAP search
 
     def view(self) -> dict:
         return {"name": self.name, "match": list(self.match), "host": self.host, "port": self.port,
@@ -39,7 +40,7 @@ def load() -> list[Provider]:
         out.append(Provider(
             name=str(entry["name"]), match=tuple(str(m).lower() for m in entry.get("match") or ()), host=host,
             port=port, strip_spaces=bool(entry.get("strip_spaces")),
-            steps=tuple(str(s) for s in entry.get("steps") or ())))
+            steps=tuple(str(s) for s in entry.get("steps") or ()), search=str(entry.get("search") or "")))
     return out
 
 

@@ -33,10 +33,6 @@ Limit = Annotated[int, Query(ge=1, le=500)]
 #: How long a route waits for the engine's answer to its ask, in seconds: the engine's test of a site takes at most 15
 #: (`read_probe.PROBE_SECONDS`). Past it the route answers the row as saved, and the ask stays for the engine.
 ENGINE_WAIT_S = 15.0
-#: How long a route waits for `site.learn`: not at all. The engine reads the site's terms and asks for its recording in
-#: its own time (a parse session reads the terms); the row the route answers says so once the engine has written it,
-#: and the page's live stream carries the rest.
-LEARN_WAIT_S = 0.0
 
 
 class AddSite(BaseModel):
@@ -85,15 +81,17 @@ def _needs_probe(site: Site | None) -> bool:
 
 def _learnable(site: Site | None) -> bool:
     """Whether a site the owner just added or switched on is for the engine to learn at once (`site.learn`): a site the
-    owner added to search, switched on, that the owner has not said they read in their own browser. The engine decides
-    the rest (an adapter reader, a recipe, a project or a recording already there)."""
-    return bool(site is not None and added.owner_added_search(site) and site.on and site.read_by != BY_BROWSER)
+    owner added to search, switched on, that the owner has not said they read in their own browser, and that no registry
+    runbook covers (docs/PRD.md 29.11). The engine decides the rest (an adapter reader, a recipe, a project or a
+    recording already there)."""
+    return bool(site is not None and added.owner_added_search(site) and site.on and site.read_by != BY_BROWSER
+                and added.learns(site.url))
 
 
 async def _learn(session: AsyncSession, site_id: uuid.UUID) -> None:
     """Ask the engine to learn the site now (`site.learn`), after the site is committed. The page imports no recorder:
     it only asks."""
-    await engine_calls.ask(session, settings.owner, "site.learn", {"site_id": str(site_id)}, LEARN_WAIT_S)
+    await engine_calls.ask_apart(session, settings.owner, "site.learn", {"site_id": str(site_id)})
 
 
 async def _row(session: AsyncSession, site_id: uuid.UUID) -> dict:

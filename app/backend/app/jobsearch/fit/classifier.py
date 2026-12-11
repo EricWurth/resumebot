@@ -26,6 +26,7 @@ and nothing is rated.
 It judges nothing and stops nothing: it ranks (docs/PRD.md 31.1). The probability is the model's lean toward this
 owner's history, tempered so that a long text doesn't push it to 0 or 1."""
 
+import asyncio
 import hashlib
 import math
 import re
@@ -35,11 +36,14 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.jobsearch import judged, off_turn, stages
-from app.jobsearch.models import JobPosting, Opportunity, StageMove
+from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, StageMove
+from app.jobsearch.postings import role_postings
+from app.jobsearch.postings import text as posting_door
 from app.jobsearch.postings.coop import Cooperate
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.states import StopGate
@@ -260,7 +264,9 @@ async def build_giving_the_loop_back(examples: list[tuple[str, bool, float]]) ->
 
 
 def posting_text(posting: JobPosting) -> str:
-    return text_of(posting.title, posting.department, posting.text)
+    """The document of a posting: its working text (the cleansed copy `role_postings.stash_copies` gave it): every
+    document the model learns from and rates is of the one kind."""
+    return text_of(posting.title, posting.department, role_postings.working_of(posting))
 
 
 #: What a labelled role stands for: the owner pursued it, or the owner or a reader passed on it as the kind of job.
@@ -332,19 +338,26 @@ async def examples(session: AsyncSession, owner: str) -> list[tuple[str, bool, f
     first: dict[uuid.UUID, tuple[str | None, str | None]] = {}
     for at in range(0, len(labelled), ROLES_AT_ONCE):
         ids = [role_id for role_id, _ in labelled[at:at + ROLES_AT_ONCE]]
-        for role_id, title, description in await session.execute(select(
-                Opportunity.id, Opportunity.title, Opportunity.description).where(Opportunity.id.in_(ids))):
-            named[role_id] = (title, description)
+        roles = list((await session.scalars(select(Opportunity).options(load_only(
+            Opportunity.id, Opportunity.owner, Opportunity.title, Opportunity.description,
+            Opportunity.text_posting_id)).where(Opportunity.id.in_(ids)))).all())
+        held = await posting_door.role_texts(session, roles)  # the description, else the posting's copy
+        for role in roles:
+            named[role.id] = (role.title, held[role.id])
         # The first posting of each role: the one first seen, then by id (a window, as `distinct on` is Postgres's).
         ranked = select(
-            JobPosting.opportunity_id, JobPosting.department, JobPosting.text,
+            JobPosting.opportunity_id, JobPosting.department, JobPosting.text_let_go_at,
+            CleansedPosting.text_clean,
             func.row_number().over(partition_by=JobPosting.opportunity_id,
                                    order_by=(JobPosting.first_seen, JobPosting.id)).label("place"),
-        ).where(JobPosting.owner == owner, JobPosting.opportunity_id.in_(ids)).subquery()
-        for role_id, department, text in await session.execute(
-                select(ranked.c.opportunity_id, ranked.c.department, ranked.c.text).where(ranked.c.place == 1)):
+        ).outerjoin(CleansedPosting, and_(CleansedPosting.id == JobPosting.current_cleansed_id,
+                                          CleansedPosting.owner == JobPosting.owner)
+                    ).where(JobPosting.owner == owner, JobPosting.opportunity_id.in_(ids)).subquery()
+        for role_id, department, let_go, copy in await session.execute(
+                select(ranked.c.opportunity_id, ranked.c.department, ranked.c.text_let_go_at,
+                       ranked.c.text_clean).where(ranked.c.place == 1)):
             if role_id is not None:
-                first[role_id] = (department, text)
+                first[role_id] = (department, role_postings.text_across_layers(let_go, copy))
         await coop()
     out = []
     for role_id, marked in labelled:  # each text splits a whole body: the loop is given back between them
@@ -356,8 +369,10 @@ async def examples(session: AsyncSession, owner: str) -> list[tuple[str, bool, f
         out.append((text_of(title, department, description or text), *marked))
     # A posting the filter stopped and the owner asked to read anyway (docs/PRD.md 30.2): their correction, counted as
     # a role they moved forward.
-    for posting in await session.scalars(select(JobPosting).where(
-            JobPosting.owner == owner, JobPosting.owner_override.is_(True))):
+    overridden = list((await session.scalars(select(JobPosting).where(
+        JobPosting.owner == owner, JobPosting.owner_override.is_(True)))).all())
+    await role_postings.stash_copies(session, overridden)
+    for posting in overridden:
         await coop()
         out.append((posting_text(posting), True, MOVED_FORWARD_WEIGHT))
     return out
@@ -386,10 +401,13 @@ async def background(session: AsyncSession, owner: str, positive_weight: float, 
     chosen = [posting_id for _, posting_id in sorted(keyed)[:BACKGROUND_MAX]]
     read: dict[uuid.UUID, tuple[str | None, str | None, str | None]] = {}
     for at in range(0, len(chosen), ROLES_AT_ONCE):
-        for posting_id, title, department, text in await session.execute(
-                select(JobPosting.id, JobPosting.title, JobPosting.department, JobPosting.text)
+        for posting_id, title, department, let_go, copy in await session.execute(
+                select(JobPosting.id, JobPosting.title, JobPosting.department, JobPosting.text_let_go_at,
+                       CleansedPosting.text_clean)
+                .outerjoin(CleansedPosting, and_(CleansedPosting.id == JobPosting.current_cleansed_id,
+                                                 CleansedPosting.owner == JobPosting.owner))
                 .where(JobPosting.id.in_(chosen[at:at + ROLES_AT_ONCE]))):
-            read[posting_id] = (title, department, text)
+            read[posting_id] = (title, department, role_postings.text_across_layers(let_go, copy))
     rows = [read[posting_id] for posting_id in chosen if posting_id in read]  # one gone since the ids were read: out
     if not rows:
         return []
@@ -407,6 +425,7 @@ _CACHE: dict[str, tuple[tuple, bytes, Model | None]] = {}
 
 def clear_cache() -> None:
     _CACHE.clear()
+    _RUNNING.clear()
 
 
 async def _state(session: AsyncSession, owner: str, minimum: int) -> tuple:
@@ -438,14 +457,30 @@ def _read_by_the_model(learned: list[tuple[str, bool, float]], minimum: int) -> 
     return digest.digest()
 
 
+#: owner -> the lock of the training that is running for them (`train` is single-flight: a second call waits for it).
+_RUNNING: dict[str, asyncio.Lock] = {}
+
+
 async def train(session: AsyncSession, owner: str) -> Model | None:
     """The owner's model, or None when they have fewer positive examples than `classifier_min_examples`. Kept in memory
     while what it is made from stays the same.
+
+    One training at a time for an owner: a call that comes while another runs waits for it and then finds the model it
+    made kept (the state is looked at again), so two calls never read the log and learn it at once. Training only reads,
+    so it reads on a reader's session where `session` holds nothing yet (`off_turn.reading`), and takes no writer's turn
+    for the reads or the learning; a caller whose own transaction is open reads in it, as it must.
 
     The state of the roles and postings (`_state`) is the cheap look: while it is as it was, nothing is read. When it
     has moved the examples are read again, and the model is made again only if they are not the ones it was made from.
     The state moves for many things the model does not read (a role the owner has not moved or ended, a posting the
     filter stopped), and each used to cost a making: reading many texts to learn the same words."""
+    lock = _RUNNING.setdefault(owner, asyncio.Lock())
+    async with lock:
+        async with off_turn.reading(session) as reader:
+            return await _train(reader, owner)
+
+
+async def _train(session: AsyncSession, owner: str) -> Model | None:
     settings = (await profile_store.current(session, owner)).settings
     minimum = settings.classifier_min_examples
     state = await _state(session, owner, minimum)

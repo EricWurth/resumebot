@@ -6,10 +6,14 @@ and the hash. A list feed's item is kept as the system answered it (a JSON item 
 item hashes the same; a card of HTML as it was), a detail answer as the bytes of the reply. A read that fetches the same
 bytes again writes nothing, and neither does a list read of a posting whose item changed nothing the cleaner reads (an
 applicant count, a link: `unchanged`; the owner, 2026-11-06); a posting whose content changed adds a row, so its history
-is kept. `parsed` is the plain posting the reader made of it (title, place, pay, text ...). `recleanse` runs the
-reader's parse again on the bytes (`reparse.py`) and starts from `parsed` only for a row that cannot be parsed again.
-For an item row, `RawPosting.fetched_at` is when the content last changed, not when the posting was last seen
-(`JobPosting.last_seen`).
+is kept. `parsed` is the plain posting the reader made of it (title, place, pay ...). **The bytes are not stored (the
+database plan's W5):** a new row's `body` is empty, and `body_sha256` and `body_bytes` carry the hash and size of what
+was fetched, so the unique key and the dedupe are as they were; the posting's extracted text is kept once, in the row's
+`text` column, and `parsed` does not repeat it (`restored` puts it back into the parse the cleaner is given). A row
+written before keeps its bytes and its text in `parsed`, and reads as it did. `recleanse` starts from `parsed`: the
+bytes of a new row are gone, so a changed reader's parse reaches new reads only.
+For an item row, `RawPosting.fetched_at` is when the content last changed, not when the posting was last listed
+(a known posting is no longer stamped as seen).
 
 **Cleansed** (`CleansedPosting`, rebuildable): the posting's newest item and newest detail answer folded in the order
 they were read (a value a later read gives replaces an earlier one, as the index does), made into one clean shape by
@@ -24,9 +28,9 @@ cleaner's answer made before any lock is taken; a caller that asks for no slices
 browser reported (an item of a scan, a page it captured), a role the scout reported and a tracker row call
 `hold` (readers `browser`, `browser:page`, `code:page`, `code:text`, a followed board's page reader, `scout`, `import`):
 the report as it came, not bytes of ours.
-A posting read before this existed holds only its text: `keep_legacy` enters that text as a raw copy marked `no_raw`.
-Those readers and `legacy` are the rows `recleanse` cannot parse again (`reparse.NOT_REPARSED`). Services flush;
-the night's step commits.
+A posting read before this existed held only its text in a column: migration 0196 entered that text as a raw copy
+marked `no_raw` and dropped the column; `keep_text` enters a text the app holds the same way.
+Services flush; the night's step commits.
 
 **The current copy.** Every copy made here points its posting at itself (`JobPosting.current_cleansed_id`, `_point`),
 in the transaction that writes the copy: the copy of a posting's newest raw row at the highest cleaner version is the
@@ -53,13 +57,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import LargeBinary, Table, and_, bindparam, exists, func, or_, select, update
-from sqlalchemy import cast as sa_cast
+from sqlalchemy import ColumnElement, Table, and_, bindparam, exists, false, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import aliased, load_only
 
 from app import db
-from app.jobsearch import ats, off_turn
+from app.jobsearch import off_turn
 from app.jobsearch.measures.pay_place import counted_places, says_no_place
 from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPosting
 from app.jobsearch.postings import cleanse, cleansed
@@ -71,7 +74,8 @@ ITEM, DETAIL, LEGACY = "item", "detail", "legacy"
 
 
 def board_page() -> str:
-    """The reader of a raw copy that is what the app's Chrome read out of a job board's posting page, as JSON (the
+    """The reader of a raw copy that is what the board's own browser read out of a job board's posting page, as JSON
+    (the
     board's capture): the board's copy of a posting, never the employer's. The label is the board hook's (`READER` of
     `registry.board_reader("capture")`), so it is asked for when needed: a public install, which has no such board,
     has none, and the answer is an empty string (no raw copy has an empty reader). `BOARD_PAGE` reads the same."""
@@ -93,8 +97,6 @@ PLAIN_KEYS = ("title", "location", "work_mode", "comp", "comp_min", "comp_max", 
 CLEANER_KEYS = ("title", "company", "location", "work_mode", "comp", "comp_min", "comp_max", "posted", "text")
 #: A day as a reader writes it: ISO, with or without a time after it.
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-#: How many postings `keep_legacy` takes in one round.
-LEGACY_BATCH = 200
 #: How many postings' raw rows `heads` asks for in one statement, and how many rows' parse `with_parse` reads in one
 #: (a parse holds the posting's whole text, so a statement of a hundred is a few milliseconds of decoding).
 HEADS_AT_ONCE = 500
@@ -116,6 +118,33 @@ class Held:
     loaded: bool = True
 
 
+def restored(parsed: dict | None, text: str | None) -> dict:
+    """The parse of a raw row as the cleaner is given it: a new row keeps the posting's text in its `text` column and
+    not in `parsed`, so the text is put back under `text` in a copy; a row written before has it in `parsed` and a NULL
+    column, which comes back as it is."""
+    parsed = parsed or {}
+    return {**parsed, "text": text} if text else parsed
+
+
+def page_read_out(body: bytes, parsed: dict | None, text: str | None) -> dict | None:
+    """What the board's capture read out of a posting's page (a raw row of `board_page()`), whichever way the row was
+    written: a row that holds its bytes is read from them, as it always was; a row with none (`b""`) is read from its
+    parse: `parsed["read"]` holds each key of the read-out but the text when the text is the row's own, and the text is
+    the row's (`restored`) unless `read` says another (the page's text beside the text the posting already held, or
+    none). None when the bytes cannot be read (damaged: `zlib.error` is not a `ValueError`) or are not an object."""
+    if body:
+        try:
+            said = json.loads(inflate(body))
+        except (ValueError, zlib.error):
+            return None
+        return said if isinstance(said, dict) else None
+    parsed = parsed or {}
+    out = dict(parsed["read"]) if isinstance(parsed.get("read"), dict) else {}
+    if "text" not in out:
+        out["text"] = restored(parsed, text).get("text")
+    return out
+
+
 def body_of(raw: Any) -> tuple[bytes, str]:
     """The bytes to keep of an item a reader gave and their content type: JSON with sorted keys, a text as it is."""
     if isinstance(raw, bytes):
@@ -126,18 +155,19 @@ def body_of(raw: Any) -> tuple[bytes, str]:
     return body.encode("utf-8"), "application/json"
 
 
-def deflate(body: bytes) -> bytes:
-    return zlib.compress(body, 6)
-
-
 def inflate(body: bytes) -> bytes:
     """The bytes of a raw row, as they were fetched."""
     return zlib.decompress(body)
 
 
 def snapshot(listed: dict, company: str | None) -> dict:
-    """The plain posting a reader made (`parsed`): an adapter's posting fields, and the company it is filed under."""
+    """The plain posting a reader made (`parsed`): an adapter's posting fields, and the company it is filed under. A
+    listed posting that carries `read` (a dict: what a reader took from its item that is no posting field) has it kept
+    in `parsed` under `read`; nothing the cleaner reads is in it."""
     out = {k: v for k, v in dict(listed).items() if k in PLAIN_KEYS}
+    read = getattr(listed, "read", None)  # a reader that keeps what its raw copy held, with no bytes to hold it (W5)
+    if isinstance(read, dict):
+        out["read"] = dict(read)
     out["company"] = company
     return out
 
@@ -214,6 +244,21 @@ def same_inputs(a: dict, b: dict) -> bool:
     return all(_exact(a[key], b[key]) for key in CLEANER_KEYS)
 
 
+def carry_text(rows: list[Held], parsed: dict) -> dict:
+    """The plain posting of a new item (`parsed`) with the text an earlier item of the posting gave, when the new item
+    says none and no other row of the posting holds one: a list that leaves its texts out (a job system's list read
+    without them, docs/PRD.md 28.8a) is no word that the text is gone, and the copy the posting holds keeps its text
+    until the posting's own answer gives it again. `parsed` itself comes back when nothing is carried, so the caller
+    can tell. The rows' parse is read for the ones the copy folds (`with_parse`)."""
+    if parsed.get("text"):
+        return parsed
+    use = _use(rows)
+    if not all(h.loaded for h in use) or any(h.kind != ITEM and h.parsed.get("text") for h in use):
+        return parsed
+    held = next((h.parsed["text"] for h in reversed(use) if h.kind == ITEM and h.parsed.get("text")), None)
+    return {**parsed, "text": held} if held else parsed
+
+
 def known_day(rows: list[Held], parsed: dict) -> dict:
     """The plain posting of a new item (`parsed`), its `posted` day held at the day the posting's rows already give when
     the item's is later (docs/PRD.md 28.9, 40.1). A posting is posted once: a later read that says a later day (a site
@@ -282,13 +327,14 @@ async def held(session: AsyncSession, owner: str, source_id: uuid.UUID, ext_id: 
                ) -> dict[str, list[Held]]:
     """Every raw row of a source (or of one posting of it) without its bytes, by posting id, each list in the order the
     rows were written."""
-    q = select(RawPosting.id, RawPosting.ext_id, RawPosting.kind, RawPosting.body_sha256, RawPosting.parsed).where(
-        RawPosting.owner == owner, RawPosting.source_id == source_id).order_by(RawPosting.seq)
+    q = select(RawPosting.id, RawPosting.ext_id, RawPosting.kind, RawPosting.body_sha256, RawPosting.parsed,
+               RawPosting.text).where(RawPosting.owner == owner, RawPosting.source_id == source_id
+                                      ).order_by(RawPosting.seq)
     if ext_id is not None:
         q = q.where(RawPosting.ext_id == ext_id)
     out: dict[str, list[Held]] = {}
-    for rid, ext, kind, sha, parsed in (await session.execute(q)).all():
-        out.setdefault(ext, []).append(Held(rid, kind, sha, parsed or {}))
+    for rid, ext, kind, sha, parsed, text in (await session.execute(q)).all():
+        out.setdefault(ext, []).append(Held(rid, kind, sha, restored(parsed, text)))
     return out
 
 
@@ -314,9 +360,10 @@ async def with_parse(session: AsyncSession, postings: Iterable[list[Held]]) -> N
     need = {h.id: h for rows in postings for h in _use(rows) if not h.loaded}
     ids = list(need)
     for at in range(0, len(ids), PARSED_AT_ONCE):  # a statement a page: the loop is given back between them
-        q = select(RawPosting.id, RawPosting.parsed).where(RawPosting.id.in_(ids[at:at + PARSED_AT_ONCE]))
-        for rid, parsed in (await session.execute(q)).all():
-            need[rid].parsed, need[rid].loaded = parsed or {}, True
+        q = select(RawPosting.id, RawPosting.parsed, RawPosting.text).where(
+            RawPosting.id.in_(ids[at:at + PARSED_AT_ONCE]))
+        for rid, parsed, text in (await session.execute(q)).all():
+            need[rid].parsed, need[rid].loaded = restored(parsed, text), True
 
 
 def forget_parse(rows: list[Held]) -> None:
@@ -326,36 +373,51 @@ def forget_parse(rows: list[Held]) -> None:
         h.parsed, h.loaded = {}, False
 
 
+async def raw_text(session: AsyncSession, posting: JobPosting) -> str:
+    """The text the posting's raw rows give the cleaner, stripped, before it is cleaned: the newest row of each kind,
+    folded oldest to newest (`cleaner_inputs`), so the newest text any of them carries; "" for a posting whose rows
+    carry none. This is the raw layer's answer to "what text does the posting hold" (docs/PRD.md 58), the one a reader
+    compares a new read against, never the cleaned copy (an item with extra boilerplate would differ on every read).
+    Reads only."""
+    rows = (await held(session, posting.owner, posting.employer_id, posting.ext_id)).get(posting.ext_id, [])
+    return str(cleaner_inputs(_use(rows)).get("text") or "").strip()
+
+
 async def holds_board_page(session: AsyncSession, posting: JobPosting) -> bool:
-    """Whether the text a posting holds is a job board's page as the app's Chrome read it (`board_page`): the posting's
-    newest page read says the very text the posting holds, whatever rows came after it (a search that meets the posting
-    again stores its card again when the card says another text; a card that moves only an applicant count is not kept,
-    so rows after the page do not matter either way). A text another read put there (the employer's, copied on when the
+    """Whether the text a posting holds is a job board's page as the board's own browser read it (`board_page`): the
+    posting's newest page read says the very text the posting's raw rows give (`raw_text`), whatever rows came after it
+    as long as they carry no other text (a search that meets the posting again stores its card again when the card says
+    another text, and that card is the posting's text now; a card that moves only an applicant count is not kept, so
+    rows after the page do not matter either way). A text another read put there (the employer's, copied on when the
     role was sourced) is not the page's, and a page read beside a text the posting already held says no text: neither
     is. Reads only."""
-    newest = (await session.execute(select(RawPosting.body).where(
+    newest = (await session.execute(select(RawPosting.body, RawPosting.parsed, RawPosting.text).where(
         RawPosting.owner == posting.owner, RawPosting.source_id == posting.employer_id,
         RawPosting.ext_id == posting.ext_id, RawPosting.reader == board_page())
         .order_by(RawPosting.seq.desc()).limit(1))).first()
     if newest is None:
         return False
-    try:
-        said = json.loads(inflate(newest.body))
-    except ValueError:
-        return False
-    return isinstance(said, dict) and (said.get("text") or "").strip() == (posting.text or "").strip()
+    said = page_read_out(newest.body, newest.parsed, newest.text)
+    have = await raw_text(session, posting)
+    return said is not None and (said.get("text") or "").strip() == have
 
 
 def _row(owner: str, source_id: uuid.UUID, posting_id: uuid.UUID | None, *, reader: str, reader_version: int | None,
          kind: str, ext_id: str, url: str | None, now: datetime, status: int | None, content_type: str | None,
-         body: bytes, parsed: dict, packed: bytes | None = None, sha: str | None = None) -> RawPosting:
-    """A raw row of `body`. `packed` (its deflated bytes) and `sha` (its hash) are given by a caller that made them
-    already, before it held any lock (`prepare`)."""
+         body: bytes, parsed: dict, sha: str | None = None) -> RawPosting:
+    """A raw row of `body`: its hash and size are kept and its bytes are not (`body` is `b""`). `sha` is the hash, given
+    by a caller that made it already, before it held any lock (`prepare`). The posting's text is kept once, in the row's
+    `text` column, and `parsed` does not repeat it (a text that is not a non-empty string stays in `parsed`)."""
+    text = parsed.get("text")
+    if isinstance(text, str) and text:
+        parsed = {k: v for k, v in parsed.items() if k != "text"}
+    else:
+        text = None
     return RawPosting(
         id=uuid.uuid4(), owner=owner, source_id=source_id, posting_id=posting_id, reader=reader,
         reader_version=reader_version, kind=kind, ext_id=ext_id, url=url, fetched_at=now, http_status=status,
-        content_type=(content_type or "")[:120] or None, body=deflate(body) if packed is None else packed,
-        body_sha256=sha or hashlib.sha256(body).hexdigest(), body_bytes=len(body), parsed=parsed,
+        content_type=(content_type or "")[:120] or None, body=b"",
+        body_sha256=sha or hashlib.sha256(body).hexdigest(), body_bytes=len(body), parsed=parsed, text=text,
         no_raw=kind == LEGACY)
 
 
@@ -368,42 +430,125 @@ def _copy_made(session: AsyncSession, owner: str, postings: Iterable[JobPosting]
     queue.post(session, owner, queue.POOL_OWED, [""] if roles else [], cause="copies.made")
 
 
-async def _point(session: AsyncSession, owner: str, made: Iterable[tuple[uuid.UUID, str, uuid.UUID]]) -> None:
+def whole_copy(copy) -> ColumnElement[bool]:
+    """A cleansed copy (the class, an alias of it or its table) is the whole text a role may take as its own: non-empty,
+    not under `cleansed.MIN_TEXT` characters and not `partial` (`cleansed.whole` says the same of one object, and
+    `cleansed.whole_sql` of a posting's current copy). The guards below ask it of rows, never unpacking the text."""
+    return and_(func.octet_length(copy.text_clean) > 0, ~cleansed.short_sql(copy.text_clean), copy.partial.is_(false()))
+
+
+def _not_let_go(table):
+    """A posting (the table, or the class) whose text was not let go, or whose text was let go and a raw row newer than
+    that moment is there at its address: until one arrives, no copy is pointed to again (`text.let_go`: the copy is the
+    text that was said not to be the posting's; a read that brings a row lifts it, docs/PRD.md 58)."""
+    c = table.c if hasattr(table, "c") else table
+    newer = exists().where(RawPosting.owner == c.owner, RawPosting.source_id == c.employer_id,
+                           RawPosting.ext_id == c.ext_id, RawPosting.fetched_at > c.text_let_go_at)
+    return or_(c.text_let_go_at.is_(None), newer)
+
+
+async def _named(session: AsyncSession, owner: str, made: Iterable[tuple[uuid.UUID, str, uuid.UUID]]
+                 ) -> dict[uuid.UUID, tuple[uuid.UUID, uuid.UUID | None]]:
+    """The postings among these (`_point`'s `made`) that their role names for its text (`Opportunity.text_posting_id`),
+    each with the role and the copy it points at now, by posting id. A role is found through the posting's own link to
+    it (a primary-key lookup): the role of a posting is the one that names it, but for a merge's leftover."""
+    found: dict[uuid.UUID, tuple[uuid.UUID, uuid.UUID | None]] = {}
+    by_source: dict[uuid.UUID, list[str]] = {}
+    for source_id, ext_id, _copy_id in made:
+        by_source.setdefault(source_id, []).append(ext_id)
+    for source_id, exts in by_source.items():
+        for at in range(0, len(exts), HEADS_AT_ONCE):
+            rows = await session.execute(
+                select(JobPosting.id, Opportunity.id, JobPosting.current_cleansed_id)
+                .join(Opportunity, and_(Opportunity.id == JobPosting.opportunity_id,
+                                        Opportunity.text_posting_id == JobPosting.id))
+                .where(JobPosting.owner == owner, JobPosting.employer_id == source_id,
+                       JobPosting.ext_id.in_(exts[at:at + HEADS_AT_ONCE])))
+            found.update({posting_id: (role_id, copy_id) for posting_id, role_id, copy_id in rows.all()})
+    return found
+
+
+async def _changed_text(session: AsyncSession, named: Mapping[uuid.UUID, tuple[uuid.UUID, uuid.UUID | None]]
+                        ) -> list[uuid.UUID]:
+    """Of the postings `_named` found, the roles whose posting now points at a copy with other text than the one it
+    pointed at before (the text itself, compared in the database: a copy is not unpacked here)."""
+    now_at = dict((await session.execute(select(JobPosting.id, JobPosting.current_cleansed_id).where(
+        JobPosting.id.in_(list(named))))).all())
+    pairs = [(old, now_at.get(posting_id), role_id) for posting_id, (role_id, old) in named.items()
+             if old is not None and now_at.get(posting_id) not in (None, old)]
+    old_copy, new_copy = aliased(CleansedPosting), aliased(CleansedPosting)
+    moved: list[uuid.UUID] = []
+    for at in range(0, len(pairs), 100):
+        part = pairs[at:at + 100]
+        differ = set((await session.scalars(select(new_copy.id).where(or_(*(
+            and_(old_copy.id == old, new_copy.id == new, old_copy.text_clean != new_copy.text_clean)
+            for old, new, _role in part))))).all())
+        moved += [role_id for _old, new, role_id in part if new in differ]
+    return moved
+
+
+async def _point(session: AsyncSession, owner: str, made: Iterable[tuple[uuid.UUID, str, uuid.UUID]], *,
+                 now: datetime | None = None, follow: bool = True) -> None:
     """Point each posting at the copy just made for it: `made` is `(source id, posting id, copy id)`, the source and
     posting id naming the posting as the raw rows do (`JobPosting.employer_id`, `ext_id`). Call it after the copies are
     flushed. A posting with no row in the index (a raw row kept for a posting that was never indexed) has nothing to
-    point."""
+    point. **The pointer is sticky** (docs/PRD.md 58): a posting that names a whole copy keeps it when the copy just
+    made is not whole (a thin or empty newer read), since once the posting's own text column is gone that copy is the
+    only whole text; the new copy takes the pointer when it is whole, or when the one named is not (none, gone,
+    thin). **A let-go posting is not pointed** (`_not_let_go`) until a raw row newer than the let-go arrives.
+    **A role's text follows its posting's copy** (docs/PRD.md 58): the role that names a posting for its text, when the
+    posting's current copy now has other text than before, is settled once and dated now (`text.follow_copy`); a copy
+    with the same text wakes nothing here. `follow=False` leaves that to the caller, which settles the role itself."""
+    made = list(made)
     rows = [{"b_source": source_id, "b_ext": ext_id, "b_copy": copy_id} for source_id, ext_id, copy_id in made]
     if not rows:
         return
+    named = await _named(session, owner, made) if follow else {}
     table = cast(Table, JobPosting.__table__)
+    new, held = aliased(CleansedPosting), aliased(CleansedPosting)
+    new_whole = exists().where(new.id == bindparam("b_copy"), whole_copy(new))
+    held_whole = exists().where(held.id == table.c.current_cleansed_id, held.owner == owner, whole_copy(held))
     with queue.exempt("the pointer is written with the copy it names, whose writer posts (`_copy_made`)"):
         await session.execute(
             update(table).where(table.c.owner == owner, table.c.employer_id == bindparam("b_source"),
-                                table.c.ext_id == bindparam("b_ext")).values(current_cleansed_id=bindparam("b_copy")),
-            rows)
+                                table.c.ext_id == bindparam("b_ext"), or_(new_whole, ~held_whole), _not_let_go(table))
+            .values(current_cleansed_id=bindparam("b_copy")), rows)
+    if named:
+        from app.jobsearch.postings import text as role_text  # text reads this module; imported here, never at the top
+
+        await role_text.follow_copy(session, owner, await _changed_text(session, named), now or datetime.now(UTC))
 
 
 def _current_by_the_rows():
-    """A posting's current copy as the rows say it is (a column of a statement on `JobPosting`): the cleansed copy of
-    the newest raw row at the posting's address, at the highest cleaner version; nothing when that row has none."""
+    """A posting's current copy as the rows say it is (a column of a statement on `JobPosting`): the newest whole copy
+    at the posting's address (the newest raw row that has one, at its highest cleaner version), and when none is whole
+    the cleansed copy of the newest raw row at the highest cleaner version; nothing when that row has none. So a thin
+    or empty newer read never takes the pointer from a whole copy (docs/PRD.md 58)."""
     newest = (select(RawPosting.id).where(
         RawPosting.owner == JobPosting.owner, RawPosting.source_id == JobPosting.employer_id,
         RawPosting.ext_id == JobPosting.ext_id).order_by(RawPosting.seq.desc()).limit(1)
         .correlate(JobPosting).scalar_subquery())
-    return (select(CleansedPosting.id).where(CleansedPosting.raw_id == newest)
-            .order_by(CleansedPosting.cleaner_version.desc()).limit(1).correlate(JobPosting).scalar_subquery())
+    latest = (select(CleansedPosting.id).where(CleansedPosting.raw_id == newest)
+              .order_by(CleansedPosting.cleaner_version.desc()).limit(1).correlate(JobPosting).scalar_subquery())
+    raw, good = aliased(RawPosting), aliased(CleansedPosting)
+    whole = (select(good.id).join(raw, raw.id == good.raw_id).where(
+        raw.owner == JobPosting.owner, raw.source_id == JobPosting.employer_id, raw.ext_id == JobPosting.ext_id,
+        whole_copy(good)).order_by(raw.seq.desc(), good.cleaner_version.desc()).limit(1)
+        .correlate(JobPosting).scalar_subquery())
+    return func.coalesce(whole, latest)
 
 
 async def repoint(session: AsyncSession, owner: str, only: Collection[uuid.UUID] | None = None) -> int:
     """Point every posting of the owner (or just the postings `only` names) at its current copy as the rows say it is:
-    the cleansed copy of the posting's newest raw row at the highest cleaner version, and nothing for a posting whose
+    the newest whole copy (docs/PRD.md 58: a thin or empty newer read never takes the pointer from it), else the
+    cleansed copy of the posting's newest raw row at the highest cleaner version, and nothing for a posting whose
     newest raw row has none. The pointer is kept as copies are written (`_point`), so this is for a database filled
     some other way (the copy from the old engine), for the postings whose rows just came to them (`follow`) and for the
     check that the pointers are what the rows say. Returns how many postings it changed. Services flush; the caller
     commits."""
     copy = _current_by_the_rows()
-    wanted = [JobPosting.owner == owner, JobPosting.current_cleansed_id.is_distinct_from(copy)]
+    wanted = [JobPosting.owner == owner, JobPosting.current_cleansed_id.is_distinct_from(copy),
+              _not_let_go(JobPosting)]
     if only is not None:
         wanted.append(JobPosting.id.in_(list(only)))
     with queue.exempt("the pointer is worked out from the rows that name the copy (`repoint`): no loop reads it"):
@@ -471,7 +616,7 @@ async def follow(session: AsyncSession, owner: str, from_id: uuid.UUID, to_id: u
 
 
 def _held_of(row: RawPosting) -> Held:
-    return Held(row.id, row.kind, row.body_sha256, row.parsed)
+    return Held(row.id, row.kind, row.body_sha256, restored(row.parsed, row.text))
 
 
 async def keep_items(session: AsyncSession, owner: str, source_id: uuid.UUID,
@@ -506,8 +651,10 @@ async def keep_items(session: AsyncSession, owner: str, source_id: uuid.UUID,
         await coop()
         rows = have[posting.ext_id]
         parsed = known_day(rows, snapshot(listed, name))
-        if not is_new(rows, sha) or unchanged(rows, parsed, current):
+        carried = carry_text(rows, parsed)
+        if not is_new(rows, sha) or (carried is parsed and unchanged(rows, parsed, current)):
             continue
+        parsed = carried  # an item that left the text out is kept once, with the text the posting held
         row = _row(owner, source_id, posting.id, reader=reader, reader_version=reader_version, kind=ITEM,
                    ext_id=posting.ext_id, url=listed.get("url"), now=now, status=200, content_type=content_type,
                    body=body, parsed=parsed)
@@ -523,7 +670,7 @@ async def keep_items(session: AsyncSession, owner: str, source_id: uuid.UUID,
         session.add(copy)
         pointers.append((source_id, ext_id, copy.id))
     await session.flush()
-    await _point(session, owner, pointers)
+    await _point(session, owner, pointers, now=now, follow=any(p.opportunity_id for p, *_rest in items))
     written = {ext_id for ext_id, _r in made}
     _copy_made(session, owner, [p for p, *_rest in items if p.ext_id in written])
     return len(made)
@@ -531,15 +678,14 @@ async def keep_items(session: AsyncSession, owner: str, source_id: uuid.UUID,
 
 @dataclass
 class Prepared:
-    """What the item of one posting needs saved, made with no session and no lock (`prepare`): its bytes, their deflated
-    bytes and hash, the plain parse, the ids of the posting's raw rows as they were read, and the cleaner's answer for
-    the rows its copy is folded from, the new item among them. An item that changed nothing the cleaner reads
-    (`unchanged`) is marked: it has no deflated bytes and no answer, and is saved only when the posting gained a row
-    since (`keep_prepared`), by building the copy afresh."""
+    """What the item of one posting needs saved, made with no session and no lock (`prepare`): its bytes and hash (the
+    bytes are not stored, only their hash and size), the plain parse, the ids of the posting's raw rows as they were
+    read, and the cleaner's answer for the rows its copy is folded from, the new item among them. An item that changed
+    nothing the cleaner reads (`unchanged`) is marked: it has no answer, and is saved only when the posting gained a
+    row since (`keep_prepared`), by building the copy afresh."""
 
     ext_id: str
     body: bytes
-    packed: bytes | None
     sha: str
     content_type: str
     url: str | None
@@ -564,18 +710,20 @@ def is_new(rows: list[Held], sha: str) -> bool:
 def prepare(ext_id: str, listed: Any, name: str | None, body: bytes, content_type: str, sha: str, rows: list[Held],
             current: Collection[uuid.UUID] = ()) -> Prepared:
     """Everything of an item's copy that needs no session, made before the slice that saves it takes a lock: the
-    deflated bytes, the plain parse and the cleaner's answer (14 ms a posting: most of a board's whole save) over the
+    plain parse and the cleaner's answer (14 ms a posting: most of a board's whole save) over the
     rows the copy is folded from, the new item among them. `rows` are the posting's raw rows as read, the parse of the
     ones the copy folds loaded (`with_parse`). An item that `unchanged` calls so (`current`: `current_copies`) is made
-    no further than its mark: nothing is deflated and the cleaner does not run."""
+    no further than its mark: the cleaner does not run."""
     parsed = known_day(rows, snapshot(listed, name))
+    carried = carry_text(rows, parsed)
     held_then = frozenset(h.id for h in rows)
-    if unchanged(rows, parsed, current):
-        return Prepared(ext_id, body, None, sha, content_type, listed.get("url"), parsed, held_then, None,
-                        unchanged=True)
+    # An item that left out a text the posting held is kept once, with that text (it is the item the next night's same
+    # bytes are told from), so it is never "unchanged": the first night a list stops carrying its texts keeps them.
+    if carried is parsed and unchanged(rows, parsed, current):
+        return Prepared(ext_id, body, sha, content_type, listed.get("url"), parsed, held_then, None, unchanged=True)
+    parsed = carried
     folded = [*rows, Held(uuid.UUID(int=0), ITEM, sha, parsed)]  # the new row: its own id is made when it is saved
-    return Prepared(ext_id, body, deflate(body), sha, content_type, listed.get("url"), parsed, held_then,
-                    _cleaned(_use(folded)))
+    return Prepared(ext_id, body, sha, content_type, listed.get("url"), parsed, held_then, _cleaned(_use(folded)))
 
 
 async def keep_prepared(session: AsyncSession, owner: str, source_id: uuid.UUID,
@@ -600,7 +748,7 @@ async def keep_prepared(session: AsyncSession, owner: str, source_id: uuid.UUID,
             continue  # it changed nothing the cleaner reads, and the posting holds the very rows it was decided on
         row = _row(owner, source_id, posting.id, reader=reader, reader_version=reader_version, kind=ITEM,
                    ext_id=p.ext_id, url=p.url, now=now, status=200, content_type=p.content_type, body=p.body,
-                   parsed=p.parsed, packed=p.packed, sha=p.sha)
+                   parsed=p.parsed, sha=p.sha)
         session.add(row)
         made.append((posting, p, [*have, _held_of(row)]))
     await session.flush()  # the raw rows are there before the copies that point at them
@@ -614,13 +762,13 @@ async def keep_prepared(session: AsyncSession, owner: str, source_id: uuid.UUID,
         session.add(copy)
         pointers.append((source_id, p.ext_id, copy.id))
     await session.flush()
-    await _point(session, owner, pointers)
+    await _point(session, owner, pointers, now=now, follow=any(posting.opportunity_id for posting, _p, _rows in made))
     _copy_made(session, owner, [posting for posting, _p, _rows in made])
     return len(made)
 
 
 async def _keep_detail(session: AsyncSession, posting: JobPosting, more: object, now: datetime, *,
-                       text: str | None) -> int:
+                       text: str | None, follow: bool = True) -> int:
     """Keep what a posting's own page answered (`more`, as `postings.read_detail` gave it, with the replies it was made
     from) and the cleansed copy that follows, which holds `text`. Only `postings.hold` calls it, after the answer was
     put on the posting. Nothing is written for an answer that came with no reply to keep. Returns how many raw rows."""
@@ -631,11 +779,11 @@ async def _keep_detail(session: AsyncSession, posting: JobPosting, more: object,
     sent = [(body_of(raw)[0], "application/json", 200, posting.url)] if raw is not None else [
         (r.content, r.headers.get("content-type"), r.status_code, str(r.url)) for r in replies]
     return await _keep_sent(session, posting, sent, reader=f"adapter:{posting.ats}", kind=DETAIL,
-                            parsed=of_posting(posting, text), now=now)
+                            parsed=of_posting(posting, text), now=now, follow=follow)
 
 
 async def _keep_sent(session: AsyncSession, posting: JobPosting, sent: list[tuple], *, reader: str, kind: str,
-                     parsed: dict, now: datetime, version: int | None = None) -> int:
+                     parsed: dict, now: datetime, version: int | None = None, follow: bool = True) -> int:
     """Keep each `(bytes, content type, status, address)` of `sent` as a raw row of the posting (one the posting
     already has, by its hash, is not kept again) and, when any is new, the cleansed copy that follows."""
     owner, source_id = posting.owner, posting.employer_id
@@ -655,22 +803,27 @@ async def _keep_sent(session: AsyncSession, posting: JobPosting, sent: list[tupl
         copy = build(owner, rows, now)
         session.add(copy)
         await session.flush()
-        await _point(session, owner, [(source_id, posting.ext_id, copy.id)])
+        await _point(session, owner, [(source_id, posting.ext_id, copy.id)], now=now,
+                     follow=follow and posting.opportunity_id is not None)
         _copy_made(session, owner, [posting])
     return made
 
 
 async def _keep_report(session: AsyncSession, posting: JobPosting, raw: Any, *, reader: str, text: str | None,
-                       kind: str = ITEM, content_type: str | None = None, now: datetime | None = None) -> int:
+                       kind: str = ITEM, content_type: str | None = None, now: datetime | None = None,
+                       follow: bool = True) -> int:
     """Keep what a reader reported for a posting that no fetch of ours made: the owner's browser's item or page capture,
     a role the scout reported, a tracker row (`reader` `browser`, `browser:page`, `scout`, `import`). `raw` is what was
     reported, as it came (a dict is kept as JSON, a text as it is); `text` is the posting's text as it stands after the
-    report. These rows are not made again from their bytes: `reparse.NOT_REPARSED`. Only `postings.hold` calls it.
-    Returns how many raw rows."""
+    report. Only `postings.hold` calls it. The bytes are not stored, so what a reader takes back from them is kept in
+    `parsed`: the board's page read-out (`page_read_out`), under `read`, with its text only where it is not the row's
+    own. Returns how many raw rows."""
     body, made_type = body_of(raw)
+    parsed = of_posting(posting, text)
+    if reader and reader == board_page() and isinstance(raw, dict):
+        parsed["read"] = {k: v for k, v in raw.items() if not (k == "text" and v == text)}
     return await _keep_sent(session, posting, [(body, content_type or made_type, None, posting.url)], reader=reader,
-                            kind=kind,
-                            parsed=of_posting(posting, text), now=now or datetime.now(UTC))
+                            kind=kind, parsed=parsed, now=now or datetime.now(UTC), follow=follow)
 
 
 async def fuller_text(session: AsyncSession, kept: JobPosting, other: JobPosting) -> str | None:
@@ -690,7 +843,7 @@ async def fuller_text(session: AsyncSession, kept: JobPosting, other: JobPosting
 
 
 async def keep_text(session: AsyncSession, posting: JobPosting, text: str, now: datetime | None = None) -> int:
-    """Enter `text` as the posting's newest copy, the way `keep_whole_text` enters a text the app holds: a `legacy` raw
+    """Enter `text` as the posting's newest copy: a `legacy` raw
     row at the posting's address, the cleansed copy of its rows with it, the posting pointed at that copy and its role
     told (`_keep_sent`). A text the posting holds already is not kept again (the hash). Returns how many raw rows."""
     return await _keep_sent(session, posting, [(text.encode("utf-8"), "text/plain", None, posting.url)],
@@ -698,132 +851,13 @@ async def keep_text(session: AsyncSession, posting: JobPosting, text: str, now: 
                             now=now or datetime.now(UTC))
 
 
-async def keep_legacy(session: AsyncSession, owner: str, now: datetime | None = None,
-                      role_ids: Iterable[uuid.UUID] | None = None) -> int:
-    """Enter the postings that hold text and have no raw copy as a raw copy marked `no_raw` (the posting's stored text
-    or its role's description, whichever is longer), each with its cleansed copy; with `role_ids`, only the postings of
-    those roles. Returns how many postings."""
-    now = now or datetime.now(UTC)
-    done = 0
-    wanted = list(role_ids) if role_ids is not None else None
-    if wanted is not None and not wanted:
-        return 0
-    only = [JobPosting.opportunity_id.in_(wanted)] if wanted is not None else []
-    while True:
-        q = (select(JobPosting, Opportunity.description)
-             .outerjoin(Opportunity, Opportunity.id == JobPosting.opportunity_id)
-             .where(JobPosting.owner == owner, *only,
-                    ~exists().where(RawPosting.owner == owner, RawPosting.source_id == JobPosting.employer_id,
-                                    RawPosting.ext_id == JobPosting.ext_id),
-                    or_(func.length(func.coalesce(JobPosting.text, "")) > 0,
-                        func.length(func.coalesce(Opportunity.description, "")) > 0))
-             .order_by(JobPosting.first_seen, JobPosting.id).limit(LEGACY_BATCH))
-        batch = (await session.execute(q)).all()
-        if not batch:
-            break
-        made: list[tuple[JobPosting, RawPosting]] = []
-        for posting, description in batch:
-            text = max((posting.text or "", description or ""), key=len)
-            row = _row(owner, posting.employer_id, posting.id, reader=LEGACY, reader_version=None, kind=LEGACY,
-                       ext_id=posting.ext_id, url=posting.url, now=posting.detail_at or posting.last_seen,
-                       status=None, content_type="text/plain", body=text.encode("utf-8"),
-                       parsed=of_posting(posting, text))
-            session.add(row)
-            made.append((posting, row))
-        await session.flush()
-        pointers = []
-        for held_posting, row in made:
-            copy = build(owner, [_held_of(row)], now)
-            session.add(copy)
-            pointers.append((held_posting.employer_id, held_posting.ext_id, copy.id))
-        await session.flush()
-        await _point(session, owner, pointers)
-        _copy_made(session, owner, [p for p, _row in made])
-        done += len(made)
-    return done
-
-
-async def keep_whole_text(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID],
-                          now: datetime | None = None) -> int:
-    """For roles whose current cleansed copy is thin (a listing's snippet, read before the page was) while a posting of
-    theirs now holds the whole text, or the role itself holds a whole description (`cleansed.MIN_TEXT` or more; never a
-    browser posting that was never opened, whose text is a snippet), enter that text as the posting's newest copy, so
-    the role takes it and moves on (`lifecycle.settle`). Whichever of the posting's text and the role's description is
-    longer is kept, as `keep_legacy` does; a description is kept on one posting of
-    the role, its newest. A copy already holding that text is not made again (the hash). Returns how many postings."""
-    ids = list(role_ids)
-    if not ids:
-        return 0
-    now = now or datetime.now(UTC)
-    opened = or_(JobPosting.ats != ats.BROWSER, JobPosting.detail_at.is_not(None))
-
-    def _bytes(column):  # the byte length: at least the character length, and read from the column's size alone
-        return func.length(sa_cast(func.coalesce(column, ""), LargeBinary))
-
-    # The candidates are found apart from the writer's turn, as ids only, by a test that every qualifying row passes
-    # (a character is one byte or more); the turn loads those rows and applies the exact test.
-    async with off_turn.reading(session) as reader:
-        candidates = list((await reader.scalars(select(JobPosting.id).join(
-            Opportunity, Opportunity.id == JobPosting.opportunity_id).where(
-            JobPosting.owner == owner, JobPosting.opportunity_id.in_(ids),
-            or_(and_(_bytes(JobPosting.text) >= cleansed.MIN_TEXT, opened),
-                _bytes(Opportunity.description) >= cleansed.MIN_TEXT)))).all())
-    if not candidates:
-        return 0
-    rows = (await session.execute(select(JobPosting, Opportunity.description).join(
-        Opportunity, Opportunity.id == JobPosting.opportunity_id).where(
-        JobPosting.owner == owner, JobPosting.opportunity_id.in_(ids), JobPosting.id.in_(candidates),
-        or_(and_(func.length(func.coalesce(JobPosting.text, "")) >= cleansed.MIN_TEXT, opened),
-            func.length(func.coalesce(Opportunity.description, "")) >= cleansed.MIN_TEXT))
-        .order_by(JobPosting.first_seen.desc(), JobPosting.id))).all()
-    done = 0
-    described: dict[uuid.UUID | None, bool] = {}  # roles whose description is kept (not a set: `add` reads as a save)
-    for posting, description in rows:
-        own = (posting.text or "") if posting.ats != ats.BROWSER or posting.detail_at is not None else ""
-        said = (description or "") if posting.opportunity_id not in described else ""
-        text = said if len(said) > len(own) else own
-        if len(text.strip()) < cleansed.MIN_TEXT:
-            continue
-        if text is said:
-            described[posting.opportunity_id] = True
-        done += bool(await _keep_sent(session, posting, [(text.encode("utf-8"), "text/plain", None, posting.url)],
-                                      reader=LEGACY, kind=LEGACY, parsed=of_posting(posting, text), now=now))
-    return done
-
-
-async def _fresh(session: AsyncSession, owner: str, source_id: uuid.UUID, ext_id: str, rows: list[Held],
-                 counts: dict) -> list[Held]:
-    """The posting's raw rows with each newest row's plain posting made again from its bytes (`reparse.parsed`); a row
-    that cannot be made again keeps the parse stored with it, and is counted by its reader in `counts["stored"]`."""
-    from app.jobsearch.postings import reparse  # it reads this module's names
-
-    full = list((await session.scalars(select(RawPosting).where(
-        RawPosting.owner == owner, RawPosting.source_id == source_id, RawPosting.ext_id == ext_id)
-        .order_by(RawPosting.seq))).all())
-    details = [r for r in full if r.kind == DETAIL]
-    newest = {r.kind: r for r in full}
-    fresh: list[Held] = []
-    for h in rows:
-        row = newest.get(h.kind)
-        if row is None or row.id != h.id:
-            fresh.append(h)
-            continue
-        made = await reparse.parsed(session, row, details)
-        if made is None:
-            counts["stored"][row.reader.split(":")[0]] = counts["stored"].get(row.reader.split(":")[0], 0) + 1
-        else:
-            counts["reparsed"] += 1
-        fresh.append(Held(h.id, h.kind, h.sha, made if made is not None else h.parsed))
-    return fresh
-
-
 async def recleanse(session: AsyncSession, owner: str, now: datetime | None = None,
                     only: set[tuple[uuid.UUID, str]] | None = None) -> dict:
     """Make the cleansed copy of every posting whose newest raw row has none at this cleaner version, from the raw rows
-    alone: no fetch, no model. The reader's parse is run again on the raw bytes (`reparse.py`), so a better parse
-    reaches the copy too; a raw row that cannot be parsed again (`reparse.NOT_REPARSED`) starts from the parse stored
-    with it. Returns `{postings, rebuilt, reparsed, stored}`: `reparsed` counts the raw rows parsed again and `stored`
-    those that were not, by reader. `only` limits it to these `(source id, posting id)` pairs."""
+    alone: no fetch, no model. Each row starts from the parse stored with it (`Held.parsed`): the bytes of a new row are
+    not kept, so a reader's parse is never run again. Returns `{postings, rebuilt, reparsed, stored}`; `reparsed` and
+    `stored` are always 0 and empty now (the replay is retired), kept so a caller that reads them still does. `only`
+    limits it to these `(source id, posting id)` pairs."""
     now = now or datetime.now(UTC)
     if only is None:
         sources = (await session.scalars(
@@ -848,13 +882,13 @@ async def recleanse(session: AsyncSession, owner: str, now: datetime | None = No
         for ext_id, rows in have.items():
             counts["postings"] += 1
             if rows[-1].id not in current:
-                copy = build(owner, await _fresh(session, owner, source_id, ext_id, rows, counts), now)
+                copy = build(owner, rows, now)
                 session.add(copy)
                 pointers.append((source_id, ext_id, copy.id))
                 counts["rebuilt"] += 1
                 rebuilt.append(ext_id)
         await session.flush()
-        await _point(session, owner, pointers)
+        await _point(session, owner, pointers, now=now)
         if rebuilt:  # the roles of the postings whose copy was made again
             roles = (await session.scalars(select(JobPosting.opportunity_id).where(
                 JobPosting.owner == owner, JobPosting.employer_id == source_id, JobPosting.ext_id.in_(rebuilt),
@@ -866,8 +900,8 @@ async def recleanse(session: AsyncSession, owner: str, now: datetime | None = No
 
 async def _cleans_otherwise(session: AsyncSession, owner: str, source_id: uuid.UUID, ext_id: str,
                             copy_id: uuid.UUID) -> bool:
-    """Whether cleaning the posting again from its raw rows, as `recleanse` does (`_fresh`: each newest row parsed
-    again from its bytes), gives another clean text than the copy `copy_id` holds. False too when that copy is not the
+    """Whether cleaning the posting again from its raw rows, as `recleanse` does (each from its stored parse), gives
+    another clean text than the copy `copy_id` holds. False too when that copy is not the
     copy of the posting's newest raw row at this cleaner version: `recleanse` would not put a copy in its place. Reads
     only."""
     rows = (await heads(session, owner, source_id, [ext_id])).get(ext_id, [])
@@ -877,8 +911,7 @@ async def _cleans_otherwise(session: AsyncSession, owner: str, source_id: uuid.U
     if not rows or held_copy is None or (held_copy[0], held_copy[1]) != (rows[-1].id, cleanse.CLEANER_VERSION):
         return False
     await with_parse(session, [rows])
-    fresh = await _fresh(session, owner, source_id, ext_id, rows, {"reparsed": 0, "stored": {}})
-    return _cleaned(_use(fresh)).text_clean != held_copy[2]
+    return _cleaned(_use(rows)).text_clean != held_copy[2]
 
 
 async def heal_embedded(session: AsyncSession, owner: str, now: datetime | None = None) -> dict:
@@ -925,7 +958,7 @@ async def heal_embedded(session: AsyncSession, owner: str, now: datetime | None 
 async def _names_towns_again(session: AsyncSession, owner: str, source_id: uuid.UUID, ext_id: str,
                              copy_id: uuid.UUID) -> bool:
     """Whether the posting's current copy `copy_id` states no town (only a count or a placeholder) while its raw rows,
-    folded as `recleanse` folds them (`_fresh`, then `_fold`), name some. False when that copy is not the copy of the
+    folded as `recleanse` folds them (`_fold`), name some. False when that copy is not the copy of the
     posting's newest raw row at this cleaner version. Reads only."""
     rows = (await heads(session, owner, source_id, [ext_id])).get(ext_id, [])
     held_copy = (await session.execute(select(
@@ -936,8 +969,7 @@ async def _names_towns_again(session: AsyncSession, owner: str, source_id: uuid.
     if any(not says_no_place(p) for p in held_copy[2] or []):
         return False
     await with_parse(session, [rows])
-    fresh = await _fresh(session, owner, source_id, ext_id, rows, {"reparsed": 0, "stored": {}})
-    return any(not says_no_place(p) for p in _cleaned(_use(fresh)).locations)
+    return any(not says_no_place(p) for p in _cleaned(_use(rows)).locations)
 
 
 async def heal_counted_places(session: AsyncSession, owner: str, now: datetime | None = None) -> dict:

@@ -31,7 +31,6 @@ READS = [
     ("POST", "/api/v1/harness/processes/{key}/validate"),
     ("GET", "/api/v1/agent-kinds"),
     ("GET", "/api/v1/agent/browser/drain"),
-    ("GET", "/api/v1/agent/browser/busy"),
 ]
 
 
@@ -120,15 +119,13 @@ async def _a_lease_that_ran_out() -> uuid.UUID:
         return item.id
 
 
-async def test_the_drain_and_busy_reads_count_a_lease_that_ran_out_and_give_nothing_back(client, scout_token):
+async def test_the_drain_read_counts_a_lease_that_ran_out_and_gives_nothing_back(client, scout_token):
     item_id = await _a_lease_that_ran_out()
     with _turns() as turns:
         drain = await client.get("/api/v1/agent/browser/drain", headers=scout_token)
-        busy = await client.get("/api/v1/agent/browser/busy", headers=scout_token)
-    assert [r.status_code for r in (drain, busy)] == [200, 200]
+    assert drain.status_code == 200
     assert turns == [], f"a read asked for the writer's turn: {turns}"
     assert drain.json()["holding"] == 1, "still held: the read gives nothing back"
-    assert busy.json() == {"ok": True, "waiting": 0, "leased": 1}
     async with db.read_session_factory()() as session:
         row = await session.get(BrowserItem, item_id)
         assert row is not None and row.state == LEASED and row.leased_by == HOLDER

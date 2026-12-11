@@ -10,6 +10,56 @@ function mount(area: LiveArea | undefined, options?: { id?: string; enabled?: bo
   return { fake, onChange, view };
 }
 
+describe("useLiveChange, with a wait", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("calls once, at the end of the wait, for every changed, resync and reopened stream that came in it", async () => {
+    vi.useFakeTimers();
+    const fake = fakeLiveHub();
+    const onChange = vi.fn();
+    const view = renderHook(() => useLiveChange("agents", onChange, { coalesceMs: 1200 }), { wrapper: liveWrapper(fake.hub) });
+    await flushHub();
+    act(() => {
+      fake.push("changed", { area: "agents", ids: ["a"] });
+      fake.push("changed", { area: "agents", ids: ["b"] });
+      fake.push("changed", { area: "jobs", ids: [] });
+      fake.push("resync", {});
+      fake.setState("open");
+    });
+    act(() => {
+      vi.advanceTimersByTime(1199);
+    });
+    expect(onChange).toHaveBeenCalledTimes(0);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    act(() => fake.push("changed", { area: "agents", ids: ["c"] }));
+    act(() => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(onChange).toHaveBeenCalledTimes(2);
+    view.unmount();
+  });
+
+  it("a wait that is on when the screen leaves calls nothing", async () => {
+    vi.useFakeTimers();
+    const fake = fakeLiveHub();
+    const onChange = vi.fn();
+    const view = renderHook(() => useLiveChange("agents", onChange, { coalesceMs: 1200 }), { wrapper: liveWrapper(fake.hub) });
+    await flushHub();
+    act(() => fake.push("changed", { area: "agents", ids: ["a"] }));
+    view.unmount();
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(onChange).toHaveBeenCalledTimes(0);
+  });
+});
+
 describe("useLiveChange", () => {
   afterEach(() => {
     vi.useRealTimers();

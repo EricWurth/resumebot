@@ -29,14 +29,19 @@ from tests.support import FIVE, OWNER, load_profile
 
 @pytest.fixture
 def haiku_on(monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", True)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
 
 
 WORDS = "wheelwrighting, harbor ledgering"
-MUST = {"id": "dial-main-work-must", "kind": "job_fact", "section": "posting", "fact": "main_work", "op": "excludes",
-        "value": WORDS}
+#: Main work is a terms gate (PRD 30.12, 46.4): its words are the gate's terms, searched in the whole posting, with the
+#: Claude check on. `OLD_SHAPE` is the line as releases before 2.13.0 stored it (`profile.gates._as_terms` loads it as
+#: the gate above).
+MUST = {"id": "dial-main-work-must", "kind": "posting_terms", "part": "description", "fact": "main_work",
+        "terms": ["wheelwrighting", "harbor ledgering"], "claude_check": True}
+OLD_SHAPE = {"id": "dial-main-work-must", "kind": "job_fact", "section": "posting", "fact": "main_work",
+             "op": "excludes", "value": WORDS}
 ONLY = {"location": {}, "other": [MUST]}
-NO_LIST = {"location": {}, "other": [{**MUST, "value": ""}]}
+NO_LIST = {"location": {}, "other": [{**MUST, "terms": []}]}
 
 DOES = "Most of the day is wheelwrighting for the county carts."
 TOUCHES = "You will sit beside the wheelwrighting crew and sometimes order their timber."
@@ -62,7 +67,7 @@ async def take(*answers: dict) -> dict:
 
 
 def line_of(facts: dict, value: str = WORDS) -> gating.Line:
-    gate = {**MUST, "value": value}
+    gate = {**MUST, "terms": dials.values_of(value)}
     return next(iter(gating.results(subject(stored=facts), rules_of(profile_with(gates=[gate])))))
 
 
@@ -84,6 +89,17 @@ def test_the_dial_says_what_it_does_in_a_sentence():
     said_it = dials.says("main_work", "excludes", WORDS)
     assert said_it == "The role's main work has none of: wheelwrighting or harbor ledgering."
     assert dials.says("main_work", "excludes", "wheelwrighting") == "The role's main work has none of: wheelwrighting."
+
+
+def test_the_old_shape_of_the_line_loads_as_the_terms_gate():
+    """Behaviour kept (PRD 30.12): a Main work line stored as `job_fact ... excludes <words>` is the same gate as the
+    terms gate, with the words as its terms, the whole posting as its part and the Claude check on."""
+    old, new = pg.Gate.model_validate(OLD_SHAPE), pg.Gate.model_validate(MUST)
+    assert old.model_dump() == new.model_dump()
+    assert (new.kind, new.part, new.section, new.terms, new.claude_check, new.dial_fact) == (
+        "posting_terms", "description", "description", ["wheelwrighting", "harbor ledgering"], True, "main_work")
+    assert pg.gate_says(new) == ("Stop when the posting has any of: wheelwrighting, harbor ledgering. "
+                                 "A Claude check reads the matching sentences first.")
 
 
 def test_the_title_dial_is_unchanged():
@@ -110,7 +126,10 @@ def test_the_stop_says_the_word_and_the_quote():
     rules = rules_of(profile_with(gates=[MUST]))
     stop = gating.check(subject(stored=said("wheelwrighting")), rules)
     assert stop is not None and stop.gate_id == MUST["id"]
-    assert stop.says == "The role's main work has none of: wheelwrighting or harbor ledgering."
+    # Edited 2026-11-18 (PRD 30.12, 46.4): the gate's own sentence says what it searches ("Stop when the posting has any
+    # of: ..."), where it said "The role's main work has none of: ..."; the reason a role is stopped on is unchanged.
+    assert stop.says == pg.gate_says(pg.Gate.model_validate(MUST))
+    assert stop.role_words.startswith("The role's main work has none of: wheelwrighting or harbor ledgering (")
     assert 'the posting says the role\'s main work is "wheelwrighting"' in stop.fact and DOES in stop.fact
 
 
@@ -208,23 +227,24 @@ def test_extract_leaves_the_fact_to_the_step_that_holds_the_words():
     assert "main_work" not in posting_facts.extract(PLAIN, "Fabrikam", "Programs Lead").facts()
 
 
-def test_the_lines_are_the_title_the_opening_and_the_sentences_that_hold_a_word():
+def test_the_lines_are_only_the_sentences_that_hold_a_word_and_the_title_when_it_holds_one():
+    # Edited 2026-11-18 (PRD 30.12): the read was given the title and the posting's first 800 characters beside the
+    # matching sentences; it is given the matching sentences of the gate's part and nothing else.
     filler = "Plan and run the programs with the county. " * 30
     text = "\n".join(["Programs Lead", filler, DOES, "A plain line.", "We also do harbor ledgering on Fridays."])
-    lines = posting_facts.main_work_lines(text, "Programs Lead", WORDS).splitlines()
-    assert lines[0] == "Programs Lead"
-    assert lines[1].startswith("Programs Lead Plan and run") and len(lines[1]) == posting_facts.MW_OPENING_CHARS
-    assert lines[2:] == [DOES, "We also do harbor ledgering on Fridays."]
+    assert posting_facts.main_work_lines(text, "Programs Lead", WORDS).splitlines() == [
+        DOES, "We also do harbor ledgering on Fridays."]
+    assert posting_facts.main_work_lines(text, "Wheelwrighting Lead", WORDS).splitlines()[0] == "Wheelwrighting Lead"
 
 
 def test_the_lines_hold_at_most_five_sentences_and_are_capped():
     many = posting(*(f"Part {n} of the day is wheelwrighting in yard {n}." for n in range(40)))
     held = posting_facts.main_work_lines(many, "Programs Lead", WORDS)
     assert len(held) <= posting_facts.MW_CHARS
-    assert sum("wheelwrighting" in line for line in held.splitlines()[2:]) == posting_facts.MW_SENTENCES
+    assert sum("wheelwrighting" in line for line in held.splitlines()) == posting_facts.MW_SENTENCES
     long_one = "Wheelwrighting " + "and more " * 200
     held = posting_facts.main_work_lines(posting(long_one), "Programs Lead", WORDS)
-    assert all(len(line) <= posting_facts.MW_OPENING_CHARS for line in held.splitlines())
+    assert all(len(line) <= posting_facts.MW_LINE_CHARS for line in held.splitlines())
 
 
 # --- through the step: who asks, and what is stored ------------------------------------------------------------------
@@ -254,7 +274,7 @@ async def test_with_a_list_a_role_that_holds_a_word_is_asked_and_the_item_holds_
         (item,) = await hand(session)
     assert item["asks"] == ["main_work"] and item["kind"] == "facts" and item["title"] == "Programs Lead"
     assert item["mw_words"] == ["wheelwrighting", "harbor ledgering"]
-    assert item["mw_lines"].splitlines()[0] == "Programs Lead" and DOES in item["mw_lines"]
+    assert item["mw_lines"].splitlines() == [DOES], "only the sentences that hold a word"
     assert item["lines"] == "", "the header lines are not sent when only this is asked"
     assert "bd_lines" not in item
 
@@ -284,7 +304,7 @@ async def test_a_snippet_is_no_posting_so_code_writes_nothing_and_nothing_is_ask
 
 
 async def test_with_the_reads_switched_off_a_role_is_not_asked_and_passes(js, monkeypatch):
-    monkeypatch.setattr(gate_facts, "HAIKU_READS", False)
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: False)
     ids = await world(("Fabrikam", HOLDS, {}), gates=ONLY)
     outcome, role = await read(ids["Fabrikam"])
     assert outcome.state == gate_facts.CLEAR and role.status == stages.SECOND_IMPRESSION
@@ -307,7 +327,7 @@ async def test_a_word_on_a_quote_of_the_posting_gates_the_role_out_with_the_quot
     assert role.gate_facts["mw"] == ["harbor ledgering", "wheelwrighting"]
     (line,) = await trail_of(ids["Fabrikam"], "gate_facts_stopped")
     assert "main work: wheelwrighting" in line.detail and DOES in line.detail
-    assert "title, its opening and the sentences that hold the owner's words" in line.detail
+    assert "sentences of the posting that hold the owner's words" in line.detail
     assert "header and condition lines" not in line.detail
 
 
@@ -409,8 +429,8 @@ def test_the_report_tool_describes_the_main_work_answer():
 # --- roles already read: the catch-up ---------------------------------------------------------------------------------
 
 NO_DIAL = {"location": {}}
-MORE = {**MUST, "value": WORDS + ", basketry"}
-LESS = {**MUST, "value": "wheelwrighting"}
+MORE = {**MUST, "terms": [*MUST["terms"], "basketry"]}
+LESS = {**MUST, "terms": ["wheelwrighting"]}
 BASKETS = posting("Most of the day is basketry for the county fair.", "Plan and run the programs.")
 PLACE = {"remote": {"on": True}, "hybrid": {"on": True, "locations": ["Oakfield"]},
          "in_person": {"on": True, "locations": ["Oakfield"]}}
@@ -503,7 +523,7 @@ async def test_the_same_words_a_removed_word_and_a_save_with_no_change_ask_nothi
     ids = await world(("Fabrikam", HOLDS, {}), gates=ONLY)
     await read(ids["Fabrikam"])
     assert await stale_ids() == []
-    await save_gates({"location": {}, "other": [{**MUST, "value": "harbor ledgering, wheelwrighting"}]})
+    await save_gates({"location": {}, "other": [{**MUST, "terms": ["harbor ledgering", "wheelwrighting"]}]})
     assert await stale_ids() == [], "the same words in another order"
     await save_gates({"location": {}, "other": [LESS]})
     assert await stale_ids() == [], "a removed word"

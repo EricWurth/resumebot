@@ -19,7 +19,7 @@ from tests.builders import ONE, PATHFINDER, WORKER, browser_card, browser_world
 from tests.jobsearch.example_world import PORTAL, example_world, portal_card  # noqa: F401
 from tests.support import browser_recipe
 
-pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "example_world")
+pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "map_window_open", "example_world")
 
 OWNER = "owner"  # the setting's default: the tools act for it
 
@@ -47,11 +47,30 @@ def _pathfinder() -> SimpleNamespace:
 # --- the contract -------------------------------------------------------------------------------------------------
 
 
-async def test_the_door_lists_six_tools_and_none_of_the_scouts():
+async def _listed_for(headers) -> set[str]:
+    ctx = SimpleNamespace(request=SimpleNamespace(headers=headers))
+    return {t.name for t in (await browser_mcp.mcp._handle_list_tools(ctx, None)).tools}
+
+
+async def test_a_session_is_listed_the_tools_its_header_names_and_no_others():
+    reader = "browser_next_item,browser_hand_back,browser_heartbeat,browser_page_digest,browser_postings"
+    pages = [f"browser_page_{w}" for w in (
+        "open", "snapshot", "click", "type", "pick", "select", "scroll", "text", "network", "close")]
+    seen = await _listed_for({"x-tools": reader})
+    assert seen == {n.replace("browser_", "browser.", 1) for n in reader.split(",")}
+    assert "browser.page_open" not in seen and "browser.skill" not in seen
+    both = await _listed_for({"x-tools": ",".join([reader, *pages])})
+    assert {f"browser.page_{w}" for w in ("open", "click", "close", "network")} <= both
+    assert len(both) == len(seen) + 10
+
+
+async def test_the_door_lists_six_tools_and_the_ten_page_tools_and_none_of_the_scouts():
     listed = {t.name: t for t in await browser_mcp.mcp.list_tools()}
+    pages = {f"browser.page_{w}" for w in (
+        "open", "snapshot", "click", "type", "pick", "select", "scroll", "text", "network", "close")}
     assert set(listed) == {
         "browser.next_item", "browser.hand_back", "browser.heartbeat", "browser.page_digest", "browser.postings",
-        "browser.skill"}, "no plan, no role lists, no posting cap: one item at a time"
+        "browser.skill"} | pages, "no plan, no role lists, no posting cap: one item at a time"
     assert listed["browser.page_digest"].input_schema["required"] == ["url"]
     assert not listed["browser.next_item"].input_schema.get("properties")
     assert set(listed["browser.hand_back"].input_schema["properties"]) == {
@@ -141,8 +160,21 @@ async def test_postings_with_no_item_held_are_refused_with_what_to_do(js, door):
     assert refused["ok"] is False and "call browser.next_item" in refused["reason"]
 
 
+async def test_the_page_tools_need_an_item_held_but_closing_the_tab_does_not(js, door):
+    """Changed on purpose (2.57.3 review, finding 29; the project rule that a session works in tabs of its own and
+    closes them): page_close used to be refused like the other page tools when no item was held; a session told to
+    stop holds none, so it now closes its own tab (here none is open) instead of leaving it for the idle sweep. The
+    other page tools are still refused."""
+    await browser_world()
+    for refused in (await browser_mcp.browser_page_open(door, "https://www.example.test/jobs"),
+                    await browser_mcp.browser_page_snapshot(door), await browser_mcp.browser_page_click(door, 1),
+                    await browser_mcp.browser_page_type(door, 1, "analyst")):
+        assert refused["ok"] is False and "browser.next_item" in refused["how_to_fix"]
+    assert await browser_mcp.browser_page_close(door) == {"ok": True, "closed": False}, "no tab was open to close"
+
+
 async def test_a_map_through_the_door_hands_in_postings_then_a_runbook_then_the_item(js, door):
-    await browser_world(learned=False, extra_sites=False)
+    await browser_world(learned=False, extra_sites=False, added_by="owner")
     assert (await browser_mcp.browser_next_item(door))["stop"] is True, "the worker has nothing: no runbook yet"
     ctx = _pathfinder()
     got = await browser_mcp.browser_next_item(ctx)
@@ -157,13 +189,14 @@ async def test_a_map_through_the_door_hands_in_postings_then_a_runbook_then_the_
         runs = {r.started["session_id"]: r for r in (await session.scalars(select(MissionRun))).all()}
     assert runs[PATHFINDER].summary == "Mapped Listings. Handed in 2 postings, 2 new."
     scan = await browser_mcp.browser_next_item(door)
-    assert scan["wait_seconds"] == 8, "the site is scanned next, after its page gap"
+    # the gap is 8 seconds counted from the real clock, which runs while the test does: a slow run hands 7 or fewer
+    assert 1 <= scan["wait_seconds"] <= 8, "the site is scanned next, after the rest of its page gap"
 
 
 async def test_a_portal_is_declared_through_the_door_and_the_runbook_for_it_is_kept(js, door):
     listed = {t.name: t for t in await browser_mcp.mcp.list_tools()}
     assert "portals" in listed["browser.postings"].description
-    await browser_world(learned=False, extra_sites=False)
+    await browser_world(learned=False, extra_sites=False, added_by="owner")
     ctx = _pathfinder()
     await browser_mcp.browser_next_item(ctx)
     bare = await browser_mcp.browser_postings(ctx, [portal_card(1)])
@@ -255,7 +288,7 @@ def slept(monkeypatch):
 
 
 async def test_next_item_holds_the_wait_itself_before_handing_a_wait_back(js, door, slept):
-    await browser_world(learned=False, extra_sites=False)
+    await browser_world(learned=False, extra_sites=False, added_by="owner")
     ctx = _pathfinder()
     got = await browser_mcp.browser_next_item(ctx)
     await browser_mcp.browser_postings(ctx, [browser_card(1), browser_card(2)])

@@ -18,11 +18,11 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert as lite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.jobsearch import off_turn
 from app.jobsearch.models import Opportunity, SearchRun
 from app.jobsearch.work import queue
 from app.models.agent import AgentConnection, AgentRunner, RoleDef, RunnerState
 from app.models.work import TrailEvent
-from app.settings import settings
 from app.timeutil import iso_utc
 
 #: A scout session at work on a site project (docs/PRD.md path 29), as the runner names it.
@@ -84,12 +84,37 @@ SCOUT_DESCRIPTION = (
     "Maps how each site works and finds employers' job boards, so the app reads them itself every night. It judges "
     "no posting: the app de-duplicates, applies your gates and makes a role of what is left."
 )
-#: A session that has said nothing for this long while it holds a search is "stuck": the page says so.
-STUCK_AFTER = timedelta(minutes=30)
-#: The scout's own session heartbeat counts as "checked in" for this long.
-LIVE_FOR = timedelta(minutes=10)
-#: A runner (`AgentRunner`) that has said nothing for `LIVE_FOR` is not seen: the page says since when. One not heard
-#: from for this long is dropped, as its lane was turned off.
+@dataclass(frozen=True)
+class Clocks:
+    """When an agent shows as offline or stuck, the owner's (Agent Settings: `agent_offline_hours` and
+    `agent_stuck_minutes`). A session that has said nothing for `stuck` while it holds a search is "stuck": the page
+    says so. An agent that has not called the app for `offline` shows as offline. A session heard from within `stuck`
+    counts as live ("checked in"): two clocks, and the second is both how long a silent session is still alive and
+    when it is stuck."""
+
+    offline: timedelta
+    stuck: timedelta
+
+
+def clocks_of(s) -> Clocks:
+    """The clocks of the profile's Settings `s`."""
+    return Clocks(offline=timedelta(hours=s.agent_offline_hours), stuck=timedelta(minutes=s.agent_stuck_minutes))
+
+
+async def clocks(session: AsyncSession, owner: str) -> Clocks:
+    """The owner's clocks as they stand now, read at each call so a change counts at the next look."""
+    from app.jobsearch.profile import store as profile_store  # the profile reads this module's words
+
+    return clocks_of((await profile_store.current(session, owner)).settings)
+
+
+async def live_for(session: AsyncSession, owner: str) -> timedelta:
+    """How recently an agent must have spoken to count as alive (`Clocks.stuck`)."""
+    return (await clocks(session, owner)).stuck
+
+
+#: A runner (`AgentRunner`) that has said nothing for `Clocks.stuck` is not seen: the page says since when. One not
+#: heard from for this long is dropped, as its lane was turned off.
 RUNNER_KEPT = timedelta(days=1)
 #: The session pool's runners are named `session-1` to `session-5` (`SCOUT_RUNNER`, set by `app/scout/lanes-local.mjs`).
 POOL_PREFIX = "session"
@@ -122,10 +147,15 @@ async def ensure_roster(session: AsyncSession, owner: str) -> AgentConnection:
     return conn
 
 
-async def connection_by_slug(session: AsyncSession, owner: str, slug: str) -> AgentConnection | None:
-    return await session.scalar(
-        select(AgentConnection).where(AgentConnection.owner == owner, AgentConnection.slug == slug)
-    )
+async def connection_by_slug(session: AsyncSession, owner: str, slug: str, *,
+                             writing: bool = True) -> AgentConnection | None:
+    """The owner's connection of this slug. A caller that only looks passes `writing=False`: the look is made on a
+    reader where `session` is free (`off_turn.reading`), so it takes no writer's turn, and what comes back is for
+    reading, never changed. A caller that changes the row (`touch`, `present`, `declare`, `ensure_roster`) leaves the
+    default and gets the row in its own session."""
+    async with off_turn.reading(session, apart=not writing) as reader:
+        return await reader.scalar(
+            select(AgentConnection).where(AgentConnection.owner == owner, AgentConnection.slug == slug))
 
 
 async def touch(session: AsyncSession, owner: str, slug: str = SCOUT, *, alive: bool = False,
@@ -240,24 +270,30 @@ async def open_run(session: AsyncSession, owner: str) -> SearchRun | None:
     )
 
 
-def resume_if_stale(run: SearchRun, now: datetime | None = None) -> bool:
-    """A search nothing has called about for `STUCK_AFTER` is orphaned (its session ended or never came back), and the
+def resume_if_stale(run: SearchRun, stuck: timedelta, now: datetime | None = None) -> bool:
+    """A search nothing has called about for `stuck` (`Clocks.stuck`) is orphaned (its session ended or never came
+    back), and the
     scout's next check-in picks it up: the session about to be handed it is its session now, so it stops reading
     "not responding", the sweep's clock (`run.settle_stuck`) starts again from here, and what the run has staged is
     kept for it to finish. Returns whether it was stale. The caller commits."""
     now = now or datetime.now(UTC)
-    sign = max(t for t in (run.session_seen_at, run.started_at) if t is not None)
-    if now - sign <= STUCK_AFTER:
+    if not is_stale(run, stuck, now):
         return False
     run.session_id, run.session_seen_at = None, now
     return True
+
+
+def is_stale(run: SearchRun, stuck: timedelta, now: datetime | None = None) -> bool:
+    """`resume_if_stale`'s question, asked and not acted on: nothing has called about the search for `stuck`."""
+    sign = max(t for t in (run.session_seen_at, run.started_at) if t is not None)
+    return (now or datetime.now(UTC)) - sign > stuck
 
 
 async def work_of(session: AsyncSession, owner: str, conn: AgentConnection) -> Work:
     if SCOUT not in (conn.roles or []):
         return Work()
     run = await open_run(session, owner)
-    live = conn.checked_in_at is not None and datetime.now(UTC) - conn.checked_in_at <= LIVE_FOR
+    live = conn.checked_in_at is not None and datetime.now(UTC) - conn.checked_in_at <= await live_for(session, owner)
     if conn.session_kind in (ANALYST, WRITER, PARSER, CHECKER, GAPS, RESEARCHER, COACH, MAIL) and live:
         from app.jobsearch.work import session_kinds  # it reads this module's words
 
@@ -289,9 +325,9 @@ def roles_words(keys: list[str], roles: dict[str, RoleDef]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def _status(conn: AgentConnection, work: Work, now: datetime) -> tuple[str, dict | None]:
+def _status(conn: AgentConnection, work: Work, now: datetime, clocks: Clocks) -> tuple[str, dict | None]:
     seen = _seen(conn)
-    window = timedelta(hours=settings.connected_hours)
+    window = clocks.offline
     if work.run is None and work.kind in (ANALYST, WRITER, PARSER, CHECKER, GAPS, RESEARCHER, COACH, MAIL):
         return "working", {"task_title": work.title, "project_title": "Job search",
                            "run_id": None, "role": work.kind, "started_at": iso_utc(conn.checked_in_at)}
@@ -308,19 +344,16 @@ def _status(conn: AgentConnection, work: Work, now: datetime) -> tuple[str, dict
         "role": SCOUT,
         "started_at": iso_utc(run.started_at),
     }
-    if now - sign > STUCK_AFTER:
+    if now - sign > clocks.stuck:
         current["stuck_since"] = iso_utc(sign)
         return "idle", current
     return "working", current
 
 
-def _session_state(conn: AgentConnection, work: Work, now: datetime) -> str | None:
+def _session_state(conn: AgentConnection, work: Work, now: datetime, clocks: Clocks) -> str | None:
     if work.run is not None and work.run.session_seen_at is not None:
         age = now - work.run.session_seen_at
-        if age <= LIVE_FOR:
-            return "live"
-        if age > STUCK_AFTER:
-            return "not_responding"
+        return "live" if age <= clocks.stuck else "not_responding"
     return None
 
 
@@ -336,8 +369,8 @@ async def runner_rows(session: AsyncSession, owner: str) -> list[AgentRunner]:
                                        .order_by(AgentRunner.name))).all())
 
 
-def _alive(row: AgentRunner, now: datetime) -> bool:
-    return now - row.seen_at <= LIVE_FOR
+def _alive(row: AgentRunner, now: datetime, live: timedelta) -> bool:
+    return now - row.seen_at <= live
 
 
 async def runner_roles(session: AsyncSession, owner: str, working: list[AgentRunner],
@@ -366,10 +399,11 @@ async def _browser_items(session: AsyncSession, owner: str) -> dict[str, str]:
 
 async def runners_view(session: AsyncSession, owner: str, rows: list[AgentRunner], now: datetime) -> list[dict]:
     """Every runner as the page shows it: its name and label, `working` (on what, since when), `idle` (since when) or
-    `not_seen` (since when it was last heard: it has said nothing for `LIVE_FOR`, so it is not counted as there)."""
+    `not_seen` (since when it was last heard: it has said nothing for `Clocks.stuck`, so it is not counted as there)."""
     from app.jobsearch.work import session_kinds  # it reads this module's words
 
-    working = [r for r in rows if _alive(r, now) and r.state == RunnerState.working]
+    live = await live_for(session, owner)
+    working = [r for r in rows if _alive(r, now, live) and r.state == RunnerState.working]
     roles = await runner_roles(session, owner, working, now)
     run = await open_run(session, owner) if any(r.kind == SCOUT for r in working) else None
     writers = sum(1 for r in working if r.kind == WRITER)
@@ -377,7 +411,7 @@ async def runners_view(session: AsyncSession, owner: str, rows: list[AgentRunner
     out = []
     for r in rows:
         kind, task, since, state = None, None, r.seen_at, "not_seen"
-        if _alive(r, now):
+        if _alive(r, now, live):
             since, state = r.since, "working" if r.state == RunnerState.working else "idle"
             if state == "idle":
                 task = "Idle"
@@ -476,8 +510,9 @@ def _model_words(conn: AgentConnection, runners: list[dict] | None = None) -> st
 async def summary(session: AsyncSession, owner: str, conn: AgentConnection, roles: dict[str, RoleDef]) -> dict:
     now = datetime.now(UTC)
     work = await work_of(session, owner, conn)
-    status, current = _status(conn, work, now)
-    state = _session_state(conn, work, now)
+    held = await clocks(session, owner)
+    status, current = _status(conn, work, now, held)
+    state = _session_state(conn, work, now, held)
     seen = _seen(conn)
     # An install with lanes runs several runners at once, each with a session of its own; the page shows each of them.
     # One runner (or none heard from yet) is the agent as it always was.

@@ -71,7 +71,7 @@ Rules:
 1. The Coach researches the company and each named interviewer on public pages (WebSearch and WebFetch) and says so when it finds nothing; it never guesses. Every fact about the employer carries its source and the day it was checked.
 2. It writes the core need, what good looks like, a card for each interviewer, the staples in the owner's voice, the likely questions each with one story from the master resume or the story library, the problem to solve, the questions for the owner to ask and the open gaps. Every claim about the owner cites the master lines or stories behind it; where there is no real story it says what is missing and never invents one.
 3. Code checks the report when it is sent and sends it back with every problem named until it passes (three refusals fail the prep).
-4. It never applies, fills a form, solves a CAPTCHA, gets around a block or sends anything.
+4. It never applies, fills a form, solves a CAPTCHA or sends anything.
 Outputs: `found.submitted`.
 What the owner sees: "Researching" on the interview's card.</bpmn:documentation>
       <bpmn:outgoing>S_Coach_writes__Gw_Coach_writes_answered</bpmn:outgoing>
@@ -91,7 +91,7 @@ Trigger: The report passed the code checks.
 Rules:
 1. It reads the whole report as the interviewer: does each story answer its question or an easier one, does any answer collapse under one follow-up, is any claim about the employer outdated, is one job carrying too many answers. It uses no web tools and changes nothing; it reports findings.
 2. Each finding names where it is, the problem and the fix; one the owner can still act on carries an action, and the app adds it to Open gaps.
-3. It never applies, fills a form, solves a CAPTCHA, gets around a block or sends anything.
+3. It never applies, fills a form, solves a CAPTCHA or sends anything.
 Outputs: `read.submitted`.
 What the owner sees: "Checking" on the interview's card.</bpmn:documentation>
       <bpmn:outgoing>S_Reviewer_reads__File_report</bpmn:outgoing>

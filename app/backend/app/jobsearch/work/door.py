@@ -35,10 +35,11 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import ListToolsResult
 
-from app import db, notice, program
+from app import db, night_log, notice, program
 from app.agents.security import hash_token
 from app.config import public_url_hosts
 from app.errors import Busy, DomainError, TooLarge
+from app.jobsearch.work import functions, heartbeat
 from app.planengine.budget import REPLY_CEILING_CHARS, RESULT_SIZE_META, payload_chars
 from app.settings import VERSION, data_dir, settings
 
@@ -64,6 +65,30 @@ def refusal(reason: str, how_to_fix: str | None = None) -> dict[str, Any]:
     return {"ok": False, "reason": reason, "how_to_fix": how_to_fix or "check the arguments against this tool's schema"}
 
 
+#: The token file's last read by path: (modified time in ns, size, what it said or the error it gave). A door call used
+#: to read the file each time, on the engine loop; now it reads it again only when its modified time or size changes.
+_TOKEN_READ = night_log.Bounded(16)
+
+
+def _token_text(path: Path) -> tuple[str | None, str | None]:
+    """(the file's text, None) or (None, why it cannot be read), read again only when the file's stamp changed."""
+    try:
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+    except OSError as exc:
+        _TOKEN_READ.pop(path, None)
+        return None, f"token file unreadable ({path}: {type(exc).__name__})"
+    kept = _TOKEN_READ.get(path)
+    if kept is not None and kept[0] == stamp:
+        return kept[1], kept[2]
+    try:
+        text, why = path.read_text(encoding="utf-8-sig").strip(), None
+    except (OSError, ValueError) as exc:  # ValueError covers UnicodeDecodeError (a UTF-16 file)
+        text, why = None, f"token file unreadable ({path}: {type(exc).__name__})"
+    _TOKEN_READ[path] = (stamp, text, why)
+    return text, why
+
+
 def refusal_reason(header: str | None, path: Path) -> str | None:
     """Why the Authorization header does not carry the token the file at `path` holds, in words fit for a log (never the
     token or any part of it), or None when it does. The file is read as the clients read it (`utf-8-sig`: a byte order
@@ -73,10 +98,9 @@ def refusal_reason(header: str | None, path: Path) -> str | None:
     if not header.lower().startswith("bearer "):
         return "not a bearer header"
     given = header.split(" ", 1)[1].strip()
-    try:
-        expected = path.read_text(encoding="utf-8-sig").strip()
-    except (OSError, ValueError) as exc:  # ValueError covers UnicodeDecodeError (a UTF-16 file)
-        return f"token file unreadable ({path}: {type(exc).__name__})"
+    expected, why = _token_text(path)
+    if expected is None:
+        return why
     if not expected:
         return "token file empty"
     if not given or not hmac.compare_digest(hash_token(given), hash_token(expected)):
@@ -92,12 +116,16 @@ def token_matches(header: str | None, path: Path) -> bool:
 #: A refusal reason is logged once a minute for each door and reason, on this clock (a test replaces it).
 clock: Callable[[], float] = time.monotonic
 _REFUSAL_EVERY = 60.0
-_told: dict[tuple[str, str], float] = {}
+#: The (door, reason) pairs told and when: bounded, so a reason that varies (a path in an unreadable file's name) cannot
+#: grow it; the oldest are forgotten first.
+_TOLD_KEEP = 64
+_told: dict[tuple[str, str], float] = night_log.Bounded(_TOLD_KEEP)
 
 
 def log_refusal(logger: logging.Logger, label: str, tool: str, reason: str) -> None:
     """One WARNING for a call refused for its token: the door, the tool and the reason (never the token), at most once
-    a minute for each door and reason."""
+    a minute for each door and reason. Every refusal is counted by its cause class for the hour's heartbeat line."""
+    heartbeat.door_refused(label, heartbeat.cause_of_reason(reason))
     now, key = clock(), (label, reason)
     last = _told.get(key)
     if last is not None and now - last < _REFUSAL_EVERY:
@@ -222,6 +250,7 @@ class BearerGate:
             headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
             why = refusal_reason(headers.get("authorization"), self.token_file())
             if why is not None:
+                heartbeat.door_refused(self.realm, heartbeat.cause_of_reason(why))
                 log.warning("%s: 401, %s", self.realm, why)
                 body = json.dumps({"error": self.reason}).encode()
                 await send({"type": "http.response.start", "status": 401, "headers": [
@@ -285,6 +314,7 @@ class Door:
             log_refusal(self._log, self._label, name, why or "token refused")
             return refusal(*self._no_token)
         token = caller.set(caller_of(ctx))
+        held_for = db._holder.set(f"{self._label} {name}")  # the turns this call takes are named in the log
         try:
             if self._before is not None:
                 # Its own short transaction, committed before the tool begins: `before` writes a row every call writes
@@ -293,31 +323,37 @@ class Door:
                 # ran out and the app hung. It is bookkeeping: when the row is busy past the lock
                 # wait, the call goes on without it.
                 try:
-                    async with sessions()() as session:
-                        await self._before(session, settings.owner)
-                        await session.commit()
+                    with db.brief_wait():  # a note nothing depends on does not keep the call waiting for the turn
+                        async with sessions()() as session:
+                            await self._before(session, settings.owner)
+                            await session.commit()
                 except Exception as exc:
                     if not db.is_busy(exc):
                         raise
                     self._log.info("%s %s: the check-in row was busy, so this call did not note it", self._label, name)
             async with (db.read_session_factory if reads else sessions)()() as session:
-                result = await body(session, settings.owner)
+                with functions.doing(functions.of_tool(name)):  # the session kind's function (`work/functions.py`)
+                    result = await body(session, settings.owner)
                 if (size := payload_chars(result)) > REPLY_CEILING_CHARS:
                     raise ReplyTooLarge(name, size)  # before the commit: the call is rolled back
                 await session.commit()
         except DomainError as exc:  # a refusal the agent can act on: the app's own error, in plain words
+            heartbeat.door_refused(self._label, "too_large" if isinstance(exc, ReplyTooLarge) else "domain")
             self._log.info("%s %s refused: %s", self._label, name, exc)
             return refusal(str(exc), getattr(exc, "how_to_fix", None))
         except Exception as exc:  # a bug is not a refusal: it is logged with its traceback, and the agent is told so
             if db.is_busy(exc):  # a busy database (a lock wait or a statement past its limit): nothing was changed
+                heartbeat.door_refused(self._label, "busy")
                 self._log.info("%s %s: the database was busy, so the call was refused to be made again", self._label,
                                name)
                 busy = Busy()
                 return refusal(str(busy), busy.how_to_fix)
+            heartbeat.door_refused(self._label, "bug")
             self._log.exception("%s %s failed", self._label, name)
             return refusal(UNEXPECTED, self._if_it_fails)
         finally:
             caller.reset(token)
+            db._holder.reset(held_for)
         if self._after is not None:
             await self._after(result)
         return result

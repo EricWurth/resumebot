@@ -1,5 +1,5 @@
 """Typing the owner's own words while an added site's first recording is made (`recipe_interact.work` with `phrases`
-and `place`, and `recipe_record.capture_page` with `search`). The browser is scripted: no network, no Chrome, a made-up
+and `place`, and `recipe_record.capture_page` with `search`). The browser is scripted: no network, no browser, a made-up
 site on `example.test`."""
 
 import json

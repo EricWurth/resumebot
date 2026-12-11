@@ -58,33 +58,36 @@ SOURCES = {
 @pytest.mark.parametrize("name", list(SOURCES))
 async def test_a_put_with_each_source_leaves_the_text_the_raw_row_and_the_copy_that_hold_it(js, name):
     make, reader, kind, content_type = SOURCES[name]
-    posting_id = await _a_posting(text=OLD)
+    posting_id = await _a_posting()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
         assert await hold.hold(session, posting, make(), put=hold.Put(WORDS, EARLIER), now=NOW) == 1
         await session.commit()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
-        assert (posting.text, posting.detail_at) == (WORDS, EARLIER)
+        assert posting.detail_at == EARLIER  # the text is the raw row's and the copy's
         [row] = await _raw(session, posting_id)
         assert (row.reader, row.kind, row.content_type) == (reader, kind, content_type)
-        assert row.parsed["text"] == WORDS
+        assert row.text == WORDS
         copy = await session.get(CleansedPosting, posting.current_cleansed_id)
-        assert copy is not None and copy.raw_id == row.id
+        assert copy is not None and copy.raw_id == row.id and WORDS.strip() in copy.text_clean
         topics = {t for t, in (await session.execute(select(Todo.topic))).all()}
         assert "role.settle" in topics, "the posting's role is told that its text has a copy"
 
 
 async def test_a_hold_with_no_put_makes_the_copy_and_leaves_the_posting_as_it_is(js):
-    posting_id = await _a_posting(text=WORDS, detail_at=EARLIER)
+    """Old: the raw row carried the text the posting's column held. New: the text the posting's raw rows give (a posting
+    kept before the layers: its column), so the copy holds it still."""
+    posting_id = await _a_posting(detail_at=EARLIER)
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
+        await hold.hold(session, posting, hold.plain("code:text"), put=hold.Put(WORDS, hold.KEEP), now=EARLIER)
         assert await hold.hold(session, posting, hold.item({"id": 1}), now=NOW) == 1
-        assert (posting.text, posting.detail_at) == (WORDS, EARLIER)
-        [row] = await _raw(session, posting_id)
-        assert row.parsed["text"] == WORDS, "the copy holds the text the posting has"
-        await session.refresh(posting)
-        assert posting.current_cleansed_id is not None
+        assert posting.detail_at == EARLIER
+        first, second = await _raw(session, posting_id)
+        assert (first.text, second.text) == (WORDS, WORDS.strip()), "the row carries the text the posting has"
+        copy = await session.get(CleansedPosting, posting.current_cleansed_id)
+        assert copy is not None and copy.raw_id == second.id and WORDS.strip() in copy.text_clean
 
 
 async def test_a_put_that_keeps_the_date_leaves_the_date_and_changes_the_text(js):
@@ -92,18 +95,19 @@ async def test_a_put_that_keeps_the_date_leaves_the_date_and_changes_the_text(js
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
         await hold.hold(session, posting, hold.item({"id": 1}), put=hold.Put(OLD, hold.KEEP), now=NOW)
-        assert (posting.text, posting.detail_at) == (OLD, EARLIER)
+        assert posting.detail_at == EARLIER
         await hold.hold(session, posting, hold.item({"id": 2}), put=hold.Put(WORDS, None), now=NOW)
-        assert (posting.text, posting.detail_at) == (WORDS, None), "None clears the date"
+        assert posting.detail_at is None, "None clears the date"
+        assert [r.text for r in await _raw(session, posting_id)] == [OLD, WORDS]
 
 
 async def test_a_put_with_no_text_is_refused_and_writes_nothing(js):
-    posting_id = await _a_posting(text=OLD)
+    posting_id = await _a_posting()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
         with pytest.raises(ValueError):
             await hold.hold(session, posting, hold.item({"id": 1}), put=hold.Put("", NOW), now=NOW)
-        assert posting.text == OLD and await _raw(session, posting_id) == []
+        assert await _raw(session, posting_id) == []
 
 
 async def test_a_plain_source_with_no_text_is_refused(js):
@@ -124,35 +128,34 @@ async def test_the_same_payload_again_writes_nothing(js):
         assert len(await _raw(session, posting_id)) == 1 and posting.current_cleansed_id == copy
 
 
-async def test_a_copy_text_given_on_purpose_is_what_the_copy_holds_while_the_posting_keeps_its_own(js):
-    posting_id = await _a_posting(text=OLD)
+async def test_a_page_kept_beside_a_posting_holds_no_text_of_a_text_given_on_purpose_for_another(js):
+    """Old: `copy_text` gave the page's row and copy a text on purpose (a role's text for a posting that did not take
+    it). New: there is none; each posting's copy holds the text of its own rows."""
+    posting_id = await _a_posting()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
-        await hold.hold(session, posting, hold.page(b"<p>page</p>", "code:page"), copy_text=WORDS, now=NOW)
-        assert posting.text == OLD
+        await hold.hold(session, posting, hold.page(b"<p>page</p>", "code:page"), now=NOW)
         [row] = await _raw(session, posting_id)
-        assert row.parsed["text"] == WORDS
+        assert row.text is None
 
 
 async def test_the_postings_update_is_visible_to_the_copy_built_in_the_same_call(js):
     """A posting whose way of working was just set is parsed with it: the copy is built after the posting's flush."""
-    posting_id = await _a_posting(text=OLD)
+    posting_id = await _a_posting()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
         posting.work_mode = "remote"
         await hold.hold(session, posting, hold.item({"id": 1}), put=hold.Put(WORDS, NOW), now=NOW)
         [row] = await _raw(session, posting_id)
-        assert row.parsed["work_mode"] == "remote" and row.parsed["text"] == WORDS
+        assert row.parsed["work_mode"] == "remote" and row.text == WORDS
 
 
 async def test_an_answer_with_no_reply_to_keep_writes_nothing(js):
-    posting_id = await _a_posting(text=OLD)
+    posting_id = await _a_posting()
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
         more = _answer(raw=False)
-        assert await hold.hold(session, posting, hold.answer(more), put=hold.Put(WORDS, hold.KEEP),
-                               copy_text=more.get("text"), now=NOW) == 0
-        assert posting.text == WORDS, "the put is the caller's, whatever the answer kept"
+        assert await hold.hold(session, posting, hold.answer(more), put=hold.Put(WORDS, hold.KEEP), now=NOW) == 0
         assert await _raw(session, posting_id) == []
 
 
@@ -161,14 +164,13 @@ async def test_an_answer_with_no_reply_to_keep_writes_nothing(js):
 def test_a_sighting_dates_the_posting_from_the_text_it_gives_it():
     """`_fill` dates a posting from the text it hands back as a `Put`, before `hold` puts it."""
     posting = SimpleNamespace(
-        posted=None, text=None, detail_at=None, links=[], closed_at=None, not_checked_at=None, location=None,
+        posted=None, detail_at=None, links=[], closed_at=None, not_checked_at=None, location=None,
         work_mode=None, comp=None, apply_url=None, first_seen=NOW, last_seen=NOW)
     description = "Posted 3 days ago. " + WORDS
     sighting = {"location": None, "work_mode": None, "comp": None, "apply_url": None, "posted_text": "",
                 "description": description, "snippet": None, "url": "https://jobs.example.test/1"}
-    put = browser_reader._fill(posting, sighting, NOW, reopen=False)
+    put = browser_reader._fill(posting, sighting, NOW, reopen=False, have="")
     assert put is not None and put.text == description and put.detail_at == NOW
-    assert posting.text is None, "the text is put by `hold`, with its copy"
     assert posting.posted is not None and posting.posted == posted_dates.day_of(description, NOW, NOW.date())
 
 

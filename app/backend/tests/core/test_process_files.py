@@ -38,11 +38,12 @@ def test_the_files_are_where_the_spec_says():
 def test_both_files_load_and_validate_with_the_engine_the_job_search_actions_and_the_real_instruction_files():
     library = process.build_library()
     assert library.keys() == [process.ANALYSE, process.CATCH_UP, process.CLARIFY_GAPS, process.FIND_GAPS,
-                              process.GO, process.LIBRARY, process.LIBRARY_PART, process.PACKET,
-                              process.PREPARE_INTERVIEW, process.READ_BOARDS, process.READ_MAIL,
-                              process.RESEARCH_EMPLOYER, process.ROUND, process.SCREEN]
+                              process.GO, process.LIBRARY, process.LIBRARY_PART, process.NIGHTLY_BACKUP,
+                              process.PACKET, process.PREPARE_INTERVIEW, process.READ_BOARDS,
+                              process.READ_MAIL, process.RESEARCH_EMPLOYER, process.ROUND, process.SCREEN]
     writer = [e for e in library.get(process.PACKET).elements.values() if e.kind == AGENT]
     assert [(e.id, e.role, e.instructions, e.template) for e in writer] == [
+        ("Plan", "writer", "jobsearch.planner", "jobsearch.plan"),
         ("Compose", "writer", "jobsearch.composer", "jobsearch.packet"),
         ("Facts_1", "writer", "jobsearch.facts", "jobsearch.facts.report"),
         ("Fix", "writer", "jobsearch.fixer", "jobsearch.fix"),

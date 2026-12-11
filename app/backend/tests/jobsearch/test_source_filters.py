@@ -110,16 +110,13 @@ def test_a_question_is_put_only_when_it_makes_the_read_a_page_shorter(total, kep
     assert saves_a_page(total, kept, page) is saves
 
 
-def test_what_a_read_that_asked_for_less_can_close():
+def test_what_a_read_that_asked_for_less_covers():
     in_place = JobPosting(location="Oakfield, OH", work_mode=None)
     elsewhere = JobPosting(location="Elmwood, OH", work_mode=None)
     whole = Asked()
-    assert whole.can_close(in_place) and whole.can_close(elsewhere)
+    assert whole.covers(in_place) and whole.covers(elsewhere)
     places = Asked(within=lambda p: p.location == "Oakfield, OH")
-    assert places.can_close(in_place) and not places.can_close(elsewhere)
-    new = Asked(new_only=True)
-    assert not new.can_close(in_place) and not new.can_close(elsewhere), "a read of what is new closes none"
-    assert not Asked(within=lambda p: True, new_only=True).can_close(in_place)
+    assert places.covers(in_place) and not places.covers(elsewhere)
 
 
 async def test_a_system_with_no_filters_is_read_in_full_whatever_it_is_asked():
@@ -205,7 +202,7 @@ async def _night(session, days: float = 0, gates: Gates | None = HERE) -> dict:
     return await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=days), gates=gates)
 
 
-async def test_a_read_of_what_is_new_closes_nothing_and_a_read_of_the_places_closes_those_places(js, board):
+async def test_no_read_closes_a_posting_whatever_it_asked_for(js, board):
     board.answers = [
         Read([_posting("1"), _posting("2", "Elmwood, OH"), _posting("3")]),
         Read([_posting("4")], asked=NEW),
@@ -220,12 +217,11 @@ async def test_a_read_of_what_is_new_closes_nothing_and_a_read_of_the_places_clo
         assert second["closed"] == 0 and second["new"] == 1
         assert all(p.closed_at is None for p in rows.values()), "a read of what is new says nothing of the old postings"
         third = await _night(session, 7)
-        assert third["closed"] == 1, "3 is in the owner's places and the read did not return it"
-        assert rows["3"].closed_at == NIGHT + timedelta(days=7)
-        assert rows["2"].closed_at is None, "Elmwood is not a place asked for: the read could not have returned it"
+        assert third["closed"] == 0 and rows["3"].closed_at is None, "not returned, not closed (the owner, 2026-11-24)"
+        assert rows["2"].closed_at is None
         fourth = await _night(session, 8, gates=None)
-        assert fourth["closed"] == 2, "a read of the whole board closes everything it did not return"
-        assert [p.ext_id for p in rows.values() if p.closed_at is None] == ["1"]
+        assert fourth["closed"] == 0, "nor does a read of the whole board"
+        assert all(p.closed_at is None for p in rows.values())
 
 
 async def test_a_read_cut_short_closes_nothing_even_when_it_asked_for_places(js, board):
@@ -244,8 +240,8 @@ async def test_a_known_posting_a_filtered_read_did_not_return_stays_open(js, boa
         await _night(session, 0)
         await _night(session, 1)
         rows = await _rows(session)
-        assert rows["2"].closed_at is None and rows["1"].last_seen == NIGHT + timedelta(days=1)
-        assert rows["2"].last_seen == NIGHT, "it was not seen again, and not taken to have gone"
+        assert rows["2"].closed_at is None and rows["1"].last_seen == NIGHT
+        assert rows["2"].last_seen == NIGHT, "not stamped as seen, and not taken to have gone"
 
 
 async def test_the_first_read_is_a_full_one_then_only_what_is_new_until_a_week_has_gone(js, board):
@@ -305,9 +301,9 @@ async def test_a_board_that_goes_empty_is_a_fault_and_not_a_full_read(js, board)
         assert acme.read_full_at == NIGHT, "an empty answer is not a full read"
         assert acme.fetch_note == "had 1 open roles, and this read answered none"
         second = await _night(session, 2)
-        assert second["closed"] == 1 and acme.open_roles == 0 and acme.read_full_at == NIGHT
+        assert second["closed"] == 0 and acme.open_roles == 0 and acme.read_full_at == NIGHT
         third = await _night(session, 3)
-        assert third["reopened"] == 1 and third["faults"] == [] and acme.fetch_ok is True
+        assert third["reopened"] == 0 and third["faults"] == [] and acme.fetch_ok is True
 
 
 async def test_a_board_with_nothing_in_the_owners_places_is_not_empty_and_one_asked_for_what_is_new_never_is(js, board):
@@ -332,9 +328,9 @@ async def test_open_roles_counts_the_postings_a_filtered_read_speaks_for(js, boa
         await _night(session, 0)
         assert acme.open_roles == 3
         await _night(session, 1)
-        assert acme.open_roles == 2, "1 and 4 are in the places; 3 is closed; 2 is not one of them"
+        assert acme.open_roles == 2, "the read listed 1 and 4 in the places; nothing is closed, but 3 was not listed"
         await _night(session, 2)
-        assert acme.open_roles == 4, "a read of what is new speaks for the whole board: 1, 2, 4 and the new 5"
+        assert acme.open_roles == 5, "a read of what is new speaks for the whole board: 1, 2, 3, 4 and the new 5"
 
 
 async def test_the_next_read_is_a_full_one_when_the_owners_places_change(js, board):
@@ -412,4 +408,74 @@ async def test_the_nights_read_asks_each_board_for_the_owners_work_location_from
     assert ask.wanted.fingerprint == Wanted.of(gates).fingerprint
     assert ask.wanted.keeps("Oakfield") and ask.wanted.keeps("Remote") and not ask.wanted.keeps("Elmwood, ST")
     await boards_night.read_boards(OWNER, details_per_night=10)
-    assert board.asks[-1].new_days == 1, "the second read, the same day, asks only for what is new"
+    assert board.asks[-1].new_days == 2, "the second read, the same day, asks only for what is new, two days (his)"
+
+
+async def test_a_board_is_asked_for_no_fewer_days_than_the_owners_posted_within():
+    from app.jobsearch.postings.index import plan
+
+    now = datetime(2026, 11, 19, 5, 0, tzinfo=UTC)
+    employer = Employer(owner=OWNER, name="Acme", ats=EXAMPLE_SYSTEM, board={"slug": "acme"},
+                        read_full_at=now - timedelta(hours=20))
+    employer.read_asked = postings.read_key(employer, None)
+    assert plan(employer, None, now).new_days == 2, "a read of 20 hours ago asks for the last two days at least"
+    assert plan(employer, None, now, posted_within_days=1).new_days == 2
+    assert plan(employer, None, now, posted_within_days=5).new_days == 5, "the owner's longer window wins"
+
+
+SEARCHED = Asked(within=lambda p: "planner" in (p.title or "").casefold(), searched=True)
+
+
+def _titled(ext_id: str, title: str) -> dict:
+    return _posting(ext_id) | {"title": title}
+
+
+async def test_a_search_closes_nothing_whatever_it_would_have_returned(js, board):
+    board.answers = [
+        Read([_titled("1", "Glaze Planner"), _titled("2", "Kiln Operator"), _titled("3", "Clay Planner")]),
+        Read([_titled("1", "Glaze Planner")], asked=SEARCHED),
+    ]
+    async with db.session_factory()() as session:
+        await _acme(session)
+        await _night(session, 0)
+        result = await _night(session, 1)
+        rows = await _rows(session)
+        assert result["closed"] == 0 and rows["3"].closed_at is None, "a planner the search lost: left as it was"
+        assert rows["2"].closed_at is None, "no search asked for it: it is not taken to have gone"
+        assert rows["1"].closed_at is None
+
+
+async def test_a_search_with_no_hits_is_not_an_empty_board(js, board):
+    board.answers = [Read([_titled("1", "Kiln Operator")]), Read([], asked=SEARCHED), Read([], asked=SEARCHED)]
+    async with db.session_factory()() as session:
+        acme = await _acme(session)
+        await _night(session, 0)
+        for day in (1, 2):
+            result = await _night(session, day)
+            assert result["faults"] == [] and result["closed"] == 0 and acme.fetch_ok is True
+        assert (await _rows(session))["1"].closed_at is None
+        assert acme.open_roles == 0, "it counts the postings its searches speak for"
+
+
+async def test_the_owners_search_words_go_to_a_board_whose_system_has_filters_with_or_without_gates(js, board):
+    board.answers = [Read([_posting("1")]), Read([_posting("1")])]
+    async with db.session_factory()() as session:
+        await _acme(session)
+        await postings.refresh(session, OWNER, _fetch(), now=NIGHT, gates=None, words=("glaze planner", "kiln"))
+        await postings.refresh(session, OWNER, _fetch(), now=NIGHT, gates=HERE)
+    assert [a.words for a in board.asks] == [("glaze planner", "kiln"), ()]
+
+
+async def test_the_nights_read_asks_a_board_for_the_owners_target_titles(js, board, monkeypatch):
+    monkeypatch.setattr(polite, "make", _fetch)
+    board.answers = [Read([_posting("1")], asked=SEARCHED)]
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        fab = await _acme(session, "Fabrikam")
+        fab.board_url, fab.check_directly = "https://job-boards.feedone.test/fabrikam", True
+        await where.seed_employer_sites(session, OWNER)
+        await session.commit()
+        titles = tuple((await profile_store.current(session, OWNER)).criteria.search_phrases())
+    await boards_night.read_boards(OWNER, details_per_night=10)
+    [ask] = board.asks
+    assert titles and ask.words == titles

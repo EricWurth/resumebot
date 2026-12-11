@@ -183,9 +183,15 @@ class Link:
     drawn: bool
 
 
-def parse(url: str | None) -> Link | None:
+def parse(url: str | None, employer: Board | None = None) -> Link | None:
     """What a link says of a job system, or None when it names none: no job system's domain, no board, or a job board.
-    Never raises, and reads the address and nothing else."""
+    Never raises, and reads the address and nothing else.
+
+    `employer` is the board the employer of the role the link belongs to has recorded (`Employer.ats` and `.board`). It
+    names the customer when the link cannot: a link on the system's own host that names no board (an old embed form),
+    and a link on the employer's own page that names a posting by the system's own key (`?gh_jid=`, which a
+    `one_posting` rule of the system's runbook says), where the page the link opens is never asked for the board. A
+    board the link names with no customer in it (`parts` empty) is the employer's too."""
     from app.jobsearch.adapters import Address
 
     a = Address.of(url)
@@ -194,6 +200,11 @@ def parse(url: str | None) -> Link | None:
     systems, readers = _loaded()
     board = next((Board(s.key, found) for s in systems.values() if (found := s.board(a)) is not None), None)
     system = next((s for s in systems.values() if a.under(s.domains)), None)
+    kept = readers.get(employer.system) if employer is not None and employer.parts else None
+    if (board is None or not board.parts) and employer is not None and kept is not None and (
+            (system is not None and system.key == employer.system)
+            or (system is None and kept.posting(a, employer.parts) is not None)):
+        board = employer
     if board is None and system is None:
         return None
     of_board = readers.get(board.system) if board else None
@@ -204,6 +215,20 @@ def parse(url: str | None) -> Link | None:
     one_posting = bool(board and systems[board.system].shaped(a, read is not None))
     reader = of_board or (readers.get(system.key) if system else None)
     return Link(system.key if system else None, board, read, one_posting, reader, bool(system and system.drawn))
+
+
+def place_of_link(url: str | None) -> str | None:
+    """The place the address of a posting names in its path, when the reader of the job system it is on says one
+    (`Adapter.link_place`), else None. Never raises: an address no reader reads, a system with no reader, a reader that
+    fails on it, all say None."""
+    if not url:
+        return None
+    try:
+        link = parse(url)
+        reader = link.reader if link is not None else None
+        return reader.link_place(url) if reader is not None else None
+    except Exception:
+        return None
 
 
 #: What a posting read in the owner's own browser (docs/PRD.md 30.8) holds as its system: not a job system, a way of
@@ -301,6 +326,18 @@ def own(ats: str | None, board: dict | None) -> bool:
     return complete(ats, board)
 
 
+def customer_labels(ats: str | None, board: dict | None) -> list[str]:
+    """The names of an address that say which customer it is (`board_labels` without the site: a slug, a tenant, a
+    company, or the first name of a customer's host). A system's site or path part (a career site's name, a site id) is
+    the customer's choice of word and says nothing of whose it is."""
+    board = board or {}
+    parts = [str(board[k]) for k in ("slug", "tenant", "company") if board.get(k)]
+    found = _system(ats)
+    if found and found.customer_host and board.get("host"):
+        parts.append(re.sub(r"^(careers|jobs)-", "", str(board["host"]).split(".")[0]))
+    return parts
+
+
 def board_labels(ats: str | None, board: dict | None) -> list[str]:
     """The names an address carries of whose board it is, each as the address writes it (`Acme_and_Co`): its slug,
     tenant, site or company, or the first name of its host on a system that gives each customer one
@@ -313,27 +350,42 @@ def board_labels(ats: str | None, board: dict | None) -> list[str]:
     return parts
 
 
-def _words(slug: str) -> str:
-    return " ".join(w.capitalize() for w in re.split(r"[-_.\s]+", slug) if w)
+_COMPANY_SUFFIXES = ("co", "com", "org", "gov", "ac")
+#: Names reserved for documentation and tests (RFC 2606): never an employer's.
+_RESERVED_NAMES = frozenset({"example", "invalid", "localhost"})
 
 
-def employer_from_link(name: str, url: str | None) -> str:
-    """`name`, unless it is only the host of the posting's own link (`acme.wd5.example.test`, which names a
-    server, not an employer): then the employer the link carries, in words: a job system's tenant or board slug
-    (`acme`), else the name in the host (`careers.acme-health.com` is `Acme Health`). A name that is not that host,
-    such as one a posting gives of itself, is kept as it is."""
+def _customer_words(slug: str) -> str | None:
+    from app.jobsearch.employers import resolve  # it imports this module
+
+    if resolve.generic(slug) or not re.search(r"[A-Za-z]", slug):
+        return None
+    words = " ".join(w.capitalize() for w in re.split(r"[-_.\s]+", slug) if w)
+    return words or None
+
+
+def customer_name(url: str | None) -> str | None:
+    """The customer a link names, in words, for a posting whose read names no company (docs/PRD.md 32.3l): the tenant,
+    slug or company of a job system's board address (`acme` on `acme.wd5.example.test`), else the name in the host of an
+    employer's own careers site (`careers.acme-health.example.test` is `Acme Health`). None when the link names none: a
+    job system's own root, help or sign-in (a vendor's domain word is no employer), a job board's host, a generic word
+    (`careers`, `jobs`, `external`) or no host. Pure: it reads the address and nothing else."""
     try:
         host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
     except ValueError:
-        return name
-    if not host or name.strip().lower().removeprefix("www.") != host:
-        return name
+        return None
+    if not host:
+        return None
     found = parse(url)
-    if found is not None and found.board is not None:
-        slug = found.board.parts.get("tenant") or found.board.parts.get("slug") or found.board.parts.get("company")
-        if slug and _words(str(slug)):
-            return _words(str(slug))
+    if found is not None:
+        if found.board is None:
+            return None  # a job system's own domain: the vendor's word, not a customer's
+        parts = found.board.parts
+        slug = parts.get("tenant") or parts.get("slug") or parts.get("company")
+        return _customer_words(str(slug)) if slug else None
+    if board_named(host):
+        return None
     labels = host.split(".")[:-1]
-    if len(labels) > 1 and labels[-1] in ("co", "com", "org", "gov", "ac"):
+    if len(labels) > 1 and labels[-1] in _COMPANY_SUFFIXES:
         labels = labels[:-1]
-    return _words(labels[-1]) if labels and _words(labels[-1]) else name
+    return _customer_words(labels[-1]) if labels and labels[-1] not in _RESERVED_NAMES else None

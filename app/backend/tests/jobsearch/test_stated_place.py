@@ -146,10 +146,10 @@ def test_a_role_holding_the_first_city_takes_the_postings_list_and_the_gate_judg
 # --- research: the stated place fills the role and the gate decides on it --------------------------------------------
 
 
-async def _roles(*roles: tuple[str, dict]) -> dict[str, object]:
+async def _roles(*roles: tuple[str, dict], location_gates: dict = IN_OAKFIELD) -> dict[str, object]:
     """The made-up profile with in person work in Oakfield only, and these roles `(company, fields)`: their ids."""
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, scoring=FIVE, gates={"other": [], "location": IN_OAKFIELD})
+        await load_profile(session, OWNER, scoring=FIVE, gates={"other": [], "location": location_gates})
         await save_documents(session)
         await roster.ensure_roster(session, OWNER)
         profile = await profile_store.current(session, OWNER)
@@ -214,6 +214,18 @@ async def test_the_analyst_is_asked_for_the_place_once_and_its_answer_decides_th
     role = await _role(ids["Fabrikam"])
     assert silent["taken"] is True and role.status == stages.READY_TO_LAUNCH, "a missing place never fails a role"
     assert role.analysis[stated_place.PLACE_KEY] == stated_place.NOT_STATED
+
+
+async def test_a_remote_role_held_with_a_count_for_a_place_takes_the_town_the_analyst_sends(js):
+    """A remote role whose place is a count ("2 Locations") was refused with the same place and way of working sent
+    again, though `analysis.submit` stores the analyst's town where the role holds none (27 of 310 research sessions in
+    a week, the owner, 2026-12-08, bug hunt; docs/PRD.md 24.24)."""
+    gates = {"remote": {"on": True, "locations": ["United States"]}, **IN_OAKFIELD}
+    ids = await _roles(("Contoso", {"location": "2 Locations", "move_type": "remote"}), location_gates=gates)
+    sent = await submit_findings(findings(ids["Contoso"], location="Dallas, TX", work_mode="remote",
+                                          place_not_stated=False))
+    assert sent["taken"] is True, sent.get("reason")
+    assert (await _role(ids["Contoso"])).location == "Dallas, TX"
 
 
 async def test_the_place_is_kept_not_stated_when_the_analyst_says_the_posting_gives_none_whatever_the_card_names(js):

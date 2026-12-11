@@ -80,7 +80,7 @@ Rules:
 2. It reports the address of the employer's job board when it finds one (its own job system's page), for the app to check.
 3. For each pair code found, it says same, different or unsure, with what it found and where (the same headquarters, a parent and its subsidiary, a page that says the two names are one company). A shared website alone never makes two records one employer: that takes real evidence, and code merges only beside names that look alike or a website the owner or the researcher confirmed for both records. Its word alone never merges: the app merges only what its table says is certain (a website beside alike names or confirmed for both records, a board beside alike names) and asks the owner about the rest.
 4. If the employer's roles belong to two companies (an alias that folded a different company in, or roles whose postings sit on two unrelated sites), it names the roles that belong elsewhere and the other company. The app moves the roles whose own postings are on the other company's own job-system account or confirmed website, or on a site or account named for it; the rest stay and nobody is asked.
-5. It never applies, fills a form, solves a CAPTCHA, gets around a block or sends anything.
+5. It never applies, fills a form, solves a CAPTCHA or sends anything.
 Outputs: `found.submitted`.
 What the owner sees: the facts on the employer's page, each with its source; roles moved by a split in Activity.</bpmn:documentation>
       <bpmn:outgoing>S_Researcher_researches__Gw_Researcher_researches_answered</bpmn:outgoing>

@@ -46,7 +46,9 @@ ACCEPTED = "accepted"  # the review accepted the work and Act is done
 STOPPED = "stopped"  # the owner stopped it (a stuck round, out of rounds)
 UNREADABLE = "unreadable"  # the site refuses to be read, so resumebot switched it off (`unreadable.py`)
 TO_BROWSER = "to_browser"  # the server cannot read it, so it is handed to the owner's browser (`unreadable.py`)
-ENDINGS = (ACCEPTED, STOPPED, UNREADABLE, TO_BROWSER)
+#: The same problem came back after a stronger agent's review (`oversight`): the site is tried fresh on a later day.
+RESTED = "rested"
+ENDINGS = (ACCEPTED, STOPPED, UNREADABLE, TO_BROWSER, RESTED)
 
 _WHO_HAS_IT = "It is with you now."
 #: What the outcome of a project handed to the owner's browser says around the one clause that gives the reason.
@@ -180,6 +182,9 @@ async def _how_it_ended(session: AsyncSession, project: Project, ending: str, re
         return "Resolved: the last check confirmed it."
     if ending == TO_BROWSER:  # `reason` is the one clause that says why (`where.clause_of`)
         return _sentence(f"{HANDED_TO_BROWSER}{reason or 'the server cannot read it'}{CANT_READ_FROM_SERVER}")
+    if ending == RESTED:
+        return _sentence("Rested: the same problem came back after a stronger review, so resumebot will try this site "
+                         "again fresh on a later night", PART_MAX + 40)
     if ending == UNREADABLE:  # `reason` is the one clause that says why (`where.clause_of`)
         return _sentence(f"Stopped: it can't be read ({reason or 'no way to read it was found'}), so resumebot "
                          "switched the site off")

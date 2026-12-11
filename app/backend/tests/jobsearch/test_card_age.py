@@ -21,7 +21,7 @@ from app.jobsearch.pipeline import deck, stored_order
 from app.jobsearch.pipeline import row as role_row
 from app.timeutil import owner_today, owner_zone, utc_now
 from tests.builders import rank_roles
-from tests.support import EXAMPLE_SYSTEM, OWNER, pin_clock
+from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS, pin_clock
 
 pytestmark = pytest.mark.usefixtures("the_clock_says_noon")
 
@@ -170,7 +170,7 @@ def test_a_role_with_a_newer_req_than_its_own_date_is_not_stale():
 
 async def test_a_card_shows_the_score_less_the_penalty_of_the_posted_day(js):
     async with db.session_factory()() as session:
-        role = await _role(session, "held-old", posted=ago(5))
+        role = await _role(session, "held-old", posted=ago(5), description=POSTING_WORDS)
         await _posting(session, role, "a", first_seen=seen(ago(40)))
         await rank_roles(session, {role.id: 80})
         row = await role_row.row(session, OWNER, role.id)

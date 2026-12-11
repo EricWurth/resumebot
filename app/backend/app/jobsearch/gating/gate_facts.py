@@ -26,9 +26,10 @@ only after a full analysis. The order of work is:
    gates that need the analyst's classes run when its findings are taken, as before (`analysis.action_settle`).
 
 6. **Leads business development** (the owner, 2026-11-05, docs/PRD.md 46.4) is read the same way, for the roles whose
-   profile holds a line on that dial and for no one else (`bd_wanted`): code gives `no` to a posting with no sentence
-   that speaks of selling, and a posting that has some waits for the short Haiku read, which is handed just the title
-   and those sentences (`posting_facts.bd_lines`, ask `ASK_BD`) and whose `yes` stands on a quote of the posting or is
+   profile holds a gate on that dial that lists terms and for no one else (`bd_wanted`; the terms are the user's, a
+   gate of kind `posting_terms`, 30.12): code gives `no` to a posting with no sentence that holds a term, and a posting
+   that has some waits for the short Haiku read, which is handed just those sentences
+   (`posting_facts.bd_lines`, ask `ASK_BD`) and whose `yes` stands on a quote of the posting or is
    dropped; `no` and `unknown` gate nothing a Must wants `no` of. Code's `no` is kept, so nothing is asked again, but it
    says only that a word list found no sentence, which is no read: no gate reads it (`check.job_facts`), so a Must on
    Yes stops a role only on a model's `no`. A role read before the dial was set carries no `bd` mark, so it is read once
@@ -61,7 +62,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -72,15 +73,22 @@ from app.jobsearch import as_read, stages
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fit import freshness
 from app.jobsearch.gating import check as gating
-from app.jobsearch.gating import posting_facts, stated_place
+from app.jobsearch.gating import posting_facts, posting_terms, stated_place
 from app.jobsearch.gating.posting_facts import HAIKU, Extracted, Found, quote_in
 from app.jobsearch.measures import dials
-from app.jobsearch.measures.pay_place import is_part_time, names_a_town, parse_comp_text, posted_pay_verdict
+from app.jobsearch.measures.pay_place import (
+    CURRENCY_DEFAULT,
+    is_part_time,
+    names_a_town,
+    parse_comp_text,
+    posted_pay_verdict,
+    sign_of,
+)
 from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity
 from app.jobsearch.pipeline import placement
-from app.jobsearch.postings import cleansed, whole
+from app.jobsearch.postings import cleansed, role_postings, whole
 from app.jobsearch.postings import text as posting_text
-from app.jobsearch.profile.scoring import Group
+from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import line as research_line
 from app.jobsearch.work import hand_outs
 from app.trail import service as trail
@@ -89,11 +97,18 @@ log = logging.getLogger(__name__)
 
 #: The switch. Off, no role is read or stopped by this step and the order of work is the one before it.
 ENABLED = True
-#: The short Haiku read of a posting's header and condition lines (`item`, `take_answers`). ON (the owner, 2026-10-19,
-#: after the Haiku comparison: about 1/30 of a cent a role in batches of 25, and it added correct place gates). A gate
-#: decision from the read is made only when the posting states the way of working and the place together (`fill`): a
-#: place with no stated way of working never fails a role ("an unknown passes"). Everything it does stands on a quote.
-HAIKU_READS = True
+
+
+def small_model_reads(settings) -> bool:
+    """Whether the short read of a posting's header and condition lines by a small model is on (`item`,
+    `take_answers`): the owner's setting (Agent Settings, `small_model_reads_facts`; on until they switch it off: the
+    owner, 2026-10-19, after the Haiku comparison: about 1/30 of a cent a role in batches of 25, and it added correct
+    place gates). A gate decision from the read is made only when the posting states the way of working and the place
+    together (`fill`): a place with no stated way of working never fails a role ("an unknown passes"). Everything it
+    does stands on a quote. Which model reads is the Title check's (Agent Settings, Models). `settings` is the
+    profile's Settings."""
+    return settings.small_model_reads_facts
+
 
 #: What a role's `gate_facts` says of where it is: read and settled, a Haiku read still to come, or stopped by a gate.
 SETTLED, PENDING, GATED = gating.FACTS_SETTLED, gating.FACTS_PENDING, gating.FACTS_GATED
@@ -117,6 +132,9 @@ KIND = "facts"
 ASK_PLACE, ASK_MODE, ASK_PAY, ASK_BD = "place", "work_mode", "pay", dials.LEADS_BD
 #: And, when the owner's Main work list holds a word (`mw_words`), whether one of those words is the role's main work.
 ASK_MW = dials.MAIN_WORK
+#: And, when a Hard pass terms gate is on a Claude check (`posting_terms`) and a part of the posting holds one of its
+#: terms, whether the matching sentences really say it.
+ASK_TERMS = "terms"
 #: The mark of a role in play that is owed its Main work read (`_read_in_play`), kept apart from `state` so the role's
 #: own read is left as it is.
 MWQ = "asked"
@@ -133,26 +151,32 @@ OPEN_STATES = gating.STEP_STATES
 
 HOW = (
     "An item of kind `facts` is a role whose posting's header and condition lines you read for the few facts the "
-    "owner's gates stop a role on, before anyone pays to analyse it. You are given `lines` (the posting's own header "
-    "and condition lines, never the whole posting), `held` (what the app holds already), `asks` (which facts to find) "
-    "Answer with jobs.titles_report: {id, kind: \"facts\", "
-    "facts: {work_mode: {value: remote|hybrid|onsite, quote}, location: {value, quote}, pay: {value, quote}, "
-    "leads_bd: {value: yes|no|unknown, quote}}}. "
-    "Each fact carries `quote`: the words of `lines`, copied exactly. Send a fact only when the lines state it of "
-    "this job; leave it out otherwise. Never guess from the employer or the title, except for leads_bd. "
-    "When `asks` holds leads_bd you are given `bd_lines` (the job's title, then the posting's sentences that speak of "
-    "selling; `lines` is empty when this is all that is asked), and the question is whether leading business "
-    "development is a main responsibility of this job: owning a sales or new-business pipeline, a revenue, bookings "
-    "or quota target, winning new clients or accounts, closing deals. For this ask the title is a line of evidence, "
-    "like the sentences. Answer yes only when `bd_lines` say so of this job, with the words that say it, the title or "
-    "a sentence, as `quote` (copied exactly); a yes with no quote is thrown away. Supporting work does not count: "
-    "helping with proposals, keeping existing client relationships, working beside a sales team, or a sales team "
-    "named only as the employer's. Answer no when the lines show the job is not that, unknown when they do not tell. "
-    "When `asks` holds main_work you are given `mw_lines` (the job's title, the posting's opening, then sentences that "
-    "hold one of the owner's words) and `mw_words` (the owner's words), and answer main_work: {value, quote}. The "
-    "value is one of `mw_words`, exactly as listed, only when the posting says it is the role's main work, with the "
-    "words that say it as `quote` (copied exactly; a word with no quote is thrown away); the value is none when the "
-    "word names who the role works with, a topic it touches or one duty among several, or when the lines do not say."
+    "owner's gates stop a role on, before anyone pays to analyse it. You are given `lines` (the posting's own "
+    "header and condition lines, never the whole posting), `held` (what the app holds already), `asks` (which "
+    "facts to find) Answer with jobs.titles_report: {id, kind: \"facts\", facts: {work_mode: {value: "
+    "remote|hybrid|onsite, quote}, location: {value, quote}, pay: {value, quote}, leads_bd: {value: "
+    "yes|no|unknown, quote}}}. Each fact carries `quote`: the words of `lines`, copied exactly. Send a fact only "
+    "when the lines state it of this job; leave it out otherwise. Never guess from the employer or the title, "
+    "except for leads_bd. "
+    "When `asks` holds leads_bd you are given `bd_lines` (the posting's sentences that hold one of the owner's "
+    "business development words, the title first when it holds one; `lines` is empty when this is all that is "
+    "asked), and the question is whether leading business development is a main responsibility of this job: "
+    "owning a sales or new-business pipeline, a revenue, bookings or quota target, winning new clients or "
+    "accounts, closing deals. For this ask the title is a line of evidence, like the sentences, when it is among the "
+    "lines. "
+    "Answer yes only when `bd_lines` say so of this job, with the words that say it, the title or a sentence, as "
+    "`quote` (copied exactly); a yes with no quote is thrown away. Supporting work does not count: helping with "
+    "proposals, keeping existing client relationships, working beside a sales team, or a sales team named only as"
+    " the employer's. Answer no when the lines show the job is not that, unknown when they do not tell. "
+    "When `asks` holds main_work you are given `mw_lines` (the sentences that hold one of the owner's words, the "
+    "title first when it holds one) and `mw_words` (the owner's words), and answer main_work: {value, quote}. The"
+    " value is one of `mw_words`, exactly as listed, only when the posting says it is the role's main work, with "
+    "the words that say it as `quote` (copied exactly; a word with no quote is thrown away); the value is none "
+    "when the word names who the role works with, a topic it touches or one duty among several, or when the lines"
+    " do not say. "
+    "When `asks` holds terms you are given `terms_lines` (entries of key, part, terms and lines) and "
+    "`terms_question`; answer facts.terms[key] = {value: yes|no, quote}: yes only when the lines really say what "
+    "the terms name, with one of the lines as `quote` (copied exactly; a yes with no quote is thrown away)."
 )
 
 
@@ -249,15 +273,16 @@ async def held_back_ids(session: AsyncSession, owner: str, now: datetime | None 
 
 
 @functools.lru_cache(maxsize=256)
-def _copy_bands(text: str) -> tuple[tuple[int, int, str], ...]:
+def _copy_bands(text: str, currency: str = CURRENCY_DEFAULT) -> tuple[tuple[int, int, str], ...]:
     """The pay ranges a cleansed copy's text states (`posting_facts.extract`'s `bands`: they come from the text alone,
     the company and title it is also given read other facts). A pure function of the text, kept for the last few
     hundred copies: `_bands` asks for the same copy's ranges twice a role (`decide`, `pay_mark`: a whole extract of the
     copy's text each, 10 to 15 ms of code), and `read_batch` asks first, while it holds no lock."""
-    return tuple(posting_facts.extract(text).bands)
+    return tuple(posting_facts.extract(text, currency=currency).bands)
 
 
-def _bands(role: Opportunity, found: Extracted | None, copy=None) -> list[tuple[int, int, str]]:
+def _bands(role: Opportunity, found: Extracted | None, copy=None,
+           currency: str = CURRENCY_DEFAULT) -> list[tuple[int, int, str]]:
     """The ranges the posting the gates judge states, which the most generous of is the pay a gate may stop on: those in
     the text of the role's cleansed copy `copy` (the posting the owner's rule picks, `gate_copy`: a role listed in
     several pay bands is judged on the one posting's, never the most generous of every posting's); when that text
@@ -265,22 +290,23 @@ def _bands(role: Opportunity, found: Extracted | None, copy=None) -> list[tuple[
     not state."""
     if found is None:
         return []
-    own = list(_copy_bands(copy.text_clean)) if copy is not None and copy.text_clean else []
+    own = list(_copy_bands(copy.text_clean, currency)) if copy is not None and copy.text_clean else []
     return own or found.bands
 
 
 def _subject(role: Opportunity, rules: gating.Rules, found: Extracted | None, copy=None,
-             posted: freshness.PostedDay | None = None, read: bool | None = None) -> gating.Subject:
+             posted: freshness.PostedDay | None = None, read: bool | None = None,
+             text: str | None = None) -> gating.Subject:
     """The role as the gates read it before analysis: as the re-gate and the settle read it (`gating.role_subject`, on
     the role's cleansed copy `copy` when it has one: the copy of the posting the owner's rule picks, `gate_copy`; and
     the day it was posted, `posted`), so one rule decides it on one subject wherever it is asked. Pay is the most
     generous range that posting states when it states several (`posting_facts.generous`). `read`: see
     `gating.role_subject`."""
     employer = rules.index.of(role.employer_id, role.company)
-    subject = gating.role_subject(role, employer, copy, posted, read)
+    subject = gating.role_subject(role, employer, copy, posted, read, text)
     if found is not None:  # the facts just read count before they are stored (a job dial reads them)
         subject = replace(subject, stored={**(subject.stored or {}), **found.facts()})
-    bands = _bands(role, found, copy)
+    bands = _bands(role, found, copy, rules.gates.pay_currency)
     best = posting_facts.generous(bands) if len(bands) > 1 else None
     if best is not None:
         subject = replace(subject, comp=None, comp_min=best[0], comp_max=best[1])
@@ -297,7 +323,7 @@ def _pay_scope(line: gating.Line, rules: gating.Rules):
 def pay_shortcut(subject: gating.Subject, rules: gating.Rules) -> list[tuple[gating.Line, str, str]]:
     """The pay gate's lines the posted range alone settles (`gates.posted_pay_verdict`): (line, "fail" | "pass", the
     evidence). Only the posted range counts, never the analyst's ask."""
-    low, high = gating.posted_band(subject)
+    low, high = gating.posted_band(subject, rules.gates.pay_currency)
     out = []
     for line in gating.results(subject, rules):
         if line.kind != "compensation" or (scope := _pay_scope(line, rules)) is None:
@@ -318,7 +344,8 @@ def pay_mark(subject: gating.Subject, rules: gating.Rules) -> dict | None:
 
 
 def decide(role: Opportunity, rules: gating.Rules, found: Extracted | None = None, copy=None,
-           posted: freshness.PostedDay | None = None, read: bool | None = None) -> gating.Stop | None:
+           posted: freshness.PostedDay | None = None, read: bool | None = None,
+           text: str | None = None) -> gating.Stop | None:
     """The first gate that fails on what the role holds (and the employer the posting names), as the one gate check
     reads it (`gating.check`, the re-gate's and the settle's too: which fails a place that fails whatever the way of
     working, and an estimated-ask pay gate only on the posted range's certain bound, `pay_check`). Pay is judged
@@ -327,7 +354,7 @@ def decide(role: Opportunity, rules: gating.Rules, found: Extracted | None = Non
     way of working is done with the posting, so a way it does not state is assumed on site (`gating.role_subject`,
     `gating.way_assumed`); the step says it when it has just finished the read the role's stored state does not show
     yet, and leaves it out when the stored state says it (`gating.facts_read`)."""
-    subject = _subject(role, rules, found, copy, posted, read)
+    subject = _subject(role, rules, found, copy, posted, read, text)
     stop = gating.check(subject, rules)
     if stop is not None:
         return stop
@@ -374,51 +401,127 @@ def _held_facts(role: Opportunity) -> dict:
             for k, v in (("location", role.location), ("work_mode", role.move_type), ("pay", role.comp)) if v}
 
 
-def bd_wanted(rules: gating.Rules, role: Opportunity) -> bool:
-    """Whether the owner's profile holds a line on the Leads business development dial for this role: a Must in Hard
-    pass or a Prefer in Prioritization that counts for the role's target role (`GateSet.lines_for`,
-    `Profile.items_for`: the lines the gate check and the score read). Without one nothing is asked and nothing is
-    spent (docs/PRD.md 46.4)."""
-    profile = rules.profile
-    s = profile.scoring
-    if not (any(g.fact == dials.LEADS_BD for g in profile.gates.other)
-            or any(a.fact == dials.LEADS_BD for a in [*s.asks, *(m for g in s.groups for m in g.members)])):
-        return False  # no line anywhere: the common case, settled without a list for each role
-    if any(g.kind == "job_fact" and g.fact == dials.LEADS_BD for g in profile.gates.lines_for(role.target_role)):
-        return True
-    return any(a.fact == dials.LEADS_BD for item in profile.items_for(role.target_role)
-               for a in (item.members if isinstance(item, Group) else [item]))
-
-
-def mw_words(rules: gating.Rules, role: Opportunity) -> list[str]:
-    """The owner's Main work words that count for this role: the values of the Hard pass lines on that dial that
-    `GateSet.lines_for` gives its target role, lowercased, in the order listed. Empty when there is none (the common
-    case: nothing is asked and nothing is spent)."""
-    gates = rules.profile.gates
-    if not any(g.fact == dials.MAIN_WORK for g in gates.other):
+def _dial_gates(rules: gating.Rules | None, role, fact: str) -> list:
+    """The terms gates on this dial (`Gate.dial_fact`) that count for the role and list a term: the lines
+    `GateSet.lines_for` gives its target role."""
+    if rules is None:
         return []
+    gates = rules.profile.gates
+    if not any(g.fact == fact and g.terms for g in gates.other):
+        return []  # no line anywhere: the common case, settled without a list for each role
+    return [g for g in gates.lines_for(role.target_role)
+            if g.fact == fact and g.terms and g.kind in ("posting_terms", "job_fact")]
+
+
+def bd_terms(rules: gating.Rules | None, role) -> list[str]:
+    """The terms of the Leads business development gates that count for this role, in the order listed (docs/PRD.md
+    46.4): the words the posting is searched for. Empty when none is listed (the common case, and every new install):
+    nothing is asked and nothing is spent."""
+    terms: list[str] = []
+    for g in _dial_gates(rules, role, dials.LEADS_BD):
+        terms += [t for t in g.terms if t not in terms]
+    return terms
+
+
+def bd_wanted(rules: gating.Rules, role: Opportunity) -> bool:
+    """Whether the owner's Hard pass holds a Leads business development gate with terms for this role: only then is a
+    posting searched for them and a read asked (docs/PRD.md 46.4). Without terms nothing is asked and nothing is spent;
+    a Prefer in Prioritization on the dial is scored on the fact the gate's terms let a read store."""
+    return bool(_dial_gates(rules, role, dials.LEADS_BD))
+
+
+def mw_words(rules: gating.Rules | None, role: Opportunity) -> list[str]:
+    """The owner's Main work words that count for this role: the terms of the Hard pass Main work gates that
+    `GateSet.lines_for` gives its target role, in the order listed. Empty when there is none (the common case: nothing
+    is asked and nothing is spent)."""
     words: list[str] = []
-    for g in gates.lines_for(role.target_role):
-        if g.kind == "job_fact" and g.fact == dials.MAIN_WORK:
-            words += [w for w in dials.values_of(g.value) if w not in words]
+    for g in _dial_gates(rules, role, dials.MAIN_WORK):
+        words += [w for w in dials.values_of(",".join(g.terms)) if w not in words]
     return words
 
 
-def _extract(role: Opportunity, text: str) -> Extracted:
-    """What the posting's text states of the cheap facts (`posting_facts.extract`), for this role. A text too short to
-    be a posting (a snippet, a title and a few header lines: `whole.thin`) says nothing of what the job is, so code does
-    not read `no` from it: the role passes, and is read again when the whole text arrives."""
-    found = posting_facts.extract(text, role.company, role.title)
-    if whole.thin(text):
-        found.leads_bd = None
+def dial_scope(rules: gating.Rules | None, role, fact: str, text: str) -> tuple[str, str | None]:
+    """The posting as a dial's terms are searched in it: the text of the part each of its gates names (`part`;
+    Description is the whole text) and, when one of them searches the whole posting, its title. A part the posting has
+    not got adds nothing, never the whole text instead. Only the matching sentences of this go to a read."""
+    gates = _dial_gates(rules, role, fact)
+    if any(g.part == "description" for g in gates):
+        return text, role.title
+    pieces: list[str] = []
+    for g in gates:
+        piece = posting_terms.part_of(text, g.part)
+        if piece and piece not in pieces:
+            pieces.append(piece)
+    return "\n".join(pieces), None
+
+
+def terms_wanted(rules: gating.Rules, role: Opportunity, text: str, facts: dict | None) -> list:
+    """The terms gates that count for this role, are on a Claude check and have a sentence of their part to be read,
+    with no answer stored for their words: (gate, key, sentences) (`posting_terms.wanted`). Empty when no line of the
+    profile is one (the common case: nothing is asked and nothing is spent)."""
+    gates = rules.profile.gates
+    if not any(g.kind == posting_terms.KIND and not g.dial_fact for g in gates.other):
+        return []
+    return posting_terms.wanted(gates.lines_for(role.target_role), text, facts)
+
+
+def _terms_due(rules: gating.Rules, role: Opportunity, held: dict, text: str) -> bool:
+    """Whether a terms gate on a Claude check holds a sentence the role was not read for: its mark `tm` (the keys it was
+    asked) lacks the key. A key changes with the gate's part and terms, so an edited gate is asked again."""
+    return any(key not in (held.get("tm") or []) for _, key, _ in terms_wanted(rules, role, text, held.get("facts")))
+
+
+def _terms_catch_up(role: Opportunity, rules: gating.Rules, held: dict, text: str, facts: dict) -> dict:
+    """What a role read before a terms gate was on a Claude check gains: the mark `tm` (the keys it is asked, joined to
+    the ones it was marked with) and, for a role whose read is settled or still to come, the ask, as the business
+    development catch-up does (`_bd_catch_up`). A role a gate stopped gets the mark and no ask."""
+    asked = [key for _, key, _ in terms_wanted(rules, role, text, facts)]
+    out: dict = {"tm": sorted({*asked, *(held.get("tm") or [])})}
+    if asked and small_model_reads(rules.profile.settings) and held.get("state") in (SETTLED, PENDING):
+        if held.get("state") == PENDING:
+            haiku = dict(held.get("haiku") or {})
+            if ASK_TERMS not in (haiku.get("asks") or []):
+                haiku["asks"] = [*(haiku.get("asks") or []), ASK_TERMS]
+        else:
+            haiku = {"asks": [ASK_TERMS], "handed": 0}
+            out.update(state=PENDING, at=_now().isoformat())
+        out["haiku"] = haiku
+    return out
+
+
+def _extract(role: Opportunity, text: str, currency: str = CURRENCY_DEFAULT) -> Extracted:
+    """What the posting's text states of the cheap facts (`posting_facts.extract`), for this role. What depends on the
+    owner's words (`_with_leads_bd`, `_with_main_work`) is added by the caller that holds the rules."""
+    return posting_facts.extract(text, role.company, role.title, currency=currency)
+
+
+def _with_leads_bd(found: Extracted, role: Opportunity, text: str, rules: gating.Rules | None) -> Extracted:
+    """`found` with the Leads business development fact code can write (`no`, `posting_facts.leads_bd_from_text`): the
+    posting is searched for the terms of the role's Leads business development gates in the part each names
+    (`dial_scope`); with none listed, or no `rules`, the fact is not read. A text too short to be a posting (a snippet,
+    a title and a few header lines: `whole.thin`) says nothing of what the job is, so code does not read `no` from it:
+    the role passes, and is read again when the whole text arrives."""
+    found.leads_bd = None
+    if not whole.thin(text):
+        scoped, title = dial_scope(rules, role, dials.LEADS_BD, text)
+        found.leads_bd = posting_facts.leads_bd_from_text(scoped, title, bd_terms(rules, role))
     return found
 
 
-def _with_main_work(found: Extracted, role: Opportunity, text: str, words: Iterable[str]) -> Extracted:
+def _with_main_work(found: Extracted, role: Opportunity, text: str, rules: gating.Rules | None) -> Extracted:
     """`found` with the Main work fact code can write (`none`, `posting_facts.main_work_from_text`) when the
-    owner's list holds words. The posting's other facts do not depend on the list."""
-    found.main_work = posting_facts.main_work_from_text(text, role.title, list(words))
+    owner's list holds words, searched in the part each gate names. The posting's other facts do not depend on the
+    list."""
+    scoped, title = dial_scope(rules, role, dials.MAIN_WORK, text)
+    found.main_work = posting_facts.main_work_from_text(scoped, title, mw_words(rules, role))
     return found
+
+
+def _read_in_code(role: Opportunity, text: str, rules: gating.Rules | None) -> Extracted:
+    """Everything code states of the posting's facts for this role: the cheap facts, then what depends on the owner's
+    words (Leads business development, Main work)."""
+    currency = rules.gates.pay_currency if rules is not None else CURRENCY_DEFAULT
+    return _with_main_work(_with_leads_bd(_extract(role, text, currency), role, text, rules), role, text, rules)
 
 
 def _way_asks(role: Opportunity, rules: gating.Rules, text: str, copy=None) -> list[str]:
@@ -427,7 +530,8 @@ def _way_asks(role: Opportunity, rules: gating.Rules, text: str, copy=None) -> l
     (`stated_place.asks_the_way`). Asked on the posting as it states it, never on the assumed on-site: the Haiku read is
     one of the readers a way of working is looked for with before it is assumed (the owner, 2026-11-05). Nothing when
     the role has no text to read."""
-    if not text.strip() or not HAIKU_READS or not stated_place.asks_the_way(role, rules, copy):
+    if (not text.strip() or not small_model_reads(rules.profile.settings)
+            or not stated_place.asks_the_way(role, rules, copy)):
         return []
     named = not names_a_town(role.location) and role.move_type != "remote"
     return [ASK_PLACE, ASK_MODE] if named else [ASK_MODE]
@@ -438,19 +542,21 @@ def _asks(role: Opportunity, rules: gating.Rules, found: Extracted, text: str, c
     still undecided, the pay when a line talks of pay and code read no range, and whether the job leads business
     development when the profile holds that dial and the posting has a sentence that speaks of selling. Nothing when the
     role has no text to read."""
-    if not text.strip() or not HAIKU_READS:
+    if not text.strip() or not small_model_reads(rules.profile.settings):
         return []
     asks = _way_asks(role, rules, text, copy)
     g = rules.profile.gates
     own = g.role(role.target_role)
     if (g.checks_pay() or (own is not None and own.checks_pay())) and not found.bands:
         subject = gating.role_subject(role, None)
-        if gating.posted_band(subject) == (None, None) and posting_facts.has_pay_words(text):
+        if gating.posted_band(subject, g.pay_currency) == (None, None) and posting_facts.has_pay_words(text):
             asks.append(ASK_PAY)
     if _bd_asked(role, rules, found, text):
         asks.append(ASK_BD)
     if _mw_asked(role, rules, found, text):
         asks.append(ASK_MW)
+    if terms_wanted(rules, role, text, found.facts()):
+        asks.append(ASK_TERMS)
     return asks
 
 
@@ -458,9 +564,9 @@ def _mw_asked(role: Opportunity, rules: gating.Rules, found: Extracted, text: st
     """Whether a Haiku read is to say what the role's main work is: the owner's list holds a word for it, code has not
     answered it (`found.main_work`), the posting is whole, and its title or a sentence holds one of the words."""
     words = mw_words(rules, role)
+    scoped, title = dial_scope(rules, role, dials.MAIN_WORK, text)
     return (bool(words) and found.main_work is None and not whole.thin(text)
-            and (bool(dials.title_hits(role.title, ",".join(words)))
-                 or bool(posting_facts.main_work_candidates(text, role.title, words))))
+            and bool(posting_facts.main_work_candidates(scoped, title, words)))
 
 
 def _haiku(asks: list[str], rules: gating.Rules, role: Opportunity) -> dict:
@@ -475,8 +581,9 @@ def _haiku(asks: list[str], rules: gating.Rules, role: Opportunity) -> dict:
 def _bd_asked(role: Opportunity, rules: gating.Rules, found: Extracted, text: str) -> bool:
     """Whether a Haiku read is to say if the job leads business development: the dial is on for the role, code has not
     answered it (`found.leads_bd`), and the posting has a sentence or a title that speaks of selling."""
+    scoped, title = dial_scope(rules, role, dials.LEADS_BD, text)
     return (found.leads_bd is None and bd_wanted(rules, role)
-            and bool(posting_facts.bd_candidates(text, role.title)))
+            and bool(posting_facts.bd_candidates(scoped, title, bd_terms(rules, role))))
 
 
 #: What a fact is called in the line that says what a role was stopped on, where its name is not its words.
@@ -484,14 +591,17 @@ _FACT_NAMES = {ASK_BD: "leads business development", ASK_MW: "main work"}
 #: What a stop's history line says the Haiku read was given: the header and condition lines, or for the business
 #: development dial the title and the sentences that speak of selling (`posting_facts.bd_lines`).
 _READ_HEADER = "Read by a short Haiku read of the posting's header and condition lines"
-_READ_BD = "Read by a short Haiku read of the posting's title and the sentences that speak of selling"
-_READ_MW = ("Read by a short Haiku read of the posting's title, its opening and the sentences that hold the "
-            "owner's words")
+_READ_BD = "Read by a short Haiku read of the sentences of the posting that hold the gate's terms"
+_READ_TERMS = "Read by a short Haiku read of the sentences of the posting's part that hold the gate's terms"
+_READ_MW = "Read by a short Haiku read of the sentences of the posting that hold the owner's words"
 
 
 def _read_how(stop: gating.Stop, rules: gating.Rules) -> str:
     """How a stop on a Haiku read says it was read: by what the read was given, which the failed gate decides."""
     on = {g.fact for g in rules.profile.gates.other if g.id == stop.gate_id}
+    if any(g.kind == posting_terms.KIND and not g.dial_fact and g.id == stop.gate_id
+           for g in rules.profile.gates.other):
+        return _READ_TERMS
     return _READ_BD if dials.LEADS_BD in on else _READ_MW if dials.MAIN_WORK in on else _READ_HEADER
 
 
@@ -517,7 +627,8 @@ def _bd_catch_up(role: Opportunity, rules: gating.Rules, held: dict, found: Extr
         return out
     if found.leads_bd is not None:
         out["facts"] = {**facts, "leads_bd": found.leads_bd.as_dict()}
-    elif _bd_asked(role, rules, found, text) and HAIKU_READS and held.get("state") in (SETTLED, PENDING):
+    elif (_bd_asked(role, rules, found, text) and small_model_reads(rules.profile.settings)
+          and held.get("state") in (SETTLED, PENDING)):
         if held.get("state") == PENDING:
             haiku = dict(held.get("haiku") or {})
             asks = list(haiku.get("asks") or [])
@@ -549,7 +660,8 @@ def _mw_catch_up(role: Opportunity, rules: gating.Rules, held: dict, found: Extr
         return out
     if found.main_work is not None:
         out["facts"] = {**facts, "main_work": found.main_work.as_dict()}
-    elif _mw_asked(role, rules, found, text) and HAIKU_READS and held.get("state") in (SETTLED, PENDING):
+    elif (_mw_asked(role, rules, found, text) and small_model_reads(rules.profile.settings)
+          and held.get("state") in (SETTLED, PENDING)):
         if held.get("state") == PENDING:
             haiku = dict(held.get("haiku") or {})
             asks = list(haiku.get("asks") or [])
@@ -582,11 +694,12 @@ async def gate_out(session: AsyncSession, role: Opportunity, stop: gating.Stop, 
 def _reads_text(role: Opportunity) -> bool:
     """Whether the step reads a text for the role at all: a role that is not Sourced and holds no description is judged
     on its listing alone."""
-    return role.sourced_at is not None or bool(role.description)
+    return role.sourced_at is not None or posting_text.has_text(role)
 
 
-def judged(role: Opportunity, postings: Iterable[JobPosting]) -> str:
-    """The text `process` judges a role on, from the role and its postings already read: what the role holds
+def judged(role: Opportunity, postings: Iterable[tuple[JobPosting, str]]) -> str:
+    """The text `process` judges a role on, from the role and its postings already read (each with its working text,
+    `role_postings.of_roles_texts`): what the role holds
     (`posting_text.held_from`: its own description when whole, else the fullest whole text of a posting, else its
     snippet), nothing for a role the step reads no text for. The one answer the sweep (`stale`) and `process` share, so
     the fingerprint the sweep compares is the one `process` stored."""
@@ -619,7 +732,8 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
         bd_due = wanted and not held.get("bd")
         mw_due = _mw_due(held, words)
         way_due = _way_due(held)
-        if floor_same and not older and not bd_due and not mw_due and not way_due:
+        terms_due = _terms_due(rules, role, held, text)
+        if floor_same and not older and not bd_due and not mw_due and not way_due and not terms_due:
             return Outcome(WAITS if held.get("state") == PENDING else CLEAR)
         # Only the pay floor changed, or the step reads more than it did when it read this role (a newer reader, or the
         # dial on whether the job leads business development, set after it was read, or the way of working never
@@ -629,7 +743,7 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
         if (prepared.standing if prepared else await placement.one(
                 session, role.owner, role, placement.Purpose.GATES)).held:
             return Outcome(LEFT)
-        found = prepared.found if prepared else _with_main_work(_extract(role, text), role, text, words)
+        found = prepared.found if prepared else _read_in_code(role, text, rules)
         copy = prepared.copy if prepared else await cleansed.gate_copy_of(session, role.owner, role.id)
         posted = prepared.posted if prepared else await freshness.posted_of(session, role)
         # A read with no mark that the way was looked for (made before the mark, or stopped before its asks) asks the
@@ -642,7 +756,7 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
             answered = bool(haiku.get("answered")) and ASK_MODE in (haiku.get("asks") or [])
             asks = [] if answered else _way_asks(role, rules, text, copy)
             read = not asks and gating.silent_copy(copy)
-        stop = decide(role, rules, found, copy, posted, read)
+        stop = decide(role, rules, found, copy, posted, read, text)
         now = {"pay_floor": rules.gates.comp_floor, "reader": READER,
                "pay_gate": pay_mark(_subject(role, rules, found, copy, posted, read), rules)}
         if way_due and not asks:
@@ -654,6 +768,8 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
             now.update(_bd_catch_up(role, rules, held, found, text, now.get("facts") or kept))
         if mw_due:
             now.update(_mw_catch_up(role, rules, {**held, **now}, found, text, now.get("facts") or kept))
+        if terms_due:
+            now.update(_terms_catch_up(role, rules, {**held, **now}, text, now.get("facts") or kept))
         if stop is None:
             if asks:  # the way is asked first: the role waits for a read of this alone, as for the dial on business
                 now.update(state=PENDING, at=_now().isoformat(), haiku=_haiku(asks, rules, role))
@@ -673,7 +789,7 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
     if (prepared.standing if prepared else await placement.one(
             session, role.owner, role, placement.Purpose.GATES)).held:
         return Outcome(LEFT)
-    found = prepared.found if prepared else _with_main_work(_extract(role, text), role, text, words)
+    found = prepared.found if prepared else _read_in_code(role, text, rules)
     changes = fill(role, found)
     fp = prepared.fp if prepared and prepared.fp and not changes else fingerprint(role, text)  # fill moves its columns
     copy = prepared.copy if prepared else await cleansed.gate_copy_of(session, role.owner, role.id)
@@ -682,7 +798,7 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
     # state is assumed (on site, `gating.way_assumed`) only once every reader is done: not while a read is to come.
     asks = _asks(role, rules, found, text, copy)
     reading_done = not asks and gating.silent_copy(copy)
-    stop = decide(role, rules, found, copy, posted, reading_done)
+    stop = decide(role, rules, found, copy, posted, reading_done, text)
     facts = {**_held_facts(role), **found.facts()}
     names = tuple(name for name, _ in changes)
     # `bd`: the role was read with the Leads business development dial on, so a role read with it off is read once more
@@ -690,7 +806,9 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
     # `way`: no ask is left (every one answered or none needed), and whether the copy was whole and said nothing of a
     # way: the mark `gating.facts_read` goes by, absent while an ask is still to be answered.
     # `mw`: the words of the owner's Main work list the role was read with, sorted (absent when the list is empty).
+    owed = [key for _, key, _ in terms_wanted(rules, role, text, found.facts())]
     floor_now = {"pay_floor": rules.gates.comp_floor, "bd": wanted, **({"mw": sorted(words)} if words else {}),
+                 **({"tm": sorted(owed)} if owed else {}),
                  "pay_gate": pay_mark(_subject(role, rules, found, copy, posted, reading_done), rules),
                  **({} if asks else {gating.FACTS_WAY: reading_done})}
     if stop is not None:
@@ -773,8 +891,7 @@ def _in_play_where(owner: str) -> tuple:
 
 def _mw_listed(rules: gating.Rules) -> bool:
     """Whether the owner has any Main work word at all (for any target role): with none, no in-play role is read."""
-    return any(g.kind == "job_fact" and g.fact == dials.MAIN_WORK and dials.values_of(g.value)
-               for g in rules.profile.gates.other)
+    return any(g.dial_fact == dials.MAIN_WORK and g.terms for g in rules.profile.gates.other)
 
 
 def _read_where(owner: str, in_play_too: bool = True):
@@ -795,13 +912,12 @@ async def _judged_texts(session: AsyncSession, owner: str, roles: list[Opportuni
     description is empty or a snippet) and only those that could be the fullest whole text: one under
     `cleansed.MIN_TEXT` characters has under that many bytes, which `octet_length` says without unpacking the text."""
     need = [r.id for r in roles if _reads_text(r) and posting_text.needs_postings(r)]
-    postings: dict[uuid.UUID, list[JobPosting]] = {}
+    wanted = set(need)
+    needing = {r.id: r for r in roles if r.id in wanted}
+    postings: dict[uuid.UUID, list[tuple[JobPosting, str]]] = {}
     for start in range(0, len(need), _POSTINGS_AT_ONCE):
-        for posting in await session.scalars(select(JobPosting).where(
-                JobPosting.owner == owner, JobPosting.opportunity_id.in_(need[start:start + _POSTINGS_AT_ONCE]),
-                func.octet_length(JobPosting.text) >= cleansed.MIN_TEXT)):
-            if posting.opportunity_id is not None:
-                postings.setdefault(posting.opportunity_id, []).append(posting)
+        postings |= await role_postings.of_roles_texts(
+            session, owner, [needing[i] for i in need[start:start + _POSTINGS_AT_ONCE]], at_least=cleansed.MIN_TEXT)
     await db.release_if_free(session)  # the loop below is CPU work: it runs without the writer turn
     pace, texts = _Pace(), {}
     for role in roles:
@@ -830,7 +946,7 @@ def _due(role: Opportunity, text: str, rules: gating.Rules, fp: str | None = Non
     return not (held.get("fp") and held["fp"] == (fp or fingerprint(role, text))
                 and held.get("pay_floor", 0) == rules.gates.comp_floor and held.get("reader", 1) >= READER
                 and (held.get("bd") or not bd_wanted(rules, role)) and not _mw_due(held, mw_words(rules, role))
-                and not _way_due(held))
+                and not _way_due(held) and not _terms_due(rules, role, held, text))
 
 
 async def stale(session: AsyncSession, owner: str, *, limit: int, rules: gating.Rules | None = None
@@ -898,13 +1014,15 @@ async def _prepare(session: AsyncSession, owner: str, due: list[Opportunity], te
     out: dict[uuid.UUID, Prepared] = {}
     for role in due:
         try:
-            found = _extract(role, texts[role.id])
+            currency = rules.gates.pay_currency if rules is not None else CURRENCY_DEFAULT
+            found = _extract(role, texts[role.id], currency)
             if rules is not None:
-                _with_main_work(found, role, texts[role.id], mw_words(rules, role))
+                _with_leads_bd(found, role, texts[role.id], rules)
+                _with_main_work(found, role, texts[role.id], rules)
             await pace.tick()
             copy = copies.get(role.id)
             if copy is not None and copy.text_clean:
-                _copy_bands(copy.text_clean)  # the gates ask for its pay ranges under the lock: worked out now
+                _copy_bands(copy.text_clean, currency)  # the gates ask for its pay ranges under the lock: done now
             out[role.id] = Prepared(found, copy, days[role.id], places[role.id], (fps or {}).get(role.id))
         except Exception:
             log.warning("the gate facts of role %s could not be read ahead", role.id, exc_info=True)
@@ -948,11 +1066,11 @@ async def _read_in_play(session: AsyncSession, owner: str, roles: list[Opportuni
         if not _mw_due(stored, words):
             continue
         text = texts[role.id]
-        found = _with_main_work(Extracted(), role, text, words)
+        found = _with_main_work(Extracted(), role, text, rules)
         now: dict = {"mw": sorted({*words, *(stored.get("mw") or [])})}
         if found.main_work is not None:
             now["facts"] = {**(stored.get("facts") or {}), "main_work": found.main_work.as_dict()}
-        elif _mw_asked(role, rules, found, text) and HAIKU_READS:
+        elif _mw_asked(role, rules, found, text) and small_model_reads(rules.profile.settings):
             now.update(haiku={"asks": [ASK_MW], "handed": 0, "mw": words}, mwq=MWQ)
         role.gate_facts = {**stored, **now}
         read += 1
@@ -1104,8 +1222,10 @@ async def stop_if_failed(session: AsyncSession, role: Opportunity, point: str, *
     if (await placement.one(session, role.owner, role, placement.Purpose.GATES)).held:
         return False
     rules = rules or await gating.rules(session, role.owner)
+    text = ((await posting_text.held(session, role)).text
+            if _reads_text(role) and any(g.kind == posting_terms.KIND for g in rules.profile.gates.other) else None)
     stop = decide(role, rules, copy=await cleansed.gate_copy_of(session, role.owner, role.id),
-                  posted=await freshness.posted_of(session, role))
+                  posted=await freshness.posted_of(session, role), text=text)
     if stop is None:
         return False
     held = _stored(role)
@@ -1124,7 +1244,7 @@ async def waiting(session: AsyncSession, owner: str, *, skip_leased: bool = Fals
     without the research, the breakdown of the score and the posting's text, which the caller who only picks and
     leases the roles never reads (`item` reads the text of the ones it shows); `analysis`, `description` and the others
     are then not loaded, and a caller that reads them loads them itself (a role's `session.refresh`)."""
-    if not ENABLED or not HAIKU_READS:
+    if not ENABLED or not small_model_reads((await profile_store.current(session, owner)).settings):
         return []
     moment = now or _now()
     query = select(Opportunity).where(
@@ -1173,19 +1293,31 @@ async def item(session: AsyncSession, role: Opportunity) -> dict:
     condition lines (never the whole posting). A role asked whether it leads business development carries the title and
     the sentences that speak of selling as `bd_lines`, and the header and condition lines only when something else is
     asked too."""
-    if "description" in sa_inspect(role).unloaded:  # a role `waiting(light=True)` gave: its text is read now
-        await session.refresh(role, ["description"])
+    if {"description", "text_posting_id"} & sa_inspect(role).unloaded:  # a role `waiting(light=True)` gave: read now
+        await session.refresh(role, ["description", "text_posting_id"])
     text = (await posting_text.held(session, role)).text
     asks = list((_stored(role).get("haiku") or {}).get("asks") or [])
     out = {"id": short_id(role), "kind": KIND, "title": role.title, "company": role.company,
            "held": {k: v for k, v in (("location", role.location), ("work_mode", role.move_type),
                                       ("pay", role.comp)) if v},
-           "asks": asks, "lines": posting_facts.lines_for(text) if any(a not in (ASK_BD, ASK_MW) for a in asks) else ""}
+           "asks": asks,
+           "lines": posting_facts.lines_for(text) if any(a not in (ASK_BD, ASK_MW, ASK_TERMS) for a in asks) else ""}
+    rules = await gating.rules(session, role.owner) if {ASK_BD, ASK_MW, ASK_TERMS} & set(asks) else None
     if ASK_BD in asks:
-        out["bd_lines"] = posting_facts.bd_lines(text, role.title)
+        scoped, title = dial_scope(rules, role, dials.LEADS_BD, text)
+        out["bd_lines"] = posting_facts.bd_lines(scoped, title, bd_terms(rules, role))
+    if ASK_TERMS in asks and rules is not None:
+        out["terms_lines"] = [
+            {"key": key, "part": posting_terms.name_of(gate.part), "terms": list(gate.terms),
+             "lines": posting_terms.lines_for_read(found)}
+            for gate, key, found in terms_wanted(rules, role, text, _stored(role).get("facts"))]
+        out["terms_question"] = ("For each entry of terms_lines: do its lines really say the job has or asks what its "
+                                 "terms name (not a negation, an aside or another sense of the word)? Answer yes or "
+                                 "no, and for yes quote the one line, word for word, under facts.terms[key].")
     if ASK_MW in asks:
         words = list((_stored(role).get("haiku") or {}).get("mw") or [])
-        out["mw_lines"] = posting_facts.main_work_lines(text, role.title, words)
+        scoped, title = dial_scope(rules, role, dials.MAIN_WORK, text)
+        out["mw_lines"] = posting_facts.main_work_lines(scoped, title, words)
         out["mw_words"] = words
     return out
 
@@ -1261,8 +1393,32 @@ def _main_work_fact(raw, text: str, title: str | None, words: list[str], problem
     return Found(word, quote[:posting_facts.QUOTE_CHARS], HAIKU)
 
 
+def _terms_fact(raw, text: str, terms: list[str], problems: list[str], key: str,
+                sent: str | None = None) -> Found | None:
+    """The answer to "do these lines really say it" a session sent for a terms gate, if it stands. `yes` stands only on
+    a quote that is in the posting, holds one of the gate's terms and is (or lies within) one of the matching sentences
+    of the gate's part that were sent (`sent`, one per line; a quote from another part is no answer); without one it is
+    dropped and named in `problems`.
+    `no` is kept. Anything else is no fact."""
+    if not isinstance(raw, dict):
+        return None
+    value = " ".join(str(raw.get("value") or "").split()).lower().strip(" .")
+    quote = " ".join(str(raw.get("quote") or "").split())
+    if value == posting_terms.NO:
+        return Found(posting_terms.NO, quote[:posting_facts.QUOTE_CHARS] if quote_in(text, quote) else "", HAIKU)
+    if value != posting_terms.YES:
+        return None
+    in_part = sent is None or any(quote_in(line, quote) for line in sent.splitlines())
+    if not (quote_in(text, quote) and in_part and dials.title_hits(quote, ",".join(terms))):
+        problems.append(f"{ASK_TERMS}: the quote is not one of the sentences sent that holds a term, so the fact was "
+                        f"not kept ({key})")
+        return None
+    return Found(posting_terms.YES, quote[:posting_facts.QUOTE_CHARS], HAIKU)
+
+
 def read_answer(text: str, raw: dict, asked: list[str], problems: list[str], title: str | None = None,
-                mw: list[str] | None = None) -> Extracted:
+                mw: list[str] | None = None, terms: dict[str, list[str]] | None = None,
+                sent: dict[str, str] | None = None, currency: str = CURRENCY_DEFAULT) -> Extracted:
     """The facts a Haiku answer states that stand on a quote of the posting, read as code reads them: the way of working
     is one of remote, hybrid, onsite; the pay a line with a range code can read; the place a name; whether the job leads
     business development, yes or no (`_bd_fact`; `title` is the role's, which a quote may be of); which of the owner's
@@ -1282,9 +1438,10 @@ def read_answer(text: str, raw: dict, asked: list[str], problems: list[str], tit
         if names_a_town(place.value):
             found.place = place
     if ASK_PAY in asked and (pay := _fact(facts.get("pay"), text, problems, "pay")):
-        low, high = parse_comp_text(pay.quote, part_time=is_part_time(title, pay.quote))
+        low, high = parse_comp_text(pay.quote, part_time=is_part_time(title, pay.quote), currency=currency)
         if low and high and posting_facts.PAY_FLOOR <= high <= posting_facts.PAY_CEILING:
-            found.pay = Found(f"${low:,}-${high:,}" if low != high else f"${low:,}", pay.quote, HAIKU)
+            sign = sign_of(currency)
+            found.pay = Found(f"{sign}{low:,}-{sign}{high:,}" if low != high else f"{sign}{low:,}", pay.quote, HAIKU)
             found.bands = [(low, high, pay.quote)]
         else:
             problems.append("pay: the quote has no range the app can read as a year's pay")
@@ -1292,6 +1449,12 @@ def read_answer(text: str, raw: dict, asked: list[str], problems: list[str], tit
         found.leads_bd = _bd_fact(facts.get(ASK_BD), text, problems, title)
     if ASK_MW in asked:
         found.main_work = _main_work_fact(facts.get(ASK_MW), text, title, list(mw or []), problems)
+    if ASK_TERMS in asked:
+        said_terms = facts.get(ASK_TERMS)
+        for key, words in (terms or {}).items():
+            if isinstance(said_terms, dict) and (fact := _terms_fact(said_terms.get(key), text, words, problems, key,
+                                                                    (sent or {}).get(key, ""))):
+                found.terms[key] = fact
     return found
 
 
@@ -1317,7 +1480,13 @@ async def take_answers(session: AsyncSession, owner: str, answers: list[dict], s
         asked = list((_stored(role).get("haiku") or {}).get("asks") or [])
         local: list[str] = []
         asked_words = list((_stored(role).get("haiku") or {}).get("mw") or [])
-        found = read_answer(text, raw, asked, local, role.title, asked_words)
+        owed = ({key: list(gate.terms) for gate, key, _ in terms_wanted(rules, role, text, _stored(role).get("facts"))}
+                if ASK_TERMS in asked else {})
+        given = ({key: posting_terms.lines_for_read(found)
+                  for _, key, found in terms_wanted(rules, role, text, _stored(role).get("facts"))}
+                 if ASK_TERMS in asked else {})
+        found = read_answer(text, raw, asked, local, role.title, asked_words, owed, given,
+                            rules.gates.pay_currency)
         problems += [f"{key}: {p}" for p in local]
         if in_play(role):  # stored, never decided: no gate runs and the role keeps its stage
             held = _stored(role)
@@ -1339,7 +1508,7 @@ async def take_answers(session: AsyncSession, owner: str, answers: list[dict], s
         posted = await freshness.posted_of(session, role)
         # The Haiku read was the last reader: a way of working the posting still does not state is assumed on site.
         read = gating.silent_copy(copy)
-        stop = decide(role, rules, found, copy, posted, read)
+        stop = decide(role, rules, found, copy, posted, read, text)
         facts = {**(_stored(role).get("facts") or {}), **found.facts()}
         done = {**_stored(role), "fp": fingerprint(role, text), "at": _now().isoformat(), "state": SETTLED,
                 "facts": facts, "haiku": {**(_stored(role).get("haiku") or {}), "answered": _now().isoformat()},

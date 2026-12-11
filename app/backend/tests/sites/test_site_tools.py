@@ -25,7 +25,7 @@ from app.jobsearch.work import session_kinds
 from app.models.agent import AgentConnection
 from app.models.work import Notification, Task, TrailEvent
 from app.planengine.budget import AGENT_PAYLOAD_BUDGET_CHARS, payload_chars
-from app.sites import asks, projects
+from app.sites import asks, projects, unreadable
 from app.sites import tools as site_tools
 from app.sites.models import (
     Lesson,
@@ -120,12 +120,12 @@ def item(key: str) -> dict:
             "data": {"url": SITE_URL}}
 
 
-async def start() -> str:
+async def start(added_by: str = "app") -> str:
     """A project for the made-up site, started the way the night's mission starts one: the owner's site, then the
     project with its first planning task waiting for the scout."""
     async with db.session_factory()() as session:
         now = datetime.now(UTC)
-        site = Site(owner=OWNER, url=SITE_URL, kind="employer", created_at=now, added_by="app", turned_on_at=now)
+        site = Site(owner=OWNER, url=SITE_URL, kind="employer", created_at=now, added_by=added_by, turned_on_at=now)
         session.add(site)
         await session.flush()
         host = HOST.removeprefix("https://")
@@ -241,6 +241,43 @@ async def test_a_paused_stopped_or_finished_project_is_nobodys_work_and_a_waitin
     assert escalated["ok"] is True
     async with db.session_factory()() as session:
         assert await site_tools.free(session, OWNER) == [], "it waits for the owner, not for the scout"
+
+
+async def test_no_site_session_is_offered_while_reading_is_paused_unless_the_owner_started_it(js, monkeypatch):
+    from app.jobsearch.fetch import light_check
+    from app.jobsearch.pool import core as pool
+
+    await start()
+    monkeypatch.setattr(light_check, "on", True)
+    light_check.reset()
+    async with db.session_factory()() as session:
+        assert await site_tools.free(session, OWNER), "not paused: offered as before"
+    monkeypatch.setattr(light_check, "_paused_at", 1.0)
+    assert light_check.paused()
+    async with db.session_factory()() as session:
+        assert await site_tools.free(session, OWNER) == [], "paused: a session would be told to stop at once"
+        await pool.facts.put(session, OWNER, pool.OWNER_ASKED + "site", datetime.now(UTC).isoformat())
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert await site_tools.free(session, OWNER), "the owner's Run now still returns the project"
+
+
+async def test_the_schedule_starts_no_site_project_while_reading_is_paused(js, monkeypatch):
+    from app.jobsearch.fetch import light_check
+    from app.sites import autostart
+
+    monkeypatch.setattr(light_check, "on", True)
+    light_check.reset()
+    async with db.session_factory()() as session:
+        now = datetime.now(UTC)
+        session.add(Site(owner=OWNER, url=SITE_URL, kind="employer", created_at=now, added_by="you", turned_on_at=now))
+        await session.commit()
+    async with db.session_factory()() as session:
+        monkeypatch.setattr(light_check, "_paused_at", 1.0)
+        assert await autostart.ensure_projects(session, OWNER, scheduled=True) == [], "paused: none is started"
+        monkeypatch.setattr(light_check, "_paused_at", None)
+        made = await autostart.ensure_projects(session, OWNER, by_switch=True)
+        assert len(made) == 1, "the pause over: the site gets its project"
 
 
 # --- task.next: the plan task -------------------------------------------------------------------------------------
@@ -472,6 +509,50 @@ async def test_skill_try_reads_the_site_once_and_says_what_came_back_and_keeps_n
     assert payload_chars(tried) < 2_000
 
 
+async def test_skill_try_reads_a_search_recipe_with_the_users_titles(js, door, monkeypatch):
+    """A recipe with a `{phrase}` blank was refused outright ("Search settings holds none") whatever was set."""
+    asked: list[str | None] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/jobs":
+            asked.append(request.url.params.get("q"))
+        return httpx.Response(200, json={"data": {"results": [_job(1), _job(2)]}})
+
+    _use(monkeypatch, handle)
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await session.commit()
+    pid = await start()
+    await plan(door, pid)
+    held = (await mcp_server.task_next(door, pid))["task"]
+    tried = await mcp_server.skill_try(door, held["task_id"], _recipe(params={"q": "{phrase}"}))
+    assert tried["ok"] is True and tried["count"] == 2 and tried["way"] == "search", tried
+    assert asked == ["Director of Programs"]
+    plain = await mcp_server.skill_try(door, held["task_id"], _recipe())
+    assert plain["way"] == "list"
+
+
+async def test_skill_try_trial_reads_ten_postings(js, door, monkeypatch):
+    """The trial reads 10 postings, not 3 (the owner, 2026-12-01: "reading 10 to make sure you've got it makes
+    sense."); the reply still lists only a few titles."""
+    rows = [_job(n) for n in range(1, 31)]
+    pages: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params.get("page", "1"))
+        if request.url.path == "/api/jobs":
+            pages.append(str(page))
+        return httpx.Response(200, json={"data": {"results": rows[(page - 1) * 4: page * 4]}})
+
+    _use(monkeypatch, handle)
+    pid = await start()
+    await plan(door, pid)
+    held = (await mcp_server.task_next(door, pid))["task"]
+    tried = await mcp_server.skill_try(door, held["task_id"], _recipe(page={"param": "page", "size": 4}))
+    assert tried["ok"] is True and tried["count"] >= 10 and pages == ["1", "2", "3"]
+    assert len(tried["titles"]) == site_tools.TRY_TITLES == 5
+
+
 async def test_skill_try_takes_a_recipe_whose_address_has_a_public_id_in_its_path_and_still_refuses_a_key_in_a_query(
         js, door, monkeypatch):
     _use(monkeypatch, _world(count=7))
@@ -528,6 +609,27 @@ async def test_skill_try_stops_at_a_site_that_asks_not_to_be_read_and_says_not_t
     assert "cannot_be_read" in refused["how_to_fix"] and "way round" in refused["how_to_fix"]
 
 
+@pytest.mark.parametrize("raised", [
+    polite.TurnLate("the turn of a site of system:x did not come in time"),
+    polite.Rested("the host is resting"),
+    polite.OwnConnectionDown("the app's own connection is down"),
+])
+async def test_skill_try_says_a_busy_resting_or_offline_app_is_not_the_site_refusing(js, door, monkeypatch, raised):
+    _use(monkeypatch, _world())
+
+    async def late(*_a, **_k):
+        raise raised
+
+    monkeypatch.setattr(site_tools.skills, "run_recipe", late)
+    pid = await start()
+    await plan(door, pid)
+    held = (await mcp_server.task_next(door, pid))["task"]
+    said = await mcp_server.skill_try(door, held["task_id"], _recipe())
+    assert said["ok"] is False and "asks not to be read" not in said["reason"]
+    assert "cannot_be_read" not in said["how_to_fix"] and "escalate" not in said["how_to_fix"]
+    assert "later" in said["how_to_fix"]
+
+
 async def test_skill_try_refuses_a_bad_recipe_a_browser_one_and_a_task_with_no_skill(js, door, monkeypatch):
     _use(monkeypatch, _world())
     pid = await start()
@@ -552,7 +654,7 @@ async def test_skill_try_refuses_a_bad_recipe_a_browser_one_and_a_task_with_no_s
 
 
 async def test_escalating_a_decision_makes_an_owner_ask_and_the_task_waits(js, door, asked):
-    pid = await start()
+    pid = await start("owner")
     task = (await mcp_server.task_next(door, pid))["task"]
     options = [{"id": "browser", "label": "Use a browser", "description": "Drive the page the way a person would."},
                {"id": "skip", "label": "Skip this site", "description": "Leave the site out."}]
@@ -563,7 +665,8 @@ async def test_escalating_a_decision_makes_an_owner_ask_and_the_task_waits(js, d
     assert len(asked) == 1
     ask = asked[0]
     assert ask["card"] == site_tools.ESCALATION_CARD == "escalation" and ask["key"].startswith("escalate-")
-    assert ask["title"].startswith("The listings only show in a browser")
+    assert ask["title"].endswith(": The listings only show in a browser. Should the app use one?")
+    assert ask["title"].split(":")[0] in ask["detail"] and SITE_URL in ask["detail"], "it names the site and address"
     assert [o["id"] for o in ask["options"]] == ["browser", "skip"] and ask["recommended"] == "skip"
     assert "Looked in: the page's source; its data requests." in ask["detail"]
     assert "If you don't answer" not in ask["detail"], "nothing is promised for a question nobody answers"
@@ -578,7 +681,7 @@ async def test_escalating_a_decision_makes_an_owner_ask_and_the_task_waits(js, d
 
 
 async def test_escalating_a_fact_or_a_step_needs_its_reason_and_where_the_scout_looked(js, door, asked):
-    pid = await start()
+    pid = await start("owner")
     task = (await mcp_server.task_next(door, pid))["task"]
     tid = task["task_id"]
     ask = mcp_server.task_escalate
@@ -605,12 +708,67 @@ async def test_escalating_a_fact_or_a_step_needs_its_reason_and_where_the_scout_
 
 
 async def test_the_default_ask_leaves_a_line_on_the_activity_page_that_needs_the_owner(js, door):
-    pid = await start()
+    pid = await start("owner")
     task = (await mcp_server.task_next(door, pid))["task"]
     await mcp_server.task_escalate(
         door, task["task_id"], "Is this the careers page?", ["the footer"], "only_you_know")
     events = [e.event for e in await rows(TrailEvent) if e.link_id == uuid.UUID(pid)]
     assert "task_escalated" in events and "owner_asked" in events
+
+
+async def test_a_question_on_a_site_the_app_found_is_never_asked_and_takes_the_recommended_option(js, door, asked):
+    """PRD 29.2 (the owner, 2026-11-26): the owner knows no more than the app about a site it found."""
+    pid = await start()
+    task = (await mcp_server.task_next(door, pid))["task"]
+    options = [{"id": "browser", "label": "Use a browser", "description": "Drive the page."},
+               {"id": "skip", "label": "Skip this site", "description": "Leave the site out."}]
+    reply = await mcp_server.task_escalate(
+        door, task["task_id"], "Should the app use a browser?", ["the page's source"], "only_you_decide",
+        options=options, recommended="skip")
+    assert reply["ok"] is True and "asked" not in reply and "recommended option (Skip this site)" in reply["answered"]
+    assert asked == [] and await rows(Task) == []
+    waiting = (await rows(PlanTask))[0]
+    assert waiting.status == PlanTaskStatus.todo
+    assert waiting.data["escalation"]["answer"] == {"option": "skip", "label": "Skip this site", "note": None}
+    assert (await rows(Site))[0].on is True and await rows(Notification) == []
+
+
+async def test_a_scout_that_escalates_the_same_task_again_after_the_app_answered_ends_the_project_and_the_site_goes_off(
+        js, door, asked):
+    """PRD 29.2: escalate, auto-answer, wake, escalate again would loop for ever with no owner to break it."""
+    pid = await start()
+    options = [{"id": "browser", "label": "Use a browser", "description": "Drive the page."},
+               {"id": "skip", "label": "Skip this site", "description": "Leave the site out."}]
+    task = (await mcp_server.task_next(door, pid))["task"]
+    first = await mcp_server.task_escalate(
+        door, task["task_id"], "Should the app use a browser?", ["the page's source"], "only_you_decide",
+        options=options, recommended="skip")
+    assert "answered" in first and (await rows(Site))[0].on is True
+    again = (await mcp_server.task_next(door, pid))["task"]
+    assert again["task_id"] == task["task_id"]
+    second = await mcp_server.task_escalate(
+        door, task["task_id"], "Should the app use a browser?", ["the page's source"], "only_you_decide",
+        options=options, recommended="skip")
+    assert second["site_turned_off"] is True
+    site = (await rows(Site))[0]
+    assert (site.on, site.off_by) == (False, "app")
+    assert (await rows(Project))[0].finished_at is not None
+    assert asked == [] and await rows(Notification) == []
+
+
+async def test_a_fact_only_a_person_knows_on_a_site_the_app_found_ends_the_project_and_switches_the_site_off(
+        js, door, asked):
+    """A project that needs a board address nobody can find: no question, no notification, the reason on the row."""
+    pid = await start()
+    task = (await mcp_server.task_next(door, pid))["task"]
+    reply = await mcp_server.task_escalate(
+        door, task["task_id"], "Which company's board should be read? Please give its full URL.",
+        ["the page's source"], "only_you_know")
+    assert reply["ok"] is True and reply["site_turned_off"] is True
+    assert asked == [] and await rows(Task) == [] and await rows(Notification) == []
+    site = (await rows(Site))[0]
+    assert (site.on, site.off_by, site.off_note) == (False, "app", unreadable.GAVE_UP)
+    assert (await rows(Project))[0].finished_at is not None
 
 
 # --- task.escalate: a site the server cannot read -----------------------------------------------------------------
@@ -844,3 +1002,124 @@ async def test_there_is_no_tool_that_writes_a_check_result_and_a_check_cannot_be
         assert refused["ok"] is False, refused
     after = (await rows(PlanTask, PlanTask.id == check.id))[0]
     assert after.findings == check.findings and after.status == check.status
+
+
+@pytest.mark.parametrize("raised", [polite.Stopped("the host was stopped earlier"),
+                                    polite.NotPublic("not a public address")])
+async def test_skill_try_says_a_stopped_host_or_an_unpublic_address_is_not_the_site_refusing(
+        js, door, monkeypatch, raised):
+    """Found in the 2026-12-01 code review (site-learning-04): `Stopped` (the app's own record) and `NotPublic` were
+    worded as the site asking not to be read, with the scout told to escalate `cannot_be_read`."""
+    _use(monkeypatch, _world())
+
+    async def own(*_a, **_k):
+        raise raised
+
+    monkeypatch.setattr(site_tools.skills, "run_recipe", own)
+    pid = await start()
+    await plan(door, pid)
+    held = (await mcp_server.task_next(door, pid))["task"]
+    said = await mcp_server.skill_try(door, held["task_id"], _recipe())
+    assert said["ok"] is False and "asks not to be read" not in said["reason"]
+    assert "cannot_be_read" not in said["how_to_fix"] and "escalate" not in said["how_to_fix"]
+
+
+# --- one contract: the shapes sent and the kinds the doors keep ----------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["page", "posting", "html_posting"])
+async def test_skill_try_refuses_a_kind_the_fetcher_cannot_run(js, door, monkeypatch, kind):
+    from tests.sites.test_recipe_shapes import NOT_RUN
+
+    made = _use(monkeypatch, _world())
+    pid = await start()
+    await plan(door, pid)
+    held = (await mcp_server.task_next(door, pid))["task"]
+    said = await mcp_server.skill_try(door, held["task_id"], NOT_RUN[kind])
+    assert said["ok"] is False and kind in said["reason"]
+    assert "list_page" in said["how_to_fix"] and "needs_browser" in said["how_to_fix"]
+    assert made == []
+
+
+@pytest.mark.parametrize("kind", ["page", "posting", "html_posting"])
+async def test_task_complete_keeps_no_recipe_the_fetcher_cannot_run(js, door, monkeypatch, kind):
+    from tests.sites.test_recipe_shapes import NOT_RUN
+
+    _use(monkeypatch, _world())
+    pid = await start()
+    await plan(door, pid, "a", "b")
+    held = (await mcp_server.task_next(door, pid))["task"]
+    said = await mcp_server.task_complete(door, held["task_id"], "done", "Read it", "4", recipe=NOT_RUN[kind])
+    assert said["ok"] is False and kind in said["reason"]
+    assert await rows(SiteSkill) == []
+    kept = await mcp_server.task_complete(door, held["task_id"], "done", "Read it", "4", recipe=_recipe())
+    assert kept["skill_version"] == 1
+
+
+async def test_refusal_names_every_problem_and_points_to_the_shapes(js, door, monkeypatch):
+    _use(monkeypatch, _world())
+    pid = await start()
+    await plan(door, pid)
+    held = (await mcp_server.task_next(door, pid))["task"]
+    said = await mcp_server.skill_try(
+        door, held["task_id"], _recipe(page={"param": "start", "size": 20}, method="PUT"))
+    assert said["ok"] is False
+    assert "page.param" in said["reason"] and "method" in said["reason"] and "; " in said["reason"]
+    assert "doc.read('site.skill')" in said["how_to_fix"] and "recipe_shapes" in said["how_to_fix"]
+
+
+# --- the stronger agent's review (PRD 29; `sites/oversight.py`) ------------------------------------------------------
+
+
+def _claimed(door, claim: str | None):
+    """The scout's context for a session that was started with a claim (`X-Claim`)."""
+    return SimpleNamespace(headers={**door.headers, **({"x-claim": claim} if claim else {})})
+
+
+async def _mark_review(task_id: str, claim: str | None = "claim-1", status=PlanTaskStatus.in_progress) -> None:
+    """The Act task becomes the stronger agent's review, as the round's file makes it (`loop._create_act_task`)."""
+    async with db.session_factory()() as session:
+        task = await session.get(PlanTask, uuid.UUID(task_id))
+        task.data = {**(task.data or {}), "oversight": {"causes": ["Postings with no title"],
+                                                         "model": "claude-opus-5-5", "claim": claim}}
+        task.status = status
+        if status == PlanTaskStatus.todo:
+            task.checked_out_by = None
+        await session.commit()
+
+
+async def test_act_complete_of_an_ordinary_act_does_not_end_the_session(js, door, monkeypatch):
+    pid, act = await _to_act(door, monkeypatch, "list")
+    ordinary = await mcp_server.act_complete(door, pid, act["task_id"], SUMMARY)
+    assert ordinary["ok"] is True and "end_session" not in ordinary
+
+
+async def test_act_complete_of_a_review_act_ends_the_session(js, door, monkeypatch):
+    pid, act = await _to_act(door, monkeypatch, "list")
+    await _mark_review(act["task_id"])
+    review = await mcp_server.act_complete(_claimed(door, "claim-1"), pid, act["task_id"], SUMMARY)
+    assert review["ok"] is True and review["end_session"] is True
+
+
+async def test_skill_try_is_allowed_for_a_held_review_act_and_for_no_other_act(js, door, monkeypatch):
+    pid, act = await _to_act(door, monkeypatch, "list")
+    refused = await mcp_server.skill_try(door, act["task_id"], _recipe())
+    assert refused["ok"] is False and "skill.try is for the item that builds the site's skill" in refused["reason"]
+    await _mark_review(act["task_id"])
+    tried = await mcp_server.skill_try(_claimed(door, "claim-1"), act["task_id"], _recipe())
+    assert tried["ok"] is True and tried["count"] == 4
+    assert await rows(SiteSkill, SiteSkill.version == 2) == [], "a try keeps nothing"
+
+
+async def test_the_review_is_refused_to_a_caller_without_its_claim_by_task_next_and_work_next(js, door, monkeypatch):
+    pid, act = await _to_act(door, monkeypatch, "list")
+    await _mark_review(act["task_id"], status=PlanTaskStatus.todo)
+    for caller in (door, _claimed(door, "another-claim")):
+        refused = await mcp_server.task_next(caller, pid)
+        assert refused["ok"] is False and refused["reason"] == "a stronger agent's review is for another session"
+        assert refused["how_to_fix"].startswith("stop"), "the usual session stops: nothing waits for it here"
+        assert (await mcp_server.work_next(caller))["projects"] == []
+    own = _claimed(door, "claim-1")
+    assert [w["waiting"] for w in (await mcp_server.work_next(own))["projects"]] == [["act"]]
+    taken = await mcp_server.task_next(own, pid)
+    assert taken["ok"] is True and taken["task"]["task_id"] == act["task_id"]

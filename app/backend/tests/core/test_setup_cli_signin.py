@@ -583,3 +583,40 @@ def test_a_child_that_ends_without_a_token_shows_the_redacted_tail_of_its_screen
     err = capsys.readouterr().err
     assert "ended without a token" in err and "login failed" in err and "usual causes" in err
     assert secret not in err and "Z9Z9" not in err and "client_id=abc" not in err
+
+
+# --- a rehearsal never signs in (the real-PC rehearsal runs with the real `claude` on the PC) -----------------------
+
+
+@pytest.fixture
+def rehearsal(monkeypatch):
+    monkeypatch.setenv("RESUMEBOT_REHEARSAL", "1")
+    monkeypatch.setattr(setup_cli, "find_claude", lambda: pytest.fail("claude was looked for in a rehearsal"))
+    monkeypatch.setattr(setup_cli.PLATFORM, "find_claude",
+                        lambda: pytest.fail("claude was looked for in a rehearsal"), raising=False)
+    monkeypatch.setattr(setup_cli, "_spawn_pty", lambda argv, env: pytest.fail("a sign-in was started in a rehearsal"))
+
+
+def test_a_rehearsal_with_a_seed_that_is_not_token_shaped_never_signs_in(data, target, rehearsal, capsys):
+    target.parent.mkdir()
+    target.write_text("dummy", encoding="utf-8")
+    assert run(data) == 1
+    assert "a rehearsal never signs in" in capsys.readouterr().err
+
+
+def test_a_rehearsal_with_no_token_file_never_signs_in(data, rehearsal, capsys):
+    assert run(data) == 1
+    assert "a rehearsal never signs in" in capsys.readouterr().err
+
+
+def test_a_rehearsal_never_signs_in_again_either(data, target, rehearsal, capsys):
+    target.parent.mkdir()
+    target.write_text(TOKEN, encoding="utf-8")
+    assert run(data, "--again") == 1
+    assert "a rehearsal never signs in" in capsys.readouterr().err
+
+
+def test_a_rehearsal_with_a_token_shaped_seed_is_already_signed_in(data, target, rehearsal):
+    target.parent.mkdir()
+    target.write_text(TOKEN, encoding="utf-8")
+    assert run(data) == 0

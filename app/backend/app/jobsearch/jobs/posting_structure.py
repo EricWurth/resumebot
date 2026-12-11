@@ -221,7 +221,7 @@ async def text_version(session: AsyncSession, role: Opportunity) -> tuple[str, b
     whole = (await posting_text.held(session, role)).text.strip()
     if whole:
         return whole, False
-    snippets = [t for t in ((p.text or "").strip() for p in await role_postings.of_role(session, role)) if t]
+    snippets = [t for t in (words for _, words in await role_postings.of_role_texts(session, role)) if t]
     return (max(snippets, key=len), True) if snippets else ("", False)
 
 

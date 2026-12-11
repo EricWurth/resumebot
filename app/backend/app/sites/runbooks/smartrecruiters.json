@@ -7,6 +7,8 @@
     "smartrecruiters.com"
   ],
   "order": 5,
+  "stop_scope": "board",
+  "public_api": true,
   "mail": {
     "kind": "system",
     "senders": [
@@ -129,11 +131,7 @@
     }
   },
   "flags": {
-    "probe_names": true
-  },
-  "probe": {
-    "url": "https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=1",
-    "present": "content",
-    "name": "content.0.company.name"
+    "posting_only": true,
+    "why_not": "robots.txt on its read address asks automated readers not to"
   }
 }

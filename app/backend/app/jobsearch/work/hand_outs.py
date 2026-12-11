@@ -25,12 +25,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import ColumnElement, delete, func, select
+from sqlalchemy import ColumnElement, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import db, program
+from app import db, night_log, program
+from app import settings as app_settings
 from app.jobsearch import as_read
-from app.jobsearch.models import HandOut
+from app.jobsearch.models import BrowserItem, HandOut
+from app.jobsearch.states import BrowserState
 from app.jobsearch.work import queue
 
 #: The kinds of session a claim is for, as `work.py` names them (the answer to an ask).
@@ -43,6 +45,10 @@ BROWSER_KINDS = (BROWSER_READER, PATHFINDER)
 
 #: How long a session has to take what was claimed for it before the items are free for another ask.
 LEASE = timedelta(minutes=2)
+#: How long a site claim a session has taken keeps its project from every other session after the last word heard from
+#: that session (`take` and each `alive` set it): a session that says nothing for this long is taken for gone, so a
+#: crashed one never blocks a project for good. A word of `ended` lets it go at once (docs/PRD.md 47.4).
+TAKEN_HOLD = timedelta(minutes=5)
 #: How many times a session may take an item and never answer it before the kind gives up on it (`take_next`).
 MAX_CLAIMS = 3
 #: How long the rows are kept after they lapse, or after the session took them (for a look at what happened).
@@ -133,6 +139,58 @@ async def runners_waiting(session: AsyncSession, owner: str, now: datetime | Non
     return {r for r in rows if r}
 
 
+async def held_taken(session: AsyncSession, owner: str, kind: str, now: datetime | None = None,
+                     *, except_session: str | None = None) -> set[str]:
+    """The ids of this kind a session has taken and still holds: its hold has not lapsed (`TAKEN_HOLD`), so the
+    session is taken for alive. Not another session's, except `except_session`'s own."""
+    query = select(HandOut.items).where(
+        HandOut.owner == owner, HandOut.kind == kind, HandOut.session_id.is_not(None),
+        HandOut.lease_until > _now(now))
+    if except_session:
+        query = query.where(HandOut.session_id != except_session[:80])
+    return {str(i) for items in await session.scalars(query) for i in items}
+
+
+async def held_taken_uuids(session: AsyncSession, owner: str, kind: str, now: datetime | None = None,
+                           *, except_session: str | None = None) -> set[uuid.UUID]:
+    """`held_taken`, for kinds whose items are rows with a uuid."""
+    return {k for i in await held_taken(session, owner, kind, now, except_session=except_session)
+            if (k := _id(i)) is not None}
+
+
+async def renew_taken(session: AsyncSession, owner: str, kind: str, session_id: str,
+                      now: datetime | None = None) -> None:
+    """The session said it is alive: what it took stays its own for another `TAKEN_HOLD`. A hold that lapsed while the
+    session was unheard (the engine restarted, the PC slept) is taken up again too, unless another live session has
+    taken that item since: then it stays lapsed."""
+    moment = _now(now)
+    key = session_id[:80]
+    rows = (await session.scalars(select(HandOut).where(
+        HandOut.owner == owner, HandOut.kind == kind, HandOut.session_id == key))).all()
+    if not rows:
+        return
+    others = await held_taken(session, owner, kind, moment, except_session=key)
+    with queue.exempt("the hold of a taken claim is read as it is: nothing becomes available"):
+        for row in rows:
+            if row.lease_until > moment or not others.intersection(str(i) for i in row.items):
+                row.lease_until = moment + TAKEN_HOLD
+        await session.flush()
+
+
+async def end_taken(session: AsyncSession, owner: str, kind: str, session_id: str,
+                    now: datetime | None = None) -> bool:
+    """The session ended: what it took is free for the next ask at once. True when it held something."""
+    moment = _now(now)
+    done = await session.execute(update(HandOut).where(
+        HandOut.owner == owner, HandOut.kind == kind, HandOut.session_id == session_id[:80],
+        HandOut.lease_until > moment).values(lease_until=moment))
+    freed = bool(done.rowcount)  # pyright: ignore[reportAttributeAccessIssue]
+    if freed:  # work of the kind is waiting for a session again
+        queue.post(session, owner, queue.ready(kind), [""], cause="core:hand_outs.end_taken")
+        queue.post(session, owner, queue.POOL_OWED, [""], cause="core:hand_outs.end_taken")
+    return freed
+
+
 async def release(session: AsyncSession, owner: str, claim_id: object) -> bool:
     """Give back a claim nobody took (its command did not reach the runner): the items are free for the next ask at
     once, not when the lease lapses. A claim a session has taken stays."""
@@ -155,14 +213,69 @@ async def claim(session: AsyncSession, owner: str, kind: str, ids: Iterable[obje
     answer are one transaction. None when the kind is being claimed by another ask now (`lock`) or `ids` is empty. The
     caller has taken `lock` and read `held` before it chose the ids."""
     ids = [str(i) for i in ids]
+    moment = _now(now)
+    if app_settings.settings.debug and ids:  # before the held items are dropped: the line names the attempt
+        await _note_double_claim(session, owner, kind, ids, runner, moment)
+    if kind in BROWSER_KINDS and ids:
+        ids = await _not_held(session, owner, ids, moment)
     if not ids:
         return None
-    moment = _now(now)
     row = HandOut(owner=owner, kind=kind, items=ids, runner=runner[:80] if runner else None,
                   created_at=moment, lease_until=moment + LEASE)
     session.add(row)
     await session.flush()
     return row
+
+
+async def _not_held(session: AsyncSession, owner: str, ids: list[str], moment: datetime) -> list[str]:
+    """`ids` less the browser items another claim already names (a claim no session has taken, within its lease) and
+    the ones a worker holds leased: the claim is made under the kind's lock, but the walk that chose the items read
+    before it, the lock is the kind's own while both browser kinds share the items, and another ask, a session or the
+    code worker may have taken one since. A session started for a held item finds nothing and ends empty (the owner,
+    2026-12-08, bug hunt; docs/PRD.md 47.2)."""
+    keys = {k: i for i in ids if (k := _id(i)) is not None}
+    held = {str(i) for i in await held_of_kinds(session, owner, BROWSER_KINDS, moment)}
+    leased = {str(i) for i in (await session.scalars(select(BrowserItem.id).where(
+        BrowserItem.id.in_(list(keys)), BrowserItem.state == BrowserState.LEASED))).all()} if keys else set()
+    return [i for i in ids if i not in held and i not in leased]
+
+
+#: How far back a claim a session already took still counts as "another claim names the item" in the debug line.
+DOUBLE_LOOKBACK = timedelta(minutes=10)
+
+
+async def _note_double_claim(session: AsyncSession, owner: str, kind: str, ids: list[str], runner: str | None,
+                             moment: datetime) -> None:
+    """Debug mode only, log only (it changes nothing and never raises): one night line per claim, live or taken a
+    moment ago, that already names an item this claim names, with both claims' ids, creation times, runners and kinds
+    and the shared item ids. It is how a double claim of one item is found (the protocol makes one impossible). An item
+    of the browser's kinds that the earlier claim no longer holds (returned by a pace return or a code hold, handed
+    back, settled: it is not leased) is claimed afresh as it should be, and is no double claim (2026-12-06). It runs
+    before `_not_held` drops the held browser items (2.58.5), so the line names the path that tried a double claim,
+    which the claim then leaves out."""
+    try:
+        others = (await session.execute(select(HandOut).where(
+            HandOut.owner == owner, HandOut.created_at > moment - DOUBLE_LOOKBACK,
+            (HandOut.session_id.is_not(None)) | (HandOut.lease_until > moment)))).scalars().all()
+        for other in others:
+            shared = sorted(set(map(str, other.items)) & set(ids))
+            if shared and other.session_id is not None and other.kind in BROWSER_KINDS:
+                keys = [k for k in map(_id, shared) if k is not None]
+                leased = {str(i) for i in (await session.scalars(select(BrowserItem.id).where(
+                    BrowserItem.id.in_(keys), BrowserItem.state == BrowserState.LEASED))).all()}
+                shared = [i for i in shared if i in leased]
+            if shared:
+                night_log.emit(
+                    "claims", "double", other=str(other.id), other_created=_stamp(other.created_at),
+                    other_runner=other.runner or "-", other_kind=other.kind,
+                    other_state="taken" if other.session_id else "live", kind=kind, runner=runner or "-",
+                    now=_stamp(moment), items=",".join(shared))
+    except Exception:  # a log that fails says nothing
+        return
+
+
+def _stamp(at: datetime | None) -> str:
+    return at.isoformat() if at else "-"
 
 
 async def take(session: AsyncSession, owner: str, kind: str, claim_id: object, session_id: str | None,
@@ -180,7 +293,12 @@ async def take(session: AsyncSession, owner: str, kind: str, claim_id: object, s
         return None
     if row.session_id is not None:
         return list(row.items) if row.session_id == (session_id or "")[:80] else None
+    lapsed = await session.scalar(select(HandOut.id).where(HandOut.id == key, HandOut.lease_until <= moment))
+    if lapsed is not None:
+        return None  # lapsed untaken: the items may be claimed afresh; the housekeeping tidies the row (`expire`)
     row.session_id, row.taken_at = (session_id or "")[:80] or "-", moment
+    if kind == SITE:  # a taken site claim holds its project while the session lives (`TAKEN_HOLD`)
+        row.lease_until = moment + TAKEN_HOLD
     await session.flush()
     return list(row.items)
 
@@ -260,22 +378,34 @@ async def take_next[Row](session: AsyncSession, owner: str, kind: str, lines: Se
     return []
 
 
+def _lapsed(owner: str, moment: datetime) -> ColumnElement[bool]:
+    return (HandOut.owner == owner) & HandOut.session_id.is_(None) & (HandOut.lease_until < moment - KEEP_LAPSED)
+
+
+def _taken(owner: str, moment: datetime) -> ColumnElement[bool]:
+    return (HandOut.owner == owner) & HandOut.session_id.is_not(None) & (HandOut.taken_at < moment - KEEP_TAKEN)
+
+
+async def owed(session: AsyncSession, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire` has a claim to remove (a read)."""
+    moment = _now(now)
+    return await session.scalar(select(HandOut.id).where(_lapsed(owner, moment) | _taken(owner, moment)).limit(1)
+                                ) is not None
+
+
 async def expire(session: AsyncSession, owner: str, now: datetime | None = None) -> int:
     """Remove the claims nobody took (an hour after they lapsed) and the ones taken (a day after). A lapsed claim
-    already holds nothing back: `held` reads the lease. Returns how many rows went."""
+    already holds nothing back: `held` reads the lease. Returns how many rows went. Only the claims nobody took are
+    lapses (the silent figure `claims_lapsed`): a taken claim is tidied as a matter of course, counting for nothing."""
     moment = _now(now)
     with queue.exempt("a lapsed claim already holds nothing back (`held` reads the lease): the rows are only tidied"):
-        gone = await session.execute(delete(HandOut).where(
-            HandOut.owner == owner,
-            (HandOut.session_id.is_(None) & (HandOut.lease_until < moment - KEEP_LAPSED))
-            | (HandOut.session_id.is_not(None) & (HandOut.taken_at < moment - KEEP_TAKEN))))
-    return int(gone.rowcount or 0)  # pyright: ignore[reportAttributeAccessIssue]
+        lapsed = await session.execute(delete(HandOut).where(_lapsed(owner, moment)))
+        tidied = await session.execute(delete(HandOut).where(_taken(owner, moment)))
+    from app.jobsearch.figures import silent  # late: the figures read the work's modules
 
-
-async def count(session: AsyncSession, owner: str, kind: str | None = None) -> int:
-    """How many claims are on record (a look for the tests and the housekeeping log)."""
-    q = select(func.count(HandOut.id)).where(HandOut.owner == owner)
-    return int(await session.scalar(q.where(HandOut.kind == kind) if kind else q) or 0)
+    nobody_took = int(lapsed.rowcount or 0)  # pyright: ignore[reportAttributeAccessIssue]
+    silent.note("claims_lapsed", nobody_took)
+    return nobody_took + int(tidied.rowcount or 0)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 # --- the lease of a batch on the row it was handed from ---------------------------------------------------------------

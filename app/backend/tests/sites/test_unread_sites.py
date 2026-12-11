@@ -139,15 +139,16 @@ async def test_a_careers_page_the_server_is_refused_sends_the_site_to_the_browse
         assert [e.name for e in await where.watched_employers(session, OWNER)] == ["Plain Co"]
         assert [s.id for s in await session.scalars(autostart.start_queue(OWNER))] == [plain.id]
         employer = await employers.find(session, OWNER, "Blocked Co")
-        assert employer.fetch_kind == "refused"
+        assert employer.fetch_kind == "careers_page"  # a site's own 403 settles it only until the host's pause ends
         assert employer.fetch_note == "careers page: couldn't be read (blocked.example.test refused the request (403))"
-        # the next night asks neither of them anything, and a site the owner puts back to the server is not handed over
-        # again: it was refused once and that is on the employer
+        # the next night asks the robots.txt refusal nothing, and the 403's page only once the host's pause has ended
+        # (the owner, 2026-12-07; this test keeps no host stops, so the pause is not in force): refused again, a site
+        # the owner put back to the server is handed over again, and a robots.txt refusal is not asked at all
         seen.clear()
         await where.set_read_by(session, OWNER, blocked.id, BY_APP)
         await actions.resolve_links(session, None, {"owner": OWNER})
-        assert "blocked.example.test" not in seen and "rules.example.test" not in seen
-        assert (await _row(session, blocked))["read_by"] == "app"
+        assert "rules.example.test" not in seen and seen.count("blocked.example.test") == 1, seen
+        assert (await _row(session, blocked))["read_by"] == "browser"
 
 
 async def test_a_site_is_handed_over_only_while_it_is_on_and_read_by_the_app(js):

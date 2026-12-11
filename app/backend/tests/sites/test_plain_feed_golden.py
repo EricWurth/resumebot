@@ -43,10 +43,10 @@ def of(link: str) -> Address:
     return found
 
 
-# --- a feed answered page by page, with a posting's own answer and a probe ----------------------------------------
+# --- a feed answered page by page, with a posting's own answer ----------------------------------------
 
 PAGED = runbook(
-    "example_paged", 90, flags={"probe_names": True},
+    "example_paged", 90,
     address={
         "board": [
             {"host": r"jobs\.example\.test", "path": r"(?P<slug>[^/]+)(?:/(?s:.*))?",
@@ -77,8 +77,7 @@ PAGED = runbook(
                    "fields": {"text": {"blocks": [{"at": "sections.job", "heading": "title", "body": "text"},
                                                   {"at": "sections.you", "heading": "title", "body": "text"}]},
                               "posted": "first_on", "apply_url": "apply"}},
-    },
-    probe={"url": "https://api.example.test/{slug}/roles?size=1", "present": "roles", "name": "roles.0.employer"})
+    })
 
 ROLE = {"id": 41, "name": "Planner", "where": {"label": None, "city": "Oslo", "region": None, "country": "no",
                                                 "remote": False, "hybrid": True},
@@ -151,29 +150,12 @@ async def test_a_postings_own_answer_gives_its_text_date_and_apply_address_and_a
                                             {"ext_id": bad})
 
 
-@pytest.mark.parametrize(("answer", "expected"), [
-    ({"roles": [{"employer": "Acme Ltd"}]}, "Acme Ltd"), ({"roles": [{"id": 1}]}, None)])
-async def test_a_feed_with_a_board_by_that_name_says_so_and_names_its_employer_when_it_can(answer, expected):
-    seen: list[httpx.Request] = []
-    found = await adapter_for(PAGED).probe(fetcher(lambda r: httpx.Response(200, json=answer), seen), "acme")
-    assert found is not None and found.name == expected and "acme" in str(seen[0].url)
-
-
-@pytest.mark.parametrize("reply", [
-    httpx.Response(200, json={"roles": []}), httpx.Response(200, json={}), httpx.Response(200, json=["x"]),
-    httpx.Response(404, json={"roles": [{"employer": "x"}]}), httpx.Response(200, text="<html>"),
-    httpx.Response(403)])
-async def test_a_feed_with_no_board_by_that_name_or_one_that_refuses_gives_none(reply):
-    assert await adapter_for(PAGED).probe(fetcher(lambda r: reply), "nobody") is None
-
-
 def test_a_reader_has_only_what_its_runbook_gives_it_so_the_apps_questions_of_a_reader_are_answered_from_data():
     paged, page, whole = (type(adapter_for(r)) for r in (PAGED, PAGE, WHOLE))
     assert paged.posting is not Adapter.posting and paged.detail is not Adapter.detail
     assert paged.shaped is not System.shaped and paged.apply_page is not System.apply_page
-    assert paged.probe is not Adapter.probe
-    assert page.apply_page is System.apply_page and page.probe is Adapter.probe, "no rule, no feed to ask"
-    assert whole.posting is Adapter.posting and whole.shaped is System.shaped and whole.probe is Adapter.probe
+    assert page.apply_page is System.apply_page, "no rule, no feed to ask"
+    assert whole.posting is Adapter.posting and whole.shaped is System.shaped
     assert whole.detail is not Adapter.detail and whole.apply_page is System.apply_page
 
 
@@ -181,7 +163,7 @@ def test_a_runbook_with_a_feed_says_what_the_app_asks_of_a_reader_without_naming
     reader = adapter_for(PAGED)
     assert (reader.key, reader.name, reader.domains, reader.how) == ("example_paged", "Example Paged",
                                                                       ("example.test",), "feed")
-    assert (reader.needs, reader.probe_names, reader.places, reader.detail_is_item) == (("slug",), True, False, False)
+    assert (reader.needs, reader.places, reader.detail_is_item) == (("slug",), False, False)
 
 
 def test_a_feeds_addresses_are_the_runbooks_board_rules_the_posting_it_reads_and_the_pages_that_have_the_shape():

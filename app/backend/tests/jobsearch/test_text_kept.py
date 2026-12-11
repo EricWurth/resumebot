@@ -10,8 +10,10 @@ from sqlalchemy import select
 from app import db
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import JobPosting, Opportunity
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.research import analysis
 from tests.builders import analysis_setup, filtered_postings, findings, report_to_run, submit_findings
+from tests.jobsearch.text_layers import raw_texts
 from tests.support import EXAMPLE_SYSTEM, OWNER, POSTING_WORDS, load_profile
 
 SEEN = datetime(2026, 10, 8, 5, 0, tzinfo=UTC)
@@ -37,11 +39,9 @@ async def test_what_a_reader_read_is_never_kept_as_the_postings_text_or_the_role
     (docs/PRD.md 39.29): it fills the reader's answers and nothing it read is kept as text."""
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
-        await filtered_postings(session, 2, 0)
-        for posting in (await session.scalars(select(JobPosting).where(JobPosting.title == "Reader Role 1"))).all():
-            posting.text = None  # the board's list gave none and its page has not been fetched
+        await filtered_postings(session, 2, 0, texts=False)  # the board's list gave none, its page is not fetched
         for posting in (await session.scalars(select(JobPosting).where(JobPosting.title == "Reader Role 2"))).all():
-            posting.text = POSTING_WORDS  # its job system gave the whole posting (a snippet is none)
+            await raw_copies.keep_text(session, posting, POSTING_WORDS)  # its job system gave the whole posting
         started = await run.start_round(session, OWNER, started_by="manual")
         await session.commit()
         run_id = started.id
@@ -49,14 +49,16 @@ async def test_what_a_reader_read_is_never_kept_as_the_postings_text_or_the_role
     await report_to_run(run_id, [_read("Reader Role 1", description=PAGE),
                                  _read("Reader Role 2", description="A copy the reader did not need to send.")])
     posts = await _postings()
-    assert posts["Reader Role 1"].text is None and posts["Reader Role 1"].detail_at is None
-    assert posts["Reader Role 2"].text == POSTING_WORDS, "a posting that has its text keeps it"
+    held = await raw_texts(posts.values())
+    assert not held[posts["Reader Role 1"].ext_id] and posts["Reader Role 1"].detail_at is None
+    assert held[posts["Reader Role 2"].ext_id] == POSTING_WORDS, "a posting that has its text keeps it"
 
     await report_to_run(run_id, [], done=True)
     async with db.session_factory()() as session:
         roles = {r.title: r for r in (await session.scalars(select(Opportunity))).all()}
     assert roles["Reader Role 1"].description is None and roles["Reader Role 1"].description_at is None
-    assert roles["Reader Role 2"].description == POSTING_WORDS
+    assert roles["Reader Role 2"].description is None and roles["Reader Role 2"].text_posting_id is not None, (
+        "the role names the posting that holds the text")
 
 
 async def test_the_analysts_posting_text_is_kept_on_no_posting_of_the_role(js):
@@ -71,7 +73,8 @@ async def test_the_analysts_posting_text_is_kept_on_no_posting_of_the_role(js):
         await session.commit()
     assert (await submit_findings(findings(ids["Fabrikam"])))["taken"] is True
     posts = await _postings()
-    assert posts["Without"].text is None and posts["Without"].detail_at is None, "a summary is not the posting's text"
+    assert not (await raw_texts(posts.values()))["1"] and posts["Without"].detail_at is None, (
+        "a summary is not the posting's text")
 
 
 async def test_an_analyst_that_sends_no_posting_text_leaves_the_postings_as_they_were(js):
@@ -85,7 +88,7 @@ async def test_an_analyst_that_sends_no_posting_text_leaves_the_postings_as_they
         await analysis.start(session, OWNER, role)
         await session.commit()
     assert (await submit_findings(findings(ids["Fabrikam"], posting_text="")))["taken"] is True
-    assert (await _postings())["Without"].text is None
+    assert not (await raw_texts((await _postings()).values()))["1"]
 
 
 # --- a Boardone page's text is the board's copy, and the employer's takes its place (docs/PRD.md 48.14, 54) ----------

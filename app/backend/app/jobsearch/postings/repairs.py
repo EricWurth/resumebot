@@ -20,18 +20,15 @@ from app.jobsearch.fetch import polite
 from app.jobsearch.gating import gate_facts, stated_place
 from app.jobsearch.models import SOURCE_KIND_BOARD_COPY, JobPosting, Opportunity, is_board_copy, is_unnamed
 from app.jobsearch.postings import dates as posted_dates
+from app.jobsearch.postings import hold, role_postings, same_role, whole
 from app.jobsearch.postings import index as postings
-from app.jobsearch.postings import role_postings, same_role, whole
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import analysis, settle
 
 log = logging.getLogger(__name__)
 
 #: The most seconds the repair reads one role's page.
 FETCH_SECONDS = 40.0
-
-
-def _text(posting: JobPosting) -> str:
-    return (posting.text or "").strip()
 
 
 async def _dated(session: AsyncSession, role: Opportunity, text: str | None, read_at: datetime | None,
@@ -77,13 +74,15 @@ async def backfill_posted(session: AsyncSession, owner: str, *, dry_run: bool = 
             if row.posted is not None:
                 system[mark] = min(row.posted, system.get(mark, row.posted))
     with session.no_autoflush:
+        held = await posting_text.role_texts(session, roles)  # a role's own text, or its posting's copy
         for role in roles:
-            rows = await role_postings.of_role(session, role)
+            pairs = await role_postings.of_role_texts(session, role)
+            rows = [p for p, _ in pairs]
             before = sum(1 for p in rows if p.posted is not None)
             # The same job under another address (a posting without the page's language) holds the day.
             theirs = [system[m] for m in same_role.marks([role.source_url, role.url, role.apply_url]) if m in system]
-            candidates = [((role.description or "").strip(), role.description_at or role.created_at)]
-            candidates += [(_text(p), p.detail_at or p.first_seen) for p in rows]
+            candidates = [((held[role.id] or "").strip(), role.description_at or role.created_at)]
+            candidates += [(words, p.detail_at or p.first_seen) for p, words in pairs]
             for text, read_at in candidates:
                 posted_dates.apply(role, rows, text=text or None, system=min(theirs, default=None),
                                    read_at=read_at or datetime.now(UTC))
@@ -119,11 +118,12 @@ class Headered:
         return self.header_only + self.reanalysed
 
 
-def _page_read(role: Opportunity) -> bool:
-    """Whether a role's description is the text of its source read as a page (not a job system's own answer)."""
+def _page_read(role: Opportunity, own: str) -> bool:
+    """Whether a role's text (`own`: its description, or its posting's copy) is the text of its source read as a page
+    (not a job system's own answer)."""
     source = (role.source_url or "").strip()
     at = ats.parse(source)
-    return bool((role.description or "").strip() and role.sourced_at is not None and source
+    return bool(own.strip() and role.sourced_at is not None and source
                 and role.source_kind not in ("board", SOURCE_KIND_BOARD_COPY) and not is_board_copy(role)
                 and not (at and at.drawn))  # the board's copy is not a page of its source read
 
@@ -141,9 +141,10 @@ async def reextract_posting_header(session: AsyncSession, owner: str, *, dry_run
     (`settle.roles`). A changed description queues the research again (`_saved`). With `dry_run` the pages are read
     (politely) and the roles counted by what would happen, and nothing is changed. Services flush; the caller
     commits."""
-    roles = [r for r in (await session.scalars(select(Opportunity).where(
-        Opportunity.owner == owner, Opportunity.description.is_not(None)).order_by(Opportunity.id))).all()
-        if _page_read(r)]
+    having = list((await session.scalars(select(Opportunity).where(
+        Opportunity.owner == owner, posting_text.role_has_text_sql()).order_by(Opportunity.id))).all())
+    held = await posting_text.role_texts(session, having)
+    roles = [r for r in having if _page_read(r, held[r.id] or "")]
     out = Headered(candidates=len(roles))
     fetch = polite.make()
     try:
@@ -157,7 +158,7 @@ async def reextract_posting_header(session: AsyncSession, owner: str, *, dry_run
                 log.info("the header of role %s was not read", role.id, exc_info=True)
                 reading = postings.NOTHING
             text, facts = reading.text, reading.facts
-            old = (role.description or "").strip()
+            old = (await posting_text.own_text(session, role))
             if not text or len(text.strip()) <= len(old) or whole.too_long(text, "text"):
                 out.kept += 1
                 continue
@@ -167,12 +168,19 @@ async def reextract_posting_header(session: AsyncSession, owner: str, *, dry_run
                 out.reanalysed += not header_only
                 continue
             now = datetime.now(UTC)
-            for posting in await role_postings.of_role(session, role):
-                if _text(posting) == old:
-                    posting.text = text
-                    posting.detail_at = posting.detail_at if header_only else now
+            holder = None  # the posting whose copy holds the new text: the role names it (docs/PRD.md 58)
+            for posting, words in await role_postings.of_role_texts(session, role):
+                if words == old or posting.id == role.text_posting_id:  # it holds the text the role takes from it
+                    # a raw row and the copy that follows, in this turn; the role is settled here, not by the copy
+                    await hold.hold(session, posting, hold.plain("code:text"),
+                                    put=hold.Put(text, hold.KEEP if header_only else now), now=now, follow=False)
+                    if holder is None and await posting_text.holds_whole(session, posting):
+                        holder = posting
+            role.text_posting_id = None  # the role holds the text it was given, as its own or in its posting's copy
+            if holder is not None:
+                role.text_posting_id = holder.id
             if header_only:
-                role.description = text  # read at the same time as the description it holds: no research is stale
+                role.description = None if holder is not None else text  # read with the text it held: none is stale
                 stated_place.keep_facts(role, facts)
                 stated_place.fill(role, text)
                 await _dated(session, role, text, now, facts.get("posted"))  # the header was read now
@@ -180,7 +188,7 @@ async def reextract_posting_header(session: AsyncSession, owner: str, *, dry_run
                 await settle.roles(session, [role], cause="the posting's header was kept")
                 out.header_only += 1
                 continue
-            role.description, role.description_at = text, now
+            role.description, role.description_at = None if holder is not None else text, now
             await _dated(session, role, text, now, facts.get("posted"))
             await session.flush()
             await _saved(session, role)

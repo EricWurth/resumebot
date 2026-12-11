@@ -108,12 +108,17 @@ async def test_a_refresh_says_how_much_it_changed_and_a_paused_mission_changes_n
     await browser_world(resumed=False)
     await a_role_to_find()
     async with db.session_factory()() as session:
-        assert await browser_queue.refresh(session, DEFAULT_OWNER) == 0, "the mission is paused"
-    assert await items() == []
-    async with db.session_factory()() as session:
+        # Since 2.58.8 the queue is planned while either Read in your browser or Follow up is on (PRD 25.14a), so both
+        # are paused here for "a paused mission changes nothing".
         from app.jobsearch.missions import core as missions
         from app.jobsearch.missions import record
 
+        await missions.pause(session, await missions.get(session, DEFAULT_OWNER, record.FOLLOWUP), by="Tester")
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert await browser_queue.refresh(session, DEFAULT_OWNER) == 0, "the missions are paused"
+    assert await items() == []
+    async with db.session_factory()() as session:
         await missions.resume(session, await missions.get(session, DEFAULT_OWNER, record.BROWSER), by="Tester")
         await session.commit()
     async with db.session_factory()() as session:

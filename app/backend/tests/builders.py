@@ -50,6 +50,7 @@ from app.jobsearch.research import analysis, prioritize
 from app.jobsearch.work.door import Caller, caller
 from app.sites.models import Site
 from app.timeutil import owner_today
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import (
     DEFAULT_OWNER,
     EXAMPLE_SYSTEM,
@@ -151,6 +152,21 @@ def compose_reply(**over) -> dict:
     return {**reply, **over}
 
 
+def plan_reply(**over) -> dict:
+    """What the planner seat sends for the made-up documents: its working notes for one letter (the key duty, the claim,
+    one paragraph and the first step), every id one the made-up library holds."""
+    reply = {
+        "key_duty": "Run programs that people use across client engagements.",
+        "claim": {"text": "Builds programs that clients use.", "library": ["L001"], "master": ["b-risk"]},
+        "paragraphs": [{"duty": "Run a risk working group.", "block": "risk-a", "library": ["L001"],
+                        "master": ["b-risk"], "checkable": "The group met across client engagements."}],
+        "first_step": {"action": "A risk register for the first programs.", "from_block": "risk-a",
+                       "tried_with": "", "replaces": ""},
+        "left_out": [],
+    }
+    return {**reply, **over}
+
+
 #: The facts gate's answer when it finds nothing.
 FACTS_CLEAN = {"claims": [], "failures": [], "dismissed": []}
 
@@ -178,8 +194,8 @@ async def library_built(session, owner: str = OWNER, data: dict | None = None) -
 
 async def run_seats(replies: dict, owner: str = OWNER, *, most: int = 20) -> list[str]:
     """Answer every seat that waits, in the order the processes hand them out: each with `replies[element]` (a reply
-    dict, a function of the seat's system text that returns one, or a string sent as the raw reply text). Returns the
-    elements answered, in order."""
+    dict, a function of the seat's text (its system part, then its prompt, which holds the role's part) that returns
+    one, or a string sent as the raw reply text). Returns the elements answered, in order."""
     from app.jobsearch.writing import seats
 
     done: list[str] = []
@@ -191,8 +207,8 @@ async def run_seats(replies: dict, owner: str = OWNER, *, most: int = 20) -> lis
             return done
         async with db.session_factory()() as session:
             element = (await session.get(SeatRun, uuid.UUID(taken["id"]))).element
-            reply = replies[element]
-            reply = reply(taken["system"]) if callable(reply) else reply
+            reply = replies.get(element, plan_reply()) if element == "Plan" else replies[element]
+            reply = reply(taken["system"] + "\n\n" + taken["prompt"]) if callable(reply) else reply
             text = reply if isinstance(reply, str) else json.dumps(reply)
             await seats.answer(session, owner, taken["id"], {"text": text, "spend": {"cost_usd": 0.01}})
             await session.commit()
@@ -203,7 +219,7 @@ async def run_seats(replies: dict, owner: str = OWNER, *, most: int = 20) -> lis
 async def write_packet(**replies) -> list[str]:
     """Answer the seats of the packets waiting: by default a clean packet; `replies` replaces a seat's answer by its
     step's id."""
-    clean = {"Compose": compose_reply(), "Facts_1": FACTS_CLEAN}
+    clean = {"Plan": plan_reply(), "Compose": compose_reply(), "Facts_1": FACTS_CLEAN}
     return await run_seats({**clean, **replies})
 
 
@@ -253,7 +269,8 @@ async def analysis_setup(text: str | None = POSTING_WORDS) -> dict[str, Opportun
             rows[company] = role
         await session.flush()
         # The Haiku rank is what orders the reads (the owner, 2026-10-21): the same order as the fit, best first.
-        await rank_roles(session, {rows[c].id: rank for c, rank in (("Fabrikam", 80), ("Initech", 60), ("Hooli", 40))})
+        await rank_roles(session, {rows[c].id: rank for c, rank in (("Fabrikam", 80), ("Initech", 60), ("Hooli", 40))},
+                         text=False)  # the roles hold `text` or none, as asked: no description is made for them
         await session.commit()
         return {k: v.id for k, v in rows.items()}
 
@@ -417,11 +434,12 @@ async def mission_of(session, owner: str, key: str) -> Mission:
 
 
 async def browser_world(*, resumed: bool = True, settings: dict | None = None, extra_sites: bool = True,
-                        learned: bool = True) -> dict[str, uuid.UUID]:
+                        learned: bool = True, added_by: str = "app") -> dict[str, uuid.UUID]:
     """A profile with two target roles (and an old search plan nobody reads now), the mission (resumed unless told not),
     two sites to read in the browser (each with a recipe a learn run kept, unless `learned` is false), and three that
     are not that: one the app reads, one on the list to avoid and one switched off. Returns the sites' ids by host (the
-    three others by "app", "avoid" and "off")."""
+    three others by "app", "avoid" and "off"). `added_by` says who added the two browser sites: "app" (found) or "owner"
+    (added on Where to look: its map is the owner's, taken at any hour)."""
     criteria = {**PROFILE["criteria"], "search_plan": ["no longer read"],
                 "target_roles": [*PROFILE["criteria"]["target_roles"],
                                  {"id": "ops", "name": "Operations", "titles": ["Operations", "Program Operations"]}]}
@@ -434,12 +452,12 @@ async def browser_world(*, resumed: bool = True, settings: dict | None = None, e
             mission.settings = settings
         made = {
             ONE: Site(owner=DEFAULT_OWNER, url=f"https://www.{ONE}/jobs/", kind="job_board", label="Listings",
-                      read_by="browser", created_at=WORLD_NOW),
+                      read_by="browser", created_at=WORLD_NOW, added_by=added_by),
         }
         if extra_sites:
             later = WORLD_NOW + timedelta(minutes=1)  # the order they were added in
             made[TWO] = Site(owner=DEFAULT_OWNER, url=f"https://{TWO}/search", kind="job_board", read_by="browser",
-                             created_at=later)
+                             created_at=later, added_by=added_by)
             made["app"] = Site(owner=DEFAULT_OWNER, url="https://server-read.example.test/", kind="job_board",
                                created_at=later + timedelta(minutes=1))
             made["avoid"] = Site(owner=DEFAULT_OWNER, url="https://avoid.example.test/", kind="job_board",
@@ -548,21 +566,23 @@ async def items(**where) -> list[BrowserItem]:
 
 # --- the readers, the screen, a whole round ---
 
-async def filtered_postings(session, readers_n=3, titles_n=0, owner=OWNER):
-    """Postings through the filter: some headed for a reader, some for the title pass."""
+async def filtered_postings(session, readers_n=3, titles_n=0, owner=OWNER, *, texts=True):
+    """Postings through the filter: some headed for a reader, some for the title pass. Each holds its text (a raw row
+    and a cleansed copy) unless `texts` is False."""
     employer = await employers.find_or_make(session, owner, "Fabrikam")
     rows = []
     for kind, route, n in (("Reader", judged.READER, readers_n), ("Title", "titles", titles_n)):
         for i in range(1, n + 1):
             title = f"{kind} Role {i}"
-            rows.append(JobPosting(
+            rows.append(holding(JobPosting(
                 owner=owner, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=f"{kind}-{i}", company=employer.name,
                 title=title, match_key=match_key(employer.name, title), location="Remote", work_mode="remote",
-                url=f"https://jobs.example.test/{kind}-{i}", text=f"The whole posting for {title}.", route=route,
+                url=f"https://jobs.example.test/{kind}-{i}", route=route,
                 judged_by="titles" if route == judged.READER else None,  # a reader's posting a tab said yes to
-                first_seen=READ_NOW + timedelta(seconds=len(rows)), last_seen=READ_NOW, filtered_at=READ_NOW, links=[]))
+                first_seen=READ_NOW + timedelta(seconds=len(rows)), last_seen=READ_NOW, filtered_at=READ_NOW, links=[]),
+                f"The whole posting for {title}." if texts else None))
     session.add_all(rows)
-    await session.flush()
+    await enter_texts(session, *rows, now=READ_NOW)
 
 
 async def report_to_run(run_id, roles, done=False):
@@ -813,12 +833,21 @@ async def added_link_role(link: str) -> str:
 GATE_ZERO = (0, "Gate: pay is under the floor.\nA programs role at a bank.")
 
 
-async def rank_roles(session, ranks: dict, owner: str = OWNER) -> None:
+async def rank_roles(session, ranks: dict, owner: str = OWNER, *, text: bool = True) -> None:
     """Give each role a first-impression rank (a `js_role_ranks` row, 0 to 100) with the raw and cleansed copy the row
     needs: `ranks` maps a role id to its fit, or to `(fit, why)` for a rank with Haiku's lines of why (`GATE_ZERO` is
-    a gate zero's). What the board and the pipeline order the roles ahead by."""
+    a gate zero's). What the board and the pipeline order the roles ahead by. A rank counts only for a role whose
+    posting text the app holds (the owner, 2026-11-30, docs/PRD.md 24.24), so a role with none (and no read, and no
+    posting to hold it) is given a whole description first; `text=False` leaves it as it is (its rank is then
+    ignored)."""
     now = datetime.now(UTC)
     for role_id, rank in ranks.items():
+        if text:
+            held = await session.get(Opportunity, role_id)
+            if held is not None and held.analysis_state is None and not held.description and (
+                    held.text_posting_id is None) and await session.scalar(
+                    select(JobPosting.id).where(JobPosting.opportunity_id == role_id).limit(1)) is None:
+                held.description = POSTING_WORDS  # a role with a posting of its own keeps what that holds
         fit, why = rank if isinstance(rank, tuple) else (rank, "")
         raw = RawPosting(owner=owner, source_id=uuid.uuid4(), reader="legacy", kind="legacy", ext_id=str(role_id),
                          fetched_at=now, body=b"x", body_sha256=uuid.uuid4().hex + uuid.uuid4().hex, body_bytes=1,

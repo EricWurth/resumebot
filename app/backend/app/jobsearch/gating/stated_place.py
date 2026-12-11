@@ -107,6 +107,13 @@ def fills(held: str | None, work_mode: str | None, place: str | None) -> bool:
     return bool(held_towns) and held_towns < stated_towns
 
 
+def would_store(held: str | None, work_mode: str | None, place: str | None) -> bool:
+    """Whether `analysis.submit` puts the analyst's `place` on a role holding `held`: the role's place says nothing (a
+    count such as "2 Locations", "Multiple Locations", none) and the analyst's does, whatever the way of working, or
+    `fills`."""
+    return bool(place) and ((says_no_place(held) and not says_no_place(place)) or fills(held, work_mode, place))
+
+
 def fill(role: Opportunity, text: str | None) -> str | None:
     """Put the place the posting's text states (`stated`) on a role whose place names no town (`fills`). Returns the
     place put, or None when nothing changed."""
@@ -343,7 +350,8 @@ def problem(role: Opportunity, rules: gating.Rules, place: str | None, work_mode
     subject = _subject(role, rules, copy)
     mode = _mode_after(subject.work_mode, work_mode)
     labelled = stated(text)
-    where = next((p for p in (place, labelled) if fills(subject.location, mode, p)), None)
+    where = place if would_store(subject.location, mode, place) else (
+        labelled if fills(subject.location, mode, labelled) else None)
     if not undecided(role, rules, where, mode, copy):
         return None
     held = " · ".join(x for x in (subject.location, mode) if x) or "no place"

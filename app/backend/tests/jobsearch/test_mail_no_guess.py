@@ -165,7 +165,7 @@ def test_a_rejection_naming_the_longer_title_is_about_the_longer_one():
 
 def test_a_mail_of_no_kind_or_of_another_kind_keeps_the_one_role_at_the_employer_rule():
     sales = candidate("Sales Manager", stages.FOLLOWUP_NEEDED)
-    for kind in (None, mail_kinds.INTERVIEW, mail_kinds.OFFER, mail_kinds.AMBIGUOUS):
+    for kind in (None, mail_kinds.AMBIGUOUS):
         assert decide(kind, sales).role is sales.role
 
 

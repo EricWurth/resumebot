@@ -7,7 +7,7 @@ import rowOnFile from "./role-row.json";
 import type { BoardCard, PacketProgress } from "./types/pipeline";
 
 const KEYS: Record<keyof BoardCard, true> = {
-  id: true, title: true, company: true, status: true, status_label: true, fit_pct: true, score: true, next: true,
+  id: true, title: true, company: true, status: true, status_label: true, fit_pct: true, score: true, score_estimate: true, next: true,
   packet: true, opened_at: true, new: true, first_hours_bonus: true, favorite: true, favorited_at: true, work: true, pay: true,
   ask: true, age: true, ended_reason: true, ended_words: true, reason: true, url: true, apply_url: true, origin: true,
   employer_id: true,

@@ -8,7 +8,6 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.roster import SCOUT
-from app.inbox import service
 from app.jobsearch.actors import actor_name
 from app.jobsearch.models import SearchRun
 from app.trail import service as trail
@@ -80,21 +79,11 @@ async def search_finished(
 
 
 async def search_failed(session: AsyncSession, owner: str, run: SearchRun, why: str) -> None:
-    """A search ended badly: tell the owner, and ask the one thing they can decide (search again)."""
+    """A search ended badly. It raises nothing for the owner (the owner, 2026-11-26: judge whether a notification is
+    worth having at all): it is the app's own failure, nothing is theirs to decide, and the next scheduled search
+    starts anyway (a failed run is closed, so `start_round` finds none open). The trail line below records it. A
+    "Search again?" task raised before 2.35.2 still answers (`inbox/routes.py`)."""
     link = ("search_run", run.id)
-    await service.notify(
-        session, owner, key=f"search:{run.id}:failed", kind="search_failed", title="The scout couldn't finish a search",
-        body=why[:300], level="attention", link=link,
-    )
-    await service.raise_task(
-        session, owner, key=f"search:{run.id}:again", kind="search_failed", title="Search again?",
-        detail="The last search didn't finish, so nothing from it was kept.",
-        options=[
-            {"id": "search_again", "label": "Search again", "description": "Starts a new search now."},
-            {"id": "not_now", "label": "Not now"},
-        ],
-        recommended="search_again", link=link,
-    )
     await trail.record(
         session, owner, event="search_failed", actor="app", agent_slug=SCOUT, tier="needs_you", mark="off",
         sentence="The scout couldn't finish a search, so it was closed.", link=link, detail=why[:500],

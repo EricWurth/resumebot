@@ -5,8 +5,8 @@ that ship with the app, and the patterns carried over from before phrases were p
   whole words only, straight and curly apostrophes and quotes alike, a hyphen or a space alike, and the simple variants
   of each word (plural -s/-es/-ies, -ed, -ing). Every character of a phrase is escaped, so a phrase is never read as a
   pattern.
-- **The built-in checks** (`BUILT_IN`) are kinds of text rather than phrases, the same for every user and read-only.
-  Each has a plain-words name and the QA rule it backs.
+- **The built-in checks** (`BUILT_IN`) are kinds of text rather than phrases, the same for every user. Each has a
+  plain-words name and the QA rule it backs, and each is on until the owner switches it off (`Writing.built_in_off`).
 - **Legacy patterns** (`Writing.legacy_patterns`) are the owner's older entries that were regular expressions. They are
   enforced exactly as before until the owner places them.
 """
@@ -166,6 +166,13 @@ BUILT_IN: tuple[ShippedCheck, ...] = (
 )
 
 
+def built_in_on(writing) -> list[ShippedCheck]:
+    """The built-in checks that are on for this owner, in the app's order: all but the ones in `built_in_off`. An id the
+    app does not know switches nothing off."""
+    off = set(writing.built_in_off)
+    return [c for c in BUILT_IN if c.id not in off]
+
+
 def built_in_checks() -> list[dict]:
     """The checks that ship with the app, for the page: each one's name and the QA rule it backs."""
     return [{"id": c.id, "name": c.name, "rule": c.rule, "backs": c.backs} for c in BUILT_IN]
@@ -196,8 +203,9 @@ def find_matches(writing, texts: list[tuple[str, str]], *, built_in: bool = True
     check: where, what matched and which rule it was (the owner's phrase with its why, a legacy pattern, or the
     built-in check by name). `texts` is each piece of printed text with where it is.
 
-    `built_in=False` leaves out the four built-in text kinds and keeps the owner's phrases and the legacy patterns. It
-    is the one switch for text that is not a document a screener reads (a spoken answer says "years", and the checks
+    `built_in=False` leaves out the four built-in text kinds and keeps the owner's phrases and the legacy patterns. The
+    owner's own switches (`Writing.built_in_off`) leave out the kinds they turned off. `built_in` is the one switch
+    for text that is not a document a screener reads (a spoken answer says "years", and the checks
     on a coach's draft are not the resume's)."""
     found: list[Match] = []
     for rule in writing.banned:
@@ -217,7 +225,7 @@ def find_matches(writing, texts: list[tuple[str, str]], *, built_in: bool = True
             hit = _locate(pattern, text, where, rule.why or "never written")
             if hit:
                 found.append(hit)
-    for check in (BUILT_IN if built_in else ()):
+    for check in (built_in_on(writing) if built_in else ()):
         for where, text in texts:
             hit = _locate(check.pattern, text, where, f"checked automatically: {check.name}")
             if hit:

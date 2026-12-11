@@ -112,15 +112,14 @@ async def test_no_value_the_overlay_holds_can_lower_a_pace():
         assert fetch._every(HOST) == 7
 
 
-async def test_robots_txt_that_cannot_be_had_does_not_stop_an_added_host_and_still_stops_another():
+async def test_robots_txt_that_cannot_be_had_stops_neither_an_added_host_nor_another():
+    """Old: a 503 for robots.txt stopped a host that was not added. New (the owner, 2026-11-28): it stops no host."""
     added.replace({HOST: Added()})
     routes = {(h, "/robots.txt"): httpx.Response(503) for h in (HOST, OTHER)}
     routes |= {(h, "/jobs"): httpx.Response(200, text="ok") for h in (HOST, OTHER)}
     fetch = _fetcher(_site(routes))
     assert (await fetch.get(f"https://{HOST}/jobs")).text == "ok"
-    with pytest.raises(RobotsRefused) as caught:
-        await fetch.get(f"https://{OTHER}/jobs")
-    assert caught.value.unreachable
+    assert (await fetch.get(f"https://{OTHER}/jobs")).text == "ok"
 
 
 async def test_reading_an_added_host_never_goes_through_the_owners_exception():

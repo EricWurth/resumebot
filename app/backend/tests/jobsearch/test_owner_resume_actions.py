@@ -24,6 +24,7 @@ from app.jobsearch.models import (
     RawPosting,
 )
 from app.jobsearch.owner_actions import REGISTRY, resume_help, runner
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.profile import store as profile_store
 from app.models.work import TrailEvent
 from app.planengine.budget import REPLY_CEILING_CHARS, payload_chars
@@ -336,13 +337,15 @@ async def _posting(title: str, *, days: int = 0, text: str | None = BODY, compan
         n = await session.scalar(select(func.count()).select_from(JobPosting)) or 0
         post = JobPosting(
             owner=OWNER, employer_id=uuid.uuid4(), ats=EXAMPLE_SYSTEM, ext_id=f"p-{n}", company=company, title=title,
-            location="Remote", url=f"https://jobs.example.test/{n}", text=text, first_seen=WHEN - timedelta(days=days),
+            location="Remote", url=f"https://jobs.example.test/{n}", first_seen=WHEN - timedelta(days=days),
             last_seen=WHEN, closed_at=WHEN if closed else None,
             not_checked_at=WHEN if not_checked else None, target_role=target, filtered_by=screened,
             stop_gate="location" if screened else None, stop_gate_id="location" if screened else None,
             opportunity_id=role.id if role is not None else None, links=[])
         session.add(post)
         await session.flush()
+        if text and copy is None:  # the text the posting holds: its raw row and the cleansed copy that follows
+            await raw_copies.keep_text(session, post, text, WHEN)
         if copy is not None:
             raw = RawPosting(owner=OWNER, source_id=uuid.uuid4(), reader="scout", kind="item", ext_id=post.ext_id,
                              fetched_at=WHEN, body=b"x", body_sha256=f"{n:064x}", body_bytes=1)

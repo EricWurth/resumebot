@@ -4,6 +4,7 @@ hours or Claude's usage limit stop it; the finish time and Claude's usage limit 
 and leave the rest for the next; each search's finds go to the analyst before the next search starts. Everything is
 made up."""
 
+import asyncio
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -102,7 +103,7 @@ def test_every_count_limit_of_a_mission_takes_minus_one_and_nothing_else_below_z
 def test_the_defaults_a_new_install_starts_with_are_unchanged():
     assert missions.kind_of(missions.SCOUT).defaults == {
         "focus": "", "keep_target": 20, "max_sessions": 4, "finish_by": "06:45"}
-    assert missions.kind_of(missions.ANALYSE).defaults == {"target": -1, "finish_by": "06:45"}, (
+    assert missions.kind_of(missions.ANALYSE).defaults == {"target": -1, "finish_by": None}, (
         "no limit: the night runs until Needs Analysis is empty")
     assert missions.kind_of(missions.GO).defaults == {}, "Go has no done conditions: the day's number is a setting"
     assert missions.kind_of(missions.READ).defaults == {"details_per_night": 150}
@@ -162,13 +163,13 @@ async def test_descriptions_read_a_night_of_minus_one_reads_every_one(js, monkey
 
     async def fill(session, fetch, rows, now=None):
         seen.append(len(rows))
-        return len(rows)
+        return postings.DetailsTold(filled=len(rows))
 
     class Fetcher:
         async def close(self):
             return None
 
-    monkeypatch.setattr(postings, "fill_details", fill)
+    monkeypatch.setattr(postings, "fill_details_told", fill)
     monkeypatch.setattr(polite, "make", lambda *a, **k: Fetcher())
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
@@ -192,7 +193,7 @@ async def test_descriptions_are_read_in_slices_and_the_nights_time_stops_the_rea
         seen.append(len(rows))
         if len(seen) == out_of_time["after"]:
             fetch.deadline = time.monotonic() - 1  # the time runs out as this slice is read
-        return len(rows)
+        return postings.DetailsTold(filled=len(rows))
 
     class Fetcher:
         deadline = None
@@ -200,7 +201,7 @@ async def test_descriptions_are_read_in_slices_and_the_nights_time_stops_the_rea
         async def close(self):
             return None
 
-    monkeypatch.setattr(postings, "fill_details", fill)
+    monkeypatch.setattr(postings, "fill_details_told", fill)
     monkeypatch.setattr(polite, "make", lambda *a, **k: Fetcher())
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
@@ -218,6 +219,118 @@ async def test_descriptions_are_read_in_slices_and_the_nights_time_stops_the_rea
         out_of_time["after"] = 99  # the time does not run out
         assert await actions.read_descriptions(session, None, every) == {"filled": 2 * size + 10, "left": 0}
         assert seen == [size, size, 10]
+
+
+async def _own_site_rows(host: str, count: int) -> list[JobPosting]:
+    employer = uuid.uuid4()
+    return [JobPosting(
+        owner=OWNER, employer_id=employer, ats="own_site", ext_id=f"{host}-{i}", company="Fabrikam", title=f"Role {i}",
+        url=f"https://{host}/jobs/{i}", match_key=f"{host}|role {i}", route="titles", first_seen=NOW, last_seen=NOW,
+        filtered_at=NOW, links=[]) for i in range(count)]
+
+
+async def test_a_slow_group_does_not_hold_another_groups_next_slice(js, monkeypatch):
+    """Description reads go group by group, side by side (docs/PRD.md 28.17): a group still waiting out its pace on a
+    slice does not stop another group going on to its next slices."""
+    monkeypatch.setattr(actions, "DETAILS_AT_A_TIME", 2)
+    slow_released = asyncio.Event()
+    done_fast: list[str] = []
+
+    async def fill(session, fetch, rows, now=None, *, turn=None):
+        host = rows[0].url.split("/")[2]
+        if host == "slow.example":
+            await slow_released.wait()  # the group's long pace wait
+        else:
+            done_fast.append(host)
+            if len(done_fast) == 3:  # every slice of the fast group went through while the slow one waited
+                slow_released.set()
+        return postings.DetailsTold(filled=len(rows))
+
+    class Fetcher:
+        deadline = None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(postings, "fill_details_told", fill)
+    monkeypatch.setattr(polite, "make", lambda *a, **k: Fetcher())
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        session.add_all([*await _own_site_rows("slow.example", 3), *await _own_site_rows("fast.example", 6)])
+        await session.flush()
+        got = await asyncio.wait_for(
+            actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": -1}), timeout=10)
+    assert got == {"filled": 9, "left": 0}
+    assert done_fast == ["fast.example"] * 3
+
+
+async def test_a_group_goes_through_its_own_slices_one_at_a_time(js, monkeypatch):
+    """One request in flight per system: a group's next slice begins only when its last one is done."""
+    monkeypatch.setattr(actions, "DETAILS_AT_A_TIME", 2)
+    running: dict[str, int] = {}
+    most: dict[str, int] = {}
+
+    async def fill(session, fetch, rows, now=None, *, turn=None):
+        host = rows[0].url.split("/")[2]
+        running[host] = running.get(host, 0) + 1
+        most[host] = max(most.get(host, 0), running[host])
+        await asyncio.sleep(0)
+        running[host] -= 1
+        return postings.DetailsTold(filled=len(rows))
+
+    class Fetcher:
+        deadline = None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(postings, "fill_details_told", fill)
+    monkeypatch.setattr(polite, "make", lambda *a, **k: Fetcher())
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        session.add_all([*await _own_site_rows("one.example", 6), *await _own_site_rows("two.example", 6)])
+        await session.flush()
+        await actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": -1})
+    assert most == {"one.example": 1, "two.example": 1}
+
+
+async def test_a_failing_group_cancels_and_awaits_the_others_before_the_fetcher_closes(js, monkeypatch):
+    """One group's slice raising must not leave another group's read running while the fetcher closes and `texts.end`
+    is written: the other is cancelled and awaited first, and the error surfaces as before."""
+    monkeypatch.setattr(actions, "DETAILS_AT_A_TIME", 2)
+    events: list[str] = []
+    reading = asyncio.Event()
+
+    async def fill(session, fetch, rows, now=None, *, turn=None):
+        host = rows[0].url.split("/")[2]
+        if host == "bad.example":
+            await reading.wait()  # the other group is mid-read
+            raise RuntimeError("boom")
+        reading.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)  # cleanup that takes a turn
+            events.append("other-cancelled")
+            raise
+        return postings.DetailsTold(filled=len(rows))
+
+    class Fetcher:
+        deadline = None
+
+        async def close(self):
+            events.append("closed")
+
+    monkeypatch.setattr(postings, "fill_details_told", fill)
+    monkeypatch.setattr(polite, "make", lambda *a, **k: Fetcher())
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        session.add_all([*await _own_site_rows("bad.example", 2), *await _own_site_rows("good.example", 2)])
+        await session.flush()
+        with pytest.raises(RuntimeError, match="boom"):
+            await asyncio.wait_for(
+                actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": -1}), timeout=10)
+    assert events == ["other-cancelled", "closed"]
 
 
 # --- a scout night with no limit --------------------------------------------------------------------------------------
@@ -372,7 +485,8 @@ async def test_a_night_of_lookups_is_not_failed_when_its_searches_did_their_work
         assert await _the_scouts_search_ends(session, entry, asks=True, status="failed", summary="Stuck.") == 2
         await missions.advance(session, OWNER, scout, entry, False, datetime.now(UTC))
         assert entry.outcome == "done", "10 employers were answered for: the night did its work"
-        assert entry.summary.startswith("Reached 0 matches in 2 searches (0 new roles kept); the last search failed: ")
+        assert entry.summary.startswith(
+            "Handed over 12 employers to find job boards for, 10 answered, in 2 searches; the last search failed: ")
         assert len(entry.started["search_runs"]) == 2, "none is left to ask about"
 
 
@@ -497,7 +611,8 @@ async def test_the_finish_time_winds_down_the_open_search_keeping_the_roles_its_
         later = night.finish_moment(entry.started_at.replace(tzinfo=UTC), "06:45") + timedelta(minutes=1)
         assert await missions.advance(session, OWNER, scout, entry, False, later) == []
         assert entry.outcome == "done" and entry.started["stopped"] == "finish"
-        assert entry.summary == "Reached 0 matches in 1 search (2 new roles kept). Stopped: the finish time."
+        assert entry.summary == (
+            "Handed over no employers to find job boards for, in 1 search. Stopped: the finish time.")
         search = await session.get(SearchRun, search_id)
         assert search.status == "done" and search.counts["stopped"] == "finish" and search.counts["kept"] == 2
         assert "Stopped: the finish time. What it found was kept" in search.summary
@@ -513,7 +628,7 @@ async def test_claudes_usage_limit_ends_the_night_cleanly_keeping_what_was_found
         assert await missions.usage_limit_hit(session, OWNER, SAID) == 1
         entry = await session.get(MissionRun, entry_id)
         assert entry.outcome == "done" and entry.started["stopped"] == "usage"
-        assert entry.summary == ("Reached 0 matches in 1 search (2 new roles kept). "
+        assert entry.summary == ("Handed over no employers to find job boards for, in 1 search. "
                                  f"Claude said: \"{SAID}\". Stopped: Claude's usage limit.")
         assert missions.run_view(entry, missions.SCOUT)["stopped"] == "Claude's usage limit"
         search = await session.get(SearchRun, search_id)
@@ -745,7 +860,8 @@ async def test_the_scout_counts_only_the_roles_that_reached_ready_to_launch_as_i
         await tools.boards_reply(session, OWNER)  # the scout's session was handed the finds' employers, as it is asked
         assert await missions.advance(session, OWNER, scout, entry, False, datetime.now(UTC)) == []
         assert entry.outcome == "done" and entry.started["stopped"] == "searched"
-        assert entry.summary == "Reached 0 of 1 matches in 1 search (3 new roles kept). Stopped: every site searched."
+        assert entry.summary == ("Handed over 3 employers to find job boards for, 0 answered, in 1 search. "
+                                 "Stopped: every site searched.")
         (await _role(session, "Fabrikam")).status = NEEDS_DRAFTED  # the pipeline moved it up to Ready to Launch
         (await _role(session, "Initech")).status = stages.APPLIED
         await session.flush()

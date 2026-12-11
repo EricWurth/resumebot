@@ -61,7 +61,8 @@ async def _add(slug: str = "r1", **fields) -> uuid.UUID:
     async with db.session_factory()() as session:
         role = Opportunity(owner=OWNER, slug=slug, company=f"Co {slug}", title=f"Role {slug}", fit=3, origin="scout",
                            match_key=f"co {slug}|role {slug}", found=date(2026, 11, 4), source_kind="board",
-                           **{"status": stages.SECOND_IMPRESSION, **fields})
+                           **{"status": stages.SECOND_IMPRESSION,
+                              "apply_url": f"https://careers.example.test/open/{slug}", **fields})
         session.add(role)
         await session.flush()
         role_id = role.id
@@ -232,7 +233,7 @@ async def test_a_move_that_cannot_be_made_says_why_and_asks_the_engine_nothing(p
     assert engine.asked == []
 
 
-async def test_a_closed_role_is_moved_back_and_answered_with_no_ask(page_http, monkeypatch):
+async def test_a_closed_role_is_moved_back_and_the_engine_is_asked_for_its_gates(page_http, monkeypatch):
     role_id = await _add(status=stages.REJECTED)
     async with db.session_factory()() as session:  # no move records where it came from: it goes to First Impression
         await session.execute(update(StageMove).where(StageMove.role_id == role_id).values(from_status=None))
@@ -242,7 +243,8 @@ async def test_a_closed_role_is_moved_back_and_answered_with_no_ask(page_http, m
     assert reply.status_code == 200, reply.text
     assert reply.json()["status"] == stages.FIRST_IMPRESSION and "counts" in reply.json()
     assert imported == []
-    assert engine.asked == []
+    # The gates run again on the role at once (the owner, 2026-11-19), and they are the engine's: it is asked.
+    assert engine.asked == [("role.regate", {"role_id": str(role_id)}, role_routes.ROLE_WAIT_S)]
     refused = await page_http.post(f"/api/v1/roles/{await _add('r2')}/move-back")
     assert refused.status_code == 409
 

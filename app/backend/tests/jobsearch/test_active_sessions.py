@@ -24,7 +24,7 @@ async def _ask(runner: str) -> str | None:
 
 async def _by_day(monkeypatch) -> None:
     """Outside the off hours, with the owner's own ask for the role's packet, so it is theirs to hand out by day."""
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     async with db.session_factory()() as session:
         role = (await session.scalars(select(Opportunity).where(Opportunity.status == stages.READY_TO_LAUNCH))).one()
         await packets.start(session, OWNER, role.id)

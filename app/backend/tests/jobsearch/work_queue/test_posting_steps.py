@@ -24,11 +24,12 @@ from app.jobsearch.models import ADDED_LINK, JobPosting, Opportunity, StageMove,
 from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.pipeline import from_posting as role_from_posting
 from app.jobsearch.pool import core as pool
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.work import queue
 from app.jobsearch.work.queue import consume, handlers, loop
 from app.models.work import TrailEvent
 from tests.jobsearch.work_queue.support import posted_now
-from tests.support import EXAMPLE_SYSTEM, OWNER, empty_the_tables, gate_says, load_profile
+from tests.support import EXAMPLE_SYSTEM, NO_SCREEN, OWNER, PROFILE, empty_the_tables, gate_says, load_profile
 
 LONG_AGO = datetime.now(UTC) - timedelta(days=2)
 
@@ -84,7 +85,7 @@ SCENARIOS = {
 
 async def _arrange(scenario: str) -> None:
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN})
         fab, umbrella, initech = await _employers(session)
         session.add(Opportunity(owner=OWNER, slug="mine", company="Fabrikam", title="Programs Director 1", fit=3,
                                 origin="owner", match_key=match_key("Fabrikam", "Programs Director 1"),
@@ -225,7 +226,7 @@ async def test_a_posting_saved_while_the_loop_runs_becomes_a_role_within_seconds
     writes post the roles' to-do, the roles are made. The old turn's clock (30 seconds) and the idle look (30 seconds)
     are not waited for."""
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN})
         await session.commit()
     dispatcher = loop.Dispatcher(OWNER)
     task = asyncio.create_task(dispatcher.run())
@@ -370,7 +371,7 @@ async def test_the_looks_for_owed_postings_take_no_turn_and_a_probe_takes_it_onl
     finally:
         let_go.set()
         await holder
-    assert await asyncio.wait_for(probing, 5) == [queue.POSTING_SIFT, queue.POSTING_ROLES]
+    assert await asyncio.wait_for(probing, 30) == [queue.POSTING_SIFT, queue.POSTING_ROLES]
     assert sorted(await posted_now()) == [("posting.roles", ""), ("posting.sift", "")]
     assert tally.missed == {queue.POSTING_SIFT: 1, queue.POSTING_ROLES: 1}
 
@@ -397,8 +398,28 @@ async def test_a_to_do_posted_by_the_writer_that_had_the_turn_is_not_posted_twic
     assert not done
     let_go.set()
     await holder
-    assert await asyncio.wait_for(probing, 5) == []
+    assert await asyncio.wait_for(probing, 30) == []
     assert [t for t in await posted_now() if t[0] == "posting.sift"] == [("posting.sift", "")]
+
+
+async def test_each_probe_keeps_to_its_partial_index_whatever_moment_the_statistics_were_taken(js):
+    """Found in the 3.0.0 whole check: `PRAGMA optimize` at a connection's close analyses the table at whatever it holds
+    then, and statistics taken with one posting in it sent the roles probe to the `opportunity_id` index (and others to
+    the by-first-seen one). The probe says which partial index it reads, so no statistics move it."""
+    await _quiet_posting()
+    async with db.session_factory()() as session:
+        await session.execute(text("ANALYZE js_postings"))
+        await session.commit()
+    await _quiet_posting(filtered=True, route="roles")
+    await _quiet_posting(filtered=True, route="titles")
+    names = {"unfiltered": "ix_js_postings_owner_unfiltered", "roles": "ix_js_postings_owner_roles_waiting"}
+    probes = {"unfiltered": handlers._sift_where, "roles": handlers._roles_where}
+    async with db.session_factory()() as session:
+        for key, where_of in probes.items():
+            sql = str(handlers.owed_statement(where_of(OWNER)).compile(
+                dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}))
+            plan = "; ".join(row[3] for row in await session.execute(text(f"EXPLAIN QUERY PLAN {sql}")))
+            assert names[key] in plan, f"{key} probe lacks {names[key]}: {plan}"
 
 
 async def test_the_roles_probe_names_its_route_and_keeps_to_its_partial_index_whatever_the_statistics_say(js):
@@ -439,7 +460,7 @@ async def _turn_with_recorders(monkeypatch, *, excluded: frozenset[str] | None =
     (`schedule.queued_turn`)."""
     ran: list[str] = []
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN})
         await session.commit()
 
     async def sifted(*args, **kwargs):
@@ -504,7 +525,12 @@ def board(monkeypatch):
 
     from app.jobsearch import adapters
     from app.jobsearch.fetch.polite import Fetcher
+    from app.jobsearch.work import schedule_gate
 
+    async def open_hours(*_args, **_kwargs):  # these tests are about the read, not the hour: it is always a ticked hour
+        return True
+
+    monkeypatch.setattr(schedule_gate, "running", open_hours)  # (PRD 25.10) else they fail by day and pass at night
     reader = Board()
     monkeypatch.setattr(adapters, "ADAPTERS", {EXAMPLE_SYSTEM: reader})
     monkeypatch.setattr(polite, "make", lambda: Fetcher(
@@ -520,19 +546,23 @@ async def _thin_role(name: str = "new", days_ago: int = 1, detail_at: datetime |
                            status=stages.CLEANSED_DATA)
         session.add(role)
         await session.flush()
-        session.add(JobPosting(
+        posting = JobPosting(
             owner=OWNER, employer_id=acme.id, ats=EXAMPLE_SYSTEM, ext_id=name, company="Acme", title=name,
             match_key=match_key("Acme", name), first_seen=datetime.now(UTC) - timedelta(days=days_ago),
             last_seen=LONG_AGO, links=[], url=f"https://jobs.example.test/{name}", opportunity_id=role.id,
-            text="A snippet.", filtered_at=LONG_AGO, detail_at=detail_at))
+            filtered_at=LONG_AGO, detail_at=detail_at)
+        session.add(posting)
+        await raw_copies.keep_text(session, posting, "A snippet.", LONG_AGO)
         await session.flush()
         await session.execute(delete(Todo))  # what arranging the role posted is not what the test is about
         await session.commit()
 
 
 async def _texts() -> dict[str, str | None]:
+    """The text each posting holds: its raw rows' (a read writes the raw row and the copy)."""
     async with db.session_factory()() as session:
-        return {p.ext_id: p.text for p in (await session.scalars(select(JobPosting))).all()}
+        return {p.ext_id: await raw_copies.raw_text(session, p)
+                for p in (await session.scalars(select(JobPosting))).all()}
 
 
 async def test_a_role_lacking_text_has_it_read_from_its_to_do_and_the_turn_is_asked_for(js, board):

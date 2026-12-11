@@ -56,10 +56,12 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, Select, func, select
+from sqlalchemy.dialects.sqlite.base import SQLiteCompiler
 
 from app import db
+from app.jobsearch.fetch import day_counts
 from app.jobsearch.models import JobPosting
-from app.jobsearch.work import housekeeping, queue
+from app.jobsearch.work import day_tally, heartbeat, housekeeping, night_backup, old_bodies, pre_night, queue, scorecard
 from app.jobsearch.work.queue import consume, janitor, service, topics
 from app.settings import settings
 from app.timeutil import iso_utc, owner_today, utc_now
@@ -171,22 +173,48 @@ class Handler:
 # --- the probes -----------------------------------------------------------------------------------------------------
 
 
+class Owed(tuple):
+    """A probe's predicate: the terms of `where`, and the partial index that holds the postings they match."""
+
+    held_by: str
+
+    def __new__(cls, terms: tuple[ColumnElement[bool], ...], index: str) -> "Owed":
+        made = super().__new__(cls, terms)
+        made.held_by = index
+        return made
+
+
+def _name_the_index(self: Any, table: Any, text: str) -> str:
+    """SQLite's `INDEXED BY` as a table's hint (`Select.with_hint(table, "INDEXED BY ...", "sqlite")`), which the
+    dialect does not render of itself."""
+    return text
+
+
+SQLiteCompiler.get_from_hint_text = _name_the_index  # type: ignore[method-assign,assignment]
+
+
 def owed_statement(where: tuple[ColumnElement[bool], ...]) -> Select:
     """How many postings match `where` (at most `PROBE_LIMIT`): one read through the narrow partial index that holds
-    them."""
-    return select(func.count()).select_from(select(JobPosting.id).where(*where).limit(PROBE_LIMIT).subquery())
+    them. The index is named in the statement (`INDEXED BY`), so statistics taken at any moment (`PRAGMA optimize` runs
+    when a connection closes) cannot send the planner to another: with one posting in the table it walked the
+    `opportunity_id` index, and with a few the by-first-seen one (docs/PRD.md 24.24)."""
+    inner = select(JobPosting.id).where(*where).limit(PROBE_LIMIT)
+    index = getattr(where, "held_by", None)
+    if index:
+        inner = inner.with_hint(JobPosting.__table__, f"INDEXED BY {index}", "sqlite")
+    return select(func.count()).select_from(inner.subquery())
 
 
 def _sift_where(owner: str) -> tuple[ColumnElement[bool], ...]:
     from app.jobsearch.gating import sift
 
-    return sift.waiting_where(owner)
+    return Owed(sift.waiting_where(owner), "ix_js_postings_owner_unfiltered")
 
 
 def _roles_where(owner: str) -> tuple[ColumnElement[bool], ...]:
     from app.jobsearch.pipeline import from_posting
 
-    return from_posting.makeable_where(owner, probing=True)
+    return Owed(from_posting.makeable_where(owner, probing=True), "ix_js_postings_owner_roles_waiting")
 
 
 #: (loop name, topic, the predicate of what is owed, what to say): the work the postings leave undone.
@@ -246,6 +274,18 @@ async def _ask_for_a_turn(owner: str) -> None:
     await schedule.ask_for_turn(owner)
 
 
+def _say_pass(event: str, run: Run, **fields: Any) -> None:
+    """One night-log line for a pass of the filter or of the role maker: how many postings were owed before and after,
+    and the to-dos' causes. Read from values the pass holds; a line that cannot be written is dropped."""
+    try:
+        from app.jobsearch.postings import board_log
+
+        board_log.write(logging.INFO, event, cause=",".join(sorted(run.group.causes))[:120] or None,
+                        **{k: board_log.num(v) for k, v in fields.items()})
+    except Exception:
+        log.debug("a night line was not written", exc_info=True)
+
+
 async def posting_sift(run: Run) -> Outcome:
     """`sift.sift`, as the turn ran it (a transaction of its own; the filter writes in slices of 250 and commits each),
     when a posting waits for it. A posting another run filtered meanwhile, or one a transaction held, is left for the
@@ -260,9 +300,11 @@ async def posting_sift(run: Run) -> Outcome:
     async with db.session_factory()() as session:
         profile = await profile_store.current(session, run.owner)
         await db.release_if_free(session)  # the profile read took the writer's turn: the filter's reads take none
-        await sift.sift(session, run.owner, profile)
+        told = await sift.sift(session, run.owner, profile)
         await session.commit()
-    return Outcome(changed=before, more=await owed(where) > 0)
+    after = await owed(where)
+    _say_pass("sift.pass", run, owed_before=before, owed_after=after, looked_at=told.get("looked_at"))
+    return Outcome(changed=before, more=after > 0)
 
 
 async def posting_roles(run: Run) -> Outcome:
@@ -279,7 +321,20 @@ async def posting_roles(run: Run) -> Outcome:
         await session.commit()
     if made:
         await _ask_for_a_turn(run.owner)
-    return Outcome(changed=before, more=await owed(where) > 0)
+    after = await owed(where)
+    _say_pass("roles.pass", run, owed_before=before, owed_after=after, made=made)
+    return Outcome(changed=before, more=after > 0)
+
+
+async def _reading_open(run: Run) -> bool:
+    """The schedule may read the network now: a ticked hour of the missions that read it (`hours.DAY`), and search
+    activity not paused. Reads on a reader, takes no turn."""
+    from app.jobsearch.profile import store as profile_store
+    from app.jobsearch.work import hours, schedule_gate
+
+    async with db.read_session_factory()() as reader:
+        settings = (await profile_store.current(reader, run.owner)).settings
+        return await schedule_gate.running(reader, run.owner, settings, hours.DAY, run.now)
 
 
 async def role_details(run: Run) -> Outcome:
@@ -287,9 +342,13 @@ async def role_details(run: Run) -> Outcome:
     Anything filled: the turn is asked for. Anything settled, which is a posting no longer owed, whether its page gave
     text or not (a read that was begun marks the posting tried, so it leaves the owed set until its retry comes due,
     `index._retry_when_due`): `more`, since the next batch is owed as the turn took it 30 seconds later. Nothing settled
-    stops it: what no read was begun for waits for a change that posts, or the sweep."""
+    stops it: what no read was begun for waits for a change that posts, or the sweep. It reads the network, so it keeps
+    to the ticked hours of the grids of the missions that read it, and to search activity not being paused
+    (docs/PRD.md 25.10); outside them nothing is read and the hour's sweep asks again."""
     from app.jobsearch.pool import core as pool
 
+    if not await _reading_open(run):
+        return Outcome(changed=0)
     read = await pool.read_details(run.owner, pool.DETAILS_PER_TURN, pool.DETAILS_TURN_SECONDS)
     if read.filled:
         await _ask_for_a_turn(run.owner)
@@ -443,7 +502,8 @@ async def tick_minute(run: Run) -> Outcome:
     """The housekeeping parts that notice a change only the clock makes (`housekeeping.MINUTE` and `LEASES`), then the
     probes, the pool's nudge and the runner dispatcher's pass, and last the time of the last passes written for the
     health door (`stamp_passes`), and then whether an agent is ready, told to the page when it changed with the clock
-    (`tell_ready`)."""
+    (`tell_ready`), the night's backup when it is due (`night_backup.start_if_due`), and the check a quarter hour before
+    the night (`pre_night.start_if_due`)."""
     await _housekeeping(run.owner, (*housekeeping.MINUTE, *housekeeping.LEASES))
     posted = await probe(run.owner, run.tally)
     await nudge_pool(run.owner, run.now)
@@ -452,6 +512,19 @@ async def tick_minute(run: Run) -> Outcome:
     await dispatcher.dispatch_now(run.owner)  # the tick is the pace of a minute: a pass that found nothing is over
     await stamp_passes(run.owner)
     await tell_ready(run.owner)
+    await day_counts.carry(run.owner, run.now)  # once a day, before the first note: what the day's tally already holds
+    day_counts.note(run.now)  # the meter's change since the last minute goes to the day's tally
+    try:
+        await day_tally.flush(run.owner)  # the minute's numbers are kept, so the card below sees them
+    except Exception:
+        log.warning("the day's tally could not be stored this time")
+    try:
+        await scorecard.note_if_due(run.owner, run.now)  # the day's scorecard, before its counters begin again
+    except Exception:  # like its neighbours: one failing part must not back the tick off and hold the starts below
+        log.warning("the day's scorecard could not be noted this time", exc_info=True)
+    await night_backup.start_if_due(run.owner, run.now)  # last: the night's backup, once everything has stopped
+    await pre_night.start_if_due(run.owner, run.now)  # a quarter hour before the night: its pieces start (reads only)
+    await old_bodies.start_if_due(run.owner, run.now)  # the clear of old page bodies: its own task, until done
     return Outcome(changed=len(posted), again=MINUTE_EVERY)
 
 
@@ -465,6 +538,7 @@ async def tick_hour(run: Run) -> Outcome:
     await clear_old_copies(run)
     if line := run.tally.take():
         log.info("work-queue handled in the last hour: %s", line)
+    await heartbeat.beat(run.owner, run.now)  # the hour's heartbeat in the night log: never raises, takes no turn
     await age_out(run)
     await settle_order(run)
     await forget_old_facts(run)
@@ -520,6 +594,9 @@ async def forget_old_facts(run: Run) -> None:
     from app.jobsearch import facts
 
     try:
+        async with db.read_session_factory()() as reader:  # a look on a reader: none old, no turn
+            if not await facts.has_forgotten(reader, run.owner, run.now):
+                return
         async with db.session_factory()() as session:
             gone = await facts.age_out(session, run.owner, run.now)
             await session.commit()

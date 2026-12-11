@@ -71,7 +71,7 @@ async def test_the_writers_rules_go_to_the_composer_whole_when_they_run_to_sixty
         await session.commit()
     expected = rules_for(owners.writing, "resume", "letter", "review", role=None)
     assert 58_000 < payload_chars(expected) < REPLY_CEILING_CHARS, "over what the writer's part used to be held to"
-    system = taken["system"]
+    system = taken["system"] + taken["prompt"]  # the role's inputs are in the prompt (2026-12-01)
     assert "cut_to_fit" not in system
     assert all(f"Step {n}: " in system for n in range(54)), "every step of the review"
     assert all(f"Voice {n}: " in system and f"Keyword {n}: " in system for n in range(60)), "every rule, whole"

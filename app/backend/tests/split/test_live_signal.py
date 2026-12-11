@@ -266,3 +266,34 @@ def test_the_page_serves_the_live_stream_and_the_engine_does_not():
 
 async def test_the_live_stream_opens_on_the_page_app_with_its_hello(js):
     assert await stream_status(page.app, "/api/v1/live") == 200
+
+
+async def test_the_engine_starts_the_tunnel_meter_only_with_an_address_and_ends_it_with_the_engine(monkeypatch):
+    from app.jobsearch.fetch import tunnel_meter
+    from app.settings import settings
+
+    ran, stopped = [], []
+
+    async def fake_loop(owner=None):
+        ran.append(1)
+        await asyncio.Event().wait()
+
+    async def fake_stop(owner=None):
+        stopped.append(1)
+
+    @contextlib.asynccontextmanager
+    async def fake_start(_application):
+        yield
+
+    monkeypatch.setattr(engine, "_start", fake_start)
+    monkeypatch.setattr(tunnel_meter, "loop", fake_loop)
+    monkeypatch.setattr(tunnel_meter, "stop", fake_stop)
+    monkeypatch.setattr(settings, "egress_info", "")
+    async with engine.lifespan(engine.app):
+        await asyncio.sleep(0)
+    assert ran == [] and stopped == []
+    monkeypatch.setattr(settings, "egress_info", "http://127.0.0.1:8730")
+    async with engine.lifespan(engine.app):
+        await asyncio.sleep(0)
+        assert ran == [1]
+    assert stopped == [1]

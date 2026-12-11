@@ -69,7 +69,10 @@ export function likeness(a: string, b: string): number {
 /** How alike two lines must be to be marked similar. */
 export const SIMILAR_AT = 0.6;
 
-const same = (a: string, b: string) => normal(a) !== "" && normal(a) === normal(b);
+/** A term for comparing: like `normal`, but a symbol that is part of its name stays ("C++" and "C#" are not "C"). */
+const symbols = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}+#]+/gu, " ").trim();
+
+const same = (a: string, b: string) => normal(a) !== "" && symbols(a) === symbols(b);
 
 /** The line among `texts` most like `text`, at or over SIMILAR_AT: its place, or -1. */
 function mostLike(text: string, texts: string[]): number {
@@ -204,14 +207,14 @@ function mergeCompetencies(held: Master["competencies"], read: ParsedResume["com
   const planned: PlannedLine[] = [];
   for (const c of read) {
     let area = out.find((o) => same(o.area, c.area)) ?? (c.area.trim() === "" ? out[0] : undefined);
-    if (!area) {
-      area = { id: freshId(), area: c.area, items: [] };
-      out.push(area);
-    }
     for (const term of c.items) {
       const there = out.find((o) => o.items.some((t) => same(t, term)));
       if (there) planned.push({ text: term, fate: "duplicate", like: there.items.find((t) => same(t, term)), label: there.area });
       else {
+        if (!area) {
+          area = { id: freshId(), area: c.area, items: [] };
+          out.push(area);
+        }
         area.items.push(term);
         planned.push({ text: term, fate: "new", label: area.area });
       }

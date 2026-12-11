@@ -16,10 +16,12 @@ from app import db
 from app.jobsearch import adapters
 from app.jobsearch.adapters import Asked, Listing, _posting
 from app.jobsearch.employers import core as employers
+from app.jobsearch.fetch import groups
 from app.jobsearch.models import CleansedPosting, Employer, JobPosting, RawPosting
 from app.jobsearch.postings import cleanse, raw_copies
 from app.jobsearch.postings import index as postings
 from tests.conftest import Transactions
+from tests.jobsearch.text_layers import raw_text_of
 from tests.support import EXAMPLE_SYSTEM, OWNER
 
 NIGHT = datetime(2026, 11, 5, 5, 0, tzinfo=UTC)
@@ -168,8 +170,9 @@ async def test_each_slice_is_committed_before_the_next_while_they_are_written(js
 
 
 async def test_a_sliced_board_is_saved_as_the_one_transaction_save_does_it(js):
-    """The same two reads (new, changed, unchanged, gone, reopened) of the same board under two owners, one saved a
-    slice at a time and the other in one transaction: the same postings, raw rows, copies and counts."""
+    """The same three reads (new, changed, unchanged, not listed any more, listed again) of the same board under two
+    owners, one saved a slice at a time and the other in one transaction: the same postings, raw rows, copies and
+    counts."""
     other = "another"
     first, third = _listing(range(10)), _listing(range(10), version=1)
     second = _listing([0, 1, 2, 3, 4, 5, 6, 7, 20, 21])
@@ -191,18 +194,25 @@ async def test_a_sliced_board_is_saved_as_the_one_transaction_save_does_it(js):
             copies = (await session.scalars(select(CleansedPosting).where(CleansedPosting.owner == owner))).all()
             results[owner] = {
                 "counts": counts,
-                "postings": sorted((p.ext_id, p.title, p.text, p.first_seen, p.last_seen, p.closed_at, p.links)
+                "postings": sorted((p.ext_id, p.title, p.first_seen, p.last_seen, p.closed_at, p.links)
                                    for p in rows),
                 "raw": [(r.ext_id, r.kind, r.body_sha256, r.reader) for r in raw],
                 "copies": sorted((c.title, c.text_clean, len(c.from_raw)) for c in copies)}
     assert results[OWNER] == results[other]
-    assert [c["new"] for c in results[OWNER]["counts"]] == [10, 2, 0] and results[OWNER]["counts"][2]["reopened"] >= 1
+    assert [c["new"] for c in results[OWNER]["counts"]] == [10, 2, 0] and results[OWNER]["counts"][2]["reopened"] == 0
+
+
+def _boards_read_as_listed(monkeypatch) -> None:
+    """The night's order of the boards is drawn from the night (`Night.sequence`, `Night.order`); this test's answers
+    are given in the order its boards are listed, so it reads them in that order."""
+    monkeypatch.setattr(groups.Night, "order", lambda self, group, items, *rest: list(items))
 
 
 async def test_a_slice_that_fails_is_rolled_back_alone_and_the_slices_before_it_stay_saved(
         js, board, monkeypatch, caplog):
     """The fault unit is the slice: the board is reported failed, the slices saved before it stay, `counts` say what was
     saved, and the other boards go on."""
+    _boards_read_as_listed(monkeypatch)
     monkeypatch.setattr(postings, "SLICE_SEEN", 5)
     calls: list[int] = []
     real = raw_copies.keep_prepared
@@ -239,9 +249,11 @@ async def test_a_database_error_in_a_later_slice_rolls_that_slice_back_alone_and
     """A real database error, not a Python one (a raised RuntimeError cannot tell a slice's own savepoint from none):
     while the third slice is written, inside its savepoint, a second row with the key of one of its new postings
     (owner, employer, ext_id) is flushed, so the database refuses it (`IntegrityError`). The slices before it stay
-    saved, the board is reported failed, the counts are what was saved, and the next board is saved: with no savepoint
+    saved, the board is counted unread (the app's own trouble), the counts are what was saved, and the next board is
+    saved: with no savepoint
     of the slice's own the failed flush would leave the session waiting for a rollback and the next board would fail
     with it."""
+    _boards_read_as_listed(monkeypatch)
     monkeypatch.setattr(postings, "SLICE_SEEN", 3)
     calls: list[int] = []
     real = raw_copies.keep_prepared
@@ -267,9 +279,10 @@ async def test_a_database_error_in_a_later_slice_rolls_that_slice_back_alone_and
         saved = {(p.employer_id == acme.id, p.ext_id) for p in (await session.scalars(select(JobPosting))).all()}
         raw = await session.scalar(select(func.count()).select_from(RawPosting))
         copies = await session.scalar(select(func.count()).select_from(CleansedPosting))
-    assert (result["employers"], result["failed"]) == (2, 1)
-    [fault] = result["faults"]
-    assert fault["employer"] == "Acme" and fault["kind"] == "failed" and "IntegrityError" in fault["why"], fault
+    # A database error is the app's own trouble, no fault of the board (7a8d6a207, PRD 29.4): it is counted unread,
+    # told as no fault, and the board is read again.
+    assert (result["employers"], result["failed"], result["unread"]) == (2, 0, 1)
+    assert result["faults"] == []
     assert saved == {(True, str(n)) for n in (0, 1, 2, 3, 4, 5)} | {(False, "100")}, (
         "the first two slices and the other board: the third slice is gone")
     assert (raw, copies) == (7, 7), "a raw row and a copy for each posting this night saved, none for the third slice"
@@ -281,43 +294,35 @@ async def test_a_board_that_fails_partway_leaves_what_was_saved_and_its_employer
         js, board, monkeypatch):
     """What a failed board leaves (docs/PRD.md 28.8): its employer's row says the board was read (`fetched_at`, the
     board's address: they are committed before the postings are written) and keeps `fetch_ok` and `open_roles` as the
-    last whole save left them; the postings saved stay, the postings not closed are still open, and the failure is the
-    board's fault in the night's answer. The next read closes the rest."""
-    monkeypatch.setattr(postings, "CLOSE_SLICE", 2)
+    last whole save left them; the slices saved stay, and the failure is the board's fault in the night's answer."""
+    monkeypatch.setattr(postings, "SLICE_SEEN", 2)
     calls: list[int] = []
-    real = postings._close_slice
+    real = postings._write_slice
 
-    async def close(session, ids, asked, now):
+    async def write(*args, **more):
         calls.append(1)
-        if len(calls) == 2:  # the first two postings are closed, then the second slice of the close-out fails
-            raise RuntimeError("a database error in the second slice of the close-out")
-        return await real(session, ids, asked, now)
+        if len(calls) == 2:  # the first slice is written, then the second fails
+            raise RuntimeError("a database error in the second slice")
+        return await real(*args, **more)
 
-    board.answers = [_listing(range(7)), Listing([_listed(100)]), Listing([_listed(100)])]
+    board.answers = [_listing(range(7)), _listing(range(7), version=1)]
     async with db.session_factory()() as session:
         acme = await _acme(session)
         await session.commit()
         first = await postings.refresh(session, OWNER, _fetch(), now=NOW_BEFORE)
-        monkeypatch.setattr(postings, "_close_slice", close)
+        monkeypatch.setattr(postings, "_write_slice", write)
         second = await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
-        monkeypatch.setattr(postings, "_close_slice", real)
+        monkeypatch.setattr(postings, "_write_slice", real)
     async with db.session_factory()() as session:
         employer = await session.get(Employer, acme.id)
         assert employer is not None
         after_failure = (employer.fetched_at, employer.fetch_ok, employer.open_roles)
-        rows = {p.ext_id: p.closed_at for p in (await session.scalars(select(JobPosting))).all()}
-    assert first["failed"] == 0 and second["failed"] == 1 and (second["new"], second["closed"]) == (1, 2)
+        texts = {p.ext_id: await raw_text_of(session, p) for p in (await session.scalars(select(JobPosting))).all()}
+    assert first["failed"] == 0 and second["failed"] == 1
     [fault] = second["faults"]
     assert fault["employer"] == "Acme" and fault["kind"] == "failed"
-    assert after_failure == (NIGHT, True, 7), "read tonight; fetch_ok and open_roles are last night's, not tonight's 1"
-    assert "100" in rows and sum(1 for n in range(7) if rows[str(n)] is not None) == 2
-    async with db.session_factory()() as session:  # the next night's read closes the rest and brings the row up to date
-        acme = await session.get(Employer, acme.id)
-        assert acme is not None
-        third = await postings.refresh(session, OWNER, _fetch(), now=NIGHT + timedelta(days=1))
-        await session.refresh(acme)
-        assert third["failed"] == 0 and third["closed"] == 5
-        assert (acme.fetch_ok, acme.open_roles) == (True, 1)
+    assert after_failure == (NIGHT, True, 7), "read tonight; fetch_ok and open_roles are last night's"
+    assert sum(1 for t in texts.values() if "version 1" in t) == 2, "the first slice saved, the rest did not"
 
 
 async def test_a_posting_that_gained_a_raw_row_since_the_board_was_read_gets_a_copy_that_folds_it(js, monkeypatch):
@@ -364,7 +369,7 @@ async def test_an_item_of_the_same_bytes_kept_since_the_board_was_read_is_not_ke
         prepared = await real(*args, **more)
         async with db.session_factory()() as other:  # another read keeps these very bytes first
             posting = (await other.scalars(select(JobPosting).where(JobPosting.ext_id == "1"))).one()
-            await raw_copies._keep_report(other, posting, _item(1), reader="browser", text=posting.text,
+            await raw_copies._keep_report(other, posting, _item(1), reader="browser", text=None,
                                          kind=raw_copies.ITEM, now=NIGHT)
             await other.commit()
         return prepared
@@ -415,9 +420,10 @@ async def test_the_cleaners_answers_are_held_for_a_slice_at_a_time_and_let_go_on
 # --- the close-out --------------------------------------------------------------------------------------------------
 
 
-async def test_the_postings_a_whole_read_does_not_return_are_closed_in_slices_after_the_rest(js, monkeypatch,
-                                                                                               transactions):
-    monkeypatch.setattr(postings, "CLOSE_SLICE", 2)
+async def test_the_postings_a_whole_read_does_not_return_are_left_open_and_the_ones_it_does_are_not_rewritten(
+        js, transactions):
+    """The owner, 2026-11-24: "We don't care if a posting is 'seen' until we go to apply." A whole read closes nothing
+    and a posting it lists again with nothing new takes no write at all."""
     async with db.session_factory()() as session:
         acme = await _acme(session)
         await _store(session, acme, _listing(range(7)))
@@ -425,9 +431,30 @@ async def test_the_postings_a_whole_read_does_not_return_are_closed_in_slices_af
         transactions.clear()
         counts = await _store(session, acme, _listing([0]), NIGHT + timedelta(days=1))
         await session.commit()
-        closed = {p.ext_id: p.closed_at for p in (await session.scalars(select(JobPosting))).all()}
-    assert counts["closed"] == 6 and closed["0"] is None and all(closed[str(n)] for n in range(1, 7))
-    assert len(_write_transactions(transactions)) >= 1 + 3, "the one posting seen, then three slices of the close-out"
+        rows = {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
+    assert counts["closed"] == 0 and all(p.closed_at is None for p in rows.values())
+    assert rows["0"].last_seen == NIGHT, "listed again, not stamped"
+    assert counts["seen"] == 1 and _write_transactions(transactions) == [], "nothing was written"
+
+
+@pytest.mark.parametrize("sliced", [True, False], ids=["sliced", "whole"])
+async def test_a_known_posting_is_written_only_when_the_read_says_something_new_of_it(js, sliced):
+    """The owner, 2026-11-24: "Think of it in costs of reads/writes. We want to minimize them." A posting listed again
+    as it was is not touched (not stamped as seen); one whose listing changed takes the change and nothing else."""
+    async with db.session_factory()() as session:
+        acme = await _acme(session)
+        await _store(session, acme, _listing(range(3)), sliced=sliced)
+        await session.commit()
+        again = _listing(range(3))
+        again.postings[1] = _posting(**{**dict(ext_id="1", title="Programs Role 1, Senior", location="Remote",
+                                               work_mode="remote", url="https://boards.example.test/acme/jobs/1",
+                                               text=_item(1)["content"], posted="2026-11-01"), "raw": _item(1)})
+        counts = await _store(session, acme, again, NIGHT + timedelta(days=1), sliced=sliced)
+        await session.commit()
+        rows = {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
+    assert (counts["seen"], counts["new"], counts["closed"]) == (3, 0, 0)
+    assert rows["1"].title == "Programs Role 1, Senior"
+    assert {p.last_seen for p in rows.values()} == {NIGHT}, "none of them was stamped"
 
 
 async def test_a_read_that_asked_for_only_what_is_new_looks_at_the_postings_it_names_and_closes_nothing(

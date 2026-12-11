@@ -313,8 +313,7 @@ def test_a_target_role_defaults_to_empty_trims_its_words_and_holds_any_amount_of
     assert p.TargetRole(id="x", name="N" * 500).name == "N" * 500
     assert p.Criteria(company="x" * 20_000).company == "x" * 20_000
     assert p.Criteria(company="  A small agency.  ").company == "A small agency."
-    with pytest.raises(ValueError, match="at most 10 example titles; it has 11"):
-        p.TargetRole(id="x", titles=[f"Title {i}" for i in range(11)])
+    assert len(p.TargetRole(id="x", titles=[f"Title {i}" for i in range(40)]).titles) == 40, "no most titles"
     with pytest.raises(ValueError, match="id"):
         p.TargetRole(id="Not A Slug")
     assert profile_store._check("criteria", {"target_roles": [{"id": "x", "preferred": "x" * 20_000}]})
@@ -322,15 +321,13 @@ def test_a_target_role_defaults_to_empty_trims_its_words_and_holds_any_amount_of
         p.TargetRole(id="x", tier="primary")  # a field that is gone is refused, not carried
 
 
-def test_target_role_ids_are_unique_and_there_are_at_most_twenty_roles():
+def test_target_role_ids_are_unique_and_there_is_no_most_roles():
     with pytest.raises(ValueError, match="target role ids must be unique; repeated: a"):
         p.Criteria(target_roles=[p.TargetRole(id="a"), p.TargetRole(id="b"), p.TargetRole(id="a")])
     with pytest.raises(profile_store.ProfileError, match="unique"):
         profile_store._check("criteria", {"target_roles": [{"id": "a"}, {"id": "a"}]})
-    ids = [{"id": f"r{i}"} for i in range(p.MAX_TARGET_ROLES)]
-    assert len(p.Criteria(target_roles=ids).target_roles) == 20
-    with pytest.raises(ValueError, match="at most 20 roles"):
-        p.Criteria(target_roles=[*ids, {"id": "extra"}])
+    ids = [{"id": f"r{i}"} for i in range(60)]
+    assert len(p.Criteria(target_roles=ids).target_roles) == 60, "a role beyond the 20th is taken"
     assert p.Criteria(target_roles=ids).role("r3").id == "r3" and p.Criteria().role("r3") is None
 
 
@@ -345,10 +342,9 @@ def test_a_search_starts_from_a_company_or_a_target_role_that_says_something():
     assert full().is_set()
 
 
-def test_the_search_plan_holds_at_most_eight_and_is_kept_as_saved():
+def test_the_search_plan_has_no_most_and_is_kept_as_saved():
     assert p.Criteria(search_plan=["  One ", ""]).search_plan == ["One"], "blanks go, words are trimmed"
-    with pytest.raises(ValueError, match="at most 8"):
-        p.Criteria(search_plan=[f"phrase {i}" for i in range(9)])
+    assert len(p.Criteria(search_plan=[f"phrase {i}" for i in range(30)]).search_plan) == 30
 
 
 def test_a_typed_search_uses_each_target_roles_example_titles_one_role_at_a_time():
@@ -365,6 +361,14 @@ def test_a_typed_search_uses_each_target_roles_example_titles_one_role_at_a_time
     assert len(big.search_phrases()) == 50, "every example title is searched, however many there are"
     assert [x.split()[1] for x in big.search_phrases()[:5]] == ["T0"] * 5
     assert p.Criteria().search_phrases() == []
+
+
+def test_the_locations_to_search_are_tidied_each_once_and_empty_to_begin_with():
+    assert p.Criteria().search_locations == []
+    c = p.Criteria(search_locations=["  Oakfield ", "remote", "OAKFIELD", "", "Lakeside,   IL", "Remote"])
+    assert c.search_locations == ["Oakfield", "remote", "Lakeside, IL"], "words tidied, repeats dropped, order kept"
+    many = p.Criteria(search_locations=[f"Town {i}" for i in range(40)])
+    assert len(many.search_locations) == 40, "no cap on what the owner types"
 
 
 # --- the store -----------------------------------------------------------------------------------------------------
@@ -384,8 +388,11 @@ async def test_a_save_adds_a_version_and_an_unchanged_save_adds_none(js):
     assert [h["version"] for h in history] == [2, 1]
     assert history[0]["why"] == "raised the amount" and history[0]["saved_by"] == "owner"
     assert history[0]["changed"] == ["changed compensation", "added other: age"]
-    assert history[1]["changed"] == ["set compensation", "set employer limit", "set employer names", "set location",
-                                     "added other: travel"]
+    # (the first save lists the three Hard pass settings of 2026-11-19: they are part of the gates document)
+    assert history[1]["changed"] == ["set assumed way", "set close when posting gone", "set compensation",
+                                     "set employer limit", "set employer limit count", "set employer names",
+                                     "set employers on", "set location", "added other: travel",
+                                     "set pay currency"]
     assert current.gates.compensation.amount == 99_000
 
 
@@ -587,102 +594,117 @@ async def _settings_with(session, **fields) -> None:
     await profile_store.save(session, OWNER, "settings", {**current, **fields}, by="owner")
 
 
-async def test_a_settings_save_keeps_a_rule_and_a_note_of_any_length(js):
+async def test_the_scout_is_sent_no_rules_even_from_a_version_that_held_them(js):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
-        await _settings_with(session, rules=[{"id": "r1", "area": "search", "says": LONG}],
-                             notes=[{"id": "n1", "text": LONG, "source": ""}])
-        await session.commit()
-        got = (await profile_store.current(session, OWNER)).settings
-    assert got.rules[0].says == LONG and got.notes[0].text == LONG and len(LONG) == 20_000
+        current = (await profile_store.current(session, OWNER)).settings.model_dump(mode="json")
+        await profile_store._write(session, OWNER, "settings", {
+            **current, "rules": [{"id": "r1", "area": "search", "says": "Made-up rule."}]}, "owner", "an old version")
+        sent = pv.for_scout(await profile_store.current(session, OWNER))
+    assert "rules" not in sent
 
 
-async def test_an_edited_rule_reaches_the_scout_and_a_removed_one_does_not(js):
+async def test_the_scout_is_sent_no_notes(js):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
-        await _settings_with(session, rules=[{"id": "r1", "area": "search", "says": "Made-up rule, first words."}])
-        assert pv.for_scout(await profile_store.current(session, OWNER))["rules"] == ["Made-up rule, first words."]
-        await _settings_with(session, rules=[{"id": "r1", "area": "search", "says": "Made-up rule, new words."}])
-        assert pv.for_scout(await profile_store.current(session, OWNER))["rules"] == ["Made-up rule, new words."]
-        await _settings_with(session, rules=[])
-        assert "rules" not in pv.for_scout(await profile_store.current(session, OWNER))
+        assert "not_placed_yet" not in pv.for_scout(await profile_store.current(session, OWNER))
 
 
-async def test_a_note_in_each_document_is_sent_as_not_placed_yet(js):
-    notes = {kind: [{"id": f"{kind}-note", "text": f"A made-up {kind} note.", "source": ""}]
-             for kind in ("criteria", "gates", "scoring", "settings")}
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
-        for kind, held in notes.items():
-            current = getattr(await profile_store.current(session, OWNER), kind).model_dump(mode="json")
-            await profile_store.save(session, OWNER, kind, {**current, "notes": held}, by="owner")
-        sent = pv.for_scout(await profile_store.current(session, OWNER))["not_placed_yet"]
-    assert sorted(sent) == sorted(f"A made-up {kind} note." for kind in notes)
-
-
-async def test_an_edited_positioning_reaches_the_ranker(js):
+async def test_the_rankers_short_profile_holds_no_positioning(js):
     from app.jobsearch.research import rank
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
-        current = (await profile_store.current(session, OWNER)).criteria.model_dump(mode="json")
-        await profile_store.save(session, OWNER, "criteria", {**current, "positioning": "A made-up new positioning."},
-                                 by="owner")
         text = rank.render_profile(await profile_store.current(session, OWNER))
-    assert "Positioning: A made-up new positioning." in text
+    assert text and "ositioning" not in text
 
 
-async def test_only_search_screening_and_packets_rules_are_handed_to_agents(js):
-    """The page says of the apply and email rules only that they are kept: nothing reads them (PRD 30.11). A new reader
-    of a rule's area fails this, the day the page's label and the PRD line are to be revisited."""
-    import re
-    from pathlib import Path
-    root = Path(p.__file__).parents[1]
-    readers = sorted(
-        (str(path.relative_to(root)).replace("\\", "/"), sorted(set(re.findall(r'"(\w+)"', line)) - {"rules"}))
-        for path in root.rglob("*.py")
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if re.search(r"\b(?:r|rule)\.area\b", line))
-    assert readers == [("profile/views.py", ["screening", "search"]), ("writing/packet_writer.py", ["packets"]),
-                       ("writing/packet_writer.py", ["packets"])]
+def test_a_stored_version_with_a_positioning_or_notes_still_loads_and_the_next_save_leaves_them_out():
+    note = [{"id": "n1", "text": "A made-up note.", "source": ""}]
+    old = {"criteria": {**PROFILE["criteria"], "positioning": "A made-up way of presenting.", "notes": note},
+           "gates": {**PROFILE["gates"], "notes": note}, "scoring": {**PROFILE["scoring"], "notes": note},
+           "settings": {"notes": note, "rules": [{"id": "r1", "area": "search", "says": "Made-up rule."}]}}
+    for kind, data in old.items():
+        doc = p.parse(kind, copy.deepcopy(data))
+        dumped = doc.model_dump(mode="json")
+        assert "notes" not in dumped and "positioning" not in dumped and "rules" not in dumped, kind
+        assert p.parse(kind, dumped) == doc
+    assert pb.count_gone_fields(old["criteria"]) == (1, True)
+    assert pb.count_gone_fields(old["gates"]) == (1, False)
+
+
+async def test_two_old_versions_stored_without_a_newer_field_do_not_say_it_was_cleared(js):
+    """Both sides of a history line are read as a save reads them: a field added since both were stored (with its
+    default) is neither set nor cleared between them."""
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
-        await _settings_with(session, rules=[{"id": f"r-{a}", "area": a, "says": f"Made-up {a} rule."}
-                                             for a in ("search", "screening", "packets", "apply", "email")])
-        sent = pv.for_scout(await profile_store.current(session, OWNER))["rules"]
-    assert sent == ["Made-up search rule.", "Made-up screening rule."]
+        row = await profile_store._newest(session, OWNER, "criteria")
+        bare = {k: v for k, v in row.data.items() if k not in ("max_roles_per_run", "posted_within_days")}
+        await profile_store._write(session, OWNER, "criteria", {**bare, "company": "A made-up employer."}, "owner", "")
+        await profile_store._write(session, OWNER, "criteria", {**bare, "company": "A made-up other employer."},
+                                   "owner", "")
+        history = await profile_store.history(session, OWNER, "criteria")
+    assert history[0]["changed"] == ["changed company"]
 
 
-async def test_a_page_save_of_rules_keeps_every_missions_number_and_a_missions_save_keeps_every_rule(js, client):
+async def test_bringing_back_a_settings_version_that_held_rules_says_how_many_it_dropped(js):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        row = await profile_store._newest(session, OWNER, "settings")
+        rules = [{"id": f"r{i}", "area": "search", "says": "A made-up rule."} for i in range(2)]
+        old = await profile_store._write(session, OWNER, "settings", {**row.data, "rules": rules}, "owner", "old")
+        said: list[str] = []
+        version = await profile_store.restore(session, OWNER, "settings", old, by="owner", said=said)
+        data = (await profile_store.version(session, OWNER, "settings", version))["data"]
+    assert "rules" not in data
+    assert said == ["That version held 2 operating rules, which a profile no longer has: dropped."]
+
+
+async def test_bringing_back_a_version_that_held_notes_says_how_many_it_dropped(js):
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        row = await profile_store._newest(session, OWNER, "criteria")
+        notes = [{"id": f"n{i}", "text": "A made-up note.", "source": ""} for i in range(2)]
+        old = await profile_store._write(
+            session, OWNER, "criteria", {**row.data, "positioning": "A made-up way of presenting.", "notes": notes},
+            "owner", "an old version")
+        await profile_store.save(session, OWNER, "criteria", {**row.data, "company": "A made-up other employer."},
+                                 by="owner")
+        said: list[str] = []
+        version = await profile_store.restore(session, OWNER, "criteria", old, by="owner", said=said)
+        data = (await profile_store.version(session, OWNER, "criteria", version))["data"]
+    assert "notes" not in data and "positioning" not in data
+    assert said == ["That version held 2 notes and the positioning, which a profile no longer has: dropped."]
+
+
+async def test_a_page_save_keeps_every_missions_number_and_a_missions_save_keeps_the_page_settings(js, client):
     from app.jobsearch.missions import numbers
-    rules = [{"id": "r1", "area": "search", "says": "Made-up rule."}]
-    notes = [{"id": "n1", "text": "A made-up note.", "source": "old"}]
-    first = await client.put("/api/v1/profile/settings", json={
-        "data": {**PROFILE["settings"], "rules": rules, "notes": notes}})
+    first = await client.put("/api/v1/profile/settings", json={"data": {**PROFILE["settings"], "comp_basis": "total"}})
     assert first.status_code == 200
     page = (await client.get("/api/v1/profile")).json()
     mine = page["settings"]
-    edited = {**mine, "rules": [{**rules[0], "says": "Made-up rule, edited."}]}
     base = page["versions"]["settings"]
-    saved = await client.put("/api/v1/profile/settings", json={"data": edited, "base_version": base})
+    saved = await client.put("/api/v1/profile/settings",
+                             json={"data": {**mine, "comp_basis": "base"}, "base_version": base})
     assert saved.status_code == 200
     after = (await client.get("/api/v1/profile")).json()["settings"]
-    assert {k: v for k, v in after.items() if k != "rules"} == {k: v for k, v in mine.items() if k != "rules"}
-    assert after["rules"][0]["says"] == "Made-up rule, edited."
-    # A Missions save keeps every rule and note.
+    assert {k: v for k, v in after.items() if k != "comp_basis"} == {k: v for k, v in mine.items() if k != "comp_basis"}
+    assert after["comp_basis"] == "base"
+    # A Missions save keeps every page setting.
     async with db.session_factory()() as session:
         assert await numbers.save(session, OWNER, {"avoid_peak": True}, by="owner") is not None
         await session.commit()
     kept = (await client.get("/api/v1/profile")).json()["settings"]
-    assert kept["rules"] == after["rules"] and kept["notes"] == notes and kept["avoid_peak"] is True
+    assert kept["comp_basis"] == "base" and kept["avoid_peak"] is True
     # A page still holding the copy from before is refused, and nothing it held is stored.
     stale = await client.put("/api/v1/profile/settings", json={"data": mine, "base_version": base})
     assert stale.status_code == 409
-    assert (await client.get("/api/v1/profile")).json()["settings"]["rules"] == after["rules"]
+    assert (await client.get("/api/v1/profile")).json()["settings"]["comp_basis"] == "base"
 
 
-async def test_a_notes_only_save_of_hard_pass_and_prioritization_moves_no_role(js, client):
+async def test_a_save_of_hard_pass_and_prioritization_that_changes_no_gate_or_ask_moves_no_role(js, client):
     """PRD 30.11: the follow-up of a Hard pass or Prioritization save runs whatever changed; with the rest unchanged it
-    moves no role (the owner knows the cost: it re-checks the log like any save of those parts)."""
+    moves no role (the owner knows the cost: it re-checks the log like any save of those parts). The notes this once
+    saved are gone (2.15.0); the save changes a setting that no gate or ask reads for these roles."""
     import time
     from datetime import date
 
@@ -698,7 +720,7 @@ async def test_a_notes_only_save_of_hard_pass_and_prioritization_moves_no_role(j
                                      status=status, match_key=f"fabrikam {s}|{s}", found=date.today(), comp=comp,
                                      **counted())
                          for s, status, comp in (("a", stages.FIRST_IMPRESSION, None),
-                                                 ("b", stages.FIRST_IMPRESSION, 40_000),
+                                                 ("b", stages.FIRST_IMPRESSION, "$120,000"),
                                                  ("c", stages.APPLIED, None))])
         await session.commit()
     # The log as the gates in force leave it: a role the re-gate would move is moved here, before the saves under test.
@@ -715,11 +737,45 @@ async def test_a_notes_only_save_of_hard_pass_and_prioritization_moves_no_role(j
 
     before = await snapshot()
     page = (await client.get("/api/v1/profile")).json()
-    note = [{"id": "n1", "text": "A made-up note.", "source": ""}]
+    changed = {"gates": {"close_when_posting_gone": False}, "scoring": {"match_weight": 0.6}}
     for kind in ("gates", "scoring"):
         started = time.perf_counter()
         done = await client.put(f"/api/v1/profile/{kind}", json={
-            "data": {**page[kind], "notes": note}, "base_version": page["versions"][kind]})
-        print(f"{kind} notes-only save: {time.perf_counter() - started:.2f}s")
+            "data": {**page[kind], **changed[kind]}, "base_version": page["versions"][kind]})
+        print(f"{kind} setting-only save: {time.perf_counter() - started:.2f}s")
         assert done.status_code == 200 and done.json()["saved"] is True, done.text
     assert await snapshot() == before
+
+
+def test_the_three_search_numbers_default_to_what_they_were_and_take_any_number_from_one():
+    c, st = p.Criteria(), p.Settings()
+    assert (c.posted_within_days, c.max_roles_per_run, st.board_searches_a_night) == (2, 400, 60)
+    big = p.Criteria(posted_within_days=900, max_roles_per_run=50_000)
+    assert (big.posted_within_days, big.max_roles_per_run) == (900, 50_000), "no most"
+    assert p.Settings(board_searches_a_night=5_000).board_searches_a_night == 5_000
+    for field in ("posted_within_days", "max_roles_per_run"):
+        with pytest.raises(ValueError):
+            p.Criteria(**{field: 0})
+    with pytest.raises(ValueError):
+        p.Settings(board_searches_a_night=0)
+    assert p.parse("criteria", {"company": "x"}).posted_within_days == 2, "a version saved without it reads the default"
+
+
+async def test_a_version_number_past_the_database_integer_is_no_version_on_read_and_restore(client):
+    huge = 99999999999999999999
+    got = await client.get(f"/api/v1/profile/resume/versions/{huge}")
+    assert got.status_code == 404 and "no version" in got.json()["detail"]
+    restored = await client.post(f"/api/v1/profile/resume/versions/{huge}/restore")
+    assert restored.status_code == 404 and "no version" in restored.json()["detail"]
+    zero = await client.get("/api/v1/profile/resume/versions/0")
+    assert zero.status_code == 404
+
+
+def test_the_search_engine_address_is_blank_or_an_http_address_with_a_host():
+    assert p.Settings().search_engine_url == ""
+    assert p.Settings(search_engine_url="  ").search_engine_url == ""
+    assert p.Settings(search_engine_url=" http://localhost:8080/search ").search_engine_url == "http://localhost:8080/search"
+    assert p.Settings(search_engine_url="https://engine.example.test/s?lang=en").search_engine_url.startswith("https://")
+    for bad in ("ftp://x", "not a url", "http://"):
+        with pytest.raises(ValueError):
+            p.Settings(search_engine_url=bad)

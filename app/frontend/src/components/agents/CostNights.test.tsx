@@ -22,14 +22,14 @@ describe("CostNights", () => {
     const nights = [night("2026-10-18", 100), night("2026-10-17", 50)];
     stubFetch(() => json(nights));
     render(<CostNights />);
-    expect(await screen.findByRole("heading", { name: /Night cost/ })).toHaveTextContent("$100.00");
+    expect(await screen.findByRole("heading", { name: /Day cost/ })).toHaveTextContent("$100.00");
     expect(screen.getByText("Researcher").closest("li")).toHaveTextContent("$60.00");
     expect(screen.getByText("$0.13 per role analysed")).toBeInTheDocument();
     expect(screen.getByText("$0.80 per packet")).toBeInTheDocument();
     expect(screen.getByText("1 sessions")).toBeInTheDocument();
     expect(screen.getByText(/5 roles reached Ready to Launch: \$20\.00 each/)).toBeInTheDocument();
     expect(screen.getByText(/\$20\.00 went on 40 roles that were later gated out/)).toBeInTheDocument();
-    const trend = screen.getByRole("list", { name: "The last nights' cost" });
+    const trend = screen.getByRole("list", { name: "The last days' cost" });
     expect(trend.querySelectorAll("li")).toHaveLength(2);
     expect(trend).toHaveTextContent("10-17");
   });
@@ -50,7 +50,7 @@ describe("CostNights", () => {
     stubFetch(() => json([night("2026-10-18", 10, { roles: { analysed: 3, ready: 0, usd_per_ready: null, gated_usd: 0, gated_roles: 0 } })]));
     render(<CostNights />);
     expect(await screen.findByText(/No role reached Ready to Launch/)).toBeInTheDocument();
-    expect(screen.queryByRole("list", { name: "The last nights' cost" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "The last days' cost" })).toBeNull();
   });
 
   it("is not there until a night has been worked out", async () => {

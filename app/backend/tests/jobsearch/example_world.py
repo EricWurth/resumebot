@@ -85,8 +85,7 @@ FEED_EXTRAS = {'read': {'kind': 'request',
                                              'posted': ['first_published', 'updated_at'],
                                              'location': ['location.name', 'location']},
                                   'work_mode': {}}},
-              'flags': {'drawn': True, 'probe_names': True},
-              'probe': {'url': 'https://boards-api.feedsys.test/v1/boards/{slug}', 'name': 'name'}}
+              'flags': {'drawn': True}}
 
 DOCS: list[dict] = [
     {"key": "exboard", "name": "Exboard", "kind": "board", "hosts": [BOARD], "stop": "until_next_off_hours",
@@ -166,31 +165,6 @@ DOCS: list[dict] = [
 SYSTEM_KEYS = (FEEDSYS, SLUGSYS, TENANTSYS, HOSTSYS, APPLYSYS, PATHIDSYS, PORTALSYS)
 
 
-def _probing_runbook():
-    """The first shipped job system, open to a reader, whose feed names the employer in its answer to a probe."""
-    reg = registry.current()
-    return next(r for r in reg.runbooks
-                if r.kind == "job_system" and reg.verdict(r.hosts[0]) in ("allows", "silent")
-                and r.probe is not None and r.probe.url and r.probe.name and r.flags.probe_names)
-
-
-_PROBING = _probing_runbook()
-#: The key of a shipped job system whose open feed answers a probe for a board with the employer's name.
-PROBING_SYSTEM = _PROBING.key
-
-
-def probe_url(slug: str) -> str:
-    """The address the probe of `PROBING_SYSTEM` asks for the board `slug`."""
-    assert _PROBING.probe is not None and _PROBING.probe.url
-    return _PROBING.probe.url.format(slug=slug)
-
-
-def probe_answer(name: str) -> dict:
-    """What its feed answers when the board is the named employer's."""
-    assert _PROBING.probe is not None and _PROBING.probe.name
-    return {_PROBING.probe.name: name}
-
-
 def portal_card(n: int = 1, **fields) -> dict:
     """One listing read on the portal of `ONE`: `site` is still the careers site's host, `url` is on the portal."""
     from tests.builders import browser_card
@@ -224,5 +198,5 @@ def example_world(monkeypatch):
 
 
 __all__ = ["APPLYSYS", "BOARD", "DOCS", "EXAMPLE_SYSTEM", "FEEDSYS", "HOSTSYS", "OTHER_SYSTEM", "PATHIDSYS", "PORTAL",
-           "PORTALSYS", "PORTAL_HOST", "PORTAL_KEY", "PROBING_SYSTEM", "SECOND_BOARD", "SEARCH_SITE", "SLUGSYS",
-           "TENANTSYS", "THIRD_BOARD", "THIRD_SYSTEM", "example_world", "portal_card", "probe_answer", "probe_url"]
+           "PORTALSYS", "PORTAL_HOST", "PORTAL_KEY", "SECOND_BOARD", "SEARCH_SITE", "SLUGSYS",
+           "TENANTSYS", "THIRD_BOARD", "THIRD_SYSTEM", "example_world", "portal_card"]

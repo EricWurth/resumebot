@@ -16,8 +16,8 @@ is what a gate may stop a role on (`generous`), so a role is never stopped on a 
 
 What code cannot settle goes to one short Haiku read of just the posting's header and condition lines (`lines_for`),
 which answers with the same kind of fact and a quote (`gate_facts.py`). Whether the job leads business development is
-asked of a read the same way, on the title and the sentences that speak of selling (`bd_lines`); code answers `no`
-itself where the posting has none. This module reads no database.
+asked of a read the same way, on the title and the sentences that hold a term of the user's Leads business development
+gate (`bd_lines`); code answers `no` itself where the posting has none. This module reads no database.
 """
 
 import functools
@@ -27,7 +27,17 @@ from dataclasses import dataclass, field
 from app.jobsearch.gating import stated_place
 from app.jobsearch.gating.stated_place import PLACE_CHARS, stated
 from app.jobsearch.measures import dials, employer_name
-from app.jobsearch.measures.pay_place import HYBRID_WORDS, REMOTE_WORDS, names_a_town, parse_comp_text
+from app.jobsearch.measures.pay_place import (
+    CURRENCY_DEFAULT,
+    HYBRID_WORDS,
+    PAY_CEILING,
+    PAY_FLOOR,
+    REMOTE_WORDS,
+    has_figure,
+    names_a_town,
+    parse_comp_text,
+    sign_of,
+)
 from app.jobsearch.postings import stems, whole
 from app.jobsearch.postings.record import (  # noqa: F401  (said here too)
     CODE,
@@ -48,18 +58,17 @@ QUOTE_CHARS = 300
 HEADER_LINES = 25
 LINE_CHARS = 160
 LINES_CHARS = 3_500
-#: The most of a posting's sentences about selling a Haiku read is given (`bd_lines`), and the longest of them: a few
-#: hundred words, where the header read's lines are 3,500 characters.
+#: The most of a posting's sentences that hold a business development term a Haiku read is given (`bd_lines`), and
+#: the longest of them: a few hundred words, where the header read's lines are 3,500 characters.
 BD_CHARS = 2_500
 BD_LINE_CHARS = 400
-#: What the Main work read (`main_work_lines`) is given: the posting's first characters, then at most this many
-#: sentences that hold a word of the owner's list, each held to `MW_LINE_CHARS`, the whole to `MW_CHARS`.
-MW_OPENING_CHARS = 800
+#: What the Main work read (`main_work_lines`) is given: at most this many sentences that hold a word of the owner's
+#: list, each held to `MW_LINE_CHARS`, the whole to `MW_CHARS`.
 MW_SENTENCES = 5
 MW_LINE_CHARS = 400
 MW_CHARS = 2_500
-#: The smallest and largest year's pay a line is taken for (an hourly figure is a year of 2,080 hours first).
-PAY_FLOOR, PAY_CEILING = 20_000, 2_000_000
+# The smallest and largest year's pay a line is taken for (an hourly figure is a year of 2,080 hours first) are
+# `pay_place.PAY_FLOOR` and `PAY_CEILING`, the one pair, shared with the pay gate's worked ask.
 
 
 @dataclass(frozen=True)
@@ -109,17 +118,18 @@ class Extracted:
     #: Main work dial reads. Code gives only `none` (`main_work_from_text`: no word of the owner's list is in
     #: the posting); a word is a Haiku read's, on a quote of the posting.
     main_work: Found | None = None
+    #: The answers of a short read to a terms gate on a Claude check (`posting_terms`), by the gate's key.
+    terms: dict[str, Found] = field(default_factory=dict)
 
     def facts(self) -> dict:
-        return {k: v.as_dict() for k, v in (("location", self.place), ("work_mode", self.mode), ("pay", self.pay),
-                                            ("travel", self.travel), ("travel_percent", self.travel_percent),
-                                            ("employer", self.employer), ("employer_named", self.employer_named),
-                                            ("experience_years", self.experience),
-                                            ("degree_required", self.degree_required),
-                                            ("degree_preferred", self.degree_preferred),
-                                            ("clearance", self.clearance),
-                                            ("leads_bd", self.leads_bd),
-                                            ("main_work", self.main_work)) if v is not None}
+        stated = (("location", self.place), ("work_mode", self.mode), ("pay", self.pay),
+                  ("travel", self.travel), ("travel_percent", self.travel_percent),
+                  ("employer", self.employer), ("employer_named", self.employer_named),
+                  ("experience_years", self.experience), ("degree_required", self.degree_required),
+                  ("degree_preferred", self.degree_preferred), ("clearance", self.clearance),
+                  ("leads_bd", self.leads_bd), ("main_work", self.main_work))
+        return {**{k: v.as_dict() for k, v in self.terms.items()},
+                **{k: v.as_dict() for k, v in stated if v is not None}}
 
 
 def _clip(line: str) -> str:
@@ -201,35 +211,41 @@ _PAY_WORD = re.compile(r"salary|compensation|\bpay\b|wage|\bbase\b|\brange\b|\br
                        re.I)
 _NOT_PAY = re.compile(r"revenue|raised|funding|valuation|billion|million|\barr\b|\bipo\b|market cap|assets under|"
                       r"in sales|quota|\bbudget\b", re.I)
+
+
+#: A dollar figure: what `research.posting_parts` still reads a pay line by (the gate itself reads `has_figure`).
 _FIGURE = re.compile(r"\$\s?\d")
 
 
-def _band_of(line: str) -> tuple[int, int] | None:
-    low, high = parse_comp_text(line)
+def _band_of(line: str, currency: str = CURRENCY_DEFAULT) -> tuple[int, int] | None:
+    low, high = parse_comp_text(line, currency=currency)
     if not low or not high or low < PAY_FLOOR // 4 or high > PAY_CEILING or high < PAY_FLOOR:
         return None
     return low, high
 
 
-def pay_from_text(text: str | None) -> tuple[Found | None, list[tuple[int, int, str]]]:
+def pay_from_text(
+        text: str | None, currency: str = CURRENCY_DEFAULT) -> tuple[Found | None, list[tuple[int, int, str]]]:
     """The pay a posting states: a line with a dollar figure and a pay word (the line before it may carry the word:
-    "Pay range:" over "$90,000 - $115,000"), read as a year's pay (`gates.parse_comp_text`). Returns the first range as
+    "Pay range:" over "$90,000 - $115,000"), read as a year's pay (`gates.parse_comp_text`) in the owner's
+    `currency`. Returns the first range as
     a fact (its value is the range as written, `$90,000-$115,000`) and every range stated, each with its line."""
     lines = _sentences(text)
     bands: list[tuple[int, int, str]] = []
     for at, line in enumerate(lines):
-        if not _FIGURE.search(line) or _NOT_PAY.search(line):
+        if not has_figure(line, currency) or _NOT_PAY.search(line):
             continue
         before = lines[at - 1] if at and len(lines[at - 1]) <= 80 else ""
         if not (_PAY_WORD.search(line) or _PAY_WORD.search(before)):
             continue
-        if (band := _band_of(line)) is not None and all((band[0], band[1]) != (b[0], b[1]) for b in bands):
+        if (band := _band_of(line, currency)) is not None and all((band[0], band[1]) != (b[0], b[1]) for b in bands):
             bands.append((band[0], band[1], _clip(f"{before} {line}" if before and not _PAY_WORD.search(line)
                                                   else line)))
     if not bands:
         return None, []
     low, high, quote = bands[0]
-    return Found(f"${low:,}-${high:,}" if low != high else f"${low:,}", quote), bands
+    sign = sign_of(currency)
+    return Found(f"{sign}{low:,}-{sign}{high:,}" if low != high else f"{sign}{low:,}", quote), bands
 
 
 def generous(bands: list[tuple[int, int, str]]) -> tuple[int, int] | None:
@@ -559,46 +575,36 @@ def clearance_from_text(text: str | None) -> Found | None:
 
 # --- whether the job leads business development (docs/PRD.md 46.4) -------------------------------------------------
 
-#: The words that make a sentence of a posting a candidate for "leads business development": selling, business
-#: development, new business, a sales pipeline, a quota, bookings, a revenue target, new clients or accounts, closing
-#: deals. A "pipeline" is one only beside a word of selling ("a data pipeline" is not). A candidate is only that: the
-#: sentence is read by a model before it says anything of the job.
-_BD = re.compile(
-    r"\bsales\b|\bselling\b|business[\s-]+development|\bbiz[\s-]?dev\b|\bnew[\s-]+business\b|\bquotas?\b|\bbookings?\b|"
-    r"\b(?:sales|business|revenue|deal|client|customer|prospect|opportunity|account)\s+pipelines?\b|"
-    r"\brevenue\s+(?:targets?|goals?)\b|\bnew[\s-]+(?:clients?|customers?|accounts?|logos?)\b|"
-    r"\bclos(?:e|es|ed|ing)\s+(?:\w+\s+){0,2}?(?:deals?|sales?|business|contracts?)\b", re.I)
+#: The words that make a sentence of a posting a candidate for "leads business development" are the user's: the terms
+#: of the Leads business development gate (`Gate.terms`, whole words, any case, `dials.title_hits`), searched in the
+#: part of the posting the gate names. Code holds none (until 2.13.0 it held a word pattern: migration 0174 wrote it
+#: into each profile's gate). With no terms listed there is no candidate and nothing is read. A candidate is only that:
+#: the sentence is read by a model before it says anything of the job.
 
 
-#: The words every match of `_BD` holds, one for each of its alternatives (`postings/stems.py`): a new alternative
-#: needs its word here.
-_BD_STEMS = ("sales", "selling", "business", "biz", "quota", "booking", "pipeline", "revenue", "new", "clos")
-
-
-def _maybe_bd(line: str) -> bool:
-    low = stems.folded(line)
-    return low is None or any(word in low for word in _BD_STEMS)
-
-
-def bd_candidates(text: str | None, title: str | None = None) -> list[str]:
-    """The sentences of a posting that speak of selling, in the posting's order and word for word (each held to
-    `BD_LINE_CHARS`), and the title first when it does. Nothing when neither does: the posting has nothing to read."""
-    found = [line[:BD_LINE_CHARS] for line in _sentences(text) if _maybe_bd(line) and _BD.search(line)]
+def bd_candidates(text: str | None, title: str | None = None, terms=()) -> list[str]:
+    """The sentences of a posting that hold one of the gate's terms, in the posting's order and word for word (each held
+    to `BD_LINE_CHARS`), and the title first when it does. Nothing when no term is listed or neither does: the posting
+    has nothing to read."""
+    listed = _listed(terms)
+    if not listed:
+        return []
+    found = [line[:BD_LINE_CHARS] for line in _sentences(text) if dials.title_hits(line, listed)]
     named = " ".join((title or "").split())
-    if named and _BD.search(named):
+    if named and dials.title_hits(named, listed):
         found.insert(0, named[:BD_LINE_CHARS])
     return list(dict.fromkeys(found))
 
 
-def bd_lines(text: str | None, title: str | None = None, limit: int = BD_CHARS) -> str:
+def bd_lines(text: str | None, title: str | None = None, terms=(), limit: int = BD_CHARS) -> str:
     """The lines a Haiku read of "does the job lead business development" is given: the title and every sentence of the
-    posting that speaks of selling (`bd_candidates`), held to `limit` characters; "" when nothing does (code answers
-    `no`, `leads_bd_from_text`). Never the posting."""
-    candidates = bd_candidates(text, title)
+    posting that holds one of the gate's terms (`bd_candidates`), held to `limit` characters; "" when nothing does (code
+    answers `no`, `leads_bd_from_text`). Never the posting, and never more than the matching sentences."""
+    candidates = bd_candidates(text, title, terms)
     if not candidates:
         return ""
     head = " ".join((title or "").split())[:BD_LINE_CHARS]
-    keep = [head, *(c for c in candidates if c != head)] if head else candidates
+    keep = [head, *(c for c in candidates if c != head)] if head and head in candidates else candidates
     out: list[str] = []
     used = 0
     for line in keep:
@@ -609,11 +615,11 @@ def bd_lines(text: str | None, title: str | None = None, limit: int = BD_CHARS) 
     return "\n".join(out)
 
 
-def leads_bd_from_text(text: str | None, title: str | None = None) -> Found | None:
-    """`no`, with no line to rest on, for a posting that has text and no sentence (and no title) that speaks of selling:
-    there is nothing for a reader to find in it, and an error here runs toward a pass. None for a posting that has some
-    (a reader decides) and for no text at all."""
-    if not (text or "").strip() or bd_candidates(text, title):
+def leads_bd_from_text(text: str | None, title: str | None = None, terms=()) -> Found | None:
+    """`no`, with no line to rest on, for a posting that has text and no sentence (and no title) that holds a term of
+    the gate: there is nothing for a reader to find in it, and an error here runs toward a pass. None for a posting that
+    has some (a reader decides), for no text at all, and for no terms listed (the read is off until a list exists)."""
+    if not _listed(terms) or not (text or "").strip() or bd_candidates(text, title, terms):
         return None
     return Found("no", "", CODE)
 
@@ -637,12 +643,12 @@ def main_work_candidates(text: str | None, title: str | None, words) -> list[str
 
 
 def main_work_lines(text: str | None, title: str | None, words) -> str:
-    """The lines a Haiku read of "what is this role's main work" is given: the title, the posting's first
-    `MW_OPENING_CHARS` characters, then up to `MW_SENTENCES` sentences that hold a word of the owner's list, held to
-    `MW_CHARS` in all. Never the posting."""
+    """The lines a Haiku read of "what is this role's main work" is given: up to `MW_SENTENCES` sentences of the
+    posting that hold a word of the owner's list (the title first, when it holds one), held to `MW_CHARS` in all. Only
+    the matching sentences: no opening and no title that holds none. Never the posting."""
+    listed = _listed(words)
     head = " ".join((title or "").split())[:MW_LINE_CHARS]
-    opening = " ".join((text or "").split())[:MW_OPENING_CHARS]
-    parts = [part for part in (head, opening) if part]
+    parts = [head] if head and dials.title_hits(head, listed) else []
     parts += [c for c in main_work_candidates(text, title, words) if c not in parts][:MW_SENTENCES]
     out: list[str] = []
     used = 0
@@ -700,11 +706,13 @@ def structured(text: str | None) -> dict:
     return page_facts(text)
 
 
-def extract(text: str | None, company: str | None = None, title: str | None = None) -> Extracted:
+def extract(text: str | None, company: str | None = None, title: str | None = None, bd_terms=(),
+            currency: str = CURRENCY_DEFAULT) -> Extracted:
     """What a posting's text states of the cheap facts, each with the line it rests on. The structured data a page
     embeds comes first, then the posting's own lines. `company` is the name the listing gives the employer: with it,
     the text is also read for whether the posting names its employer (`employer_named_from`). `title` is the role's:
-    a title that speaks of selling leaves the posting to a reader (`leads_bd_from_text`)."""
+    a title that holds a term of the Leads business development gate (`bd_terms`) leaves the posting to a reader
+    (`leads_bd_from_text`); with no terms the fact is not read. Pay is read in `currency` (Hard pass's Pay is in)."""
     out = Extracted()
     page = structured(text)
     if page.get("location") and names_a_town(page["location"]):
@@ -712,7 +720,7 @@ def extract(text: str | None, company: str | None = None, title: str | None = No
     if page.get("work_mode") in MODES:
         out.mode = Found(page["work_mode"], "schema.org JobPosting: jobLocationType", STRUCTURED)
     if page.get("comp"):
-        low, high = parse_comp_text(page["comp"])
+        low, high = parse_comp_text(page["comp"], currency=currency)
         if low and high and PAY_FLOOR <= high <= PAY_CEILING:
             out.pay = Found(page["comp"], "schema.org JobPosting: baseSalary", STRUCTURED)
             out.bands = [(low, high, "schema.org JobPosting: baseSalary")]
@@ -723,7 +731,7 @@ def extract(text: str | None, company: str | None = None, title: str | None = No
     if out.mode is None:
         out.mode = mode_from_text(text)
     if out.pay is None:
-        out.pay, out.bands = pay_from_text(text)
+        out.pay, out.bands = pay_from_text(text, currency)
     out.travel = travel_from_text(text)
     out.travel_percent = travel_percent_from_text(text)
     if out.employer is None:
@@ -734,7 +742,7 @@ def extract(text: str | None, company: str | None = None, title: str | None = No
     degrees = degree_from_text(text)
     out.degree_required, out.degree_preferred = degrees.required, degrees.preferred
     out.clearance = clearance_from_text(text)
-    out.leads_bd = leads_bd_from_text(text, title)
+    out.leads_bd = leads_bd_from_text(text, title, bd_terms)
     return out
 
 

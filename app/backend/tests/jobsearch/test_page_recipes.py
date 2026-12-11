@@ -1,7 +1,7 @@
-"""Page recipes (the owner, 2026-10-22): steps and selectors recorded once in the app's own Chrome, then run nightly by
+"""Page recipes (the owner, 2026-10-22): steps and selectors recorded once in the page browser, then run nightly by
 code over DevTools with no Claude session: the owner's target terms typed in the site's search box, the pages walked,
 the postings listed, and a posting's page read for its text. Every site, page and word is made up; no test reaches the
-network or a real browser: `FakeChrome` plays the page, answering each script by the marker it starts with."""
+network or a real browser: `FakeBrowser` plays the page, answering each script by the marker it starts with."""
 
 import asyncio
 import json
@@ -19,13 +19,14 @@ from app.jobsearch.browser.recipes import live as recipe_live
 from app.jobsearch.browser.recipes import page_run as page_recipe
 from app.jobsearch.browser.recipes import record as recipe_record
 from app.jobsearch.employers import core as employers
-from app.jobsearch.fetch import polite
+from app.jobsearch.fetch import bot_checks, polite
 from app.jobsearch.models import Employer, JobPosting
+from app.jobsearch.postings import index as postings
 from app.jobsearch.postings import site_reads
 from app.sites import skills
 from app.sites.models import Site, SiteRecipe, SiteRecording
 from tests.builders import browser_world
-from tests.support import DEFAULT_OWNER, OWNER
+from tests.support import DEFAULT_OWNER, OWNER, save_settings, scripted_tab
 
 NOW = datetime(2026, 10, 23, 1, 0, tzinfo=UTC)
 HOST = "careers.example.test"
@@ -38,8 +39,8 @@ def _recipe(**over) -> dict:
     return {**RECIPE, **over}
 
 
-class FakeChrome:
-    """The app's Chrome over DevTools, scripted. `results` maps a typed word (or "" for none) to the pages of rows it
+class FakeBrowser:
+    """The page browser over DevTools, scripted. `results` maps a typed word (or "" for none) to the pages of rows it
     brings; each row is (title, href, place)."""
 
     def __init__(self, results: dict[str, list[list[tuple]]], status: int = 200, body: str = "x" * 600,
@@ -61,6 +62,8 @@ class FakeChrome:
         self.page = 0
         self.searched = False
         self.opened = False
+        #: Whether the page shows a password field (a page that turned into a sign-in page).
+        self.password = False
 
     async def open(self) -> None:
         pass
@@ -109,6 +112,8 @@ class FakeChrome:
             self.word = args[1]
             self.typed.append(self.word)
             return {"result": {"value": json.dumps({"typed": self.types})}}
+        if expression.startswith("/*rb:password*/"):
+            return {"result": {"value": json.dumps({"password": self.password})}}
         if expression.startswith("/*rb:tag*/"):
             return {"result": {"value": json.dumps(self.tag)}}
         if expression.startswith("/*rb:click*/"):
@@ -155,14 +160,14 @@ def quick(monkeypatch):
     monkeypatch.setattr(page_recipe, "FIND_SECONDS", 0.0)
     monkeypatch.setattr(recipe_record, "SETTLE_SECONDS", 0.0)
 
-    async def allowed(self, url):
-        return "disallowed" not in url
+    async def never_asked(self, url):
+        raise AssertionError(f"robots.txt was asked for {url}: a page opened in the browser is never held to it")
 
-    monkeypatch.setattr(polite.Fetcher, "allows", allowed)
+    monkeypatch.setattr(polite.Fetcher, "allows", never_asked)
 
 
-def chrome(monkeypatch, fake: FakeChrome) -> FakeChrome:
-    monkeypatch.setattr(page_recipe, "make_tools", lambda: fake)
+def scripted(monkeypatch, fake: FakeBrowser) -> FakeBrowser:
+    scripted_tab(monkeypatch, fake)
     return fake
 
 
@@ -190,8 +195,46 @@ def test_a_site_read_never_runs_a_page_recipe_through_the_fetcher():
 # --- running it ------------------------------------------------------------------------------------------------------
 
 
+async def test_a_tab_that_will_not_close_after_the_pages_were_read_keeps_what_was_read(monkeypatch):
+    """Found 2026-12-05: a visit ended complete and the read was then logged failed with no reason; a step after the
+    last page (the tab's close while the browser restarts) must not turn a read of postings into a lost one (PRD 28.20,
+    2.54.4)."""
+    from contextlib import asynccontextmanager
+
+    scripted(monkeypatch, FakeBrowser({"program manager": [[row(1), row(2)]]}))
+    inner = page_recipe._camoufox_tab
+
+    @asynccontextmanager
+    async def closing_fails(host: str = ""):
+        async with inner(host) as t:
+            yield t
+        raise TimeoutError
+
+    monkeypatch.setattr(page_recipe, "_camoufox_tab", closing_fails)
+    listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["program manager"])
+    assert [p["title"] for p in listing.postings] == ["Programs Director 1", "Programs Director 2"]
+    assert listing.truncated and "TimeoutError" in (listing.note or "")
+
+
+async def test_a_tab_that_will_not_close_with_nothing_read_fails_the_read_and_names_the_exception(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    scripted(monkeypatch, FakeBrowser({"program manager": [[]]}))
+    inner = page_recipe._camoufox_tab
+
+    @asynccontextmanager
+    async def closing_fails(host: str = ""):
+        async with inner(host) as t:
+            yield t
+        raise TimeoutError
+
+    monkeypatch.setattr(page_recipe, "_camoufox_tab", closing_fails)
+    with pytest.raises(TimeoutError):
+        await page_recipe.run(skills.parse_recipe(_recipe()), ["program manager"])
+
+
 async def test_each_of_the_owners_terms_is_typed_in_the_search_box_and_every_page_is_walked(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"program manager": [[row(1), row(2)], [row(3)]],
+    fake = scripted(monkeypatch, FakeBrowser({"program manager": [[row(1), row(2)], [row(3)]],
                                            "operations": [[row(2, "Remote"), row(4)]]}))
     listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["program manager", "operations"])
     assert fake.typed == ["program manager", "operations"]
@@ -202,65 +245,76 @@ async def test_each_of_the_owners_terms_is_typed_in_the_search_box_and_every_pag
     assert fake.navigated == [START, START], "each term starts from the search page"
 
 
-async def test_a_cookie_banner_on_the_page_is_declined_once_and_is_no_stop_and_the_terms_are_still_read(monkeypatch):
-    """The owner, 2026-11-04: a cookie notice is never a block: deny the tracking cookies and move on."""
-    fake = chrome(monkeypatch, FakeChrome({"program manager": [[row(1), row(2)]]}))
+async def test_a_cookie_banner_on_the_page_is_accepted_once_and_is_no_stop_and_the_terms_are_still_read(monkeypatch):
+    """The owner, 2026-11-24: a cookie notice is never a block: accept the cookies (cleared between nights)."""
+    fake = scripted(monkeypatch, FakeBrowser({"program manager": [[row(1), row(2)]]}))
     fake.banner = ["Cookie settings", "Necessary only", "Accept all"]
     listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["program manager"])
-    assert fake.declined == [1], "the control that refuses the cookies that are not needed, never Accept"
+    assert fake.declined == [2], "the control that accepts the cookies, never Necessary only"
     assert [p["title"] for p in listing.postings] == ["Programs Director 1", "Programs Director 2"]
 
 
-async def test_a_banner_with_only_an_accept_option_is_left_alone_and_the_page_is_read_on(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"program manager": [[row(1)]]}))
-    fake.banner = ["Accept all", "OK"]
+async def test_a_banner_with_no_accept_option_is_left_alone_and_the_page_is_read_on(monkeypatch):
+    fake = scripted(monkeypatch, FakeBrowser({"program manager": [[row(1)]]}))
+    fake.banner = ["Necessary only", "Cookie settings"]
     listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["program manager"])
     assert fake.declined == [] and len(listing.postings) == 1
 
 
+async def test_a_replayed_search_types_nothing_when_the_page_shows_a_password_field(monkeypatch):
+    """Nothing is ever typed in a sign-in, apply or post field and never a password (R-BRW-01; 2.57.4): a page that
+    turned into a sign-in page since the recording gets no word typed, and the read fails as a replay, not a refusal."""
+    fake = scripted(monkeypatch, FakeBrowser({"program manager": [[row(1)]]}))
+    fake.password = True
+    with pytest.raises(skills.SkillError) as got:
+        await page_recipe.run(skills.parse_recipe(_recipe()), ["program manager"])
+    assert fake.typed == [] and "password" in str(got.value)
+
+
 async def test_a_search_by_terms_is_a_partial_read_that_closes_nothing(monkeypatch):
-    chrome(monkeypatch, FakeChrome({"program manager": [[row(1)]]}))
+    scripted(monkeypatch, FakeBrowser({"program manager": [[row(1)]]}))
     listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["program manager"])
     assert listing.truncated is True and "program manager" in (listing.note or "")
 
 
 async def test_with_no_terms_the_page_is_read_as_it_loads_and_nothing_is_typed(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"": [[row(1), row(2)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2)]]}))
     listing = await page_recipe.run(skills.parse_recipe(_recipe(search=None)), [])
     assert fake.typed == [] and len(listing.postings) == 2
 
 
 async def test_nothing_is_clicked_but_the_recipes_own_search_and_next(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"a": [[row(1)], [row(2)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)]]}))
     await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
     assert set(fake.clicked) <= {"input#q", "button.next"}
 
 
 async def test_a_page_that_repeats_ends_the_walk_and_says_so(monkeypatch):
-    chrome(monkeypatch, FakeChrome({"a": [[row(1), row(2)], [row(1), row(2)], [row(1), row(2)]]}))
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1), row(2)], [row(1), row(2)], [row(1), row(2)]]}))
     listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
     assert len(listing.postings) == 2 and listing.truncated and "repeated" in (listing.note or "")
 
 
 @pytest.mark.parametrize("status", [401, 403, 429])
 async def test_a_refusal_is_a_stop_that_cools_the_site(monkeypatch, status):
-    chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}, status=status))
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}, status=status))
     with pytest.raises(skills.SkillError) as stop:
         await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
     assert stop.value.status == status
 
 
-async def test_a_start_that_robots_txt_disallows_is_never_loaded(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}))
-    with pytest.raises(polite.Refused):
-        await page_recipe.run(skills.parse_recipe(_recipe(url=f"https://{HOST}/disallowed")), ["a"])
-    assert fake.navigated == []
+async def test_a_start_robots_txt_disallows_is_loaded_in_the_browser_without_asking_it(monkeypatch):
+    """Old: a start robots.txt disallowed raised `Refused` and was never loaded. New: robots.txt is for plain reads
+    only (the owner, 2026-11-30; PRD 28.5j), so the browser loads it and the fixture's `allows` would fail the test."""
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}))
+    await page_recipe.run(skills.parse_recipe(_recipe(url=f"https://{HOST}/disallowed")), ["a"])
+    assert fake.navigated and fake.navigated[0] == f"https://{HOST}/disallowed"
 
 
 async def test_a_link_off_the_site_or_to_a_sign_in_or_an_application_is_not_a_posting(monkeypatch):
     rows = [row(1), ("Elsewhere", "https://other.example.org/job/9", "Ohio"),
             ("Sign in", f"https://{HOST}/login", ""), ("Apply now", f"https://{HOST}/job/1/apply", "")]
-    chrome(monkeypatch, FakeChrome({"a": [rows]}))
+    scripted(monkeypatch, FakeBrowser({"a": [rows]}))
     listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
     assert [p["url"] for p in listing.postings] == [f"https://{HOST}/job/1"]
 
@@ -272,10 +326,10 @@ async def test_a_link_to_the_rest_of_the_employers_site_off_the_careers_host_is_
     rows = [row(1), ("Shop the store", "https://www.example.test/store/b/games", ""),
             ("Cloud products", "https://cloud.example.test/products", ""),
             ("Programs Lead 2", f"https://apply.{HOST}/job/2", "Ohio")]
-    chrome(monkeypatch, FakeChrome({"a": [rows]}))
+    scripted(monkeypatch, FakeBrowser({"a": [rows]}))
     listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
     assert [p["url"] for p in listing.postings] == [f"https://{HOST}/job/1", f"https://apply.{HOST}/job/2"]
-    fake = chrome(monkeypatch, FakeChrome({}, body="Five years of programs experience. " * 20))
+    fake = scripted(monkeypatch, FakeBrowser({}, body="Five years of programs experience. " * 20))
     assert await page_recipe.read_posting(skills.parse_recipe(_recipe()), "https://www.example.test/store/b/x") is None
     assert fake.navigated == [], "a page off the careers host is never opened"
     # A start page on the employer's main site (www) covers the hosts under its domain.
@@ -283,7 +337,7 @@ async def test_a_link_to_the_rest_of_the_employers_site_off_the_careers_host_is_
 
 
 async def test_a_page_with_no_search_box_when_one_is_expected_is_a_changed_shape(monkeypatch):
-    chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}, has_search=False))
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}, has_search=False))
     with pytest.raises(skills.SkillError):
         await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
 
@@ -293,14 +347,14 @@ async def test_a_page_with_no_search_box_when_one_is_expected_is_a_changed_shape
 
 @pytest.fixture
 def the_nights_clock(monkeypatch):
-    """What a test of the night's time needs: a lock for the one Chrome of its own (a lock that has been waited for is
+    """What a test of the night's time needs: a lock for the one browser of its own (a lock that has been waited for is
     bound to the event loop that waited), and a fetcher quick to make (a real one builds a TLS context, tens of
     milliseconds, which a deadline a fraction of a second away would count)."""
     monkeypatch.setattr(page_recipe, "_one_tab", asyncio.Lock())
     monkeypatch.setattr(polite, "GuardedTransport", lambda *a, **k: httpx.MockTransport(lambda r: httpx.Response(404)))
 
 
-class SlowNext(FakeChrome):
+class SlowNext(FakeBrowser):
     """A site whose next page takes a moment to come."""
 
     async def call(self, method: str, params: dict | None = None, session_id: str | None = None) -> dict:
@@ -310,15 +364,15 @@ class SlowNext(FakeChrome):
         return await super().call(method, params, session_id)
 
 
-async def test_a_run_waiting_for_the_one_chrome_gives_up_when_the_nights_time_runs_out(the_nights_clock, monkeypatch):
-    """The app has one Chrome and the runs take turns at it (`_one_tab`). A site queued behind another waited as long
+async def test_a_run_waiting_for_the_one_browser_gives_up_when_the_nights_time_runs_out(the_nights_clock, monkeypatch):
+    """The app has one browser and the runs take turns at it (`_one_tab`). A site queued behind another waited as long
     as the one before it took, up to an hour each (`RUN_SECONDS`), however late in the night: the read begins many sites
     at once, so up to 24 could pass the night's check and then run one after another, hours past it. Old: it waited
     for its turn. New: it gives up when the night's time runs out, having read nothing (`NotBegun`)."""
-    fake = chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}))
     token = polite.READ_BY.set(time.monotonic() + 0.05)
     try:
-        async with page_recipe._one_tab:  # another site has the app's Chrome
+        async with page_recipe._one_tab:  # another site has the page browser
             began = time.monotonic()
             with pytest.raises(page_recipe.NotBegun):
                 await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
@@ -330,7 +384,7 @@ async def test_a_run_waiting_for_the_one_chrome_gives_up_when_the_nights_time_ru
 
 
 async def test_a_run_whose_turn_comes_after_the_nights_time_is_not_begun(the_nights_clock, monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}))
     token = polite.READ_BY.set(time.monotonic() - 1)
     try:
         with pytest.raises(page_recipe.NotBegun):
@@ -341,7 +395,7 @@ async def test_a_run_whose_turn_comes_after_the_nights_time_is_not_begun(the_nig
 
 
 async def test_a_run_with_time_left_in_the_night_reads_as_it_always_did(the_nights_clock, monkeypatch):
-    chrome(monkeypatch, FakeChrome({"a": [[row(1), row(2)]]}))
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1), row(2)]]}))
     token = polite.READ_BY.set(time.monotonic() + 3600)
     try:
         listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
@@ -354,7 +408,7 @@ async def test_a_run_stops_walking_pages_when_the_nights_time_runs_out_not_in_it
     """Old: a run was given `RUN_SECONDS` whatever was left of the night, so a site begun at the last minute went on
     for an hour. New: its time is the shorter of the two, and a run cut by the night says so and keeps the pages it
     read."""
-    fake = chrome(monkeypatch, SlowNext({"a": [[row(n)] for n in range(1, 7)]}))
+    fake = scripted(monkeypatch, SlowNext({"a": [[row(n)] for n in range(1, 7)]}))
     token = polite.READ_BY.set(time.monotonic() + 0.05)
     try:
         listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
@@ -364,25 +418,50 @@ async def test_a_run_stops_walking_pages_when_the_nights_time_runs_out_not_in_it
     assert fake.clicked.count("button.next") < 5
 
 
+async def test_a_run_asked_for_its_first_page_reads_one_page_of_one_search_and_clicks_no_next(monkeypatch):
+    """Found when `sites.try_read` ("at most its first page") walked a page site's results for as long as the run
+    allowed: the walk had no way to be told to stop after one page."""
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)], [row(3)]], "b": [[row(4)]]}))
+    listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a", "b"], first_page=True)
+    assert [p["title"] for p in listing.postings] == ["Programs Director 1"]
+    assert fake.typed == ["a"] and fake.clicked.count("button.next") == 0
+    assert listing.truncated
+
+
 # --- a posting's page ------------------------------------------------------------------------------------------------
 
 
 async def test_a_postings_text_is_the_recipes_text_element_with_the_page_kept_as_the_raw_copy(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({}, body="Five years of programs experience. " * 20))
+    fake = scripted(monkeypatch, FakeBrowser({}, body="Five years of programs experience. " * 20))
     got = await page_recipe.read_posting(skills.parse_recipe(_recipe()), f"https://{HOST}/job/1")
     assert got is not None and got["text"].startswith("Five years") and got["raw"] == b"<html>raw</html>"
     assert fake.navigated == [f"https://{HOST}/job/1"]
 
 
-async def test_a_posting_page_robots_txt_disallows_is_not_opened(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({}))
-    with pytest.raises(polite.Refused):
-        await page_recipe.read_posting(skills.parse_recipe(_recipe()), f"https://{HOST}/disallowed/1")
-    assert fake.navigated == []
+async def test_a_posting_page_robots_txt_disallows_is_opened_without_asking_it(monkeypatch):
+    """Old: such a page raised `Refused` and was not opened. New: it is opened (PRD 28.5j)."""
+    fake = scripted(monkeypatch, FakeBrowser({}, body="Five years of programs experience. " * 20))
+    await page_recipe.read_posting(skills.parse_recipe(_recipe()), f"https://{HOST}/disallowed/1")
+    assert fake.navigated == [f"https://{HOST}/disallowed/1"]
+
+
+async def test_a_bare_403_on_a_postings_page_is_that_posting_gone_not_a_refusal(monkeypatch):
+    """The owner, 2026-11-23 (PRD 28.5): "Two postings being removed isn't a sign the site is blocking us." """
+    scripted(monkeypatch, FakeBrowser({}, status=403))
+    got = await page_recipe.read_posting(skills.parse_recipe(_recipe()), f"https://{HOST}/job/1")
+    assert got is not None and "403" in got["gone"] and "text" not in got
+
+
+async def test_a_403_with_a_bot_check_on_a_postings_page_is_still_a_refusal(monkeypatch):
+    scripted(monkeypatch, FakeBrowser({}, status=403))
+    monkeypatch.setattr(bot_checks, "shows_check", lambda *a, **k: True)
+    with pytest.raises(skills.SkillError) as stop:
+        await page_recipe.read_posting(skills.parse_recipe(_recipe()), f"https://{HOST}/job/1")
+    assert stop.value.status == 403
 
 
 async def test_a_recipe_with_no_text_element_reads_no_posting(monkeypatch):
-    chrome(monkeypatch, FakeChrome({}))
+    scripted(monkeypatch, FakeBrowser({}))
     assert await page_recipe.read_posting(skills.parse_recipe(_recipe(text=None)), f"https://{HOST}/job/1") is None
 
 
@@ -405,10 +484,10 @@ async def _live_site(employer: bool = False) -> tuple[Site, SiteRecipe]:
         return site, row_
 
 
-async def test_the_nightly_read_runs_a_live_page_recipe_in_chrome_and_puts_its_postings_in_the_index(js, monkeypatch):
+async def test_the_nightly_read_runs_a_live_page_recipe_in_browser_and_puts_its_postings_in_the_index(js, monkeypatch):
     await browser_world(extra_sites=False)
     await _live_site()
-    fake = chrome(monkeypatch, FakeChrome({"": [[row(1), row(2)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2)]]}))
     async with db.session_factory()() as session:
         _built_in, reads = await site_reads.plan(session, OWNER, [])
         assert [kind for kind in (site_reads.kind_of(r.skill) for r in reads)] == ["page"]
@@ -426,18 +505,18 @@ async def test_the_nightly_read_runs_a_live_page_recipe_in_chrome_and_puts_its_p
 
 async def test_a_page_site_whose_turn_never_came_before_the_nights_time_is_out_is_unread_not_failed(
         js, the_nights_clock, monkeypatch):
-    """Docs/PRD.md 28.17: a site the night's time ran out on while it waited for the one Chrome is left for the next
+    """Docs/PRD.md 28.17: a site the night's time ran out on while it waited for the one browser is left for the next
     read, like a board not begun: counted `unread`, no fault, its recipe untouched (a fault would retire it)."""
     await browser_world(extra_sites=False)
     site, live = await _live_site()
-    fake = chrome(monkeypatch, FakeChrome({"": [[row(1), row(2)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2)]]}))
     token = polite.READ_BY.set(time.monotonic() + 0.3)
     try:
         async with db.session_factory()() as session:
             _built_in, reads = await site_reads.plan(session, OWNER, [])
             fetch = polite.Fetcher()
             try:
-                async with page_recipe._one_tab:  # another site has the app's Chrome until the night is over
+                async with page_recipe._one_tab:  # another site has the page browser until the night is over
                     counts = await asyncio.wait_for(site_reads.refresh(session, OWNER, fetch, reads, NOW), 10)
             finally:
                 await fetch.close()
@@ -451,7 +530,7 @@ async def test_a_page_site_whose_turn_never_came_before_the_nights_time_is_out_i
         assert kept is not None and kept.state == "live" and kept.retired_at is None and not kept.bad_nights
 
 
-class RunsTheNightOut(FakeChrome):
+class RunsTheNightOut(FakeBrowser):
     """A site whose first page brings the night's time to its end (the night's fetcher `fetch` has no time left)."""
 
     def __init__(self, fetch: polite.Fetcher, *a, **k) -> None:
@@ -480,14 +559,15 @@ async def _a_night(monkeypatch, pages: list[list[tuple]], clock_runs_out: bool) 
     """One night's read of the page recipe; what `refresh` returns. With `clock_runs_out` the first page brings the
     night's time to its end and the run stops there (its page limit stands in for its own clock, which a test cannot
     hold still)."""
+    if clock_runs_out:
+        await save_settings(OWNER, site_read_pages=1)
     async with db.session_factory()() as session:
         _built_in, reads = await site_reads.plan(session, OWNER, [])
         fetch = polite.Fetcher()
         if clock_runs_out:
-            monkeypatch.setattr(page_recipe, "PAGES_AT_MOST", 1)
-            chrome(monkeypatch, RunsTheNightOut(fetch, {"": pages}))
+            scripted(monkeypatch, RunsTheNightOut(fetch, {"": pages}))
         else:
-            chrome(monkeypatch, FakeChrome({"": pages}))
+            scripted(monkeypatch, FakeBrowser({"": pages}))
         try:
             counts = await site_reads.refresh(session, OWNER, fetch, reads, NOW)
         finally:
@@ -541,7 +621,8 @@ async def test_a_read_cut_short_by_a_repeated_page_and_not_the_clock_is_still_ju
     _site, live = await _live_site()
     await _health_of_6(live)
     counts = await _a_night(monkeypatch, [[row(1), row(2)]] * 3, clock_runs_out=False)
-    assert (counts["cut"], counts["new"], counts["failed"]) == (0, 0, 1)
+    # the night is judged bad as it was, and the 2 postings it read are stored all the same (2.54.4, PRD 28.20)
+    assert (counts["cut"], counts["new"], counts["failed"]) == (0, 2, 1)
     async with db.session_factory()() as session:
         kept = await session.get(SiteRecipe, live.id)
     assert kept is not None and kept.bad_nights == 1
@@ -551,7 +632,7 @@ async def test_a_read_cut_short_by_a_repeated_page_and_not_the_clock_is_still_ju
 async def test_two_nights_that_read_nothing_make_a_page_recipe_stale_and_ask_a_re_record(js, monkeypatch):
     await browser_world(extra_sites=False)
     site, live = await _live_site()
-    chrome(monkeypatch, FakeChrome({"": [[]]}))
+    scripted(monkeypatch, FakeBrowser({"": [[]]}))
     for night in (0, 1):
         async with db.session_factory()() as session:
             _built_in, reads = await site_reads.plan(session, OWNER, [])
@@ -573,7 +654,7 @@ async def test_two_nights_that_read_nothing_make_a_page_recipe_stale_and_ask_a_r
 async def test_a_page_recipes_host_has_its_postings_read_by_code_with_the_recipes_text_element(js, monkeypatch):
     await browser_world(extra_sites=False)
     await _live_site()
-    chrome(monkeypatch, FakeChrome({}, body="Five years of programs experience. " * 20))
+    scripted(monkeypatch, FakeBrowser({}, body="Five years of programs experience. " * 20))
     async with db.session_factory()() as session:
         found = await recipe_live.page_recipe_for(session, OWNER, f"https://{HOST}/job/7")
         assert found is not None and found.recipe["links"] == "a.job"
@@ -594,7 +675,7 @@ async def test_a_page_recipes_host_has_its_postings_read_by_code_with_the_recipe
 
 @pytest.fixture
 def steps(monkeypatch):
-    """The finders of a visitor's steps, and the selectors the page gives them (the page itself is `FakeChrome`)."""
+    """The finders of a visitor's steps, and the selectors the page gives them (the page itself is `FakeBrowser`)."""
     found = {"search": {"found": True, "what": "search box", "href": None},
              "next": {"found": True, "what": "next page", "href": None}}
     picked = iter(["input#q", "button.next"])
@@ -643,7 +724,7 @@ async def test_a_page_recording_is_asked_for_when_told_a_site_draws_itself(js):
 async def test_a_page_recording_is_recorded_run_once_for_real_and_kept_live(js, monkeypatch, steps):
     await browser_world(extra_sites=False)
     site = await _asked()
-    fake = chrome(monkeypatch, FakeChrome({"": [[row(1), row(2), row(3)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2), row(3)]]}))
     got = await page_recipe.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == bp.FINISHED and "3 postings" in got["note"]
     async with db.session_factory()() as session:
@@ -664,7 +745,7 @@ async def test_a_recordings_test_run_stops_once_it_has_read_enough_instead_of_wa
     await browser_world(extra_sites=False)
     site = await _asked()
     pages = [[row(3 * i + 1), row(3 * i + 2), row(3 * i + 3)] for i in range(60)]
-    fake = chrome(monkeypatch, FakeChrome({"": pages}))
+    fake = scripted(monkeypatch, FakeBrowser({"": pages}))
     got = await page_recipe.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == bp.FINISHED and "a page recipe was recorded" in got["note"]
     assert fake.clicked.count("button.next") <= 1, "three rows were enough to prove it; no page walk after that"
@@ -673,7 +754,7 @@ async def test_a_recordings_test_run_stops_once_it_has_read_enough_instead_of_wa
 async def test_a_recording_that_reads_too_few_postings_is_kept_by_no_one_and_says_why(js, monkeypatch, steps):
     await browser_world(extra_sites=False)
     site = await _asked()
-    fake = chrome(monkeypatch, FakeChrome({"": [[row(1)]]}))
+    fake = scripted(monkeypatch, FakeBrowser({"": [[row(1)]]}))
     fake.anchors_at[START] = [row(1), row(2), row(3)]  # the page as recorded showed three; the run reads one
     got = await page_recipe.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == bp.FINISHED and "1 postings" in got["note"]
@@ -686,7 +767,7 @@ async def test_a_recording_that_reads_too_few_postings_is_kept_by_no_one_and_say
 async def test_a_recording_on_a_site_that_refuses_is_a_block_and_keeps_nothing(js, monkeypatch, steps):
     await browser_world(extra_sites=False)
     site = await _asked()
-    chrome(monkeypatch, FakeChrome({"": [[row(1)]]}, status=403))
+    scripted(monkeypatch, FakeBrowser({"": [[row(1)]]}, status=403))
     got = await page_recipe.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == "blocked"
     async with db.session_factory()() as session:
@@ -700,7 +781,7 @@ async def test_the_record_item_of_a_site_that_had_a_page_recipe_is_recorded_by_s
         session.add(SiteRecipe(owner=OWNER, site_id=site.id, version=1, recipe=_recipe(), state="stale",
                                created_at=NOW))
         await session.commit()
-    chrome(monkeypatch, FakeChrome({"": [[row(1), row(2), row(3)]]}))
+    scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2), row(3)]]}))
     got = await recipe_record.record_by_code(OWNER, HOST)
     assert got["result"] == bp.FINISHED
     async with db.session_factory()() as session:
@@ -711,42 +792,6 @@ async def test_the_record_item_of_a_site_that_had_a_page_recipe_is_recorded_by_s
 async def _rec_id(site: Site):
     async with db.session_factory()() as session:
         return (await session.scalar(select(SiteRecording).where(SiteRecording.site_id == site.id))).id
-
-
-# --- the owner's Chrome ----------------------------------------------------------------------------------------------
-
-
-def _only_own_window(fake: FakeChrome) -> None:
-    made = [p for m, p in fake.params if m == "Target.createTarget"]
-    assert made and all(p.get("newWindow") is True for p in made), "a window of its own, never a tab of the owner's"
-    closed = [p["targetId"] for m, p in fake.params if m == "Target.closeTarget"]
-    assert closed == ["t1"], "only the tab it made is closed"
-    ended = {"Browser.close", "Browser.crash", "Target.disposeBrowserContext", "Browser.resetPermissions"}
-    assert not ended & {m for m, _ in fake.params}, "Chrome is never ended or restarted"
-
-
-async def test_a_run_works_in_a_window_of_its_own_closes_only_its_tab_and_never_ends_chrome(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}))
-    await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
-    _only_own_window(fake)
-
-
-async def test_reading_a_posting_works_in_a_window_of_its_own_and_closes_only_its_tab(monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({}, body="Five years of programs experience. " * 20))
-    await page_recipe.read_posting(skills.parse_recipe(_recipe()), f"https://{HOST}/job/1")
-    _only_own_window(fake)
-
-
-async def test_a_recording_works_in_a_window_of_its_own_and_closes_only_its_tab(monkeypatch):
-    fake = FakeChrome({})
-    await recipe_record.capture_page(START, tools=fake, interact=False)
-    _only_own_window(fake)
-
-
-async def test_a_recording_of_steps_works_in_a_window_of_its_own_even_when_it_fails(monkeypatch, steps):
-    fake = chrome(monkeypatch, FakeChrome({"": [[row(1)]]}, status=403))
-    await page_recipe.propose(START, None)
-    _only_own_window(fake)
 
 
 # --- the owner's own request, and a bot check -------------------------------------------------------------------------
@@ -765,8 +810,25 @@ async def test_a_page_recording_the_owner_asked_for_is_taken_at_any_hour_and_a_r
     assert wanted == {first.url: 0, "https://jobs.example.test/search": 1}
 
 
+async def test_a_recording_stage_of_a_site_the_app_found_is_the_backlog_and_one_of_an_added_site_is_the_owners(js):
+    """The owner, 2026-11-22 (PRD 52.9, 29.11): the app's own recordings keep to the map window (priority 1); a site
+    the owner added, and what the owner asked for, goes at any hour (priority 0)."""
+    async with db.session_factory()() as session:
+        found = Site(owner=OWNER, url="https://found.example.test/search", kind="employer", read_by="app",
+                     created_at=NOW)
+        added = Site(owner=OWNER, url="https://added.example.test/search", kind="employer", read_by="app",
+                     created_at=NOW, added_by="owner")
+        session.add_all([found, added])
+        await session.flush()
+        await recipe_record.request(session, OWNER, found, "chain", NOW)
+        await recipe_record.request(session, OWNER, added, "chain", NOW)
+        await session.commit()
+        wanted = {w["link"]: w["priority"] for w in await recipe_record.wanted(session, OWNER)}
+    assert wanted == {"https://found.example.test/search": 1, "https://added.example.test/search": 0}
+
+
 async def test_a_page_that_answers_a_bot_check_is_a_stop_in_a_run_a_reading_and_a_recording(monkeypatch, steps):
-    chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}, status=202))
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}, status=202))
     with pytest.raises(skills.SkillError) as stop:
         await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
     assert stop.value.status == 202
@@ -775,52 +837,30 @@ async def test_a_page_that_answers_a_bot_check_is_a_stop_in_a_run_a_reading_and_
     assert await page_recipe.propose(START, None) == (None, None, 202)
 
 
+async def test_a_page_that_answers_a_bot_check_is_counted_as_one_seen_by_a_recipe(monkeypatch, steps):
+    seen: list[tuple[str, str]] = []
+
+    async def record(host, via, now=None):
+        seen.append((host, via))
+
+    monkeypatch.setattr(bot_checks, "record", record)
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}, status=202))
+    with pytest.raises(skills.SkillError):
+        await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
+    assert seen == [(HOST, bot_checks.RECIPE)]
+
+
 async def test_a_button_the_finder_marks_as_the_search_box_is_no_search_box_and_the_page_is_read_as_it_loads(
         monkeypatch, steps):
-    chrome(monkeypatch, FakeChrome({"": [[row(1), row(2), row(3)]]}, tag="BUTTON"))
+    scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2), row(3)]]}, tag="BUTTON"))
     recipe, why, status = await page_recipe.propose(START, "program manager")
     assert recipe is not None and "search" not in recipe and (why, status) == (None, None)
 
 
 async def test_a_search_box_that_cannot_be_typed_in_is_left_out_of_the_recipe(monkeypatch, steps):
-    chrome(monkeypatch, FakeChrome({"": [[row(1), row(2), row(3)]]}, types=False))
+    scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2), row(3)]]}, types=False))
     recipe, why, status = await page_recipe.propose(START, "program manager")
     assert recipe is not None and "search" not in recipe and (why, status) == (None, None)
-
-
-class _RefusesFirstAttach(FakeChrome):
-    """The bridge refusing, once, the attach to a tab it had just opened (a recorded bridge refusal)."""
-
-    def __init__(self, refusals: int = 1) -> None:
-        super().__init__({"a": [[row(1)]]})
-        self.refusals, self.made = refusals, 0
-
-    async def call(self, method: str, params: dict | None = None, session_id: str | None = None) -> dict:
-        if method == "Target.createTarget":
-            self.made += 1
-            self.params.append((method, params or {}))
-            return {"targetId": f"t{self.made}"}
-        if method == "Target.attachToTarget" and self.refusals:
-            self.refusals -= 1
-            self.params.append((method, params or {}))
-            raise browser_code.BrowserUnavailable("Target.attachToTarget: not a tab this session opened")
-        return await super().call(method, params, session_id)
-
-
-async def test_a_tab_the_bridge_refuses_to_attach_once_is_opened_again(monkeypatch):
-    fake = chrome(monkeypatch, _RefusesFirstAttach())
-    async with page_recipe.tab() as t:
-        assert t.sid == "s1"
-    made = [p for m, p in fake.params if m == "Target.createTarget"]
-    assert len(made) == 2 and all(p.get("newWindow") is True for p in made), "a fresh tab, in the app's own window"
-    assert [p["targetId"] for m, p in fake.params if m == "Target.closeTarget"] == ["t1", "t2"], "its own tabs only"
-
-
-async def test_a_tab_refused_twice_is_given_up_as_the_browser_being_unavailable(monkeypatch):
-    chrome(monkeypatch, _RefusesFirstAttach(refusals=2))
-    with pytest.raises(browser_code.BrowserUnavailable, match="not a tab this session opened"):
-        async with page_recipe.tab():
-            pass
 
 
 # --- which links are the postings ----------------
@@ -882,7 +922,7 @@ def test_a_posting_shaped_address_names_one_posting(href, shaped):
 
 
 async def test_a_recording_takes_the_posting_links_not_the_team_pages(monkeypatch, steps):
-    chrome(monkeypatch, FakeChrome({"": [TEAMS_AND_POSTINGS]}))
+    scripted(monkeypatch, FakeBrowser({"": [TEAMS_AND_POSTINGS]}))
     recipe, why, status = await page_recipe.propose(START, None)
     assert (why, status) == (None, None) and recipe is not None
     assert recipe["links"] == 'a[href*="/job_details/"]' and recipe["text"] == "div#desc"
@@ -892,7 +932,7 @@ async def test_a_group_whose_opened_links_list_jobs_is_no_group_of_postings(monk
     """The page lists only category pages that look like postings by their word (`/job/<category>`); each one opened
     lists many postings of its own, so it is a page that lists jobs, and no recipe is made of it."""
     categories = [_a(f"{c} jobs", f"/job/{c.lower()}") for c in ("Engineering", "Finance", "Operations", "Legal")]
-    fake = chrome(monkeypatch, FakeChrome({"": [categories]}))
+    fake = scripted(monkeypatch, FakeBrowser({"": [categories]}))
     for _title, href, _ in categories:
         fake.anchors_at[href] = [_a(f"Programs Lead {n}", f"/job/programs-lead/{90000 + n}") for n in range(6)]
     recipe, why, status = await page_recipe.propose(START, None)
@@ -903,7 +943,7 @@ async def test_a_group_whose_opened_links_list_jobs_is_no_group_of_postings(monk
 async def test_a_run_never_keeps_a_link_that_is_not_posting_shaped(monkeypatch):
     rows = [row(1), ("Benefits", f"https://{HOST}/en/life/benefits.html", None),
             ("Design team", f"https://{HOST}/teams/design", None), row(2)]
-    chrome(monkeypatch, FakeChrome({"": [rows]}))
+    scripted(monkeypatch, FakeBrowser({"": [rows]}))
     listing = await page_recipe.run(skills.parse_recipe(_recipe(search=None)), [])
     assert [p["url"] for p in listing.postings] == [f"https://{HOST}/job/1", f"https://{HOST}/job/2"]
 
@@ -944,7 +984,7 @@ async def test_a_retired_recipe_is_kept_as_history_out_of_force_and_the_next_rec
         return []
 
     monkeypatch.setattr(page_recipe, "terms_of", no_terms)
-    chrome(monkeypatch, FakeChrome({"": [[row(1), row(2), row(3)]]}))
+    scripted(monkeypatch, FakeBrowser({"": [[row(1), row(2), row(3)]]}))
     async with db.session_factory()() as session:
         rec_id = (await session.scalar(select(SiteRecording).where(SiteRecording.site_id == site.id))).id
     got = await page_recipe.record_by_code(DEFAULT_OWNER, rec_id)
@@ -982,13 +1022,13 @@ async def test_a_page_recipe_for_a_job_systems_portal_with_a_public_id_in_its_pa
             for n in (1, 2, 3)]
     await browser_world(extra_sites=False)
     site = await _asked(portal)
-    chrome(monkeypatch, FakeChrome({"": [jobs]}))
+    scripted(monkeypatch, FakeBrowser({"": [jobs]}))
     got = await page_recipe.record_by_code(OWNER, await _rec_id(site))
     assert got["result"] == bp.FINISHED and "3 postings" in got["note"]
     async with db.session_factory()() as session:
         [live] = (await session.scalars(select(SiteRecipe).where(SiteRecipe.site_id == site.id))).all()
     assert live.state == "live" and live.recipe["url"] == portal
-    fake = chrome(monkeypatch, FakeChrome({"": [jobs]}))
+    fake = scripted(monkeypatch, FakeBrowser({"": [jobs]}))
     async with db.session_factory()() as session:
         _built_in, reads = await site_reads.plan(session, OWNER, [])
         fetch = polite.Fetcher()
@@ -998,3 +1038,148 @@ async def test_a_page_recipe_for_a_job_systems_portal_with_a_public_id_in_its_pa
             await fetch.close()
         await session.commit()
     assert counts["new"] == 3 and counts["failed"] == 0 and fake.navigated[0] == portal
+
+
+async def test_the_page_run_gets_its_fetcher_from_polite_make(monkeypatch):
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}))
+    real, asked = polite.make, []
+    monkeypatch.setattr(polite, "make", lambda: asked.append(1) or real())
+    await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
+    assert asked
+
+
+# --- a results page is looked at before the next one (the owner, 2026-12-03) ----------------------------------------
+
+
+@pytest.fixture
+async def looks(monkeypatch):
+    """A clock the fake sleeps advance (the loop's time is shifted by it), and the looks each page was given."""
+    import random
+
+    from app.jobsearch.fetch import natural
+
+    loop = asyncio.get_running_loop()
+    real, spent, slept = loop.time, [0.0], []
+    monkeypatch.setattr(loop, "time", lambda: real() + spent[0])
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        spent[0] += seconds
+
+    monkeypatch.setattr(browser_code, "sleep", sleep)
+    monkeypatch.setattr(page_recipe, "_look_rng", random.Random(7))
+    return slept, spent, natural
+
+
+async def test_a_results_page_is_looked_at_fifteen_to_thirty_seconds_before_the_next_one(looks, monkeypatch):
+    """Old: next page was clicked about a second after the page loaded. New: 15 to 30 s, drawn afresh per page."""
+    slept, _spent, natural = looks
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)], [row(3)]]}))
+    await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
+    assert fake.clicked.count("button.next") == 2
+    looked = [s for s in slept if s > 5]
+    assert len(looked) == 2 and looked[0] != looked[1]
+    assert all(natural.RESULTS_LOOK_SECONDS[0] <= s <= natural.RESULTS_LOOK_SECONDS[1] for s in looked)
+
+
+async def test_time_already_spent_on_the_page_counts_and_adds_no_wait(looks, monkeypatch):
+    slept, spent, _natural = looks
+
+    async def visit(_tab, _rows):
+        spent[0] += 40.0  # the one-visit read's tabs took longer than any look
+
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)]]}))
+    # the visit hook is only used with enough=None and a Visit, so drive _terms_run's seam through run's own parameter
+    monkeypatch.setattr(page_recipe, "_look_rng", type("R", (), {"uniform": staticmethod(lambda a, b: b)})())
+
+    class V:
+        def run_of(self, **_kw):
+            return None
+
+        async def page(self, tab, recipe, rows, run_of):
+            await visit(tab, rows)
+
+    await page_recipe.run(skills.parse_recipe(_recipe()), ["a"], visit=V())
+    assert fake.clicked.count("button.next") == 1
+    assert [s for s in slept if s > 1] == [], "40 s on the page already covered the look"
+
+
+async def test_a_look_that_runs_past_the_reads_time_stops_the_read_instead_of_sleeping(looks, monkeypatch):
+    slept, _spent, _natural = looks
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)]]}))
+    listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"], seconds=lambda: 10.0)
+    assert fake.clicked.count("button.next") == 0 and [s for s in slept if s > 5] == []
+    assert "the site's share of the read's time ran out" in (listing.note or "")  # 2.58.1: a share stop
+
+
+async def test_a_read_stopped_at_its_share_with_the_night_still_running_is_not_cut_by_the_nights_end(
+        looks, monkeypatch):
+    """2.58.1, found on integration: the share's stop wrote the night's own note, so `mark_end` judged the board cut
+    by the block's end and left it unjudged. Old: ran_out True. New: False, as on main."""
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)]]}))
+    fetch = polite.Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+                           per_host_seconds=0)
+    fetch.deadline = time.monotonic() + 3600
+    token = polite.READ_BY.set(fetch.deadline)
+    try:
+        listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"], seconds=lambda: 10.0)
+    finally:
+        polite.READ_BY.reset(token)
+    postings.mark_end(fetch, (None, listing))
+    assert listing.truncated and postings.ran_out(fetch, listing) is False
+
+
+async def test_a_page_read_lends_the_browsers_turn_through_its_pace_sleep_between_pages(looks, monkeypatch):
+    """2.54.4: a long read of one site held the one-tab lock for its whole read (98 minutes on 2026-12-05) and a visit
+    that had lent its turn waited behind it with tabs open. Old: the lock was kept through every pace sleep. New: it
+    is lent during the sleep between two pages and taken back before the next page; the pace itself is unchanged."""
+    slept, spent, _natural = looks
+    monkeypatch.setattr(page_recipe, "_one_tab", asyncio.Lock())
+    served: list[float] = []
+
+    async def other_read():  # a visit or a READ item waiting for a tab
+        async with page_recipe._one_tab:
+            served.append(len(slept))
+
+    real = browser_code.sleep
+    tasks: list[asyncio.Task] = []
+
+    async def sleep(seconds):
+        if seconds > 5 and not tasks:
+            tasks.append(asyncio.get_running_loop().create_task(other_read()))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        await real(seconds)
+
+    monkeypatch.setattr(browser_code, "sleep", sleep)
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)], [row(3)]]}))
+    listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
+    await tasks[0]
+    assert served, "the waiting read took the turn while the long read slept"
+    assert fake.clicked.count("button.next") == 2 and len(listing.postings) == 3, "the read went on, whole"
+    assert not page_recipe._one_tab.locked()
+
+
+async def test_a_page_read_whose_turn_does_not_come_back_after_its_pace_sleep_ends_truncated_with_its_rows(
+        monkeypatch):
+    monkeypatch.setattr(page_recipe, "_one_tab", asyncio.Lock())
+    monkeypatch.setattr(page_recipe, "TURN_RETAKE_SECONDS", 0.05)
+    tasks: list[asyncio.Task] = []
+
+    async def holder():
+        async with page_recipe._one_tab:
+            await asyncio.sleep(0.4)
+
+    async def sleep(seconds):
+        if seconds > 5 and not tasks:
+            tasks.append(asyncio.get_running_loop().create_task(holder()))
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(browser_code, "sleep", sleep)
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)], [row(2)], [row(3)]]}))
+    listing = await page_recipe.run(skills.parse_recipe(_recipe()), ["a"])
+    await tasks[0]
+    assert [p["title"] for p in listing.postings] == ["Programs Director 1"], "the page read is kept"
+    assert listing.truncated and "the browser's turn did not come back in time" in (listing.note or "")
+    assert fake.clicked.count("button.next") == 0
+    assert not page_recipe._one_tab.locked()

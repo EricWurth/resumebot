@@ -188,12 +188,12 @@ def plan_item(key: str = "list", **data) -> dict:
             "data": {"url": LIST_URL, **data}}
 
 
-async def begin() -> str:
+async def begin(added_by: str = "app") -> str:
     """A project for the fixture site, started as the night's mission starts one (`autostart.ensure_projects`'s
     `create_project`): the owner's site, then the project, then the wake for its first plan after the commit."""
     async with db.session_factory()() as session:
         now = datetime.now(UTC)
-        site = Site(owner=OWNER, url=LIST_URL, kind="employer", created_at=now, added_by="app", turned_on_at=now)
+        site = Site(owner=OWNER, url=LIST_URL, kind="employer", created_at=now, added_by=added_by, turned_on_at=now)
         session.add(site)
         await session.flush()
         host = HOST.removeprefix("https://")
@@ -427,10 +427,11 @@ async def test_a_check_that_finds_nothing_sends_the_project_round_two_which_read
 
 
 async def test_a_second_round_past_the_cap_asks_the_owner_nothing_and_the_app_gives_the_site_up(
-        everything, monkeypatch):
+        everything):
     from app.sites import autostart
+    from tests.support import save_settings
 
-    monkeypatch.setattr(autostart, "ROUND_CAP", 1)
+    await save_settings(OWNER, learn_rounds=1)
     door, knocks, client = everything.door, everything.knocks, everything.client
     pid = await begin()
     knocks.took()
@@ -482,7 +483,7 @@ async def test_a_site_the_page_says_has_no_postings_is_on_plan_and_an_item_that_
 async def test_a_scouts_question_in_the_middle_of_an_item_goes_to_the_owner_and_the_answer_comes_back_with_it(
         everything):
     door, knocks, client = everything.door, everything.knocks, everything.client
-    pid = await begin()
+    pid = await begin("owner")
     await take(door, pid, "plan")
     await propose(door, pid, plan_item())
     held = await take(door, pid, "do")
@@ -498,7 +499,8 @@ async def test_a_scouts_question_in_the_middle_of_an_item_goes_to_the_owner_and_
     assert asked == {"ok": True, "asked": "the owner", "next": "the task waits for their answer. Stop now"}
     assert knocks.took() == [], "the scout stops; nobody is woken for a question the owner has to answer"
     [ask] = await open_asks(client, "site_escalation")
-    assert ask["title"].startswith("The page offers a data request") and ask["recommended"] == "json"
+    assert ask["title"].startswith("careers.fixture.test: The page offers a data request")
+    assert ask["recommended"] == "json"
     assert [o["id"] for o in ask["options"]] == ["json", "links"] and "If you don't answer" not in ask["detail"]
     assert (await rows(PlanTask, PlanTask.id == uuid.UUID(held["task_id"])))[0].status == PlanTaskStatus.waiting
     assert await waiting(door) == []
@@ -534,7 +536,7 @@ async def test_a_fact_only_the_owner_knows_is_answered_in_the_note_box_and_a_sec
     """`only_you_know` and `only_you_can_do` used to reach the Inbox with no choice, so the card could only be
     marked Done (the task stayed waiting), and a second question about the same task never came back to the owner."""
     door, knocks, client = everything.door, everything.knocks, everything.client
-    pid = await begin()
+    pid = await begin("owner")
     await take(door, pid, "plan")
     await propose(door, pid, plan_item())
     held = await take(door, pid, "do")
@@ -559,7 +561,7 @@ async def test_a_fact_only_the_owner_knows_is_answered_in_the_note_box_and_a_sec
     await mcp_server.task_escalate(door, again["task_id"], "Which of the two pages should it read?", ["both pages"],
                                    "only_you_can_do")
     [second] = await open_asks(client, "site_escalation")
-    assert second["id"] != ask["id"] and second["title"].startswith("Which of the two pages")
+    assert second["id"] != ask["id"] and second["title"].startswith("careers.fixture.test: Which of the two pages")
     assert [o["id"] for o in second["options"]] == ["did_it"]
     assert (await owner_answers(client, second, "did_it")).status_code == 200
     assert (await rows(PlanTask, PlanTask.id == uuid.UUID(held["task_id"])))[0].status == PlanTaskStatus.todo

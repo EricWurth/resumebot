@@ -9,7 +9,7 @@ import pytest
 
 from app import db
 from app.jobsearch.pipeline import live_sink
-from app.jobsearch.work import dispatcher, job_queue
+from app.jobsearch.work import dispatcher, job_queue, night_backup, old_bodies, pre_night, scorecard
 from app.jobsearch.work.queue import handlers, service, topics
 from tests.support import NOON, OWNER
 
@@ -108,8 +108,13 @@ async def test_the_minute_tick_looks_after_it_has_stamped_the_passes(monkeypatch
     monkeypatch.setattr(dispatcher, "dispatch_now", stub("dispatch_now", 0))
     monkeypatch.setattr(handlers, "stamp_passes", stub("stamp_passes"))
     monkeypatch.setattr(handlers, "tell_ready", stub("tell_ready", False))
+    monkeypatch.setattr(scorecard, "note_if_due", stub("scorecard", False))
+    monkeypatch.setattr(night_backup, "start_if_due", stub("night_backup", False))
+    monkeypatch.setattr(pre_night, "start_if_due", stub("pre_night", False))
+    monkeypatch.setattr(old_bodies, "start_if_due", stub("old_bodies", False))
     group = service.Group(owner=OWNER, topic=topics.TICK_MINUTE, keys=(topics.ANY,), ids=(),
                           causes=frozenset({"sweep"}), attempts=0, waiting_since=NOON - timedelta(minutes=1))
     outcome = await handlers.tick_minute(handlers.Run(OWNER, group, NOON, handlers.Tally()))
-    assert order == ["housekeeping", "probe", "nudge_pool", "dispatch_now", "stamp_passes", "tell_ready"]
+    assert order == ["housekeeping", "probe", "nudge_pool", "dispatch_now", "stamp_passes", "tell_ready",
+                     "scorecard", "night_backup", "pre_night", "old_bodies"]
     assert outcome.again == handlers.MINUTE_EVERY

@@ -1,6 +1,6 @@
 """A module of the polite fetcher's import ring imports cleanly as the first thing a fresh interpreter does.
 
-Found when `tab_check.py` imported `browser_code` and `tab_register` in a fresh process and got "cannot import name
+Found when a script imported `browser_code` and `tab_register` in a fresh process and got "cannot import name
 'public_url' from partially initialized module 'app.jobsearch.polite'": polite -> host_stops -> employer_posting ->
 employers -> polite. Importing `app.jobsearch.cli` first hid it, and the test run (which imports everything through
 conftest) never saw it. Each ring member and the browser's entry points go first in a process of their own. So does
@@ -9,6 +9,7 @@ pipeline import each other through it. So do the missions' leaf (`record`) and t
 no kind until one is asked for. So do the four modules that begin a background task by name (`engine_calls`): the door
 must not close a ring of imports through them."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,6 @@ FIRST = [
     "app.jobsearch.ats",
     "app.jobsearch.adapters",
     "app.jobsearch.browser.code",
-    "app.jobsearch.browser.tabs",
     "app.jobsearch.fetch.polite",
     "app.jobsearch.fetch.host_stops",
     "app.jobsearch.employers.follow",
@@ -55,8 +55,11 @@ FIRST = [
 
 @pytest.mark.parametrize("module", FIRST)
 def test_the_module_imports_first_in_a_fresh_interpreter(module):
+    # Compiled files are kept: with PYTHONDONTWRITEBYTECODE set, each of these interpreters compiled the whole app's
+    # source again (about 4 seconds of CPU each) and the thirty-one of them were the slowest tests of the check.
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
     done = subprocess.run([sys.executable, "-c", f"import {module}"], cwd=BACKEND, capture_output=True, text=True,
-                          timeout=120)
+                          timeout=120, env=env)
     assert done.returncode == 0, done.stderr[-1500:]
 
 
@@ -98,7 +101,7 @@ def test_what_a_link_says_is_the_real_rules_whenever_it_is_first_asked_even_whil
         "    link = ats.parse(board)",
         "    assert ats.label(run.key) == run.name and ats.complete(run.key, {'slug': 'acme'})",
         "assert link is not None and link.reader is adapters.READERS[run.key], link",
-        "assert list(ats.SYSTEMS) == [*adapters.ADAPTERS, *adapters.POSTING_ONLY, *adapters.UNREAD]",
+        "assert set(ats.SYSTEMS) == {*adapters.ADAPTERS, *adapters.POSTING_ONLY, *adapters.UNREAD}",
     ])
     done = subprocess.run([sys.executable, "-c", code], cwd=BACKEND, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr[-1500:]

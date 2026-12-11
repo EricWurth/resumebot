@@ -47,14 +47,12 @@ from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.documents import Documents, Resume, rules_for
 from app.jobsearch.work import engine_calls
 from app.jobsearch.writing import claim_scope, seats
+from app.timeutil import aware, owner_today
 from app.trail import service as trail
 
 BUILDING, READY, FAILED = "building", "ready", "failed"
 #: A build older than this that never finished is closed as failed, so a new one can start.
 STALE_BUILD = timedelta(hours=6)
-#: The library's own standard for a short line: most words of a bullet, an achievement (one printed line) and a scope
-#: line, and the fewest a bullet may have unless it is a wording the owner approved.
-BULLET_WORDS, ACHIEVEMENT_WORDS, SCOPE_WORDS, FEWEST_WORDS = 30, 18, 35, 10
 SCOPE, BULLET, ACHIEVEMENT = "scope", "bullet", "achievement"
 #: The process's agent steps (`build_library.bpmn`), and those of the two parts it writes side by side
 #: (`build_library_part.bpmn`).
@@ -67,8 +65,14 @@ LINES_PART, LETTERS_PART = "lines", "letters"
 _PAST_IRREGULAR = frozenset("""led built ran wrote drew took made set grew won drove brought taught began held kept
 found gave sold cut put met chose rebuilt rewrote oversaw undertook became got spent sought sent lent spoke stood upheld
 wound laid paid read shaped rolled split shut bought caught fought thought understood withdrew forecast broadcast
-overcame outgrew""".split())
-_FIRST_PERSON = re.compile(r"\bI\b|\b(?:me|my|mine|we|our|ours|us)\b")
+overcame outgrew hit left told lost rose shot swept threw dealt fed let fit saw spun slid cast""".split())
+#: Words ending in "ed" that are not verbs: a line opening with one does not open with a past-tense verb.
+_NOT_VERBS = frozenset("speed seed need feed bed shed red weed breed bleed greed creed steed deed reed".split())
+#: A capital I that is the pronoun: not part of a token (I/O, I-9) or of a numeral after a noun (Phase I, Tier I).
+_PRONOUN_I = (r"(?<![\w/-])" + "".join(rf"(?<!{w} )" for w in ("Phase", "Tier", "Type", "Level", "Class", "Part",
+                                                                "Series", "Fund")) + r"I(?![\w/]|-\d)")
+_FIRST_PERSON = re.compile(_PRONOUN_I + r"|\b(?:me|my|mine|we|our|ours|us)\b")
+_STOP_NAME_WORDS = frozenset("the a an new us global".split())
 
 
 # --- the master's entries -----------------------------------------------------------------------------------------
@@ -117,6 +121,7 @@ def sources(resume: Resume) -> dict[str, str]:
     out = {b.id: _digest([b.text, b.note]) for r in resume.roles for b in r.bullets}
     out |= {a.id: _digest([a.text, a.note]) for a in resume.achievements}
     out |= {e.id: _digest([e.title, e.text]) for r in resume.roles for e in r.evidence}
+    out |= {x.id: _digest([x.text, x.note]) for x in [*resume.projects, *resume.awards, *resume.summary_variants]}
     out |= {f"role:{r.id}": _digest([r.title, r.employer, r.descriptor, r.intro, r.note, r.start, r.end,
                                      [b.id for b in r.bullets], [e.id for e in r.evidence]]) for r in resume.roles}
     return out
@@ -199,6 +204,11 @@ async def ensure_current(session: AsyncSession, owner: str, *, now: datetime | N
     moment = now or datetime.now(UTC)
     if await building(session, owner, moment) is not None:
         return None
+    last = await newest(session, owner, None)
+    if (last is not None and last.status == FAILED and last.done_at is not None
+            and owner_today(aware(last.done_at)) == owner_today(moment)
+            and (last.resume_version, last.writing_version) == await _versions(session, owner)):
+        return None  # failed today on this master and these rules: not asked again the same day
     for stale in (await session.scalars(select(StoryLibrary).where(
             StoryLibrary.owner == owner, StoryLibrary.status == BUILDING))).all():
         stale.status, stale.done_at = FAILED, moment
@@ -370,7 +380,7 @@ def i_runs(sentences: list[str]) -> tuple[int, int]:
     """How many sentences open with "I", and the longest run of them in a row."""
     run = most = count = 0
     for s in sentences:
-        if re.match(r"^\W*I\b", s.strip()):
+        if re.match(r"^\W*" + _PRONOUN_I, s.strip()):
             count, run = count + 1, run + 1
             most = max(most, run)
         else:
@@ -378,9 +388,24 @@ def i_runs(sentences: list[str]) -> tuple[int, int]:
     return count, most
 
 
+def employer_names(employer: str) -> list[str]:
+    """What a line names when it names this employer: the full name with any parenthetical removed, and its first word
+    when that word is distinctive (four letters or more, not "The", "New", "Global" and the like)."""
+    full = re.sub(r"\s*\([^)]*\)", "", " ".join(employer.split())).strip(" ,")
+    words = full.split()
+    if not words or (len(words) == 1 and words[0].lower() in _STOP_NAME_WORDS):
+        return []
+    first = words[0].strip(",")
+    return [full, first] if len(words) > 1 and len(first) >= 4 and first.lower() not in _STOP_NAME_WORDS else [full]
+
+
+def names_employer(text: str, employer: str) -> bool:
+    return any(re.search(rf"\b{re.escape(n)}\b", text, re.I) for n in employer_names(employer))
+
+
 def opens_past(text: str) -> bool:
     word = (re.findall(r"[A-Za-z]+", text) or [""])[0].lower()
-    return word.endswith("ed") or word in _PAST_IRREGULAR
+    return (word.endswith("ed") and word not in _NOT_VERBS) or word in _PAST_IRREGULAR
 
 
 # --- code checks ----------------------------------------------------------------------------------------------------
@@ -413,21 +438,21 @@ def check_line(line: dict, docs: Documents, data: dict) -> tuple[list[str], list
     if _FIRST_PERSON.search(text):
         hard.append("is in the first person")
     words = len(text.split())
+    lengths = docs.writing.line_lengths  # the owner's, on Resume Rules
     if kind == SCOPE:
         role = roles.get(line.get("role") or "")
-        if words > SCOPE_WORDS:
-            hard.append(f"is {words} words; a scope line is at most {SCOPE_WORDS}")
+        if words > lengths.scope_most:
+            hard.append(f"is {words} words; a scope line is at most {lengths.scope_most}")
         if role is not None:
-            employer = (role.employer.split() or [""])[0]
-            if employer and re.search(rf"\b{re.escape(employer)}\b", text, re.I):
+            if names_employer(text, role.employer):
                 hard.append(f"names the employer ({role.employer}), which prints above it")
             if role.descriptor.strip() and claim_scope.repeats(role.descriptor, text):
                 hard.append(f"repeats the role's descriptor {role.descriptor!r}, which prints above it")
     else:
-        most = ACHIEVEMENT_WORDS if kind == ACHIEVEMENT else BULLET_WORDS
+        most = lengths.achievement_most if kind == ACHIEVEMENT else lengths.bullet_most
         if words > most:
             hard.append(f"is {words} words; the most is {most}")
-        if words < FEWEST_WORDS and _bare(text) not in approved(data) and _bare(text) not in {
+        if words < lengths.fewest and _bare(text) not in approved(data) and _bare(text) not in {
                 _bare(t) for t in ids.values()}:
             hard.append(f"is {words} words: too thin to print as a bullet")
         if not opens_past(text):
@@ -463,7 +488,8 @@ def check_block(block: dict, docs: Documents, data: dict) -> tuple[list[str], li
     hard += [f"names {n!r}, which the owner's client rule keeps out of writing"
              for n in protected_hits(protected(data), text)]
     count, most = i_runs(sentences)
-    if most >= 2 or count * 2 >= len(sentences) and len(sentences) > 1:
+    held = docs.writing.limits  # the owner's, on Cover Letter Rules
+    if most >= held.i_in_a_row or count * 100 >= held.i_share_percent * len(sentences) and len(sentences) > 1:
         hard.append(f"voice: {count} of {len(sentences)} sentences open with 'I' ({most} in a row); let the client, "
                     "the work and the team carry more of them")
     hard += _text_checks(docs, [(block["id"], text)])
@@ -593,6 +619,13 @@ async def action_save(session, instance, data):
     row = await _draft(session, data)
     draft = dict(row.data or {})
     failing = draft.get("failing") or {}
+    # What was checked this build and now passes is released: the rules or the words moved since it was held.
+    everything = bool((draft.get("todo") or {}).get("rules_changed"))
+    checked = set(draft.get("checked") or [])
+    for item in [*(draft.get("lines") or []), *(b for s in draft.get("stories") or [] for b in s.get("blocks") or [])]:
+        if item["id"] not in failing and (everything or item["id"] in checked):
+            item.pop("held", None)
+            item.pop("why_held", None)
     names = protected(draft)
     for ln in draft.get("lines") or []:
         if ln["id"] in failing:
@@ -935,17 +968,16 @@ async def _always(session: AsyncSession, owner: str, instance: ProcInstance) -> 
     return True
 
 
-for _process, _element, _model, _label, _build, _answer, _effort in (
-        (process.LIBRARY_PART, LINES_STEP, seats.OPUS, "Writing the story library's resume lines", build_lines,
-         answer_lines, None),
-        (process.LIBRARY_PART, LETTERS_STEP, seats.OPUS, "Writing the story library's letter blocks", build_letters,
-         answer_letters, None),
-        (process.LIBRARY, CHECK_1, seats.SONNET, "Checking the story library's facts", build_check, answer_check, None),
-        (process.LIBRARY, FIX_STEP, seats.OPUS, "Fixing lines in the story library", build_fix, answer_fix, "low"),
-        (process.LIBRARY, CHECK_2, seats.SONNET, "Checking the story library's fixes", build_check, answer_check,
-         None)):
-    seats.register(seats.Seat(process=_process, element=_element, model=_model, label=_label, build=_build,
-                              answer=_answer, effort=_effort, owners=_always))
+#: The model and effort of each step are the owner's, on Agent Settings (`profile/agent_models.py`).
+for _process, _element, _label, _build, _answer in (
+        (process.LIBRARY_PART, LINES_STEP, "Writing the story library's resume lines", build_lines, answer_lines),
+        (process.LIBRARY_PART, LETTERS_STEP, "Writing the story library's letter blocks", build_letters,
+         answer_letters),
+        (process.LIBRARY, CHECK_1, "Checking the story library's facts", build_check, answer_check),
+        (process.LIBRARY, FIX_STEP, "Fixing lines in the story library", build_fix, answer_fix),
+        (process.LIBRARY, CHECK_2, "Checking the story library's fixes", build_check, answer_check)):
+    seats.register(seats.Seat(process=_process, element=_element, label=_label, build=_build, answer=_answer,
+                              owners=_always))
 seats.on_fail(process.LIBRARY, fail)
 seats.on_fail(process.LIBRARY_PART, fail)
 

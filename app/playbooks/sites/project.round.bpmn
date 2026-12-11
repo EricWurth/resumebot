@@ -66,11 +66,14 @@
         <porter:field path="report.off_plan" type="number" description="How many checked items were off plan."/>
         <porter:field path="report.more" type="number" description="How many items of the plan still have more to do next round: `investigate` items, items of a kind that feeds the next plan (a read-only kind unless its file says otherwise), and items that were skipped or never tried."/>
         <porter:field path="report.closable" type="boolean" description="The round only looked (every item a read-only kind, none still to look into) and nothing was off plan, so its Act may close the project when the scout finds nothing more to do."/>
+        <porter:field path="report.oversight" type="string" description="review: this round has failed for the same cause three counted rounds in a row, so its Act is one session on a stronger model with the project's whole history. rest: the review's fix failed for two more rounds, so the project rests and is started fresh on a later day. Empty otherwise."/>
         <porter:field path="act" type="object" description="What the scout learned."/>
         <porter:field path="act.summary" type="string" description="What was learned and kept, in a few words."/>
         <porter:field path="act.resolved" type="boolean" description="The scout wrote the project's resolution (the problem, what was done, the outcome) because this round closes it."/>
         <porter:field path="next_plan" type="object" description="The planning task resumebot made for another round."/>
         <porter:field path="next_plan.version" type="number" description="The plan version the scout is asked to write."/>
+        <porter:field path="rested" type="object" description="How the project rested."/>
+        <porter:field path="rested.why" type="string" description="Why it rested: the stronger agent's review did not mend it."/>
         <porter:field path="finished" type="object" description="How the project ended."/>
         <porter:field path="finished.outcome" type="string" description="The project's outcome, in the owner's words."/>
       </porter:dataModel>
@@ -90,6 +93,8 @@
         <bpmn:flowNodeRef>PR-14N</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>PR-15</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>E-finished</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>PR-14R</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>E-rested</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>E-unreadable</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>E-browser</bpmn:flowNodeRef>
       </bpmn:lane>
@@ -103,6 +108,7 @@
         <bpmn:flowNodeRef>PRT-4</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>PR-11A</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>PR-12</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>PR-12G</bpmn:flowNodeRef>
       </bpmn:lane>
       <bpmn:lane id="Lane_watch" name="resumebot: watchdog">
         <bpmn:flowNodeRef>PRT-8</bpmn:flowNodeRef>
@@ -113,6 +119,7 @@
         <bpmn:flowNodeRef>PRT-6</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>PR-4</bpmn:flowNodeRef>
         <bpmn:flowNodeRef>PR-13</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>PR-13R</bpmn:flowNodeRef>
       </bpmn:lane>
     </bpmn:laneSet>
     <bpmn:startEvent id="PRT-2" name="PRT-2 The app starts a project for a site">
@@ -129,7 +136,7 @@ Enters at: PR-3</bpmn:documentation>
 Trigger: A round's report is written and the project does not finish. The running round passes its report step itself; this start is kept as the picture of where the next round begins.
 Rules:
 Fired by: nothing; `sites/check_flow.py` then `sites/loop.py:advance_after_report` do the work (creates Act, then the next planning task)
-Enters at: PR-13, PR-14</bpmn:documentation>
+Enters at: PR-13 (PR-13R when a stronger agent reviews the round, PR-12G), PR-14</bpmn:documentation>
       <bpmn:outgoing>S_PRT_4__PR_13</bpmn:outgoing>
       <bpmn:messageEventDefinition messageRef="Message_PRT_4"/>
     </bpmn:startEvent>
@@ -167,7 +174,7 @@ Trigger: Creation of a "Write plan v(n+1)" task (PRT-2, PRT-5, PR-14N), and each
 Rules:
 Inputs and rules. The planning task carries a context frozen when it was made and then a live part added at hand-out. All of it is held to the agent's payload budget (`planengine/budget.py`: 30,000 characters). Nothing is cut: the task is held, and Notifications says why with its size, only if the whole of it passes the 200,000 characters an agent is sent at most (`sites/agent_handout.py`).
 1. Frozen part for a next round: `based_on_version`, `write_version`; `review` (the report's verdict, summary and findings summary); the `lessons` in scope; `unresolved_items` (every off-plan check finding, then every `do` item of the plan with no finished task, then finished items of a kind that feeds the next plan with their evidence and result whole; `investigate` items "Still to look into."; the rest named by key).
-2. Live part at hand-out: the `lessons` (compact); the site (its address and kind, and its skill so far, one row for each version); the `vocab` and `kinds` the scout can run; the plan template (full if it fits, else the short form); sub-task results; what the owner said from the page (newest few).
+2. Live part at hand-out: the `lessons` (compact); the site (its address and kind, and its skill so far, one row for each version); the `kinds` the scout can run; the plan template (full if it fits, else the short form); sub-task results; what the owner said from the page (newest few).
 3. An owner-initiated first task carries `outcome`, `context`, `requested_by`.
 Outputs: The planning task's view.
 What the owner sees: Activity “resumebot asked for plan v&lt;N&gt;, from what the review found.”; the scout is woken.
@@ -200,7 +207,7 @@ Rules:
 1. A plan whose site the server cannot read asks the owner nothing. No effort is spent on something that will fail. A site is turned off only when neither the server nor the browser can read it.
 2. A plan that says the site asks not to be read (its robots rules or terms refuse) is one nothing can read: `start.unreadable` is true and the site is switched off (PR-7U). Nothing else makes it true.
 3. A plan that says the server cannot read the site (its listings only load in a browser) but the browser has not been tried: `start.needs_browser` is true and the site is set to be read in the owner's browser (PR-7B), which decides. It is never true with `start.unreadable`.
-4. The owner is not asked about rounds: a project past `autostart.ROUND_CAP` rounds is `start.unreadable` (the site is switched off and the owner is told once: `unreadable.site_cannot_be_read`).
+4. The owner is not asked about rounds: a project that has used the owner's `learn_rounds` rounds (Where to look) is `start.unreadable` (the site is switched off and the owner is told once: `unreadable.site_cannot_be_read`).
 5. Every other plan reads public pages only, so it starts without asking (PR-6S). The owner is never asked about a plan. No setting changes this.
 Outputs: The way out taken.
 What the owner sees: Nothing at this step.
@@ -315,8 +322,25 @@ Processing rules.
 Outputs: `review_reports` row (`verdict`, `summary`, `findings_summary`).
 What the owner sees: Activity "resumebot wrote the check report: &lt;on plan&gt; on plan, &lt;off plan&gt; off plan."
 Source: `sites/plan_check.py:write_check_report`, `_investigate_count`; `harness/loader.py:Kind.feeds_next_plan`.</bpmn:documentation>
-      <bpmn:outgoing>S_PR_12__PR_13</bpmn:outgoing>
+      <bpmn:outgoing>S_PR_12__PR_12G</bpmn:outgoing>
     </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="PR-12G" name="PR-12G Review by a stronger agent, rest, or Act" default="F_act">
+      <!-- code: sites/oversight.py:state -->
+      <bpmn:documentation>Actor: resumebot: checks and report. No model.
+Trigger: The round's report was written (PR-12). The owner (2026-12-01): "Rather than stopping ... designate an oversight path. Escalate to a stronger agent for a single call".
+Rules:
+Processing rules.
+1. A round counts when its plan ran and its checks failed on the plan's own work; a round that failed only because the site did not answer counts for nothing and breaks nothing; a round whose checks named no cause, or were not run, breaks a streak (`oversight.counted_rounds`).
+2. `report.oversight` is `review` when the project has had no review and its last three counted rounds failed for one cause in common: the cause is the checks' own constant sentence (`site_check`), or that an item was never tried.
+3. After a review, `report.oversight` is `rest` when the second round since it failed for a cause too. At most one review for a project.
+4. Every other round goes to Act (PR-13), as before.
+Outputs: The way out taken: Act (F_act), the review (F_review) or the rest (F_rest).
+What the owner sees: Nothing of its own.
+Source: `sites/oversight.py:state`; `sites/round_process.py:_write_report_action`.</bpmn:documentation>
+      <bpmn:outgoing>F_act</bpmn:outgoing>
+      <bpmn:outgoing>F_review</bpmn:outgoing>
+      <bpmn:outgoing>F_rest</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
     <bpmn:task id="PR-13" name="PR-13 Learn from the round (Act)" porter:role="scout" porter:harness="act.learn" porter:instructions="projects.act.learn" porter:template="projects.act.response" porter:output="act">
       <bpmn:documentation>Actor: Scout (agent role).
 Trigger: `loop.advance_after_report` makes the Act task when a report exists and none does: key `act-v&lt;N&gt;`, title "Learn from the review", group "Act", action `act`, mode `plan`, status `todo`, with the plan's summary (`plan_summary`), the report, the round's items (outcome and evidence, 1,500 characters each), the owner's decision note (only on a plan decided before the owner stopped being asked about plans), the site, `closing` (the project's own outcome, `closing.outcome`, and the problem as it would be said, `closing.problem`; offered only when the review accepted and no item feeds the next plan) and the plan's `act_guidance`. resumebot wakes the scout (`act_ready`).
@@ -332,6 +356,19 @@ What the owner sees: Activity "The scout finished Act for plan v&lt;N&gt;: K les
 Source: `sites/loop.py:_create_act_task`, `complete_act`; `jobsearch/doors/scout.py` (the `lesson.*` tools); `sites/lessons.py`; `sites/act_summary.py`; `sites/resolution.py:parse`, `closing_hint`.</bpmn:documentation>
       <bpmn:outgoing>S_PR_13__PR_14</bpmn:outgoing>
     </bpmn:task>
+    <bpmn:task id="PR-13R" name="PR-13R Learn from the round, reviewed by a stronger agent" porter:role="scout" porter:harness="act.learn" porter:instructions="projects.act.review" porter:template="projects.act.response" porter:output="act">
+      <bpmn:documentation>Actor: Scout (agent role), one session on the stronger model (`agent_models.OPUS`, or the usual main model where the account has none).
+Trigger: PR-12G said `review`. `loop._create_act_task` makes the Act task as for PR-13, with `data.oversight` and the project's whole history in `context.history` (`oversight.history`: one row for each counted round, the newest whole, within 24,000 characters). The app claims a session for the project and records the claim on the task; only that session may take it (`oversight.may_take`).
+Rules:
+Processing rules.
+1. As PR-13 (lessons, the skill, `act.complete`), plus: the scout reads the whole history, finds why the rounds failed the same way, and fixes it: it writes the site's recipe (`act.complete`'s `skill`, tried first with `skill.try`) or says in `next` what the next plan must change, or, when the evidence shows only a browser can read the site, calls `task.escalate` with `needs_browser`.
+2. `act.complete` ends the session (`end_session`): the next plan is written by a fresh session on the usual model, with the review's `learned` and `next` in its context as `review_says`.
+3. The fix gets two rounds (PR-12G). A project has at most one review.
+Outputs: As PR-13; the Act task is `done` with `evidence = summary`.
+What the owner sees: Activity "Three rounds failed for the same reason (&lt;causes&gt;); a stronger agent reviews the whole history."
+Source: `sites/loop.py:_create_act_task`, `_create_next_plan_task`; `sites/oversight.py`; `app/instructions/projects.act.review.instructions.md`.</bpmn:documentation>
+      <bpmn:outgoing>S_PR_13R__PR_14</bpmn:outgoing>
+    </bpmn:task>
     <bpmn:exclusiveGateway id="PR-14" name="PR-14 Next round or finish (gateway G14)" default="F_next">
       <!-- code: sites/loop.py:advance_after_report -->
       <bpmn:documentation>Actor: resumebot: project service, called when the report is written, by `act.complete`, and by every backstop.
@@ -342,7 +379,7 @@ Processing rules.
 3. Act (or an Act sub-task) still open: wait.
 4. Finish (PR-15) when the report's verdict is `accepted` AND no item of the plan is an `investigate` item, an item that was skipped or never tried, or of a kind that feeds the next plan; or when the round only looked with nothing off plan and the scout's Act wrote the project's resolution, because it met `closing.outcome`.
 5. Next round otherwise: if no planning task exists for this version, make "Write plan v(n+1)" (PR-3) and wake the scout (`plan_ready`).
-• The round cap (`autostart.ROUND_CAP`) holds every plan that would be a round past it, wherever the plan comes from: the site is switched off and the owner is told once (`unreadable.site_cannot_be_read`), with no question to the owner (PR-7N).
+• The round limit (the owner's `learn_rounds` setting, Where to look) holds every plan that would be a round past it, wherever the plan comes from: the site is switched off and the owner is told once (`unreadable.site_cannot_be_read`), with no question to the owner (PR-7N).
 What the owner sees: Activity "The review of plan v&lt;N&gt; is written -- resumebot started Act."; "resumebot asked for plan v&lt;N+1&gt;, from what the review found."
 Trigger: The round's report was written (PRT-4), Act ended (`act.complete`), or any backstop pass (`task.next`, the drive pass) finds Act done.
 Outputs: The way out taken: the project is finished (PR-15), or the next planning task is made (PR-3).
@@ -391,6 +428,26 @@ Outputs: The finished project.
 What the owner sees: Activity "This project is finished. &lt;outcome&gt;".
 Source: `sites/loop.py:_finish_from_report`.</bpmn:documentation>
     </bpmn:endEvent>
+    <bpmn:serviceTask id="PR-14R" name="PR-14R Rest the project" porter:action="round.rest" porter:output="rested">
+      <!-- code: sites/round_process.py:_rest_action, sites/escalation.py:end_project -->
+      <bpmn:documentation>Actor: resumebot: project service.
+Trigger: PR-12G said `rest`: a stronger agent reviewed the project and the next two rounds failed for a cause too.
+Rules:
+Processing rules. The project ends (`escalation.end_project`, ending `rested`, `finish_summary` = `oversight.RESTED_REASON`); the site stays on and the owner is told nothing. The night's Scout mission starts the site fresh at the first ticked hour of its grid on a later calendar day (`autostart._why_project`), told what the review said. The owner's `learn_rounds` counts the rested project's rounds (`oversight.carried_rounds`), so a site that never becomes readable is still given up.
+Outputs: The ended project with its three-part resolution.
+What the owner sees: Activity "This project rested. Rested: the same problem came back after a stronger review, so resumebot will try this site again fresh on a later night."
+Source: `sites/round_process.py:_rest_action`; `sites/escalation.py:end_project`; `sites/resolution.py:RESTED`.</bpmn:documentation>
+      <bpmn:outgoing>S_PR_14R__E_rested</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="E-rested" name="Rested: tried fresh on a later night">
+      <bpmn:documentation>Actor: resumebot: project service
+Trigger: PR-14R rested the project.
+Rules:
+1. The project is finished with the ending `rested`; a fresh project is started for the site on a later calendar day.
+Outputs: The ended project.
+What the owner sees: Activity "This project rested."
+Source: `sites/round_process.py:_rest_action`; `sites/autostart.py:_why_project`.</bpmn:documentation>
+    </bpmn:endEvent>
     <bpmn:endEvent id="E-retried" name="The planner is asked again">
       <bpmn:documentation>Actor: resumebot: escalation
 Trigger: PR-18 sent a planning task back to be tried again, or raised its task in Notifications on the third failure.
@@ -424,8 +481,21 @@ Source: `sites/escalation.py:planner_run_failed`, `retry_planner_runs`.</bpmn:do
     <bpmn:sequenceFlow id="S_PR_9__PR_11A" sourceRef="PR-9" targetRef="PR-11A"/>
     <bpmn:sequenceFlow id="S_PR_11A__PR_11" sourceRef="PR-11A" targetRef="PR-11"/>
     <bpmn:sequenceFlow id="S_PR_11__PR_12" sourceRef="PR-11" targetRef="PR-12"/>
-    <bpmn:sequenceFlow id="S_PR_12__PR_13" sourceRef="PR-12" targetRef="PR-13"/>
+    <bpmn:sequenceFlow id="S_PR_12__PR_12G" sourceRef="PR-12" targetRef="PR-12G"/>
+    <bpmn:sequenceFlow id="F_act" name="Act" sourceRef="PR-12G" targetRef="PR-13">
+      <bpmn:documentation>The ordinary way: the scout learns from the round.</bpmn:documentation>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="F_review" name="A stronger agent reviews" sourceRef="PR-12G" targetRef="PR-13R">
+      <bpmn:documentation>Three counted rounds failed for the same cause and the project has had no review: Act is one session on the stronger model.</bpmn:documentation>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">report.oversight = "review"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="F_rest" name="Rest" sourceRef="PR-12G" targetRef="PR-14R">
+      <bpmn:documentation>The review's fix failed for two rounds: the project rests and is started fresh on a later day.</bpmn:documentation>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">report.oversight = "rest"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="S_PR_14R__E_rested" sourceRef="PR-14R" targetRef="E-rested"/>
     <bpmn:sequenceFlow id="S_PR_13__PR_14" sourceRef="PR-13" targetRef="PR-14"/>
+    <bpmn:sequenceFlow id="S_PR_13R__PR_14" sourceRef="PR-13R" targetRef="PR-14"/>
     <bpmn:sequenceFlow id="F_finish" name="Finish" sourceRef="PR-14" targetRef="PR-15">
       <bpmn:documentation>The review accepted the work and nothing is left to look into. Or the round only looked, found nothing off plan, and the scout wrote the project's resolution in Act because the round met the project's outcome.</bpmn:documentation>
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">(report.verdict = "accepted" and report.more = 0) or (act.resolved = true and report.closable = true)</bpmn:conditionExpression>

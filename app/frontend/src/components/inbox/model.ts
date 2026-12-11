@@ -127,8 +127,18 @@ export function agentItems(theirs: Task[], done: Task[]): Item[] {
 
 /** Past decisions, newest first, as the server keeps them. */
 export function pastItems(records: DecisionRecord[]): Item[] {
+  // A row's id is its time and title, with a count only to tell identical pairs apart (counted from the oldest), so a
+  // decision added on top or an earlier page appended below does not change which row an open pane names.
+  const seen = new Map<string, number>();
+  const ids = new Array<string>(records.length);
+  for (let i = records.length - 1; i >= 0; i--) {
+    const key = `${records[i].at}|${records[i].title}`;
+    const n = seen.get(key) ?? 0;
+    seen.set(key, n + 1);
+    ids[i] = n ? `${key}|${n}` : key;
+  }
   return records.map((r, i) => ({
-    id: `${r.at}-${i}`,
+    id: ids[i],
     kind: "past" as const,
     title: r.title,
     meta: [r.decided_by === "You" ? r.decision : `${r.decision} (${r.decided_by})`, dateInWords(r.at)],

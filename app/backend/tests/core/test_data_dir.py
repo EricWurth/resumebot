@@ -43,7 +43,7 @@ def test_a_run_started_with_a_data_folder_named_reads_nothing_from_it(tmp_path):
     not take its settings (the install's database, owner and secret files) from that folder's `.env`: tests/conftest.py
     forgets the variable before the app's settings are read. Proved on a run of its own, since the settings are read
     once, as the app is imported."""
-    lines = (f"JOBSEARCH_OWNER={MARKER}", f"JOBSEARCH_DEFAULT_FOCUS={MARKER}",
+    lines = (f"JOBSEARCH_OWNER={MARKER}", f"JOBSEARCH_PUBLIC_URL={MARKER}",
              f"JOBSEARCH_DATABASE_URL=sqlite+aiosqlite:///{(tmp_path / MARKER).as_posix()}.db")
     (tmp_path / ".env").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
     # Nothing of this run's own pytest goes along (the worker's name, the options): the run is one a person starts.

@@ -1,7 +1,7 @@
 """A site read in the app's browser, end to end through the browser door (docs/PRD.md path 37,
 the browser work spec): the Pathfinder's map item works out the site and hands in its runbook, a worker's scan
 item follows the runbook, a scan finds the page no longer fits (the runbook is retired and the site is mapped again),
-and a site that cannot be mapped five times is switched off by the app until the owner switches it on again. Every
+and a site that cannot be mapped twice is switched off by the app until the owner switches it on again. Every
 call goes through the door the way the server calls it (a context carrying the browser token), and what is asserted
 is what the owner sees: the row's status, the run's line, the notifications. Everything is made up: the site is an
 example host and the postings are invented."""
@@ -23,7 +23,7 @@ from tests.builders import ONE, browser_world
 from tests.jobsearch.example_world import PORTAL, example_world, portal_card  # noqa: F401
 from tests.support import browser_recipe
 
-pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "example_world")
+pytestmark = pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "map_window_open", "example_world")
 
 OWNER = "owner"  # the setting's default: the tools act for it
 
@@ -130,7 +130,7 @@ async def a_day_later() -> None:
 async def test_a_site_read_in_the_browser_is_mapped_then_scanned_by_its_runbook_then_switched_off_if_never_mapped(
     js, door,
 ):
-    ids = await browser_world(learned=False, extra_sites=False)
+    ids = await browser_world(learned=False, extra_sites=False, added_by="owner")
     site_id = ids[ONE]
 
     # --- 1. nothing mapped yet: a worker has nothing; the Pathfinder is handed the site
@@ -162,7 +162,9 @@ async def test_a_site_read_in_the_browser_is_mapped_then_scanned_by_its_runbook_
     await browser_mcp.browser_hand_back(scanning, scan["item"]["item_id"], "done")
     assert (await browser_mcp.browser_next_item(scanning))["stop"] is True
     assert (await runs())[-1].summary == "Scanned Listings. Handed in 1 posting, 1 new."
-    assert await status_of(site_id) == f"Read in your browser: last run {where_view._short_date(learned.started_at)}"
+    # a site the owner added also says how it is read (its pace note, PRD 55.12)
+    assert (await status_of(site_id)).startswith(
+        f"Read in your browser: last run {where_view._short_date(learned.started_at)}")
 
     # --- 4. eight hours on, a scan finds the page no longer fits: the runbook is retired and the owner sees why; the
     #        next map carries the site with that note and the lesson learned before
@@ -181,9 +183,9 @@ async def test_a_site_read_in_the_browser_is_mapped_then_scanned_by_its_runbook_
     learn = await browser_mcp.browser_next_item(ctx)
     assert (learn["item"]["site"], learn["item"]["learn_note"], learn["item"]["lessons"]) == (ONE, DRIFT, [LESSON])
 
-    # --- 5. five maps end with nothing learned: the app switches the site off once and tells the owner once; the
+    # --- 5. two maps end with nothing learned: the app switches the site off once and tells the owner once; the
     #        owner's switch on clears the count and the next map tries again
-    for attempt in range(1, 6):
+    for attempt in range(1, 3):
         if attempt > 1:  # the first is the map handed out in step 4
             await a_day_later()
             ctx = pathfinder(door)
@@ -191,7 +193,7 @@ async def test_a_site_read_in_the_browser_is_mapped_then_scanned_by_its_runbook_
         await browser_mcp.browser_hand_back(ctx, learn["item"]["item_id"], "failed", note=NOT_LEARNED)
         state = await site_state(site_id)
         assert state.learn_tries == attempt
-        if attempt < 5:
+        if attempt < 2:
             assert (state.on, state.learn_note) == (True, NOT_LEARNED)
             assert await status_of(site_id) == f"Learning in your browser: {NOT_LEARNED}"
     assert (state.on, state.off_by) == (False, "app")
@@ -218,7 +220,7 @@ async def recorded_portal(site_id) -> str | None:
 async def test_a_site_whose_openings_are_on_a_portal_is_mapped_there_scanned_there_and_mapped_again_when_it_moves(
     js, door,
 ):
-    ids = await browser_world(learned=False, extra_sites=False)
+    ids = await browser_world(learned=False, extra_sites=False, added_by="owner")
     site_id = ids[ONE]
 
     # --- 1. the careers page lists nothing and links to the employer's listing on a job system: the Pathfinder follows

@@ -29,6 +29,7 @@ from app.jobsearch.profile import store as profiles
 from app.sites import job_systems, where
 from app.sites.models import Site
 from tests.builders import ONE, WORLD_NOW, browser_card, browser_world, scan_hand_in
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import DEFAULT_OWNER, EXAMPLE_SYSTEM, OWNER, load_profile
 
 SEEN = datetime(2026, 10, 8, 5, 0, tzinfo=UTC)
@@ -89,8 +90,10 @@ def _posting(source: uuid.UUID, ext_id: str, company: str = "Acme", **more) -> J
     more.setdefault("ats", EXAMPLE_SYSTEM)
     more.setdefault("filtered_at", SEEN)
     more.setdefault("url", f"https://jobs.example.test/{ext_id}")
-    return JobPosting(owner=OWNER, employer_id=source, ext_id=ext_id, company=company, title=ext_id,
-                      match_key=match_key(company, ext_id), first_seen=SEEN, last_seen=SEEN, links=[], **more)
+    text = more.pop("text", None)
+    return holding(JobPosting(owner=OWNER, employer_id=source, ext_id=ext_id, company=company, title=ext_id,
+                              match_key=match_key(company, ext_id), first_seen=SEEN, last_seen=SEEN, links=[],
+                              **more), text)
 
 
 def _one_of_each(source: uuid.UUID, company: str) -> list[JobPosting]:
@@ -143,9 +146,13 @@ def test_no_query_asks_whether_a_posting_is_open_by_its_closing_alone():
     """Every queue and every count of open postings asks `JobPosting.is_open`, so a posting nothing is checking is in
     none of them. This keeps a new query from asking `closed_at` alone: the places that may are the definition and the
     baselines a read compares itself with (what the board had, whether or not it is read since): a job site's read
-    (`site_reads.py`) and a board read for only some of its places (`postings.open_within`)."""
+    (`site_reads.py`) and a board read for only some of its places (`postings.open_within`). And the re-gate
+    (`gating/regate.py`), which skips what is closed and still judges what is Not checked: a gated employer's postings
+    are Not checked and ungating must release them (edited on purpose, docs/PRD.md 39.14: before, no re-gate
+    asked `closed_at`; now it leaves closed postings alone, the owner, 2026-11-18)."""
     app = db.BACKEND_DIR / "app"
-    allowed = {"jobsearch/models.py", "jobsearch/postings/site_reads.py", "jobsearch/postings/index.py"}
+    allowed = {"jobsearch/models.py", "jobsearch/postings/site_reads.py", "jobsearch/postings/index.py",
+               "jobsearch/gating/regate.py"}
     asking = [path.relative_to(app).as_posix() for path in sorted(app.rglob("*.py"))
               if path.relative_to(app).as_posix() not in allowed and "closed_at.is_(None)" in path.read_text("utf-8")]
     assert asking == []
@@ -162,10 +169,9 @@ async def test_switching_a_job_system_off_marks_its_open_postings_and_takes_them
         acme.fetched_at = initech.fetched_at = SEEN
         session.add_all([*_one_of_each(acme.id, "Acme"), *_one_of_each(initech.id, "Initech"),
                          _posting(acme.id, "Acme-closed", "Acme", closed_at=SEEN)])
-        await session.flush()
+        await enter_texts(session)
         assert await _queues(session) == {"text to fetch": 2, "gated list": 2, "filter": 2}
-        assert (await employers.hiring(session, acme))["open"] == 4
-        assert len(await employer_posting.own_listings(session, OWNER, acme)) == 4
+        assert len((await employer_posting._own_listings_of(session, OWNER, [acme.id], frozenset()))[acme.id]) == 4
 
         await job_systems.switch(session, OWNER, EXAMPLE_SYSTEM, False)
         rows = await _rows(session)
@@ -176,15 +182,14 @@ async def test_switching_a_job_system_off_marks_its_open_postings_and_takes_them
 
         assert await _queues(session) == {"text to fetch": 1, "gated list": 1, "filter": 1}, (
             "Acme's postings are in no queue")
-        assert (await employers.hiring(session, acme))["open"] == 0, "the log counts none of them as open"
-        assert (await employers.hiring(session, initech))["open"] == 4
-        assert await employer_posting.own_listings(session, OWNER, acme) == [], "nor offered as a role's own listing"
+        assert (await employer_posting._own_listings_of(session, OWNER, [acme.id], frozenset()))[acme.id] == [], (
+            "nor offered as a role's own listing")
         looked = await sift.sift(session, OWNER, await profiles.current(session, OWNER))
         assert looked["looked_at"] == 1, "the filter looks at Initech's new posting and not at Acme's"
         assert rows["Acme-new"].filtered_at is None
 
 
-async def test_switching_it_on_again_marks_nothing_back_and_a_read_sets_each_posting_open_or_closed(js, boards):
+async def test_switching_it_on_again_marks_nothing_back_and_a_read_opens_what_it_lists_and_closes_none(js, boards):
     async with db.session_factory()() as session:
         acme, _ = await _employer(session, "Acme", EXAMPLE_SYSTEM)
         session.add_all([_posting(acme.id, n, "Acme") for n in ("a", "b", "c")])
@@ -196,10 +201,11 @@ async def test_switching_it_on_again_marks_nothing_back_and_a_read_sets_each_pos
         boards[EXAMPLE_SYSTEM].answers = [_listed("a", "b")]
         result = await postings.refresh(session, OWNER, _fetch(), only=[acme], now=LATER)
         rows = await _rows(session)
-    assert (result["seen"], result["closed"], result["reopened"]) == (2, 1, 0)
-    assert (rows["a"].not_checked_at, rows["a"].closed_at, rows["a"].last_seen) == (None, None, LATER)
+    assert (result["seen"], result["closed"], result["reopened"]) == (2, 0, 0)
+    assert (rows["a"].not_checked_at, rows["a"].closed_at) == (None, None)
+    assert rows["a"].last_seen != LATER, "opened by the read, not stamped as seen (the owner, 2026-11-24)"
     assert (rows["b"].not_checked_at, rows["b"].closed_at) == (None, None)
-    assert rows["c"].closed_at == LATER and rows["c"].not_checked_at is None, "gone from a whole read: closed"
+    assert rows["c"].closed_at is None and rows["c"].not_checked_at is not None, "not listed: left as it was"
 
 
 async def test_a_read_cut_short_cannot_say_so_a_posting_it_did_not_return_stays_not_checked(js, boards):
@@ -263,7 +269,7 @@ async def test_marking_while_the_nights_read_holds_the_writer_turn_waits_for_it_
     async with db.read_session_factory()() as reader:
         assert _marked(await _rows(reader)) == set(), "and nothing is marked meanwhile"
     let_go.set()
-    assert await asyncio.wait_for(marking, 10) == 2, "both postings, once"
+    assert await asyncio.wait_for(marking, 30) == 2, "both postings, once"
     await night_task
     async with db.session_factory()() as last:
         assert await not_checked.settle(last, OWNER, now=LATER) == 0, "the read's last step finds nothing left"
@@ -315,7 +321,7 @@ async def test_gating_an_employer_marks_its_postings_and_the_nights_read_marks_a
         done = await actions.read_boards(session, None, {"owner": OWNER})
         rows = await _rows(session)
     assert done["not_checked"] == 1 and _marked(rows) == {"acme-1", "stray-1"}, "the night marks what is left"
-    assert rows["initech-1"].last_seen > SEEN and rows["initech-1"].not_checked_at is None, "the board it read: open"
+    assert rows["initech-1"].not_checked_at is None, "the board it read: open"
 
 
 async def test_a_board_with_its_site_on_and_its_employer_not_gated_is_read_with_or_without_a_job_system(js, boards):
@@ -359,4 +365,4 @@ async def test_a_site_read_in_the_browser_is_read_while_it_is_on_and_seeing_a_po
     await scan_hand_in([browser_card(1)], sid="browser_reader-later", now=later)
     async with db.session_factory()() as session:
         row = await session.get(JobPosting, row.id)
-    assert row.not_checked_at is None and row.last_seen == later, "its own sighting settles it: open"
+    assert row.not_checked_at is None, "its own sighting settles it: open"

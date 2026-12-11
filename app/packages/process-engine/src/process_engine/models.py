@@ -170,5 +170,8 @@ class ProcVersion(UUIDPk, Base):
     changed_by: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     signed_off_by: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     signed_off_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    #: Set when the version no longer loads and a newer one (or the shipped file) is in force: the row stays in the
+    #: history, marked, and is no longer built on every refresh. Never deleted or edited otherwise.
+    archived_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
 

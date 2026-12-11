@@ -1,6 +1,7 @@
 """Where Launch in Browser stands, as the page reads it: the owner's `GoRun` row and nothing else.
 
-The page program serves `GET /api/v1/apply/go` and must not load the runner (`browser/go.py` opens Chrome and is the
+The page program serves `GET /api/v1/apply/go` and must not load the runner (`browser/go.py` opens the owner's browser
+and is the
 engine's). The runner saves the row at each change the owner sees; this module reads it, on a reader, so a read takes
 no writer's turn, and writes it in one place: `ask`, the press of the button. It imports nothing of the runner, the
 browser or the queue."""
@@ -55,9 +56,13 @@ async def ask(session: AsyncSession, owner: str) -> tuple[dict, bool]:
         state = {**fresh(), **row.state}
         return state, state["phase"] == ASKED
     state = {**fresh(), "phase": ASKED}
+    pressed = utc_now()
+    # The run's record starts with the time of the press; the runs before it stay (`GoRun.kpi`, `launch.kpis`).
+    kept = [r for r in ((row.kpi if row is not None else None) or {}).get("runs", []) if isinstance(r, dict)]
+    records = {"runs": [*kept, {"pressed_at": pressed.isoformat()}]}
     if row is None:
-        session.add(GoRun(owner=owner, state=state))
+        session.add(GoRun(owner=owner, state=state, kpi=records))
     else:
-        row.state, row.updated_at = state, utc_now()
+        row.state, row.kpi, row.updated_at = state, records, pressed
     await session.flush()
     return state, True

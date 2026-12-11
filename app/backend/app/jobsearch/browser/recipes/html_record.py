@@ -1,9 +1,9 @@
 """HTML recipes, recording (docs/PRD.md path 49): a recording whose page made no data request a recipe could repeat goes
-on here, with the page as the app's own Chrome rendered it, and ends in a recipe that reads the page *without* a browser
+on here, with the page as the page browser rendered it, and ends in a recipe that reads the page *without* a browser
 (`browser/recipes/html_run.py`), or in the plain statement that it cannot.
 
 **Recording** (`record_by_code`, from `recipe_record.record_by_code`). For a site, the start page is loaded in a tab of
-the app's Chrome and its rendered HTML read; the posting links are the group `page_recipe.link_groups` ranks first (an
+the page browser and its rendered HTML read; the posting links are the group `page_recipe.link_groups` ranks first (an
 id leaf, a posting word; not a team's, a category's or a place's page), each group's row and the `location` and `date`
 inside the row, the next-page anchor and, on a few postings opened in the same tab, the posting's text element are
 worked out from the HTML by the pure functions below (`list_candidates`, `row_fields`, `next_selector`,
@@ -31,7 +31,7 @@ fetcher: robots.txt, a request a second, an honest agent), not on the recording:
 and at least `PLAIN_SHARE` of the rows the rendered first page held, and its text element must give a whole posting on
 a posting opened by plain fetch. A page that fails this draws what it shows by script: no recipe is kept, the recording
 fails with a note that starts `NEEDS_JS` and says what the plain page held, and the site stays on the browser, unless
-the owner added it: then the one chain link is made (`_chain`), a recording in the app's Chrome, once a site
+the owner added it: then the one chain link is made (`_chain`), a recording in the page browser, once a site
 (`recipe_live.CHAIN`). A list that reads but whose text does not is kept without its text. A refusal or a bot check
 at any point is a block (the site rests), not a failed recording. Services flush; the caller commits."""
 
@@ -53,7 +53,7 @@ from app.jobsearch.browser.recipes import html_run as html_recipe
 from app.jobsearch.browser.recipes import interact as recipe_interact
 from app.jobsearch.browser.recipes import page_run as page_recipe
 from app.jobsearch.browser.recipes import record as recipe_record
-from app.jobsearch.fetch import polite
+from app.jobsearch.fetch import bot_checks, fault, polite
 from app.jobsearch.fetch.polite import Refused, public_url
 from app.jobsearch.postings import whole
 from app.sites import added, recipes, same_roles, search_fill, skills, where
@@ -392,17 +392,18 @@ def fixed(path: list[str]) -> int:
     return sum(1 for p in path if p != "[^/]+")
 
 
-# --- recording in Chrome ----------------------------------------------------------------------------------------
+# --- recording in the page browser ---------------------------------------------------------------------------
 
 
 async def _rendered(t: page_recipe.Tab, url: str) -> tuple[str | None, int | None]:
-    """The page's HTML as Chrome rendered it, or the status of a refusal or a bot check."""
+    """The page's HTML as the page browser rendered it, or the status of a refusal or a bot check."""
     if (status := await t.go(url)) is not None:
         return None, status
     here = await recipe_interact.snapshot(t.tools, t.sid)
     if here is None:
         return None, None
     if recipe_record.looks_walled(here.html):
+        await bot_checks.record(urlsplit(here.url or url).hostname, bot_checks.RECIPE)
         return None, recipe_record.BOT_WALL_STATUS
     return here.html, None
 
@@ -422,8 +423,6 @@ async def propose_list(t: page_recipe.Tab, fetch: polite.Fetcher, url: str,
         text: str | None = None
         postings: bool | None = None  # None: no link could be opened, so the group is taken on its shape
         for link in cand["sample"]:
-            if not await fetch.allows(link):
-                continue
             await bc.sleep(page_recipe.ACTION_GAP)
             opened, status = await _rendered(t, link)
             if status is not None:
@@ -453,7 +452,7 @@ async def plain_source(fetch: polite.Fetcher, url: str) -> tuple[dict | None, st
     try:
         html, _raw = await html_recipe.fetch_page(fetch, url)
     except skills.SkillError as exc:
-        return None, str(exc), _blocked(exc)
+        return None, (_plain_refused(exc) if _blocked(exc) is not None else str(exc)), None
     except Refused as exc:
         return None, str(exc), None
     embedded = html_recipe.jsonld_text(html)
@@ -470,9 +469,13 @@ async def plain_source(fetch: polite.Fetcher, url: str) -> tuple[dict | None, st
 async def propose_posting(t: page_recipe.Tab, fetch: polite.Fetcher, url: str, host: str,
                           ) -> tuple[dict | None, str | None, int | None]:
     """The host recipe the posting page makes: (recipe, why none, the status of a refusal). The text is found in the
-    page a plain fetch gets (`plain_source`); only when that holds none is it looked for in the page Chrome rendered,
-    for the verification to say what the plain page lacks."""
+    page a plain fetch gets (`plain_source`); only when that holds none is it looked for in the page the
+    browser rendered, for the verification to say what the plain page lacks."""
     html, status = await _rendered(t, url)
+    if status == 403:  # a bare 403 on one posting's page is that posting gone, not a refusal (polite.posting_gone)
+        here = await recipe_interact.snapshot(t.tools, t.sid)
+        if gone := polite.posting_gone(url, status, here.html if here is not None else None):
+            return None, gone, None
     if status is not None or html is None:
         return None, None if status is not None else "the page could not be read", status
     source, why, status = await plain_source(fetch, url)
@@ -500,7 +503,19 @@ async def propose_posting(t: page_recipe.Tab, fetch: polite.Fetcher, url: str, h
 
 def _blocked(exc: BaseException) -> int | None:
     status = getattr(exc, "status", None)
-    return status if status in recipes.BLOCKED_STATUSES else None
+    if status not in recipes.BLOCKED_STATUSES:
+        return None
+    # the site refused the plain fetch, or asked for a rest: the same answer the hand-back reads (`fault.judge`)
+    whose = fault.judge(fault.Status(status, listing=True)).whose
+    return status if whose in (fault.Whose.SITE_REFUSED, fault.Whose.SITE_LIMITED) else None
+
+
+def _plain_refused(exc: BaseException) -> str:
+    """What a recording says when the browser rendered the page but the plain fetch of it was refused (a 401, 403 or
+    429, or a bot check; the owner, 2026-11-24): not a stop of the host, the page is read in the browser
+    (`NEEDS_JS`)."""
+    return (f"{NEEDS_JS} a plain fetch of the page was refused ({exc}) although the browser showed it: the page is "
+            "read in the browser")
 
 
 async def _whole_text(fetch: polite.Fetcher, recipe, link: str) -> tuple[bool, str]:
@@ -534,7 +549,7 @@ async def verify_list(fetch: polite.Fetcher, recipe: dict, rendered: int,
                 note = f" (the text is left out: {why})"
         return kept, rows, note or None, None
     except skills.SkillError as exc:
-        return None, 0, str(exc), _blocked(exc)
+        return None, 0, (_plain_refused(exc) if _blocked(exc) is not None else str(exc)), None
     except Refused as exc:
         return None, 0, str(exc), None
 
@@ -657,9 +672,8 @@ async def verify_search(fetch: polite.Fetcher, recipe: dict, typed: dict, templa
     try:
         got = await html_recipe.walk(fetch, parsed, enough=page_recipe.VERIFY_ROWS, search=one)
     except skills.SkillError as exc:
-        status = _blocked(exc)
-        return (recipe, None, status) if status is not None else (
-            recipe, f" (the search is left out: {exc})", None)
+        why = _plain_refused(exc) if _blocked(exc) is not None else str(exc)
+        return recipe, f" (the search is left out: {why})", None
     except Refused as exc:
         return recipe, f" (the search is left out: {exc})", None
     if len(got.found) < page_recipe.VERIFY_ROWS:
@@ -824,7 +838,7 @@ async def verify_posting(fetch: polite.Fetcher, recipe: dict, url: str) -> tuple
     try:
         ok, why = await _whole_text(fetch, parsed, url)
     except skills.SkillError as exc:
-        return False, str(exc), _blocked(exc)
+        return False, (_plain_refused(exc) if _blocked(exc) is not None else str(exc)), None
     except Refused as exc:
         return False, str(exc), None
     return ok, None if ok else f"{NEEDS_JS} {why}: the page draws it by script, so it is read in the browser", None
@@ -870,7 +884,7 @@ async def keep(session: AsyncSession, owner: str, rec: SiteRecording, recipe: di
 async def record_by_code(owner: str, rec_id) -> dict:
     """The rest of a `record` item whose page made no data request a recipe could repeat: record selectors from the
     rendered page, run the recipe once on a plain fetch, keep it when it reads. Returns a hand-back's fields (`finished`
-    or `blocked`, a note). Raises `browser_code.BrowserUnavailable` when the app's Chrome is not there."""
+    or `blocked`, a note). Raises `browser_code.BrowserUnavailable` when the page browser is not there."""
     from app.jobsearch.browser import pace as browser_pace
 
     async with db.session_factory()() as session:
@@ -889,9 +903,7 @@ async def record_by_code(owner: str, rec_id) -> dict:
     rows, rendered, why, status, note = 0, 0, None, None, None
     fetch = polite.make()
     try:
-        if not await fetch.allows(url):
-            return await _failed(rec_id, "robots.txt asks not to read the page")
-        async with page_recipe._one_tab, page_recipe.tab() as t:
+        async with page_recipe.one_tab_for(url), page_recipe.tab(url=url) as t:
             if for_host:
                 recipe, why, status = await propose_posting(t, fetch, url, host)
             else:
@@ -945,7 +957,7 @@ async def record_by_code(owner: str, rec_id) -> dict:
 
 
 async def _chain(session: AsyncSession, rec: SiteRecording) -> bool:
-    """The one link after a page that needs JavaScript, for a site the owner added: a recording in the app's own Chrome
+    """The one link after a page that needs JavaScript, for a site the owner added: a recording in the page browser
     (`recipe_live.CHAIN`, taken at any hour), at most once for a site, and only after the first recording or the
     first read's demotion, never after one the owner asked for by name (`page`), a repair, or the chain's own link.
     True when it was asked for."""
@@ -974,7 +986,7 @@ async def _failed(rec_id, why: str) -> dict:
             why = f"{why} ({rec.note})"
         rec.state, rec.note = "failed", why[:300]
         forget_typed(rec)
-        if why.startswith(NEEDS_JS) and await _chain(session, rec):  # the page draws itself: try it in Chrome, once
+        if why.startswith(NEEDS_JS) and await _chain(session, rec):  # the page draws itself: tried in the browser, once
             why = f"{why[:240]} (it is tried in the app's browser next)"
         await session.commit()
     return {"result": browser_pace.FINISHED, "note": why[:300]}

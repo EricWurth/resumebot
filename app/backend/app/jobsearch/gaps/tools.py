@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.harness import instructions as files
 from app.jobsearch.gaps import drafts as gap_drafts
 from app.jobsearch.gaps import runs as find_gaps
 from app.jobsearch.gaps import sample as gap_sample
@@ -41,7 +42,7 @@ HOW = {
     ),
     "search": (
         "This title is not one of the owner's target roles, so no postings are stored for it. Look for about "
-        f"{gap_sample.MAX_POSTINGS} postings for it on the public web, one from each employer, read-only: "
+        "{most} postings for it on the public web, one from each employer, read-only: "
         "WebSearch and WebFetch, never getting round a block. Read the master resume (part resume). "
         "Say how many you have read with jobs.gaps_progress. Send jobs.gaps_report: {id, postings: [{employer, "
         "title, url}], themes}, with each theme's asked_by naming the postings by their place in your list (p1 is "
@@ -76,6 +77,7 @@ async def _working_run(session: AsyncSession, owner: str) -> GapRun | None:
 
 async def _run_task(session: AsyncSession, owner: str, run: GapRun) -> dict:
     said = await find_gaps.answers_in(session, owner, find_gaps.scope_of(run))
+    fewest, most = await gap_sample.reads(session, owner)
     reply = {
         "ok": True, "id": str(run.id), "role": run.title, "total": run.total,
         "mode": "search" if run.kind == GapKind.NEW else ("check" if run.again else "find"),
@@ -86,8 +88,8 @@ async def _run_task(session: AsyncSession, owner: str, run: GapRun) -> dict:
     if run.kind == GapKind.NEW and seeded:
         n = len(seeded)
         reply["how"] = HOW_TOP_UP.format(
-            read="p1" if n == 1 else f"p1 to p{n}", least=gap_sample.MIN_POSTINGS, need=gap_sample.MIN_POSTINGS - n,
-            most=gap_sample.MAX_POSTINGS - n, first=n + 1)
+            read="p1" if n == 1 else f"p1 to p{n}", least=fewest, need=fewest - n,
+            most=most - n, first=n + 1)
     if run.opportunity_id is not None and not run.again:
         before = await session.scalar(select(GapRun).where(
             GapRun.owner == owner, GapRun.opportunity_id == run.opportunity_id, GapRun.state == DONE,
@@ -99,9 +101,12 @@ async def _run_task(session: AsyncSession, owner: str, run: GapRun) -> dict:
             GapRun.owner == owner, GapRun.role_id == run.role_id, GapRun.state == DONE)
             .order_by(GapRun.finished_at.desc()).limit(1))
         reply["previous_themes"] = [{"name": t["name"], "kind": t["kind"]} for t in (before.themes if before else [])]
-    reply.setdefault("how", HOW[reply["mode"]])
-    reply["instructions"] = await instruction_files.read(session, owner, "instructions", INSTRUCTIONS)
-    reply["response_template"] = await instruction_files.read(session, owner, "templates", TEMPLATE)
+    reply.setdefault("how", HOW[reply["mode"]].replace("{most}", str(most)))
+    numbers: dict[str, object] = {"gap_postings_most": most, "gap_postings_fewest": fewest}
+    reply["instructions"] = files.render(await instruction_files.read(session, owner, "instructions", INSTRUCTIONS),
+                                         numbers)
+    reply["response_template"] = files.render(await instruction_files.read(session, owner, "templates", TEMPLATE),
+                                              numbers)
     return reply
 
 

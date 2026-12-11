@@ -1,5 +1,5 @@
 import type { TargetRole } from "../../api/types/profile";
-import { blankRole, MAX_TITLES, mergeParsed, newRoleId, normalizeRole, plainRefusal, ROLE_PARTS, titlesTyped } from "./targetRoles";
+import { blankRole, mergeParsed, newRoleId, normalizeRole, ROLE_PARTS, titlesTyped } from "./targetRoles";
 
 const ROLE: TargetRole = {
   ...blankRole("lead", "Lead"),
@@ -50,23 +50,10 @@ describe("target roles", () => {
   });
 });
 
-describe("the counts a role and the list hold", () => {
-  it("says a refused count of titles in one plain sentence", () => {
-    const raw = "the criteria don't fit: target_roles.0.titles: Value error, a target role holds at most 10 example titles; it has 11";
-    expect(plainRefusal(raw)).toBe("A role holds up to 10 example titles, and this one has 11. Remove some, then save again.");
-  });
-
-  it("says a refused count of roles in one plain sentence, and leaves any other message as it was", () => {
-    expect(plainRefusal("the criteria don't fit: target_roles: Value error, target_roles holds at most 20 roles; it has 21")).toBe(
-      "You can have up to 20 target roles, and this makes 21. Delete one, then add again.",
-    );
-    expect(plainRefusal("Couldn't save that.")).toBe("Couldn't save that.");
-    expect(plainRefusal(null)).toBeNull();
-  });
-
-  it("adds no title from a posting past the most a role holds", () => {
-    const have = Array.from({ length: MAX_TITLES - 1 }, (_, i) => `Title ${i}`);
-    expect(mergeParsed({ ...ROLE, titles: have }, { titles: ["Extra One", "Extra Two"] }).titles).toEqual([...have, "Extra One"]);
+describe("what a role holds", () => {
+  it("adds every title from a posting, however many the role has already: a role has no most", () => {
+    const have = Array.from({ length: 30 }, (_, i) => `Title ${i}`);
+    expect(mergeParsed({ ...ROLE, titles: have }, { titles: ["Extra One", "Extra Two"] }).titles).toEqual([...have, "Extra One", "Extra Two"]);
   });
 
   it("splits typed titles at semicolons, trimmed and without blanks", () => {

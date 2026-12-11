@@ -18,19 +18,21 @@ import copy
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import db
+from app import db, egress
 from app.agents import roster
+from app.errors import Busy
 from app.jobsearch.actors import BY_APP
+from app.jobsearch.missions import measures, record, run_counts, start_offset
 from app.jobsearch.missions import numbers as mission_numbers
-from app.jobsearch.missions import record
-from app.jobsearch.missions.kinds.base import Kind, progress_of
+from app.jobsearch.missions.kinds.base import Kind, Start, progress_of
 from app.jobsearch.missions.record import (
     ANALYSE,
     BROWSER,
@@ -49,8 +51,9 @@ from app.jobsearch.missions.record import (
 )
 from app.jobsearch.models import Mission, MissionChange, MissionRun, SearchRun
 from app.jobsearch.profile import store as profile_store
+from app.jobsearch.profile.schema import RUN_MISSIONS
+from app.jobsearch.work import functions, schedule_gate, session_kinds
 from app.jobsearch.work import hours as night
-from app.jobsearch.work import session_kinds
 from app.timeutil import aware, iso_or_none, owner_zone, utc_now
 
 log = logging.getLogger(__name__)
@@ -113,7 +116,7 @@ _wiring: dict[str, Kind] | None = None
 
 
 def _wired() -> dict[str, Kind]:
-    """The eight kinds (`kinds/*.py`), by key, brought in on the first call and not at the top: they reach a mission
+    """The nine kinds (`kinds/*.py`), by key, brought in on the first call and not at the top: they reach a mission
     through this module's names, so importing them here would close a ring. They are `record.KINDS`, in its order: a
     table that is not says so here, at the first use, and not in a test that keeps two lists equal."""
     global _wiring
@@ -121,6 +124,7 @@ def _wired() -> dict[str, Kind]:
         return _wiring
     from app.jobsearch.missions.kinds import (
         analyse,
+        followup,
         go,
         read_boards,
         read_browser,
@@ -131,8 +135,8 @@ def _wired() -> dict[str, Kind]:
     )
 
     kinds: dict[str, Kind] = {k.key: k for k in (
-        read_boards.KIND, read_mail.KIND, research.KIND, read_browser.KIND, scout.KIND, analyse.KIND, sweep.KIND,
-        go.KIND)}
+        read_boards.KIND, read_mail.KIND, research.KIND, read_browser.KIND, followup.KIND, scout.KIND, analyse.KIND,
+        sweep.KIND, go.KIND)}
     if tuple(kinds) != KINDS:
         raise RuntimeError(f"core._wired holds {', '.join(kinds)} and record.KINDS is {', '.join(KINDS)}: one kind "
                            "for each key, in the page's order")
@@ -231,12 +235,20 @@ def _hours_words(hours: float) -> str:
     return f"every {hours:g} hours"
 
 
+def daily_times(schedule: dict) -> list[str]:
+    """The times of a daily schedule, "HH:MM", in order: `at` is one time (a string) or a list of them."""
+    at = schedule.get("at")
+    raw = at if isinstance(at, (list, tuple)) else [at or "02:00"]
+    return [str(t) for t in raw] or ["02:00"]
+
+
 def schedule_words(schedule: dict) -> str:
     kind = schedule.get("kind")
     if kind == "every":
         return _hours_words(float(schedule.get("hours") or 24))
     if kind == "daily":
-        return f"every day at {schedule.get('at')}"
+        times = daily_times(schedule)
+        return "every day at " + (", ".join(times[:-1]) + " and " + times[-1] if len(times) > 1 else times[0])
     if kind == "after":
         return f"when {_name(schedule.get('mission')) or 'another mission'} finishes"
     if kind == "outside":
@@ -256,11 +268,18 @@ def check_schedule(schedule: dict) -> dict:
             raise MissionError(f"every {EVERY_LEAST:g} to {EVERY_MOST} hours")
         return {"kind": "every", "hours": hours}
     if kind == "daily":
-        at = str(schedule.get("at") or "")
-        m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", at)
-        if not m:
+        raw = schedule.get("at")
+        given = list(raw) if isinstance(raw, (list, tuple)) else [raw or ""]
+        made = set()
+        for item in given:
+            m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", str(item or ""))
+            if not m:
+                raise MissionError("a time of day like 02:00")
+            made.add(f"{int(m.group(1)):02d}:{m.group(2)}")
+        if not made:
             raise MissionError("a time of day like 02:00")
-        return {"kind": "daily", "at": f"{int(m.group(1)):02d}:{m.group(2)}"}
+        times = sorted(made)
+        return {"kind": "daily", "at": times[0] if len(times) == 1 else times}
     if kind == "on_demand":
         return {"kind": "on_demand"}
     if kind == "after":
@@ -280,11 +299,68 @@ def check_settings(key: str, values: dict) -> dict:
     return kind.check({**kind.defaults, **(values or {})})
 
 
-async def _last_started(session: AsyncSession, mission: Mission) -> datetime | None:
+#: How many times in one calendar day the schedule starts a day's work again after it failed that day.
+RESTARTS_A_DAY = 3
+#: The most blocks of ticked hours a day can have (an hour between two unticked ones, every other hour): each
+#: may take up a read the block before it cut short (`Kind.starts_again`).
+BLOCKS_A_DAY = 12
+
+#: The missions that run once in each ticked hour of their grid (the owner, 2026-11-28: "A once-a-run mission (mail,
+#: tabs) runs once in each ticked hour"): each ticked hour is a slot, and a clock time is no part of them. The other
+#: missions with a grid keep their schedule's slot and wait for the first ticked hour after it.
+ONCE_PER_HOUR = (record.READ_MAIL, record.GO)
+
+
+def has_grid(key: str) -> bool:
+    """Whether the mission has a grid in "When it runs" (`RUN_MISSIONS`): everything but the sweep of stuck runs, which
+    is housekeeping and runs at any hour."""
+    return key in RUN_MISSIONS
+
+
+async def waits_for_its_hours(session: AsyncSession, owner: str, mission: Mission, now: datetime | None = None) -> bool:
+    """Whether a scheduled start of this mission waits: it has a grid and the clock reads no ticked hour of it, or the
+    owner paused search activity (`schedule_gate`). A wait writes nothing, so the mission is still due at the first
+    ticked hour (a skip used to move `checked_at` and eat the day's slot, found 2026-11-28)."""
+    if not has_grid(mission.key):
+        return False
+    settings = (await profile_store.current(session, owner)).settings
+    return not await schedule_gate.running(session, owner, settings, mission.key, now)
+
+
+def _skipped_for_egress(run: MissionRun) -> bool:
+    """A scheduled run that read nothing because the tunnel was wanted and not up (`start`): the read waits for the
+    tunnel (docs/PRD.md 28.14), it is not cancelled for the day, so the day's restarts bound it as a failed run's. A
+    scheduled Scout start that found a search already running (`search_running`) is the same (3.0.0)."""
+    started = run.started or {}
+    return (run.outcome == "skipped" and run.started_by == "schedule"
+            and bool(started.get("egress") or started.get("search_running")))
+
+
+async def _last_started(session: AsyncSession, mission: Mission, now: datetime | None = None) -> datetime | None:
     # The catch-up after an import (catch_up.py) is in the history of Analyse the finds but not on its schedule.
-    last_run = await session.scalar(select(func.max(MissionRun.started_at)).where(
-        MissionRun.mission_id == mission.id, record.own_run()))
-    times = [t for t in (aware(last_run), aware(mission.checked_at)) if t is not None]
+    # A scheduled run of a kind that `starts_again` (a failed read) that failed on the owner's calendar day `now` is on
+    # is not that day's run (nor is a scheduled run skipped for the connection, `_skipped_for_egress`): its start and
+    # the schedule's own look (`checked_at`, moved by that start) are left out,
+    # so the mission is due again and starts at its next look in a ticked hour.
+    now = now or utc_now()
+    kind = kind_of(mission.key)
+    recent = (await session.scalars(select(MissionRun).where(MissionRun.mission_id == mission.id, record.own_run())
+                                    .order_by(MissionRun.started_at.desc())
+                                    .limit(BLOCKS_A_DAY + RESTARTS_A_DAY + 1))).all()
+    left_out: list[datetime] = []
+    if kind is not None and recent:
+        today = night.day_of(now)
+        for run in recent:
+            ended, began = aware(run.ended_at), aware(run.started_at)
+            if ((kind.starts_again(run) or _skipped_for_egress(run))
+                    and (run.outcome == "done" or len(left_out) < RESTARTS_A_DAY) and ended is not None
+                    and began is not None and night.day_of(ended) == today):
+                left_out.append(began)
+            else:
+                break
+    last_run = next((aware(r.started_at) for r in recent if aware(r.started_at) not in left_out), None)
+    checked = aware(mission.checked_at)
+    times = [t for t in (last_run, checked if checked not in left_out else None) if t is not None]
     return max(times) if times else None
 
 
@@ -296,13 +372,34 @@ def next_time(schedule: dict, last: datetime | None, now: datetime | None = None
         return now if last is None else last + timedelta(hours=float(schedule.get("hours") or 24))
     if kind == "daily":
         zone = owner_zone()
-        hour, minute = (int(x) for x in str(schedule.get("at") or "02:00").split(":"))
+        clocks = [time(int(t[:2]), int(t[3:5])) for t in daily_times(schedule)]
         after = (last or now - timedelta(days=1)).astimezone(UTC)
         day = after.astimezone(zone).date()
         # The first time the clock reads `at` after `last`, as instants: on fall-back night a time inside the repeated
         # hour is its first pass only, so a day's run is not done twice.
-        return next(m for d in (day, day + timedelta(days=1))
-                    if (m := night.wall_moment(d, time(hour, minute), zone)) > after)
+        return min(m for d in (day, day + timedelta(days=1)) for c in clocks
+                   if (m := night.wall_moment(d, c, zone)) > after)
+    return None
+
+
+async def part_due(session: AsyncSession, mission: Mission, now: datetime | None = None) -> str | None:
+    """The part of a mission's work (`Kind.parts`) whose own time has come since the mission last started anything, else
+    None: a mission that is on and runs by itself (daily or every N hours), and a time of day one of its parts names
+    that has passed since the last run began, and the minutes after it that the day's draw gives (`start_offset.py`:
+    0 to 40, kept for the day, so the start is not at the same minute every day; the schedule's own start is checked
+    first by `due`, so the mission's own time is that run's)."""
+    kind = kind_of(mission.key)
+    if kind is None or mission.state != "on" or mission.schedule.get("kind") not in ("daily", "every"):
+        return None
+    last = await _last_started(session, mission, now)
+    now = now or utc_now()
+    for part, times in kind.parts().items():
+        for t in times:
+            moment = next_time({"kind": "daily", "at": t}, last, now)
+            # A time that has come starts the part a random 0 to 40 minutes later, drawn once for the day and kept.
+            if (moment is not None and moment <= now
+                    and moment + await start_offset.of(session, mission.owner, moment) <= now):
+                return part
     return None
 
 
@@ -317,7 +414,12 @@ async def _after_ended(session: AsyncSession, mission: Mission) -> datetime | No
     runs = (await session.scalars(select(MissionRun).where(
         MissionRun.mission_id == lead.id, MissionRun.outcome == "done", MissionRun.ended_at.is_not(None))
         .order_by(MissionRun.ended_at.desc()).limit(10))).all()
-    return next((aware(r.ended_at) for r in runs if (r.started or {}).get("stopped") != "usage"), None)
+    # The followed boards' own-hour visit (`board_only`) is not the night's read that research follows (docs/PRD.md
+    # 25.14). A read cut at its block's end (`block_cut`) is followed (2.56.0; the owner, 2026-12-06,
+    # "go, yes to A B C": research is due in its ticked hours whether or not the day's board read finished).
+    partial = ("board_only",) if lead.key == record.READ else ()
+    return next((aware(r.ended_at) for r in runs if (r.started or {}).get("stopped") != "usage"
+                 and not any((r.started or {}).get(flag) for flag in partial)), None)
 
 
 async def due(session: AsyncSession, mission: Mission, now: datetime | None = None) -> bool:
@@ -325,22 +427,50 @@ async def due(session: AsyncSession, mission: Mission, now: datetime | None = No
         return False
     if mission.schedule.get("kind") == "after":
         ended = await _after_ended(session, mission)
-        last = await _last_started(session, mission) or aware(mission.created_at)
+        last = await _last_started(session, mission, now) or aware(mission.created_at)
         return ended is not None and (last is None or ended > last)
-    at = next_time(mission.schedule, await _last_started(session, mission), now)
+    if mission.key in ONCE_PER_HOUR and mission.schedule.get("kind") != "on_demand":
+        return await _slot_due(session, mission, now)
+    at = next_time(mission.schedule, await _last_started(session, mission, now), now)
     return at is not None and at <= (now or utc_now())
+
+
+async def _slot_due(session: AsyncSession, mission: Mission, now: datetime | None = None) -> bool:
+    """A once-an-hour mission is due in a ticked hour that holds no start of it yet, from the minutes after the hour's
+    top that the day's draw gives (`start_offset.py`). Whether the hour is ticked is the caller's
+    (`waits_for_its_hours`)."""
+    now = now or utc_now()
+    slot = night.cell_start(now)
+    last = await _last_started(session, mission, now)
+    return (last is None or last < slot) and slot + await start_offset.of(session, mission.owner, slot) <= now
 
 
 # --- running one ------------------------------------------------------------------------------------------------
 
 
-async def start(session: AsyncSession, owner: str, mission: Mission, by: str = "schedule") -> MissionRun | None:
-    """Run a mission now. Returns its run, or None when a scheduled sweep found nothing (only `checked_at` moves, so
-    the runs list holds what happened, not every look at the clock). A mission of no kind is refused."""
+async def start(session: AsyncSession, owner: str, mission: Mission, by: str = "schedule",
+                part: str | None = None, now: datetime | None = None) -> MissionRun | None:
+    """Run a mission now, or one of its `Kind.parts` alone (`part`, a start at a time of the part's own). Returns its
+    run, or None when a scheduled sweep found nothing (only `checked_at` moves, so the runs list holds what happened,
+    not every look at the clock), or when a scheduled start waits for a ticked hour of the mission's grid or for the
+    tunnel (nothing is written then: it is still due, and starts at the first pass that may). A mission of no kind is
+    refused."""
     kind = kind_of(mission.key)
     if kind is None:
         raise NoSuchMission(f"the app has no kind of mission called {mission.key}")
-    began = await kind.start(session, owner, mission, by)
+    # The schedule starts nothing outside the ticked hours of the mission's grid, nor while search activity is paused
+    # (what the owner starts by hand runs: `by` is not "schedule").
+    if by == "schedule" and await waits_for_its_hours(session, owner, mission, now):
+        return None
+    # A run that reads sites reads nothing unless its reads leave from the country the owner chose (docs/PRD.md 28.14).
+    held = await _egress_hold(session, owner, mission.key)
+    if held is not None and by == "schedule":
+        # The schedule's start waits for the tunnel (docs/PRD.md 28.14): no run is written and no look is, so the
+        # mission stays due and starts at the first pass after the tunnel is up. The night's one notice says why.
+        return None
+    began = (Start("skipped", held, {"egress": True}) if held is not None else
+             await (kind.start(session, owner, mission, by) if part is None
+                    else kind.start_part(session, owner, mission, by, part)))
     now = utc_now()
     mission.checked_at = now
     if began.outcome == "nothing" and by == "schedule":
@@ -351,10 +481,62 @@ async def start(session: AsyncSession, owner: str, mission: Mission, by: str = "
                        started=began.state, ended_at=None if began.outcome == "running" else now)
     session.add(entry)
     await session.flush()
+    await run_counts.stamp(session, entry, mission.key)  # a run written already closed (done, skipped) is counted now
+    record.remember(mission)
+    record.forget_skip(mission.key)
+    # taken now: the rows are expired once the transaction has committed
+    said: dict[str, object] = {"mission": mission.key, "run": record.short(entry.id), "by": by, "part": part,
+                               "outcome": entry.outcome, "why": held}
+    record.after_commit(session, lambda: record.say_fields("missions", "mission.start", said))
     if entry.outcome == "running" and began.launch is not None:
         launch = began.launch
-        record.after_commit(session, lambda: launch(entry.id))
+        function = functions.of_mission(mission.key)  # the run default of the night's resource ledger
+        record.after_commit(session, lambda: _launched(function, launch, entry.id))
     return entry
+
+
+def _launched(function: str, launch: Callable[[uuid.UUID], Any], run_id: uuid.UUID) -> Any:
+    """Start a mission's run with its function tagged: the tasks it starts copy the tag (`work/functions.py`)."""
+    with functions.doing(function):
+        return launch(run_id)
+
+
+#: The missions whose runs read sites from this PC (the browser mission is held at its door, `browser/items.py`).
+EGRESS_GUARDED = (record.READ, record.RESEARCH, record.SCOUT)
+
+
+async def verify_egress(session: AsyncSession, owner: str, key: str = "", max_age: float = 0.0) -> None:
+    """Ask the exit country before a run that reads sites begins (`egress.verify`): the session's transaction is ended
+    first (no network call inside one), and nothing is asked when the feature is off or the mission reads no sites."""
+    if key and key not in EGRESS_GUARDED:
+        return
+    profile = await profile_store.current(session, owner)
+    if not egress.wanted(profile.settings):
+        return
+    await db.release_if_free(session)
+    await egress.verify(profile.settings, max_age=max_age)
+
+
+async def _egress_hold(session: AsyncSession, owner: str, key: str) -> str | None:
+    """Why this mission's run reads nothing now (the exit country is not the one chosen, or the tunnel is down), and one
+    notice for the night saying so; None when it may read (the feature off, or the exit is right). The check itself
+    (`egress.verify`) is made by the caller, outside the transaction, as the pass or Run now begins."""
+    if key not in EGRESS_GUARDED:
+        return None
+    reason = egress.blocked((await profile_store.current(session, owner)).settings)
+    if reason is None:
+        return None
+    from app.inbox import service as inbox  # the inbox reads missions' tables, so it is brought in here
+
+    night_of = night.day_of(utc_now())
+    await inbox.notify(session, owner, key=f"egress-held:{night_of.isoformat()}", kind="egress_held",
+                       title="Nothing was read: the reads are not leaving from the country you chose",
+                       body=reason, level="attention")
+    return reason
+
+
+#: The pass asks the exit country at most this often (seconds); Run now asks every time.
+SCHEDULE_CHECK_AGE = 120.0
 
 
 @overload
@@ -387,9 +569,10 @@ async def run_now(session: AsyncSession, owner: str, mission: Mission, *, by: st
         await night.refuse_in_blackout(session, owner)
     await refuse_a_second(session, mission)
     if kind is not None and kind.elsewhere:
-        raise MissionError(record.RUNS_ELSEWHERE)
+        raise MissionError(kind.refuses_run or record.RUNS_ELSEWHERE)
     if dry_run:
         return None
+    await verify_egress(session, owner, mission.key)
     entry = await start(session, owner, mission, by=by)
     if entry is None:  # only a scheduled sweep that found nothing leaves no run
         raise RuntimeError("a run asked for by hand always leaves its run")
@@ -439,6 +622,8 @@ async def refresh(session: AsyncSession, entry: MissionRun) -> MissionRun:
     kind = kind_of(mission.key) if mission is not None else None
     if kind is not None:
         await kind.settle(session, entry)
+        if mission is not None:
+            await run_counts.stamp(session, entry, mission.key)  # nothing when it still runs
         await session.flush()
     return entry
 
@@ -497,6 +682,16 @@ async def advance(session: AsyncSession, owner: str, mission: Mission, entry: Mi
     kind = kind_of(mission.key)
     if kind is None:
         return []
+    # A scheduled run stops after its current item when the owner pauses search activity, and when the block of ticked
+    # hours it began in ends: nothing new starts, what is in flight finishes (docs/PRD.md 25.10). The read of the
+    # boards takes the stop as a cell its fetchers read (`ReadBoards.stop`: it ends after its current request, with
+    # the unread work waiting); a block's end reaches it by its own deadline (`boards_night.read_ends`) as well, and the
+    # browser's queue by the hand-outs (`takeable._ticked`), which offer nothing scheduled outside a ticked hour or
+    # while paused.
+    if entry.started_by == "schedule" and has_grid(mission.key) and (
+            await schedule_gate.paused(session, owner) or await _block_over(session, owner, mission, entry, now)):
+        await kind.stop(session, entry, "finish")
+        return []
     finish = night.finish_moment(aware(entry.started_at), mission.settings.get("finish_by"))
     if finish is not None and now >= finish:
         await kind.stop(session, entry, "finish")
@@ -504,9 +699,28 @@ async def advance(session: AsyncSession, owner: str, mission: Mission, entry: Mi
     return await kind.tend(session, owner, mission, entry, peak, now)
 
 
+async def _block_over(session: AsyncSession, owner: str, mission: Mission, entry: MissionRun, now: datetime) -> bool:
+    """The block of ticked hours a scheduled run began in has ended (`finish_by` is the earlier of its clock time and
+    this, the owner, 2026-11-28). A run begun in no ticked hour (the schedule only starts in one; a restart or a changed
+    grid may leave it so) is not cut by a block it never had, but by the grid as it reads now; a block that never ends
+    is cut at the day's end."""
+    began = aware(entry.started_at)
+    settings = (await profile_store.current(session, owner)).settings
+    if began is None:
+        return False
+    if not night.in_ticked(settings, mission.key, began):
+        # The hour it began in is no longer ticked: the owner edited the grid mid-run (or it was never ticked: a restart
+        # may leave it so). It is cut once the live grid does not tick the hour it is now either (deep review 2,
+        # item 27; the owner, 2026-12-07), and left alone while a ticked hour holds it.
+        return not night.in_ticked(settings, mission.key, now)
+    ends = night.block_ends(settings, mission.key, began) or night.day_end(night.day_of(began))
+    return now >= ends
+
+
 async def _tick(session: AsyncSession, owner: str, mission: Mission, peak: bool, now: datetime) -> Woken:
     """One mission's turn in the schedule pass: its pause ends if it ran out, a running night is carried on, or a due
     mission starts. Returns what to wake the runner for."""
+    record.remember(mission)
     until = aware(mission.paused_until)
     if mission.state == "paused" and until is not None and until <= now:
         mission.state, mission.paused_until = "on", None
@@ -520,19 +734,46 @@ async def _tick(session: AsyncSession, owner: str, mission: Mission, peak: bool,
         return await advance(session, owner, mission, running, peak, now)
     # Peak hours hold every mission that needs Claude; the sweep and the read are the app's own work (25.8).
     if peak and _needs_claude(mission.key):
+        if mission.state == "on":
+            record.skip(mission.key, "peak_hours")
+        return []
+    # Nothing the schedule starts runs outside the ticked hours of the mission's grid, or while search activity is
+    # paused (docs/PRD.md 25.10). The wait writes nothing: the mission is due again at the first ticked hour.
+    if await waits_for_its_hours(session, owner, mission, now):
+        if mission.state == "on":
+            record.skip(mission.key, "search_paused" if await schedule_gate.paused(session, owner)
+                        else "outside_ticked_hours")
         return []
     if not await due(session, mission, now):
-        return []
+        if (part := await part_due(session, mission, now)) is None:
+            return []
+        entry = await _begin(session, owner, mission, now, part=part)
+        return record.wake_of(entry.started) if entry is not None else []
     kind = kind_of(mission.key)
     if kind is not None:
-        due_at = next_time(mission.schedule, await _last_started(session, mission), now) or now
+        due_at = (night.cell_start(now) + await start_offset.of(session, owner, night.cell_start(now))
+                  if mission.key in ONCE_PER_HOUR else
+                  next_time(mission.schedule, await _last_started(session, mission, now), now) or now)
         held = await kind.hold(session, owner, mission, now, due_at)
         if held == "skip":
             mission.checked_at = now  # the day is over: wait for the next one
         if held is not None:
+            record.skip(mission.key, f"held_{held}")
             return []  # "wait": still due, it starts on a later pass
-    entry = await start(session, owner, mission, "schedule")
+    entry = await _begin(session, owner, mission, now)
     return record.wake_of(entry.started) if entry is not None else []
+
+
+#: Set on the session (`Session.info`) when the schedule pass's turn for a mission reached a real start: a failure after
+#: it is a failed start (`_note_failed_tick`); one before it (the clock, a pause, a look at what is due) is not.
+STARTING = "mission_starting"
+
+
+async def _begin(session: AsyncSession, owner: str, mission: Mission, now: datetime,
+                 part: str | None = None) -> MissionRun | None:
+    """`start` as the schedule makes it, saying first that a start was tried."""
+    session.info[STARTING] = True
+    return await start(session, owner, mission, "schedule", part=part, now=now)
 
 
 async def _note_failed_tick(session: AsyncSession, owner: str, mission_id: uuid.UUID, key: str, now: datetime,
@@ -567,21 +808,51 @@ async def schedule_pass(session: AsyncSession, owner: str, now: datetime | None 
     from app.jobsearch.fetch import polite
     from app.jobsearch.missions import catch_up
     from app.jobsearch.research import analysis
+    from app.jobsearch.research import employer as employer_research
 
     now = now or utc_now()
     knocks: Woken = []
     profile = await profile_store.current(session, owner)
+    # The tunnel is asked about only while the schedule may read the network (a ticked hour of a mission that reads
+    # sites, and not paused), never at the 5-minute look of the other hours (docs/PRD.md 25.10, the owner, 2026-11-28:
+    # the VPN check follows the grid); Run now and the first read of a run ask for themselves.
+    reading = await schedule_gate.running(session, owner, profile.settings, EGRESS_GUARDED, now)
+    if reading:
+        await verify_egress(session, owner, max_age=SCHEDULE_CHECK_AGE)
     peak = night.in_peak(profile.settings, now)
     rows = (await session.scalars(select(Mission).where(Mission.owner == owner).order_by(Mission.created_at))).all()
-    # The sweep first, so a stuck search is closed before the scout mission looks for an open one.
-    for mission in sorted(rows, key=lambda m: not _early(m.key)):
-        mission_id, key = mission.id, mission.key  # a rolled-back savepoint expires the row
+    # The ids first, in a list: a mission whose turn rolls back expires every row the session holds, so each turn
+    # loads its mission afresh (one mission's rollback never stops the next from ticking). The sweep goes first, so a
+    # stuck search is closed before the scout mission looks for an open one.
+    order = [(m.id, m.key) for m in sorted(rows, key=lambda m: not _early(m.key))]
+    for mission_id, key in order:
+        session.info.pop(STARTING, None)
         try:
             async with session.begin_nested():
+                mission = await session.get(Mission, mission_id, populate_existing=True)
+                if mission is None:
+                    continue
                 knocks += await _tick(session, owner, mission, peak, now)
+        except Busy as exc:
+            if session.info.get(STARTING):  # a start was tried and the database never gave its turn: that start failed
+                log.exception("the mission %s failed in the schedule pass", key)
+                await _note_failed_tick(session, owner, mission_id, key, now, exc)
+            else:  # nothing was started and nothing changed: the next pass looks at it again, and no run says otherwise
+                log.warning("the mission %s found the database busy in the schedule pass; it is tried on the next", key)
         except Exception as exc:
             log.exception("the mission %s failed in the schedule pass", key)
             await _note_failed_tick(session, owner, mission_id, key, now, exc)
+        await db.release_if_free(session)
+    # A taken report's board step, by code (docs/PRD.md 36.3a): it reads pages and releases the session between
+    # employers, so it runs here, outside every mission's savepoint (inside one `db.release` raises and the whole sweep
+    # was lost, found live in 2.37.5); each employer is tried on its own and one that fails is logged.
+    if not peak and await schedule_gate.running(session, owner, profile.settings, "research_employers", now):
+        try:
+            await employer_research.finish_boards(session, owner)
+        except Exception:
+            log.exception("couldn't finish the research of the employers whose report was taken")
+            if db.can_release(session):
+                await session.rollback()
         await db.release_if_free(session)
     # A finished search whose finds have all been researched (or sent back) is over: its research step ends.
     try:
@@ -610,18 +881,39 @@ async def schedule_pass(session: AsyncSession, owner: str, now: datetime | None 
     await db.release_if_free(session)
     # The catch-up after a tracker import runs beside the missions (catch_up.py): the next role goes to the analyst, a
     # hold on Claude (peak hours, its usage limit) ends, and a few employers' job systems are looked for.
+    # While the continuous look is alive (catch_up.keep_looking) it owns the network step: the pass only carries the
+    # cheap part on, and leaves the look for job systems to it.
+    on_its_own = catch_up.looping(owner)
     try:
         answers = await catch_up.read_ahead(session, owner, now)  # the hand-outs' postings, before the savepoint
         async with session.begin_nested():
             with polite.read_ahead(answers):
-                knocks += await catch_up.advance(session, owner, heavy=True, now=now)
+                knocks += await catch_up.advance(session, owner, heavy=not on_its_own, now=now)
     except Exception:
         log.exception("the catch-up after an import failed in the schedule pass")
     await db.release_if_free(session)
+    if not on_its_own:
+        # Its job system look-ups read other sites: run once the savepoint is over, with no transaction open while
+        # reading.
+        try:
+            knocks += await catch_up.look_for_boards(session, owner)
+        except Exception:
+            log.exception("the catch-up's look for job systems failed in the schedule pass")
+        await db.release_if_free(session)
+        # More employers wait and the Research employers hours run: a background task goes on with them, round after
+        # round with no sleep between (the pass does not wait for it).
+        try:
+            profile = await profile_store.current(session, owner)
+            if await schedule_gate.running(session, owner, profile.settings, "research_employers", now) and (
+                    await catch_up.boards_wanted(session, owner) or await catch_up.looks_wanted(session, owner)):
+                catch_up.start_looking(owner)
+        except Exception:
+            log.exception("couldn't start the catch-up's continuous look for job systems")
+        await db.release_if_free(session)
     # Work still waiting with the runner between sessions (after peak hours, or a wake it missed): wake it.
     if not knocks and not peak:
         waiting = session_kinds.kind(await session_kinds.next_kind(session, owner) or "")
-        conn = await roster.connection_by_slug(session, owner, roster.SCOUT)
+        conn = await roster.connection_by_slug(session, owner, roster.SCOUT, writing=False)
         if waiting is not None and (conn is None or conn.session_kind is None):
             knocks.append(("waiting", waiting.wake))
     await session.flush()
@@ -675,6 +967,9 @@ async def open_run(session: AsyncSession, owner: str, key: str, *, started_by: s
                        outcome="running", summary=summary, started=started)
     session.add(entry)
     await session.flush()
+    record.remember(mission)
+    said: dict[str, object] = {"mission": key, "run": record.short(entry.id), "by": started_by, "outcome": "running"}
+    record.after_commit(session, lambda: record.say_fields("missions", "mission.start", said))
     return entry
 
 
@@ -686,7 +981,8 @@ async def read_run(session: AsyncSession, owner: str, run_id: uuid.UUID) -> dict
         return None
     mission = await session.get(Mission, entry.mission_id)
     await refresh(session, entry)
-    return run_view(entry, mission.key if mission is not None else "")
+    key = mission.key if mission is not None else ""
+    return run_view(entry, key, await run_counts.of_run(session, entry, key))
 
 
 def _note(session: AsyncSession, mission: Mission, by: str, what: str, why: str) -> None:
@@ -742,28 +1038,43 @@ async def change(session: AsyncSession, mission: Mission, *, by: str, schedule: 
 # --- what the page reads ----------------------------------------------------------------------------------------
 
 
-def run_view(entry: MissionRun, key: str) -> dict:
+def run_view(entry: MissionRun, key: str, counts: dict | None = None) -> dict:
     """A run as the page reads it. `key` is its mission's: how far it got is the kind's to say (the read says it in its
-    own words), and a run read without it would lose them."""
+    own words), and a run read without it would lose them. `counts` are its numbers (`run_counts.of_run`, worked out by
+    the async caller: this function reads no table); the ones the run kept are used when the caller passes none."""
     started = entry.started or {}
+    counts = counts if counts is not None else started.get(run_counts.COUNTS)
     kind = kind_of(key)
     return {"id": str(entry.id), "started_by": entry.started_by, "started_at": iso_or_none(entry.started_at),
             "ended_at": iso_or_none(entry.ended_at), "outcome": entry.outcome, "summary": entry.summary,
             "progress": kind.progress(entry) if kind is not None else progress_of(entry),
             "stopped": STOPS.get(started["stopped"]) if isinstance(started.get("stopped"), str) else None,
-            "search_run": started.get("search_run"), "instances": started.get("instances", [])}
+            "search_run": started.get("search_run"), "instances": started.get("instances", []),
+            "counts": counts, "seconds": run_counts.seconds_of(entry)}
 
 
-async def view(session: AsyncSession, mission: Mission, profile_settings=None) -> dict:
+async def view(session: AsyncSession, mission: Mission, profile_settings=None, criteria=None) -> dict:
     """A mission as the page reads it. `numbers` are the profile settings it governs (`missions/numbers.py`), with their
     values now; the list passes the profile's settings in so they are read once."""
     if profile_settings is None:
-        profile_settings = (await profile_store.current(session, mission.owner)).settings
+        profile = await profile_store.current(session, mission.owner)
+        profile_settings, criteria = profile.settings, profile.criteria
     last = await session.scalar(select(MissionRun).where(MissionRun.mission_id == mission.id)
                                 .order_by(MissionRun.started_at.desc()).limit(1))
     if last is not None:
         last = await shown(session, last, mission.key)
     nxt = next_time(mission.schedule, await _last_started(session, mission)) if mission.state == "on" else None
+    if mission.state == "on" and has_grid(mission.key):  # it starts in a ticked hour of its own grid, none when empty
+        from_when = nxt
+        if mission.key in ONCE_PER_HOUR:
+            # It runs once in each ticked hour: an hour that holds a start of it is spent, so the next run is the next
+            # ticked hour after it; a schedule that is not by the clock (on demand, after another) has no next run.
+            now = utc_now()
+            started = await _last_started(session, mission, now)
+            spent = started is not None and started >= night.cell_start(now)
+            from_when = (None if mission.schedule.get("kind") in ("on_demand", "after") else
+                         night.cell_start(now) + night.HOUR if spent else now)
+        nxt = night.next_ticked(profile_settings, mission.key, from_when) if from_when is not None else None
     kind = kind_of(mission.key)
     return {
         "id": str(mission.id), "key": mission.key, "name": mission.name, "purpose": mission.purpose,
@@ -777,16 +1088,19 @@ async def view(session: AsyncSession, mission: Mission, profile_settings=None) -
         "done_when": kind.done_when(mission.settings) if kind is not None else None,
         "state": mission.state, "paused_until": iso_or_none(mission.paused_until),
         "checked_at": iso_or_none(mission.checked_at), "next_run_at": iso_or_none(max(nxt, utc_now()) if nxt else None),
-        "last_run": run_view(last, mission.key) if last else None,
-        "numbers": mission_numbers.fields(mission.key, profile_settings),
+        "last_run": (run_view(last, mission.key, await run_counts.of_run(session, last, mission.key))
+                     if last else None),
+        "numbers": mission_numbers.fields(mission.key, profile_settings, criteria),
     }
 
 
 async def listing(session: AsyncSession, owner: str) -> list[dict]:
     rows = (await session.scalars(select(Mission).where(Mission.owner == owner).order_by(Mission.created_at))).all()
     profile = await profile_store.current(session, owner)
-    return [await view(session, m, profile.settings)
-            for m in sorted(rows, key=lambda m: KINDS.index(m.key) if m.key in KINDS else 99)]
+    shown = [await view(session, m, profile.settings, profile.criteria)
+             for m in sorted(rows, key=lambda m: KINDS.index(m.key) if m.key in KINDS else 99)]
+    figures = await measures.today(session, owner)  # one tally read and one query for the day's runs, for the list
+    return [{**one, "today": figures.get(one["key"])} for one in shown]
 
 
 async def detail(session: AsyncSession, owner: str, mission_id: uuid.UUID) -> dict:
@@ -796,5 +1110,6 @@ async def detail(session: AsyncSession, owner: str, mission_id: uuid.UUID) -> di
     runs = [await shown(session, entry, mission.key) for entry in runs]
     changes = (await session.scalars(select(MissionChange).where(MissionChange.mission_id == mission.id)
                                      .order_by(MissionChange.at.desc()))).all()
-    return {**await view(session, mission), "runs": [run_view(r, mission.key) for r in runs],
+    shown_runs = [run_view(r, mission.key, await run_counts.of_run(session, r, mission.key)) for r in runs]
+    return {**await view(session, mission), "runs": shown_runs,
             "changes": [{"at": iso_or_none(c.at), "by": c.by, "what": c.what, "why": c.why} for c in changes]}

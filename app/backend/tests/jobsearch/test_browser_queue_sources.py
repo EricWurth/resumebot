@@ -17,6 +17,7 @@ from tests.builders import browser_world
 from tests.jobsearch.example_world import example_world  # noqa: F401  (the fixture)
 from tests.jobsearch.test_browser_work import FEEDSYS, NOW, _get, _role
 from tests.support import DEFAULT_OWNER as OWNER
+from tests.support import asked_by_profile_store
 
 pytestmark = pytest.mark.usefixtures("example_world")
 
@@ -41,6 +42,10 @@ def watching(monkeypatch):
 
     @contextlib.asynccontextmanager
     async def reading(session, **kwargs):
+        if asked_by_profile_store():  # in_force's look (1C), not the step's read
+            async with real(session, **kwargs) as reader:
+                yield reader
+            return
         async with real(session, **kwargs) as reader:
             seen.apart.append(db.is_reader(reader))
             if db.is_reader(reader):

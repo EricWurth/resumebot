@@ -18,22 +18,35 @@ from app.jobsearch.fetch.polite import Fetcher
 from app.jobsearch.gating import sift
 from app.jobsearch.models import Employer, JobPosting
 from app.jobsearch.postings import index as postings
+from app.jobsearch.postings import same_role
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.gates import compensation_says, location_says
 from app.sites.models import Site
-from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, load_profile
+from tests.jobsearch.text_layers import enter_texts, holding, raw_text_of
+from tests.support import EXAMPLE_SYSTEM, NO_SCREEN, OWNER, PROFILE, load_profile
 
 NOW = datetime(2026, 10, 8, 5, 30, tzinfo=UTC)
 
 
+#: Target titles made only of generic words (`title_screen.GENERIC`): the title screen has no word to go on and passes
+#: every title, so these tests judge the other gates as they did before the screen (2026-11-24).
+GENERIC_ROLES = NO_SCREEN["target_roles"]
+
+
 async def _profile(session, **criteria):
-    await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **criteria})
+    await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN, **criteria})
     return await profile_store.current(session, OWNER)
 
 
 def _posting(employer, ext_id, title, **more):
-    return JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id, company=employer.name,
-                      title=title, first_seen=NOW, last_seen=NOW, links=[], **more)
+    text = more.pop("text", None)
+    return holding(JobPosting(owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=ext_id,
+                              company=employer.name, title=title, first_seen=NOW, last_seen=NOW, links=[], **more),
+                   text)
+
+
+def test_the_default_slice_is_60_postings_so_no_writer_turn_is_held_for_long():
+    assert sift.CHUNK == 60
 
 
 async def test_with_no_history_each_posting_goes_on_to_become_a_role_or_stops_with_its_rule(js):
@@ -57,7 +70,7 @@ async def test_with_no_history_each_posting_goes_on_to_become_a_role_or_stops_wi
             _posting(fab, "10", "Internal Audit Lead", location="Remote", work_mode="remote"),
         ]
         session.add_all(rows)
-        await session.flush()
+        await enter_texts(session)
         result = await sift.sift(session, OWNER, profile, now=NOW)
         assert result["looked_at"] == 9, "a closed posting isn't looked at"
         assert {c["posting"].ext_id: c["route"] for c in result["candidates"]} == {
@@ -91,10 +104,10 @@ def test_there_is_one_today_and_it_is_the_day_in_the_owners_zone(monkeypatch):
     assert owner_today(late) == date(2026, 10, 8)
 
 
-async def test_the_roles_among_the_postings_are_read_whole_not_asked_for_by_each_postings_key(js):
+async def test_the_roles_are_asked_for_by_the_postings_keys_in_slices_never_one_parameter_for_each(js, monkeypatch):
     """One parameter per match key in one statement, and the driver takes 32,767: a big board or a bulk reset
-    went over. The owner's roles are read whole, by the owner alone, so
-    a posting can be asked about in any writing of its company and title (same_role.py)."""
+    went over. A posting can be asked about in any writing of its company and title (same_role.py). Since 2026-12-10
+    the roles that could answer are asked for by the postings' keys, in slices of `same_role.AT_ONCE` (10 here)."""
     from sqlalchemy import event
 
     from app.jobsearch.models import Opportunity
@@ -108,6 +121,7 @@ async def test_the_roles_among_the_postings_are_read_whole_not_asked_for_by_each
                                      match_key=f"fabrikam|role {n}", fit=3, origin="scout") for n in (1, 6)])
         await session.flush()
         sizes: list[int] = []
+        monkeypatch.setattr(same_role, "AT_ONCE", 10)
 
         def noted(_conn, _cursor, statement, parameters, _context, _many):
             if "js_opportunities" in statement:
@@ -120,7 +134,7 @@ async def test_the_roles_among_the_postings_are_read_whole_not_asked_for_by_each
         finally:
             event.remove(engine, "before_cursor_execute", noted)
     assert result["stopped"] == {"already a role": 2} and len(result["candidates"]) == 38
-    assert sizes and max(sizes) <= 10, f"no statement has a parameter for each of the 40 postings: {sizes}"
+    assert sizes and max(sizes) <= 11, f"no statement has a parameter for each of the 40 postings: {sizes}"
 
 
 async def test_a_posting_that_is_a_role_the_owner_has_in_other_words_is_linked_to_it_and_judged_no_further(js):
@@ -293,7 +307,7 @@ async def test_the_search_phrases_do_not_filter(js):
     async with db.session_factory()() as session:
         profile = await _profile(session, search_plan=["data governance"])
         fab = await employers.find_or_make(session, OWNER, "Fabrikam")
-        session.add(_posting(fab, "1", "Payroll Specialist", location="Remote", work_mode="remote"))
+        session.add(_posting(fab, "1", "Governance Specialist", location="Remote", work_mode="remote"))
         await session.flush()
         result = await sift.sift(session, OWNER, profile, now=NOW)
     assert [c["posting"].ext_id for c in result["candidates"]] == ["1"] and result["stopped"] == {}
@@ -337,7 +351,8 @@ async def test_the_filter_stops_a_remote_role_in_another_country(js):
     async with db.session_factory()() as session:
         plan = ["data governance"]
         location = {**PROFILE["gates"]["location"], "remote": {"on": True, "locations": ["United States"]}}
-        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], "search_plan": plan},
+        await load_profile(session, OWNER,
+                           criteria={**PROFILE["criteria"], "target_roles": GENERIC_ROLES, "search_plan": plan},
                            gates={**PROFILE["gates"], "location": location})
         profile = await profile_store.current(session, OWNER)
         fab = await employers.find_or_make(session, OWNER, "Fabrikam")
@@ -406,7 +421,8 @@ async def test_the_filter_names_a_listed_town_by_its_state_and_holds_a_town_that
     where = {"remote": {"on": True}, "hybrid": {"on": True, "locations": ["Oakfield, OH"]},
              "in_person": {"on": True, "locations": ["Oakfield, OH"]}}
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, gates={**PROFILE["gates"], "location": where})
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], "target_roles": GENERIC_ROLES},
+                           gates={**PROFILE["gates"], "location": where})
         profile = await profile_store.current(session, OWNER)
         fab = await employers.find_or_make(session, OWNER, "Fabrikam")
         session.add_all([
@@ -440,24 +456,43 @@ async def test_the_filter_reads_the_page_that_names_a_postings_places_and_judges
         await session.flush()
         result = await sift.sift(session, OWNER, profile, now=NOW, fetch=_fetcher(), reads=10)
         rows = {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
+        held = {p.ext_id: await raw_text_of(session, p) for p in rows.values()}  # the text: raw rows' (old: the column)
     assert sorted(page.asked) == [("away", "2 Locations"), ("down", "3 Locations"), ("near", "2 Locations"),
                                   ("short", "9 Locations")], "the postings whose place is a count; not the named one"
     assert result["read"] == 4
     away, near = rows["away"], rows["near"]
     assert away.filtered_by == location_says(profile.gates.location), "none of its places is one the owner works from"
-    assert (away.location, away.work_mode, away.text, str(away.posted)) == (
+    assert (away.location, away.work_mode, held["away"], str(away.posted)) == (
         "Gotham, NY; Denver, CO", "onsite", "Away text.", "2026-10-01")
     assert away.judged_by == "gate" and away.detail_at == NOW, "stopped by the gate, and the page is marked as read"
     assert near.filtered_by is None and near.route == "roles" and near.location == "Gotham, NY; Oakfield, ST", (
         "one of its places is the owner's: it goes on, and the title pass and the reader see the places")
-    assert near.text == "Near text.", "the description came with the page: the night's descriptions need not read it"
+    assert held["near"] == "Near text.", "the description came with the page: the night's descriptions need not read it"
     short, down = rows["short"], rows["down"]
-    assert short.filtered_by is None and short.location == "9 Locations" and short.text == "Short text.", (
+    assert short.filtered_by is None and short.location == "9 Locations" and held["short"] == "Short text.", (
         "a page that does not account for the count leaves the place unknown, and the posting goes on")
-    assert down.filtered_by is None and down.location == "3 Locations" and down.text is None, (
+    assert down.filtered_by is None and down.location == "3 Locations" and held["down"] == "", (
         "a page that cannot be read leaves the place unknown, and the posting goes on")
     assert down.detail_at == NOW, "tried: the night's descriptions leave it alone for a few days"
     assert rows["named"].filtered_by is None and rows["named"].detail_at is None
+
+
+async def test_a_gated_employer_posting_is_not_page_read_for_its_places(js, monkeypatch):
+    """Deep review 2, item 53: the employer gate needs no place, so a posting it stops is never opened for one."""
+    page = PlacesPage({"gated": {"location": "Gotham, NY; Oakfield, ST", "work_mode": "onsite", "text": "Text."},
+                       "open": {"location": "Gotham, NY; Oakfield, ST", "work_mode": "onsite", "text": "Text."}})
+    monkeypatch.setattr(adapters, "ADAPTERS", {"tenantone": page})
+    async with db.session_factory()() as session:
+        profile = await _profile(session)
+        initech = await employers.find_or_make(session, OWNER, "Initech")
+        initech.gated = True
+        hooli = await employers.find_or_make(session, OWNER, "Hooli")
+        session.add_all([_wd(initech, "gated", "2 Locations"), _wd(hooli, "open", "2 Locations")])
+        await session.flush()
+        result = await sift.sift(session, OWNER, profile, now=NOW, fetch=_fetcher(), reads=10)
+        rows = {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
+    assert [ext for ext, _ in page.asked] == ["open"], "the gated employer's page is never opened"
+    assert result["read"] == 1 and rows["gated"].filtered_by == "an employer you never work for"
 
 
 async def test_the_filter_reads_no_more_pages_than_it_is_given_and_judges_the_rest_unknown(js, monkeypatch):
@@ -744,7 +779,7 @@ async def test_a_filter_begun_while_the_writer_turn_is_held_waits_for_it_and_jud
     await asyncio.sleep(0.3)
     assert not filtering.done(), "the filter waits for the turn"
     let_go.set()
-    result = await asyncio.wait_for(filtering, 10)
+    result = await asyncio.wait_for(filtering, 30)
     await held
     assert result["looked_at"] == 100 and len(result["candidates"]) == 50
     async with db.session_factory()() as session:

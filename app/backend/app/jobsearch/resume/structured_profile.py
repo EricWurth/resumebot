@@ -348,13 +348,8 @@ async def version_resume(session: AsyncSession, owner: str, version: int) -> doc
 MOST_TRIES = 3
 
 
-async def ensure(session: AsyncSession, owner: str) -> object | None:
-    """Make the one profile job the master in force still needs: none when it has no versions, its record is kept, a
-    job for it is already waiting or being read, or it has had `MOST_TRIES` already. The job is a waiting one that the
-    pool picks up whenever a session is free: no agent has to be there now, and it does not expire untaken. Returns the
-    job, or None. Called when a master version is saved and whenever the pool looks for work, so a restart or a lost
-    job never leaves a version without its record."""
-
+async def needed(session: AsyncSession, owner: str) -> tuple[str, str] | None:
+    """The `(ref, text)` of the job `ensure` would make, or None when it makes none (a read)."""
     version = await profile_store.newest_version(session, owner, "resume")
     if not version or await stored(session, owner, version) is not None:
         return None
@@ -370,7 +365,21 @@ async def ensure(session: AsyncSession, owner: str) -> object | None:
         ParseJob.owner == owner, ParseJob.kind == ParseKind.PROFILE, ParseJob.role_id == ref))
     if (tries or 0) >= MOST_TRIES:
         return None
-    job = ParseJob(owner=owner, kind=ParseKind.PROFILE, role_id=ref, text=numbered_text(resume),
+    return ref, numbered_text(resume)
+
+
+async def ensure(session: AsyncSession, owner: str) -> object | None:
+    """Make the one profile job the master in force still needs: none when it has no versions, its record is kept, a
+    job for it is already waiting or being read, or it has had `MOST_TRIES` already. The job is a waiting one that the
+    pool picks up whenever a session is free: no agent has to be there now, and it does not expire untaken. Returns the
+    job, or None. Called when a master version is saved and whenever the pool looks for work, so a restart or a lost
+    job never leaves a version without its record."""
+
+    wanted = await needed(session, owner)
+    if wanted is None:
+        return None
+    ref, text = wanted
+    job = ParseJob(owner=owner, kind=ParseKind.PROFILE, role_id=ref, text=text,
                    state=ParseState.WAITING, created_at=datetime.now(UTC))
     session.add(job)
     await session.flush()

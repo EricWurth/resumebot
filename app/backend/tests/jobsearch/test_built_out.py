@@ -19,6 +19,7 @@ from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.models import JobPosting, Opportunity, posting_not_found
 from app.jobsearch.pipeline import built_out
 from app.jobsearch.pipeline import deck as pipeline
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.research import analysis, line
 from app.models.work import TrailEvent
 from tests.builders import (
@@ -76,11 +77,14 @@ async def _refresh(now: datetime = NOW) -> None:
 
 async def _posting(role_id: uuid.UUID, n: int, *, ats: str, text: str) -> None:
     async with db.session_factory()() as session:
-        session.add(JobPosting(
+        posting = JobPosting(
             owner=DEFAULT_OWNER, employer_id=uuid.uuid4(), ats=ats, ext_id=f"posting-{n}", company=f"Initech {n}",
             title=f"Programs Director {n}", match_key=match_key(f"Initech {n}", f"Programs Director {n}"),
             url=FEEDSYS.format(n=n), links=[FEEDSYS.format(n=n)], first_seen=NOW, last_seen=NOW,
-            filtered_at=NOW, route="titles", opportunity_id=role_id, text=text))
+            filtered_at=NOW, route="titles", opportunity_id=role_id)
+        session.add(posting)
+        await session.flush()
+        await raw_copies.keep_text(session, posting, text, NOW)
         await session.commit()
 
 

@@ -9,16 +9,14 @@ from typing import Annotated, cast
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
 from app.db import ReadSession, Session
 from app.errors import Conflict, NotFound
-from app.jobsearch import stages
 from app.jobsearch.actors import BY_OWNER
 from app.jobsearch.fit import comp, scoring
-from app.jobsearch.models import JobPosting, Opportunity
+from app.jobsearch.gating.stopped import counts as stopped_counts
 from app.jobsearch.profile import never_write, style_rules, views
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.base import KINDS
@@ -26,10 +24,11 @@ from app.jobsearch.profile.documents import About, Resume
 from app.jobsearch.profile.schema import Settings
 from app.jobsearch.profile.store import ALL_KINDS, ProfileError
 from app.jobsearch.resume import export as resume_export
-from app.jobsearch.work import engine_calls, tagging
+from app.jobsearch.work import engine_calls, hours, tagging
 from app.jobsearch.writing import library as story_library
 from app.jobsearch.writing.routes import attachment
 from app.settings import settings
+from app.timeutil import owner_today
 
 router = APIRouter(prefix="/api/v1/profile")
 #: The owner's own documents (resume, application info, writing rules), read together; each is saved through the
@@ -90,6 +89,16 @@ async def _view(session: AsyncSession) -> dict:
     }
 
 
+@router.get("/schedule")
+async def schedule_view(session: ReadSession) -> dict:
+    """What the Schedule tab draws that the settings do not hold (docs/PRD.md 25.10): the cells of this week that
+    overlap Claude's peak window, in the owner's own hours (the window is Pacific, and the two zones change their
+    clocks on different days, so it is worked out here and not on the page). They are greyed and not tickable only
+    while "Avoid Claude's peak hours" is on; the page says which."""
+    profile = await profile_store.current(session, settings.owner)
+    return {"peak_cells": hours.peak_grid(profile.settings, owner_today())}
+
+
 @router.get("/comp-example")
 async def comp_example(request: Request) -> dict:
     """The starting-comp method worked on a made-up posting with the numbers given in the address (docs/PRD.md 26.6):
@@ -113,24 +122,16 @@ async def comp_example(request: Request) -> dict:
 async def gates_stopped(session: ReadSession) -> dict:
     """How many each line of Hard pass has stopped (Search Settings: a rule that stops
     nothing is a rule to question), by the line's id as a stop keeps it (`location`, `compensation`, `location:<role>`,
-    the id of a sentence or an employer rule, `employer` for the employers gated): the roles Gated out by it, and the
-    postings it stopped before a role was made of them. Counted from the rows; a line that stopped nothing is left
-    out."""
+    the id of a sentence or an employer rule, `employer` for the employers gated): `roles` Gated out by it and
+    `postings` it stopped before a role was made of them, each counted once and only while open
+    (`gating.stopped.counts`), and `stopped` their sum. A line that stopped nothing is left out. A role held for a
+    fact it waits for is not counted: it is not stopped."""
+    found = await stopped_counts(session, settings.owner)
     stopped: dict[str, int] = {}
-    owner = settings.owner
-    by_role = (select(Opportunity.screened_out_gate_id, func.count())
-               .where(Opportunity.owner == owner, Opportunity.status == stages.GATED_OUT,
-                      Opportunity.screened_out_gate_id.is_not(None))
-               .group_by(Opportunity.screened_out_gate_id))
-    by_posting = (select(JobPosting.stop_gate_id, func.count())
-                  .where(JobPosting.owner == owner, JobPosting.stop_gate_id.is_not(None),
-                         JobPosting.opportunity_id.is_(None))
-                  .group_by(JobPosting.stop_gate_id))
-    rows = [*(await session.execute(by_role)).tuples().all(), *(await session.execute(by_posting)).tuples().all()]
-    for line, n in rows:
-        if line is not None:
+    for unit in found.values():
+        for line, n in unit.items():
             stopped[line] = stopped.get(line, 0) + n
-    return {"stopped": stopped}
+    return {"stopped": stopped, **found}
 
 
 @router.post("/roles/tag")
@@ -168,10 +169,17 @@ async def save(kind: str, body: Save, session: Session) -> dict:
     again or work the scores out again (`_followed_up`; nothing is held while the page waits for it), and the answer is
     read on a reader. With the engine stopped or slow the save is answered without `said`."""
     said: list[str] = []
+    data = body.data
     async with db.read_session_factory()() as reader:
-        await profile_store.refuse_what_a_save_refuses(reader, settings.owner, _kind(kind), body.data)
+        await profile_store.refuse_what_a_save_refuses(reader, settings.owner, _kind(kind), data)
+        if _kind(kind) == "settings":
+            # The robots exception is the owner's own switch, set only by `PUT /sites/robots-exempt`: a save from the
+            # page keeps what is stored, whichever way it is sent (docs/PRD.md 2.57.4).
+            stored = await profile_store.stored_data(reader, settings.owner, "settings")
+            held = profile_store.checked("settings", stored).model_dump()["read_robots_exempt"]
+            data = {**data, "read_robots_exempt": held}
     version = await profile_store.save(
-        session, settings.owner, kind, body.data, by=BY_OWNER, why=body.why.strip(),
+        session, settings.owner, kind, data, by=BY_OWNER, why=body.why.strip(),
         base_version=body.base_version, said=said, defer_works_out=True)
     await _followed_up(session, kind, version, "was saved", said)
     return {"saved": version is not None, "version": version, **({"said": " ".join(said)} if said else {}),
@@ -247,11 +255,6 @@ async def read_documents(session: ReadSession) -> dict:
     return {**docs.model_dump(mode="json"), "versions": {k: counts[k] for k in ("resume", "about", "writing")}}
 
 
-#: The highest version number the store can hold (a 32-bit integer): a number past it is no version, and is not asked of
-#: the database.
-MOST_VERSIONS = 2_147_483_647
-
-
 async def _export_resume(session: AsyncSession, number: int | None) -> Response:
     """The master resume as a JSON Resume file (`resume/export.py`): version `number` of the resume, or the one in force
     when `number` is None, with the application info in force now. Reads only and commits nothing. 404 in words for a
@@ -262,10 +265,8 @@ async def _export_resume(session: AsyncSession, number: int | None) -> Response:
         number = await profile_store.newest_version(session, owner, "resume")
         stored = ({"data": {}, "saved_at": None} if number == 0
                   else await profile_store.version(session, owner, "resume", number))
-    elif 1 <= number <= MOST_VERSIONS:
-        stored = await profile_store.version(session, owner, "resume", number)
     else:
-        raise profile_store.NoSuchVersion(f"there is no version {number} of the resume")
+        stored = await profile_store.version(session, owner, "resume", number)
     resume = cast(Resume, profile_store.checked("resume", stored["data"]))
     if resume_export.nothing_to_export(resume):
         raise Conflict(resume_export.EMPTY)
@@ -300,8 +301,8 @@ async def export_resume_version(number: int, session: ReadSession) -> Response:
 async def read_built_in_checks() -> dict:
     """The checks that ship with the app and run on every draft, the same for every owner: `checks`, the four kinds of
     text, each with its name and the QA check it backs; and `style`, the five style rules, each with its id, name and
-    sentence (which of them are off is in the writing document). The three integrity checks are not listed: they are not
-    a setting. Read-only."""
+    sentence (which of them are off is in the writing document, and so is which of the four checks, `built_in_off`). The
+    three integrity checks are not listed: they are not a setting. Read-only."""
     return {"checks": never_write.built_in_checks(), "style": style_rules.shipped()}
 
 

@@ -26,3 +26,6 @@ blocks:
   - {kind: paragraphs, field: body, after: 8}
   - {kind: line, field: closing, after: 0, keep: true}
   - {kind: line, field: signature, before: 30}
+  # The standard lines for the sentences planted in the posting (docs/PRD.md 43.11): made by code, one line each, the
+  # last lines of the letter. A letter with none draws nothing here.
+  - {kind: paragraphs, field: footer, size: 9, italic: true, before: 6, after: 0}

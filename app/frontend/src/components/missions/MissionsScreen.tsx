@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api/client";
-import type { Mission, MissionDetail, MissionRun, MissionSchedule, PeakView } from "../../api/types/agents";
+import type { GapsView, Mission, MissionDetail, MissionRun, PeakView } from "../../api/types/agents";
 import { useRefreshKey, useRoute } from "../../lib/appContext";
-import { dateTimeInWords, fromOwnerLocalValue, ownerZoneLabel } from "../../lib/dates";
+import { dateTimeInWords } from "../../lib/dates";
 import { routeFor, serializeRoute } from "../../lib/route";
 import { useAction } from "../../lib/useAction";
 import { useResource } from "../../lib/useResource";
@@ -25,23 +25,20 @@ function Outcome({ run }: { run: MissionRun }) {
   return <span className="fi-badge fi-state" data-ink={OUTCOME_INK[run.outcome]}>{OUTCOME_WORDS[run.outcome] ?? run.outcome}</span>;
 }
 
-/** Claude's peak hours (docs/PRD.md 25.8): one section for every mission that uses Claude, its settings drawn from the
- * server's registry like a mission's own. */
-function PeakSection({ peak, onSave, busy }: { peak: PeakView; onSave: (values: Record<string, NumberValue>, why: string) => void; busy: boolean }) {
+/** What a Find Gaps run reads and how many questions the Coach asks for a theme: settings of the profile, drawn from the
+ * server's registry like a mission's own (it is no mission: it runs when the owner asks, from My Resume). */
+function GapsSection({ gaps, onSave, busy }: { gaps: GapsView; onSave: (values: Record<string, NumberValue>, why: string) => void; busy: boolean }) {
   const [editing, setEditing] = useState(false);
-  const canEdit = !!peak.numbers && peak.numbers.length > 0;
+  if (gaps.numbers.length === 0) return null;
   return (
     <Block
-      id="missions-peak"
-      title={<>Claude&rsquo;s peak hours</>}
-      aside={!editing && canEdit ? <button type="button" className="fi-btn" onClick={() => setEditing(true)}>Edit</button> : undefined}
-      hint={<>Applies to every mission that uses Claude.{peak.avoid ? ` The window, in your time: ${peak.window}.` : " Not avoided: Claude work runs at any hour."}</>}
+      id="missions-gaps"
+      title="Find Gaps and the Coach"
+      aside={!editing ? <button type="button" className="fi-btn" onClick={() => setEditing(true)}>Edit</button> : undefined}
+      hint={<>Runs when you ask, from My Resume. {numbersWords(gaps.numbers)}</>}
     >
-      {peak.now && peak.resumes_words && (
-        <p className="mission-peak-now">Peak hours now: no Claude work until {peak.resumes_words}.</p>
-      )}
-      {editing && canEdit && (
-        <NumbersForm name="Claude's peak hours" numbers={peak.numbers ?? []} busy={busy} saveLabel="Save peak hours"
+      {editing && (
+        <NumbersForm name="Find Gaps and the Coach" numbers={gaps.numbers} busy={busy} saveLabel="Save Find Gaps settings"
           onSave={(values, why) => { onSave(values, why); setEditing(false); }} />
       )}
     </Block>
@@ -55,6 +52,10 @@ function stateWords(m: Mission): string {
 
 /** The standing work (PRD path 18): each mission with what it is for, when it next runs, how its last run ended and
  * whether it is on. One opens beside the list to run, pause or change it, with its playbook, runs and history. */
+/** The missions with a grid on the Schedule tab (backend `RUN_MISSIONS`); the sweep of stuck runs is housekeeping and has none. */
+const HAS_GRID = ["read_boards", "scout_boards", "read_browser", "followup", "research_employers", "analyse_finds", "read_mail", "open_apply_tabs"];
+const scheduleHref = serializeRoute(routeFor("profile", { profilePart: "schedule" }));
+
 export default function MissionsScreen() {
   const refreshKey = useRefreshKey();
   const { route, go } = useRoute();
@@ -74,9 +75,9 @@ export default function MissionsScreen() {
 
   return (
     <div className="missions-screen">
-      <p className="fi-head-meta fi-ag-about">The work that runs by itself: when each comes up, when its night is done, and how it last went.</p>
-      <PeakSection peak={data.peak} busy={peak.busy} onSave={(values, why) => peak.run(values, why)} />
+      <p className="fi-head-meta fi-ag-about">The work that runs by itself: when each comes up, when its day is done, and how it last went. The hours each runs in are set on the <a href={scheduleHref}>Schedule</a> tab of Search Settings.</p>
       {peak.error && <ErrorBanner as="p">{peak.error}</ErrorBanner>}
+      {data.gaps && <GapsSection gaps={data.gaps} busy={peak.busy} onSave={(values, why) => peak.run(values, why)} />}
       <Block id="missions-list" title="The missions" count={data.missions.length} flush>
         {data.missions.length === 0 ? (
           <EmptyState>No missions yet.</EmptyState>
@@ -108,7 +109,7 @@ export default function MissionsScreen() {
                       <StateWords words={stateWords(m)} ink={m.state === "on" ? "green" : "saffron"} className="mission-state" />
                     </div>
                     <dl className="mission-facts">
-                      <div><dt className="mission-term-quiet">When</dt><dd className="mission-schedule">{m.schedule_words}</dd></div>
+                      <div><dt className="mission-term-quiet">When</dt><dd className="mission-schedule">{HAS_GRID.includes(m.key) ? <a href={scheduleHref}>Its hours</a> : m.schedule_words}</dd></div>
                       {!m.runs_elsewhere && (
                         <div><dt>Next</dt><dd>{m.next_run_at ? dateTimeInWords(m.next_run_at) : "–"}</dd></div>
                       )}
@@ -149,46 +150,6 @@ export default function MissionsScreen() {
   );
 }
 
-function ScheduleEditor({ mission, onSave, busy }: { mission: MissionDetail; onSave: (s: MissionSchedule, why: string) => void; busy: boolean }) {
-  const [kind, setKind] = useState<MissionSchedule["kind"]>(mission.schedule.kind);
-  const [hours, setHours] = useState(String(mission.schedule.kind === "every" ? mission.schedule.hours : 24));
-  const [at, setAt] = useState(mission.schedule.kind === "daily" ? mission.schedule.at : "02:00");
-  const [why, setWhy] = useState("");
-  const schedule: MissionSchedule = kind === "every" ? { kind, hours: Number(hours) } : kind === "daily" ? { kind, at }
-    : kind === "after" ? { kind, mission: mission.schedule.kind === "after" ? mission.schedule.mission : "scout_boards" }
-      : { kind };
-  return (
-    <form className="mission-form" onSubmit={(e) => { e.preventDefault(); onSave(schedule, why); }}>
-      <label>
-        <span>Runs</span>
-        <select className="fi-input" value={kind} onChange={(e) => setKind(e.target.value as MissionSchedule["kind"])}>
-          <option value="every">Every few hours</option>
-          <option value="daily">Every day at a time</option>
-          {mission.key !== "scout_boards" && <option value="after">When the search finishes</option>}
-          <option value="on_demand">Only when I run it</option>
-        </select>
-      </label>
-      {kind === "every" && (
-        <label>
-          <span>Hours between runs</span>
-          <input type="number" className="fi-input" min={0.25} step={0.25} value={hours} onChange={(e) => setHours(e.target.value)} />
-        </label>
-      )}
-      {kind === "daily" && (
-        <label>
-          <span>Time of day</span>
-          <input type="time" className="fi-input" value={at} onChange={(e) => setAt(e.target.value)} />
-        </label>
-      )}
-      <label>
-        <span>Why (kept in the history)</span>
-        <input type="text" className="fi-input" value={why} onChange={(e) => setWhy(e.target.value)} />
-      </label>
-      <button type="submit" className="fi-btn" disabled={busy}>Save schedule</button>
-    </form>
-  );
-}
-
 function SettingsEditor({ mission, onSave, busy }: { mission: MissionDetail; onSave: (s: Record<string, unknown>, why: string) => void; busy: boolean }) {
   const s = mission.settings as Record<string, unknown>;
   const [values, setValues] = useState<Record<string, string>>(() =>
@@ -207,7 +168,7 @@ function SettingsEditor({ mission, onSave, busy }: { mission: MissionDetail; onS
   );
   const out: Record<string, unknown> = Object.fromEntries(Object.entries(values).map(([k, v]) =>
     [k, ["keep_target", "max_sessions", "target", "count", "details_per_night", "again_after_days"].includes(k)
-      ? Number(v) : v === "" && k === "finish_by" ? null : v]));
+      ? (v.trim() === "" ? null : Number(v)) : v === "" && k === "finish_by" ? null : v]));
   return (
     <form className="mission-form" onSubmit={(e) => { e.preventDefault(); onSave(out, why); }}>
       {mission.key === "scout_boards" && (
@@ -216,15 +177,15 @@ function SettingsEditor({ mission, onSave, busy }: { mission: MissionDetail; onS
             <span>Focus (blank: the whole profile)</span>
             <input type="text" className="fi-input" value={values.focus ?? ""} onChange={set("focus")} />
           </label>
-          {num("keep_target", "Number of matches", "The roles that pass your gates and reach Ready to Launch, over the night's searches. -1 for no limit.")}
-          {num("max_sessions", "Most searches a night", "How many times the scout searches in a night. -1 for no limit.")}
+          {num("keep_target", "Number of matches", "The roles that pass your gates and reach Ready to Launch, over the day's searches. -1 for no limit.")}
+          {num("max_sessions", "Most searches a day", "How many times the scout searches in a day. -1 for no limit.")}
           <p className="fi-note mission-form-hint">The scout keeps searching until every site is searched, or a limit here or under Runs with, the finish time, peak hours or Claude&rsquo;s usage limit stops it.</p>
         </>
       )}
-      {mission.key === "analyse_finds" && num("target", "Roles to research a night", "The most roles researched at a time, the ones you moved by hand first and then the best ranked: after each search, and in this mission's own run. -1 for no limit.")}
+      {mission.key === "analyse_finds" && num("target", "Roles to research a day", "The most roles researched at a time, the ones you moved by hand first and then the best ranked: after each search, and in this mission's own run. -1 for no limit.")}
       {mission.key === "research_employers" && (
         <>
-          {num("target", "Employers to research a night", "The most employers researched in a night: those with a role in play first, then the one with the most open roles, then the never researched. -1 for no limit.")}
+          {num("target", "Employers to research a day", "The most employers researched in a day: those with a role in play first, then the one with the most open roles, then the never researched. -1 for no limit.")}
           <div className="mission-form-field">
             <label htmlFor="setting-again_after_days">Research again after (days)</label>
             <input id="setting-again_after_days" type="number" className="fi-input" min={1} aria-describedby="setting-again_after_days-help"
@@ -233,7 +194,7 @@ function SettingsEditor({ mission, onSave, busy }: { mission: MissionDetail; onS
           </div>
         </>
       )}
-      {mission.key === "read_boards" && num("details_per_night", "Descriptions to read a night", "How many postings' descriptions are read from the employer's page in a night. -1 for no limit.")}
+      {mission.key === "read_boards" && num("details_per_night", "Descriptions to read a day", "How many postings' descriptions are read from the employer's page in a day. -1 for no limit.")}
       {"finish_by" in s && (
         <label>
           <span>Finish by (blank: no limit)</span>
@@ -256,9 +217,9 @@ function BrowserSetup({ paused }: { paused: boolean }) {
     <Block id="mission-setup" level={3} title="Set up on your computer">
       <div className="mission-prose">
         <p>
-          A Claude session scheduled on your computer reads the sites you marked under Where to look in your own Chrome
+          A Claude session scheduled on your computer reads the sites you marked under Where to look in the app's page browser
           and hands what it sees to the app. A Pathfinder run maps each site&rsquo;s recipe once,
-          and a reading run follows it nightly. It never applies or fills in a form.
+          and a reading run follows it each day. It never applies or fills in a form.
         </p>
         <ol>
           <li>On your computer, run <code>resumebot connect</code>. It points your computer&rsquo;s Claude at this app&rsquo;s browser door and gives it the browser token.</li>
@@ -274,7 +235,6 @@ function BrowserSetup({ paused }: { paused: boolean }) {
 function MissionPanel({ id, peak, onClose, onChanged }: { id: string; peak: PeakView; onClose: () => void; onChanged: () => void }) {
   const refreshKey = useRefreshKey();
   const [changes, setChanges] = useState(0);
-  const [pauseUntil, setPauseUntil] = useState("");
   const [editing, setEditing] = useState(false);
   const { data, error } = useResource(() => api.mission(id), [id, refreshKey, changes], {
     fallback: "Couldn't load this mission.",
@@ -283,12 +243,11 @@ function MissionPanel({ id, peak, onClose, onChanged }: { id: string; peak: Peak
   const done = () => { setChanges((n) => n + 1); onChanged(); };
   const runNow = useAction(async () => { await api.runMission(id); done(); }, { fallback: "Couldn't run it." });
   const pause = useAction(async () => {
-    await api.pauseMission(id, pauseUntil ? fromOwnerLocalValue(pauseUntil) : null);
-    setPauseUntil("");
+    await api.pauseMission(id, null);
     done();
   }, { fallback: "Couldn't pause it." });
   const resume = useAction(async () => { await api.resumeMission(id); done(); }, { fallback: "Couldn't resume it." });
-  const save = useAction(async (change: { schedule?: MissionSchedule; settings?: Record<string, unknown>; why: string }) => {
+  const save = useAction(async (change: { settings?: Record<string, unknown>; why: string }) => {
     await api.changeMission(id, change);
     setEditing(false);
     done();
@@ -322,33 +281,26 @@ function MissionPanel({ id, peak, onClose, onChanged }: { id: string; peak: Peak
         )}
         {m.state === "on" ? (
           <>
-            <label className="fi-vh" htmlFor="pause-until">Pause until, {ownerZoneLabel()} (blank: until you resume it)</label>
-            <input id="pause-until" className="fi-input" type="datetime-local" value={pauseUntil} onChange={(e) => setPauseUntil(e.target.value)} />
-            <button type="button" className="fi-btn" disabled={busy} onClick={() => pause.run()}>
-              {pauseUntil ? "Pause until then" : "Pause"}
-            </button>
+            <button type="button" className="fi-btn" disabled={busy} onClick={() => pause.run()}>Pause</button>
           </>
         ) : (
           <button type="button" className="fi-btn" disabled={busy} onClick={() => resume.run()}>Resume</button>
         )}
-        {!(m.runs_elsewhere && Object.keys(m.settings).length === 0) && (
+        {Object.keys(m.settings).length > 0 && (
           <button type="button" className="fi-btn fi-btn-quiet" onClick={() => setEditing((e) => !e)}>
-            {editing ? "Done changing" : "Change schedule or done conditions"}
+            {editing ? "Done changing" : "Change done conditions"}
           </button>
         )}
         <button type="button" className="fi-btn fi-btn-quiet" onClick={onClose}>Fold up</button>
       </div>
       {peak.now && m.needs_claude && !m.runs_elsewhere && (
         <p className="mission-note">
-          Claude&rsquo;s peak hours: Run now is off until {peak.resumes_words}. To run it now, edit Claude&rsquo;s peak hours above and uncheck &ldquo;Avoid Claude&rsquo;s peak hours&rdquo;.
+          Claude&rsquo;s peak hours: Run now is off until {peak.resumes_words}. To run it now, uncheck &ldquo;Avoid Claude&rsquo;s peak hours&rdquo; on the <a href={scheduleHref}>Schedule</a> tab.
         </p>
       )}
       {problem && <ErrorBanner as="p">{problem}</ErrorBanner>}
       {editing && (
         <div className="mission-edit">
-          {!m.runs_elsewhere && (
-            <ScheduleEditor mission={m} busy={busy} onSave={(schedule, why) => save.run({ schedule, why })} />
-          )}
           <SettingsEditor mission={m} busy={busy} onSave={(settings, why) => save.run({ settings, why })} />
         </div>
       )}

@@ -56,9 +56,6 @@ from app.sites.models import PlanTask, Project, Site, SiteRecipe, SiteRecording,
 APPLICATIONS = (stages.APPLIED, stages.ACTIVE_DISCUSSION)
 LIMITED = (*APPLICATIONS, stages.FIRST_IMPRESSION, stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH)
 ON_DECK = (stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH)
-#: The stages whose roles have their employer researched by the pool (`research.employer.picks`: a test pins it to
-#: `employer.WORTH_RESEARCH`); Second Impression is also where `line.startable` takes a role for the analyst.
-WORTH_RESEARCH = (stages.SECOND_IMPRESSION, stages.READY_TO_LAUNCH, *APPLICATIONS)
 #: The stages whose roles with no text of their posting the browser's queue sources and reads
 #: (`postings.unbuilt.STAGES`, the owner, 2026-11-05: a test pins it): a role coming into one, or made in one, may be
 #: new work for it.
@@ -67,6 +64,21 @@ BUILT_OUT = (stages.APPLIED, stages.ACTIVE_DISCUSSION)
 
 class Change:
     """What a save did to one object's columns, from the session's own history of it."""
+
+    #: The session the change is posted through (`posts_for` sets it): what a test of the owner's settings reads by.
+    session: Any = None
+
+    def research_stages(self) -> tuple[str, ...]:
+        """The stages whose roles have their employer researched, as the owner has them now (`Settings.research_stages`,
+        read from the profile's own store). A change posted through an async session, which cannot run a statement
+        here, asks for every stage that may be chosen: a look that finds nothing is harmless."""
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        from app.jobsearch.profile import schema, store
+
+        if self.session is None or isinstance(self.session, AsyncSession):
+            return tuple(schema.RESEARCH_STAGES)
+        return tuple(store.research_stages_now(self.session, self.obj.owner))
 
     def __init__(self, obj: Any) -> None:
         self.obj = obj
@@ -221,6 +233,26 @@ def _entered_from_outside(column: str, statuses: tuple[str, ...]) -> Test:
     return lambda o, c: getattr(o, column) in statuses and c.old(column) not in statuses
 
 
+def _offered(stage: Any) -> bool:
+    """The stage is one an owner can choose to have researched (`Settings.research_stages` offers these and no others);
+    a stage outside them (Gated out, Closed) is settled without reading the settings."""
+    from app.jobsearch.profile import schema
+
+    return stage in schema.RESEARCH_STAGES
+
+
+def _researched(column: str) -> Test:
+    """The column holds a stage the owner has researched."""
+    # A stage no owner can choose (Gated out, Closed) is no stage of research: settled without reading the settings.
+    return lambda o, c: _offered(getattr(o, column)) and getattr(o, column) in c.research_stages()
+
+
+def _researched_from_outside(column: str) -> Test:
+    """The column came into a stage the owner has researched from one outside them (or one not loaded)."""
+    return lambda o, c: (_offered(getattr(o, column)) and getattr(o, column) in (now := c.research_stages())
+                         and c.old(column) not in now)
+
+
 def _either(*tests: Test) -> Test:
     return lambda o, c: any(test(o, c) for test in tests)
 
@@ -266,9 +298,9 @@ def _open_with_role(posting: Any) -> bool:
 
 def _thin(o: Any, c: Change) -> bool:
     """A role whose text is thin has its details read (`pool.queue_details`)."""
-    from app.jobsearch.postings import cleansed
+    from app.jobsearch.postings import text as posting_text
 
-    return len((o.description or "").strip()) < cleansed.MIN_TEXT
+    return posting_text.role_is_thin(o)
 
 
 def _status_limited(o: Any, c: Change) -> bool:
@@ -314,11 +346,11 @@ def _scan_of(o: Any, c: Change) -> list[object]:
 
 
 def _scan_again(o: Any) -> timedelta:
-    """A site is scanned again this long after its last scan (`browser.queue.SCAN_EVERY`): no write happens then, so the
-    to-do written with the result is what brings the queue back to it."""
+    """A site is scanned again this long after its last scan (the owner's `scan_again_hours`, as `browser.queue` last
+    read it): no write happens then, so the to-do written with the result is what brings the queue back to it."""
     from app.jobsearch.browser import queue as browser_queue
 
-    return browser_queue.SCAN_EVERY
+    return browser_queue.scan_every()
 
 
 def _paused_cleared(o: Any, c: Change) -> bool:
@@ -393,7 +425,7 @@ _watch(
         # and may already have a current copy to rank: a listing copied before its role existed has one the moment the
         # role is made (`rank.unranked`; the copy's own post is only for a posting that has a role), and one that
         # went on deck is one the pool researches (`line.startable`, `employer.picks`).
-        Post(t.POOL_OWED, when=_either(_entered("status", stages.PRE_READY), _entered("status", WORTH_RESEARCH))),
+        Post(t.POOL_OWED, when=_either(_entered("status", stages.PRE_READY), _researched("status"))),
     ),
     rules=(
         Rule(("status",), (
@@ -411,7 +443,7 @@ _watch(
             # or research: a role coming on deck (`line.startable`) or on to Ready to Launch (`employer.picks`) from
             # outside the stages that research its employer.
             Post(t.POOL_OWED, when=_either(_entered_from_outside("status", stages.PRE_READY),
-                                           _entered_from_outside("status", WORTH_RESEARCH))),
+                                           _researched_from_outside("status"))),
             # A role back in play (a gate that no longer stops it, a move of the owner's, the limit giving it back)
             # may have text owed by its postings, which `fill_role_details` takes only for roles before Ready to Launch.
             Post(t.ROLE_DETAILS, when=_entered_from_outside("status", stages.PRE_READY)),
@@ -439,7 +471,7 @@ _watch(
         Rule(("analysis",), (RECONCILE_ROLE,), when=_lookup_mark_changed),
         # What the browser reads of a role: its text (`to_read_in_full` takes the roles that have none) and Go's check
         # that could not tell (`go_checks.browser_checks`).
-        Rule(("description",), (RECONCILE_ROLE,)),
+        Rule(("description", "text_posting_id"), (RECONCILE_ROLE,)),
         Rule(("go_check", "go_checked_at"), (RECONCILE_ROLE,)),
         Rule(("favorited_at", "ready_asked_at"), (*SETTLE, RECONCILE_ROLE)),
         # The marks the deck puts in the analysis (read next, research again) are what `line.startable` takes.
@@ -456,11 +488,15 @@ _watch(
         "id", "owner", "slug", "match_key", "created_at", "created_day", "found", "origin", "source_run",
         # the tracker's columns no loop reads
         "level", "effort", "variant", "sector", "board", "ats", "notes", "col_adjusted", "col_adjusted_comp",
+        # the packet an application sent, stamped once on the move to Applied and read only by the outcomes read
+        "applied_packet_id",
         # written with the status or the re-gate that stops a role, and read by the screens
         "screened_out_reason", "screened_out_by", "screened_out_step", "screened_out_gate_id",
         "screened_out_hard_pass", "screened_out_criteria", "ended_reason", "landed_interview", "fit_evidence",
         # the analyst's and the browser's own bookkeeping
         "analysis_instance_id",
+        # the owner's yes to an AI-aimed ask of the posting: read only when a packet is written (docs/PRD.md 43.11)
+        "posting_asks_yes",
         # the stored order the lanes are read by, written by `stored_order.settle` alone (the triggers of migration 0151
         # name the roles to work out again): no loop reads it
         "queue_points", "queue_day", "queue_moment", "queue_until",
@@ -481,8 +517,8 @@ _watch(
         # and may give that role a current copy to rank (`cleansed._CURRENT` joins the copies to the role by the link
         # alone): the filter's link, `make_roles`, the scout's dedupe and a merge's fold.
         Rule(("opportunity_id",), (POOL,), when=_linked_to_a_role),
-        Rule(("text", "detail_at"), (Post(t.ROLE_SETTLE, _role_of_posting), Post(t.ROLE_DETAILS),
-                                     Post(t.BROWSER_RECONCILE, _role_of_posting))),
+        Rule(("detail_at", "text_let_go_at", "text_stale_at"), (
+            Post(t.ROLE_SETTLE, _role_of_posting), Post(t.ROLE_DETAILS), Post(t.BROWSER_RECONCILE, _role_of_posting))),
         # What the browser reads of a posting: a role's own read text is no browser read (`to_read_in_full`), a
         # posting that became a role's is no job of the owner's alone, and one the app or the browser named is no
         # longer unnamed.
@@ -504,10 +540,13 @@ _watch(
         "id", "owner", "employer_id", "ats", "ext_id", "match_key", "title", "location", "work_mode",
         "comp", "comp_min", "comp_max", "posted", "department", "first_seen", "seen_day", "last_seen", "links",
         # the copy a posting points at is written with the copy, whose writer posts (`raw_copies._copy_made`)
-        "current_cleansed_id",
+        "current_cleansed_id", "listed_updated_at",
         # what the filter and the title check write as they judge a posting
         "fit_prob", "route_why", "target_role", "judged_by", "judged_by_version", "judged_at", "stop_gate",
         "stop_gate_id", "stop_hard_pass", "nearest_role",
+        # the count of reads that gave no text and its note: they only gate `needing_text`, read on its own schedule
+        # (the letting go itself is `text_let_go_at`, which has the rule above; docs/PRD.md 39.6)
+        "no_text_reads", "no_text_note",
     }),
 )
 
@@ -535,7 +574,9 @@ _watch(
         "id", "owner", "created_at", "updated_at", "notes", "reviews_url", "sources",
         # what a read of its board leaves, and the researcher's claim and its report's own words
         "ats_found_by", "fetched_at", "fetch_ok", "fetch_note", "fetch_kind", "open_roles", "read_full_at",
-        "read_asked", "research_instance_id", "research",
+        "read_asked", "read_validator", "research_instance_id", "research",
+        # the stated mission and values: read only by the letter's seats when a packet is built (docs/PRD.md 43.10)
+        "values",
     }),
 )
 
@@ -577,7 +618,7 @@ _watch(
     BrowserDomain,
     rules=(Rule(("stopped_at", "stopped_until"), (Post(t.BROWSER_RECONCILE, _whole),)),),
     ignore=frozenset({"id", "owner", "domain", "next_page_at", "cool_until", "blocks", "page_read", "page_read_at",
-                      "stopped_for"}),
+                      "stopped_for", "refusals", "break_after", "pages_since_break"}),
 )
 
 
@@ -743,7 +784,7 @@ _watch(
     rules=(
         Rule(("state", "next_at"), (Post(_browser_topic),), when=_waiting),
         # An item that is over: the queue may owe it again (the work is still called for) or no longer call for it, and
-        # a scan comes due again `SCAN_EVERY` after it, when no write happens (a to-do written with the result).
+        # a scan comes due again `scan_again_hours` after it, when no write happens (a to-do written with the result).
         Rule(("state",), (Post(t.BROWSER_RECONCILE, _whole),), when=_left_the_work),
         Rule(("state",), (Post(t.BROWSER_RECONCILE, _scan_of, after=_scan_again),), when=_a_scan_done),
     ),
@@ -763,7 +804,7 @@ _watch(
 #: model's, and the few the direct writers touch that no loop reads through the session.
 WATCHED_TABLES: frozenset[str] = frozenset(
     {w.model.__tablename__ for w in WATCH.values()}  # type: ignore[attr-defined]
-    | {"js_role_ranks", "js_open_tabs", "js_gap_cards", "js_action_runs", "task_handouts", "tasks", "notifications",
+    | {"js_role_ranks", "js_gap_cards", "js_action_runs", "task_handouts", "tasks", "notifications",
        "js_mail_logins", "js_queue_dirty"})
 
 
@@ -787,6 +828,7 @@ def posts_for(session: Any, watch: Watch, obj: Any, change: Change, posts: Itera
     from app.jobsearch.work.queue import service
 
     owner = watch.owner(obj)
+    change.session = session
     for post in posts:
         if post.when is not None and not post.when(obj, change):
             continue

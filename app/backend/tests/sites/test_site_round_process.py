@@ -9,6 +9,7 @@ iterate report asks for the next plan, which carries the lessons; a site that ca
 the round budget stops endless rounds. Synthetic data only."""
 
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -18,6 +19,7 @@ from sqlalchemy import select
 
 from app import db
 from app.agents import roster
+from app.jobsearch.work import door
 from app.models.work import Notification, Task
 from app.sites import (
     agent_calls,
@@ -28,6 +30,7 @@ from app.sites import (
     escalation,
     failures,
     lessons,
+    oversight,
     process,
     projects,
     records,
@@ -68,7 +71,7 @@ from tests.sites.builders import (
     take,
     trail,
 )
-from tests.support import OWNER
+from tests.support import OWNER, save_settings
 
 # --- the files and the library ---------------------------------------------------------------------------------
 
@@ -79,7 +82,7 @@ async def test_the_site_processes_are_a_library_of_their_own_and_every_action_th
     assert set(round_process.registry.names()) == {
         "round.assemble_task", "round.start_plan", "round.make_checks", "round.write_report",
         "round.next_plan", "round.finish", "round.retry_planner", "round.turn_site_off", "round.hand_to_browser",
-        "item.hand_out", "item.read", "check.make", "site.check",
+        "round.rest", "item.hand_out", "item.read", "check.make", "site.check",
     }
     from app.jobsearch import process as jobsearch_process
 
@@ -278,6 +281,30 @@ async def test_the_check_is_handed_how_each_item_ended_and_what_it_found(js, mon
         "done", {"count": 0, "expected_count": 0}, "no openings")
     assert (seen["b"]["status"], seen["b"]["outcome_reason"]) == ("off_plan", "the page needs a login")
     assert seen["a"]["data"]["url"].endswith("/a") and "handout" not in seen["a"]["data"]
+
+
+async def test_complete_plan_check_keeps_the_scan_and_says_it_in_activity(js, monkeypatch):
+    """The Check records which way the site is scanned and whether paging works (docs/PRD.md 29.2; the owner,
+    2026-12-01): the finding keeps the scan, and the Activity line says it in one sentence with no count."""
+    scan = {"way": "list", "paging": "paged", "ended": "not reached", "pages": [[20, 20], [20, 20]], "narrows": None,
+            "requests": 2}
+
+    async def fake(session, instance, data):
+        return {"on_plan": True, "difference": "", "scan": scan}
+
+    monkeypatch.setattr(site_check, "site_check", fake)
+    async with db.session_factory()() as session:
+        project = await new_project(session)
+        conn = await roster.ensure_roster(session, OWNER)
+        plan = (await propose(session, project, item("a"))).plan
+        a = await take(session, project, conn)
+        await completion.complete_task(session, a, project, "done", evidence="two pages", result={"count": 40})
+        await check_flow.advance_plan_checks(session, project, plan)
+        check = await session.scalar(select(PlanTask).where(PlanTask.action == PlanItemAction.review_check))
+        assert check.findings[0]["scan"] == scan and check.findings[0]["verdict"] == "ok"
+        [line] = await trail(session, "check_on_plan")
+        assert "Scanned by title scan of the whole list; paging works" in (line.detail or line.sentence)
+        assert not any(ch.isdigit() for ch in "Scanned by title scan of the whole list; paging works")
 
 
 async def test_the_scout_has_no_tool_that_writes_a_check_result(js, check_says):
@@ -539,6 +566,7 @@ async def test_the_browser_then_reads_a_site_handed_to_it_and_a_block_stops_its_
     scan item of the queue, and a block stops its domain for good (`host_stops.py`); the site stays on."""
     from app.jobsearch.browser import handback as bh
     from app.jobsearch.browser import items as bd
+    from app.jobsearch.fetch import host_stops
     from app.jobsearch.missions import core as missions
     from app.jobsearch.models import BrowserItem
     from app.sites import where
@@ -556,6 +584,9 @@ async def test_the_browser_then_reads_a_site_handed_to_it_and_a_block_stops_its_
         await learn_sites(session, site)  # the Pathfinder has mapped it
         await session.commit()
         site_id = site.id
+    # Two refusals stop a host for good (the owner, 2026-11-19): the site refused once before, and its pause is over.
+    before = now - timedelta(days=2)
+    await in_session(WORKER, lambda s: host_stops.stop(s, OWNER, "careers.example.test", before, "403"))
     got = await in_session(WORKER, lambda s: bd.next_item(s, OWNER, now))
     assert (got["item"]["kind"], got["item"]["site"]) == ("scan", "careers.example.test")
     await in_session(WORKER, lambda s: bh.hand_back(s, OWNER, got["item"]["item_id"], "blocked",
@@ -602,8 +633,8 @@ async def test_a_site_switched_on_again_gets_a_project_again_and_is_told_again_w
 # --- the round budget ---------------------------------------------------------------------------------------------
 
 
-async def test_a_project_past_its_rounds_is_given_up_by_the_app_and_asks_the_owner_nothing(js, check_says, monkeypatch):
-    monkeypatch.setattr(autostart, "ROUND_CAP", 1)
+async def test_a_project_past_its_rounds_is_given_up_by_the_app_and_asks_the_owner_nothing(js, check_says):
+    await save_settings(OWNER, learn_rounds=1)
     async with db.session_factory()() as session:
         project, plan, conn, act = await first_round(session, check_says, differences={"b": "nothing came back"})
         site = await session.get(Site, project.site_id)
@@ -633,7 +664,7 @@ async def test_a_project_within_its_rounds_carries_on_without_asking(js, check_s
 
 async def test_a_planning_task_the_scout_did_not_finish_is_tried_again_then_asked_about(js, check_says):
     async with db.session_factory()() as session:
-        project = await new_project(session)
+        project = await new_project(session, owner_added=True)
         conn = await roster.ensure_roster(session, OWNER)
         for attempt in (1, 2, 3):
             planning = await take(session, project, conn) if attempt == 1 else None
@@ -681,7 +712,7 @@ async def test_the_sweep_hands_a_stuck_planning_task_back_to_the_scout_and_knock
         sweep = next(m for m in (await session.scalars(select(missions.Mission))).all() if m.key == missions.SWEEP)
         entry = await missions.start(session, OWNER, sweep, by="you")
         assert entry.outcome == "done" and "back to the scout" in entry.summary
-        assert entry.started == {"site_projects": [str(project.id)]}
+        assert entry.started["site_projects"] == [str(project.id)]
         assert planning.status == PlanTaskStatus.todo and planning.checked_out_by is None
         assert planning.data["planner_runs"]["failed"] == 1
 
@@ -721,6 +752,26 @@ async def test_lessons_are_scoped_sourced_and_retired_not_deleted(js, check_says
 # --- seams ----------------------------------------------------------------------------------------------------------
 
 
+async def test_a_planning_task_that_fails_three_times_on_a_site_the_app_found_asks_no_one_and_switches_it_off(
+        js, check_says):
+    """PRD 29.2 (the owner, 2026-11-26): the owner knows no more than the app about a site it found."""
+    async with db.session_factory()() as session:
+        project = await new_project(session)
+        conn = await roster.ensure_roster(session, OWNER)
+        planning = await take(session, project, conn)
+        for attempt in (1, 2, 3):
+            if attempt > 1:
+                planning.status, planning.checked_out_by = PlanTaskStatus.in_progress, conn.id
+            planning.checked_out_at = datetime.now(UTC) - timedelta(hours=2)
+            await session.flush()
+            await escalation.retry_planner_runs(session)
+            if attempt == 2:
+                await escalation.retry_planner_runs(session, datetime.now(UTC) + timedelta(minutes=16))
+        assert not await trail(session, "owner_asked") and asks.ASKS_KEY not in session.info
+        site = await session.get(Site, project.site_id)
+        assert (site.on, site.off_by) == (False, "app") and project.finished_at is not None
+
+
 async def test_the_owner_ask_is_a_seam_step_5_wires_to_the_inbox(js, check_says):
     seen = []
 
@@ -731,7 +782,7 @@ async def test_the_owner_ask_is_a_seam_step_5_wires_to_the_inbox(js, check_says)
     asks.set_ask_owner(inbox)
     try:
         async with db.session_factory()() as session:
-            project = await new_project(session)
+            project = await new_project(session, owner_added=True)
             conn = await roster.ensure_roster(session, OWNER)
             planning = await take(session, project, conn)
             for attempt in (1, 2, 3):  # the planner goes quiet three times: the third asks the owner
@@ -928,3 +979,116 @@ async def test_a_round_that_only_looked_goes_on_when_act_finds_its_outcome_not_m
         nxt = await session.get(PlanTask, uuid.UUID(outcome["next_task_id"]))
         [row] = nxt.context["unresolved_items"]
         assert (row["key"], row["result"]) == ("a", {"found": 3})  # the finding rides to the next plan, whole
+
+
+async def test_act_complete_keeps_no_recipe_the_fetcher_cannot_run(js, check_says):
+    from tests.sites.test_recipe_shapes import POSTING
+
+    async with db.session_factory()() as session:
+        project, plan, conn, act = await first_round(session, check_says)
+        with pytest.raises(Exception, match="posting recipe is not one you write"):
+            await agent_calls.complete_act(
+                session, project, act, conn.id, summary=SUMMARY, resolution=None, skill=POSTING)
+        assert await session.scalar(select(SiteSkill).where(SiteSkill.site_id == project.site_id)) is None
+
+
+# --- a stronger agent reviews a project that keeps failing the same way (PRD 29; `sites/oversight.py`) ---------------
+
+CAUSE = "Postings with no title"
+SAME = {"a": ("the page said otherwise", CAUSE), "b": ("the page said otherwise", CAUSE)}
+
+
+@contextmanager
+def _claimed(claim):
+    token = door.caller.set(door.Caller(claim=claim))
+    try:
+        yield
+    finally:
+        door.caller.reset(token)
+
+
+async def _next_failing_round(session, check_says, project, conn, act, version):
+    """The scout ends `act` (a review is taken by the session its claim was made for), writes plan `version` and the
+    round fails the same way; returns the plan, what the checks led to and what they made."""
+    claim = ((act.data or {}).get("oversight") or {}).get("claim")
+    with _claimed(claim):
+        task = await take(session, project, conn)
+    assert task.id == act.id
+    await agent_calls.complete_act(session, project, task, conn.id, summary=SUMMARY, resolution=None)
+    sent = await revise(session, project, version - 1, item("a"), item("b"))
+    assert sent.started
+    await run_items(session, project, conn, {"a": "the page said otherwise", "b": "the page said otherwise"})
+    made, why = await check_flow.advance_plan_checks(session, project, sent.plan)
+    return sent.plan, why, made
+
+
+async def test_a_project_failing_the_same_way_three_rounds_hands_act_to_the_stronger_agent_with_its_whole_history(
+        js, check_says):
+    async with db.session_factory()() as session:
+        project, _plan, conn, act = await first_round(session, check_says, differences=dict(SAME))
+        for version in (2, 3):
+            assert await step_of(session, project) == "PR-13"
+            _plan, why, act = await _next_failing_round(session, check_says, project, conn, act, version)
+            assert why == "act_ready"
+        assert await step_of(session, project) == "PR-13R"
+        assert act.data["oversight"]["model"] == "claude-opus-5-5" and act.data["oversight"]["causes"] == [CAUSE]
+        assert act.data["handout"]["step"] == "PR-13R" and act.data["handout"]["instructions"] == "projects.act.review"
+        assert [row["version"] for row in act.context["history"]] == [3, 2, 1]
+        assert act.context["history"][0]["causes"] == [CAUSE]
+        assert len(await trail(session, "oversight_review")) == 1
+        # only the session claimed for it takes the review: any other is told so, not given the Act
+        assert await completion.next_task_or_reason(session, project, conn.id) == (None, "review_elsewhere")
+        with _claimed("not-its-claim"):
+            assert await completion.next_task_or_reason(session, project, conn.id) == (None, "review_elsewhere")
+        act.data = {**act.data, "oversight": {**act.data["oversight"], "claim": "its-claim"}}
+        with _claimed("its-claim"):
+            held = await take(session, project, conn)
+            view = await task_context.task_view(session, project, held)
+        assert held.id == act.id and "Review this project" in view["instruction"] and view["context"]["history"]
+
+
+async def test_the_reviews_act_complete_goes_on_to_the_next_plan_which_carries_what_it_said(js, check_says):
+    async with db.session_factory()() as session:
+        project, _plan, conn, act = await first_round(session, check_says, differences=dict(SAME))
+        for version in (2, 3):
+            _plan, _why, act = await _next_failing_round(session, check_says, project, conn, act, version)
+        act.data = {**act.data, "oversight": {**act.data["oversight"], "claim": "its-claim"}}
+        said = {**SUMMARY, "learned": "Every round read the page that needs a login.", "next": "Use its data request."}
+        with _claimed("its-claim"):
+            task = await take(session, project, conn)
+        outcome, _wake = await agent_calls.complete_act(session, project, task, conn.id, summary=said, resolution=None)
+        assert outcome["next"] == "plan_ready" and await step_of(session, project) == "PR-4"
+        nxt = await session.get(PlanTask, uuid.UUID(outcome["next_task_id"]))
+        assert nxt.context["review_says"] == {"learned": said["learned"], "next": said["next"]}
+
+
+async def test_an_ordinary_acts_next_plan_carries_no_review(js, check_says):
+    async with db.session_factory()() as session:
+        project, _plan, conn, act = await first_round(session, check_says, differences=dict(SAME))
+        outcome, _ = await agent_calls.complete_act(session, project, act, conn.id, summary=SUMMARY, resolution=None)
+        nxt = await session.get(PlanTask, uuid.UUID(outcome["next_task_id"]))
+        assert "review_says" not in nxt.context
+
+
+async def test_two_more_rounds_that_fail_after_the_review_rest_the_project_with_no_act_session(js, check_says):
+    async with db.session_factory()() as session:
+        project, _plan, conn, act = await first_round(session, check_says, differences=dict(SAME))
+        for version in (2, 3):
+            _plan, _why, act = await _next_failing_round(session, check_says, project, conn, act, version)
+        act.data = {**act.data, "oversight": {**act.data["oversight"], "claim": "its-claim"}}  # the review's session
+        plan, why, made = await _next_failing_round(session, check_says, project, conn, act, 4)
+        assert why == "act_ready" and made.data.get("oversight") is None, "the first round of the fix: Act as usual"
+        plan, why, made = await _next_failing_round(session, check_says, project, conn, made, 5)
+        assert why in (None, "finished") and made is None
+        run = await run_of_any(session, project)
+        assert await last_end(session, run) == "E-rested"
+        assert project.finished_at is not None and project.finish_summary == oversight.RESTED_REASON
+        assert project.resolution["outcome"].startswith("Rested") and project.stopped_at is None
+        site = await session.get(Site, project.site_id)
+        assert site.on is True, "the site stays on"
+        open_acts = (await session.scalars(select(PlanTask).where(
+            PlanTask.project_id == project.id, PlanTask.plan_id == plan.id, PlanTask.action == PlanItemAction.act,
+            PlanTask.status == PlanTaskStatus.todo))).all()
+        assert open_acts == [], "no Act session is handed out for a round that rests"
+        assert await completion.next_task_or_reason(session, project, conn.id) == (None, "finished")
+        assert (await session.scalars(select(Notification))).all() == [], "the owner is told nothing"

@@ -22,7 +22,7 @@ from app.jobsearch import stages
 from app.jobsearch.models import RoleRank
 from app.jobsearch.postings import cleansed
 from app.jobsearch.research import rank
-from app.jobsearch.work import dispatcher, session_kinds
+from app.jobsearch.work import dispatcher, housekeeping, session_kinds
 from app.jobsearch.work import hours as night
 from app.jobsearch.work.queue import handlers, service, topics
 from app.settings import settings
@@ -38,16 +38,9 @@ ASK = "GET /api/v1/agent/work"
 #: `ASK`), and what it does under that turn. Only ever made shorter: the change that moves the look to a reader deletes
 #: the name, and the test then holds it to no turn.
 STILL_TAKES_A_TURN: dict[str, str] = {
-    handlers.TURN_HANDLER.topic: "the pipeline's turn runs each deck step in a writer's session of its own: six turns "
-                                 "for the steps' reads of the roles and the profile in force, and no write",
-    handlers.WALK_HANDLER.topic: "the dispatcher's pass reads the hand-outs waiting and the roster in a writer's "
-                                 "session to find that no lane is idle",
-    topics.TICK_MINUTE: "the minute's housekeeping parts each read under a turn of their own (the open search, the "
-                        "late jobs, the tagging job, the catch-up, the leases), then the dispatcher's pass reads, and "
-                        "the tick writes when housekeeping and the dispatcher last passed for the health door (a write "
-                        "it owes every minute: `handlers.stamp_passes`)",
-    topics.TICK_HOUR: "the hour's housekeeping parts each run under a turn of their own (deletes of old jobs and "
-                      "claims that match no row, a read of the tabs), and the janitor counts old to-dos on a writer",
+    topics.TICK_MINUTE: "the minute's housekeeping parts look on a reader and begin only when something is owed; "
+                        "what is left is the tick's write of when housekeeping and the dispatcher last passed for the "
+                        "health door, which it owes every minute (`handlers.stamp_passes`)",
 }
 
 
@@ -122,7 +115,7 @@ async def nothing_owed(js, monkeypatch):
     """A seeded, committed database that owes nothing: the owner's profile and agents, one role that holds its rank at
     the profile in force, a free pool session that asked a moment ago (so the pull looks), by day (so no search is the
     pull's to start), and a wake address (so the dispatcher's pass looks; no lane is idle, so nothing is sent)."""
-    monkeypatch.setattr(night, "in_off_hours", lambda s, now=None: False)
+    monkeypatch.setattr(night, "in_ticked", lambda s, mission, now=None: False)
     monkeypatch.setattr(settings, "wake_url", "http://wake.example.test")
     dispatcher.forget()
     await _profile()
@@ -153,6 +146,14 @@ async def test_with_nothing_owed_it_takes_no_writers_turn(name, nothing_owed, cl
                        f"STILL_TAKES_A_TURN, and this test holds it there")
     else:
         assert turns == [], f"{name} had nothing to write and asked for the writer's turn at: {turns}"
+
+
+def test_the_excused_names_are_no_more_than_the_one_of_today():
+    """The dict only shrinks (R-ARC-09): a new name is a pass that takes a turn with nothing to write, and it is not
+    added here to get past the test. The second literal is deliberately not derived from the dict."""
+    one_of_today = {"tick.minute"}
+    assert set(STILL_TAKES_A_TURN) <= one_of_today, (
+        f"a pass was added to the excused names: {sorted(set(STILL_TAKES_A_TURN) - one_of_today)}")
 
 
 def test_every_name_excused_is_in_the_table():
@@ -189,3 +190,79 @@ async def test_a_handler_that_reads_on_the_writer_is_caught(nothing_owed):
 async def test_a_handler_that_reads_on_a_reader_passes(nothing_owed):
     handler = _throwaway(_reads_on_a_reader)
     assert await _turns(lambda: _handle(handler)) == []
+
+
+# --- the owner door's act.job: a read ---------------------------------------------------------------------------------
+
+
+async def _a_running_job(action: str):
+    from app.jobsearch.models import ActionRun
+
+    async with db.session_factory()() as session:
+        row = ActionRun(owner=OWNER, action=action, arguments={}, dry_run=False, by="claude", state="running",
+                        started=datetime.now(UTC))
+        session.add(row)
+        await session.flush()
+        job_id = str(row.id)
+        await session.commit()
+    return job_id
+
+
+async def test_act_job_on_a_running_job_that_ends_itself_takes_no_writers_turn(js):
+    from app.jobsearch.owner_actions import asked
+
+    job_id = await _a_running_job("tracker.import")
+
+    async def look() -> None:
+        async with db.session_factory()() as session:
+            shown = await asked.job(session, OWNER, job_id)
+        assert shown["state"] == "running"
+
+    assert await _turns(look) == []
+
+
+def test_the_actions_whose_running_job_asks_the_engine_are_the_ones_registered_with_a_follow():
+    from app.jobsearch.owner_actions import REGISTRY, asked, onboarding, reads, resume_help, writes  # noqa: F401
+
+    assert {name for name, action in REGISTRY.items() if action.follow is not None} == set(asked.FOLLOWED)
+
+
+# --- the owner door's role.add: a role held with nothing to fill ------------------------------------------------------
+
+
+async def test_role_add_of_a_role_held_with_nothing_to_fill_takes_no_writers_turn(nothing_owed):
+    from app.jobsearch.models import Opportunity
+    from app.jobsearch.owner_actions import adhoc_roles
+    from app.jobsearch.owner_actions.registry import Ctx
+
+    link = "https://jobs.example.test/jobs/7001"
+    async with db.session_factory()() as session:
+        role = await session.scalar(select(Opportunity).where(Opportunity.owner == OWNER))
+        role.url, role.location, role.company, role.title = link, "Remote, US", "Umbrella Works", "Programs Lead"
+        role.match_key = "umbrella works|programs lead"
+        await session.commit()
+    args = adhoc_roles.AddArgs(title="Programs Lead", company="Umbrella Works", link=link, place="Elsewhere")
+
+    async def work() -> object:
+        async with db.session_factory()() as session:
+            done = await adhoc_roles.add_role(Ctx(session, OWNER), args)
+        assert done.result["new"] is False and done.result["filled"] == []
+        return None
+
+    assert await _turns(work) == [], "the look is on a reader; the writer's turn is for a write"
+
+
+# --- the housekeeping parts: each looks on a reader and takes the turn only when something is owed -------------
+
+
+@pytest.mark.parametrize("parts", [("search_steps",), ("jobs_late",), ("tagging",), ("catch_up",), ("leases",),
+                                    ("jobs_old",), ("claims",)])
+async def test_a_housekeeping_part_with_nothing_owed_takes_no_writers_turn(parts, nothing_owed):
+    async def work() -> object:
+        async with db.session_factory()() as session:
+            await housekeeping.settle(session, OWNER, parts)
+            await session.commit()
+        return None
+
+    await work()  # what the seeding itself left to settle is settled
+    assert await _turns(work) == []

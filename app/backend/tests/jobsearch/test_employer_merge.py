@@ -806,3 +806,52 @@ async def test_a_name_an_employer_is_also_called_never_takes_a_key_from_a_role_f
         known = await same_role.known_roles(session, OWNER)
     assert known.find("Harbor", "Director, Programs") == newer_id
     assert known.find("Harbor Mutual Insurance", "Director, Programs") == older_id
+
+
+async def _hand_moved(session, role):
+    """The owner dragged this role on the board (`role_moved`): the gates leave it where he put it (PRD 23.8)."""
+    await trail.record(session, OWNER, event="role_moved", sentence="You moved it.", actor="person",
+                       link=("opportunity", role.id))
+
+
+async def test_a_split_into_a_hard_passed_employer_leaves_a_role_the_owner_placed_by_hand_and_says_why_it_moved(js):
+    async with db.session_factory()() as session:
+        north_id, folded, _own = await _fabrikam_inside_northwind(session)
+        fab = await make_employer(session, "Fabrikam", gated=True, gated_reason="never")
+        await session.commit()
+        fab_id = fab.id
+    async with db.session_factory()() as session:
+        mine, plain = (await session.get(Opportunity, folded[0]), await session.get(Opportunity, folded[1]))
+        plain.status = stages.FIRST_IMPRESSION
+        await _hand_moved(session, mine)
+        await session.commit()
+    async with db.session_factory()() as session:
+        await employer_records.split(session, OWNER, north_id, role_ids=folded, into_id=fab_id, why="a test")
+        await session.commit()
+    async with db.session_factory()() as session:
+        kept = await session.get(Opportunity, folded[0])
+        moved = await session.get(Opportunity, folded[1])
+        assert kept is not None and kept.status != stages.GATED_OUT and kept.screened_out_reason is None
+        assert moved is not None and moved.status == stages.GATED_OUT
+        lines = (await session.scalars(select(TrailEvent).where(
+            TrailEvent.event == "regate_stopped", TrailEvent.link_id == moved.id))).all()
+        assert len(lines) == 1 and "employer gated" in lines[0].sentence
+
+
+async def test_a_merge_into_a_hard_passed_record_leaves_a_role_the_owner_placed_by_hand(js):
+    async with db.session_factory()() as session:
+        keep = await make_employer(session, "Harbor Mutual", gated=True, gated_reason="never")
+        away = await make_employer(session, "Harbor Mutual Insurance")
+        mine, plain = make_role(away, "Hand placed"), make_role(away, "Plain")
+        session.add_all([mine, plain])
+        await session.flush()
+        await _hand_moved(session, mine)
+        await session.commit()
+        keep_id, away_id, mine_id, plain_id = keep.id, away.id, mine.id, plain.id
+    async with db.session_factory()() as session:
+        done = await employer_records.merge(session, OWNER, keep_id, away_id, why="a test")
+        await session.commit()
+        assert done.gated_out == 1
+    async with db.session_factory()() as session:
+        assert (await session.get(Opportunity, mine_id)).status != stages.GATED_OUT
+        assert (await session.get(Opportunity, plain_id)).status == stages.GATED_OUT

@@ -294,3 +294,146 @@ async def test_refresh_leaves_a_transaction_that_holds_work_as_it_was(committed,
         assert writer.in_transaction(), "its transaction goes on"
         assert loader.owner_active("alpha", owner).file_hash == v1.file_hash
         await writer.rollback()
+
+
+# --- a version that no longer loads is archived, never deleted -----------------------------------------------------
+
+
+async def dead_older_under_a_loading_newer(committed):
+    """Version 1 names a card kind a release then drops; version 2 loads."""
+    owner = uuid.uuid4()
+    async with committed() as writer:
+        await versions.add_version(writer, owner, "alpha", process("alpha", "second", card="ask.other"))
+        await versions.add_version(writer, owner, "alpha", process("alpha", "third"))
+        await writer.commit()
+    configure(card_kinds=["ask.owner"])
+    versions._warned.clear()  # noqa: SLF001
+    return owner
+
+
+async def _archived(session, owner):
+    rows = await versions.versions_of(session, owner, "alpha")
+    return {r.number: r.archived_at is not None for r in rows}
+
+
+async def test_a_dead_version_under_a_loading_newer_one_is_archived_once_and_stops_warning(committed, folder, caplog):
+    owner = await dead_older_under_a_loading_newer(committed)
+    async with committed() as s:
+        assert await versions.archive_dead(s) == 1
+        await s.commit()
+        assert await _archived(s, owner) == {1: True, 2: False}
+        assert await versions.archive_dead(s) == 0, "once"
+        caplog.clear()
+        await versions.refresh(s)
+        await versions.refresh(s)
+    assert not [r for r in caplog.records if "doesn't load" in r.getMessage()], "an archived row is not built again"
+
+
+async def test_the_newest_loading_version_is_never_archived(committed, folder):
+    owner = uuid.uuid4()
+    async with committed() as writer:
+        await versions.add_version(writer, owner, "alpha", process("alpha", "second"))
+        await versions.add_version(writer, owner, "alpha", process("alpha", "third"))
+        await writer.commit()
+    async with committed() as s:
+        assert await versions.archive_dead(s) == 0
+        assert await _archived(s, owner) == {1: False, 2: False}
+
+
+async def test_a_dead_newest_version_over_a_loading_one_is_kept_and_warned_about_once(committed, folder, caplog):
+    owner = uuid.uuid4()
+    async with committed() as writer:
+        await versions.add_version(writer, owner, "alpha", process("alpha", "second"))
+        await versions.add_version(writer, owner, "alpha", process("alpha", "third", card="ask.other"))
+        await writer.commit()
+    configure(card_kinds=["ask.owner"])
+    versions._warned.clear()  # noqa: SLF001
+    async with committed() as s:
+        assert await versions.archive_dead(s) == 0
+        caplog.clear()
+        await versions.refresh(s)
+        await versions.refresh(s)
+        assert await _archived(s, owner) == {1: False, 2: False}
+    assert len([r for r in caplog.records if "no longer load" in r.getMessage()]) == 1
+
+
+async def test_a_process_with_only_dead_versions_keeps_the_newest_and_runs_on_the_shipped_file(committed, folder, caplog):
+    owner = uuid.uuid4()
+    async with committed() as writer:
+        await versions.add_version(writer, owner, "alpha", process("alpha", "second", card="ask.other"))
+        await versions.add_version(writer, owner, "alpha", process("alpha", "third", card="ask.other"))
+        await writer.commit()
+    configure(card_kinds=["ask.owner"])
+    versions._warned.clear()  # noqa: SLF001
+    async with committed() as s:
+        assert await versions.archive_dead(s) == 1
+        await s.commit()
+        assert await _archived(s, owner) == {1: True, 2: False}
+        caplog.clear()
+        await versions.refresh(s)
+        await versions.refresh(s)
+        assert (await versions.running(s, owner, "alpha")).number == versions.SHIPPED
+    assert len([r for r in caplog.records if "no longer load" in r.getMessage()]) == 1
+    assert loader.owner_active("alpha", owner) is None
+
+
+async def test_archived_versions_are_still_listed_and_marked(committed, folder):
+    owner = await dead_older_under_a_loading_newer(committed)
+    async with committed() as s:
+        await versions.archive_dead(s)
+        await s.commit()
+        listed = {v["number"]: v for v in await versions.list_versions(s, owner, "alpha")}
+    assert listed[1]["archived"] is True and listed[1]["loads"] is False
+    assert listed[1]["problem"] == "archived (no longer loads)" and listed[1]["can_restore"] is False
+    assert listed[2]["archived"] is False and listed[2]["current"] is True
+
+
+async def test_nothing_to_archive_takes_no_writer_turn(committed, folder):
+    owner = uuid.uuid4()
+    async with committed() as writer:
+        await versions.add_version(writer, owner, "alpha", process("alpha", "second"))
+        await writer.commit()
+    async with committed() as s:
+        seen: list[str] = []
+        real = s.execute
+
+        async def spy(statement, *a, **k):
+            seen.append(type(statement).__name__)
+            return await real(statement, *a, **k)
+
+        s.execute = spy
+        assert await versions.archive_dead(s) == 0
+    assert "Update" not in seen and not s.in_transaction()
+
+
+async def test_a_version_a_running_instance_started_on_is_not_archived(committed, folder):
+    from process_engine.models import ProcInstance
+
+    owner = await dead_older_under_a_loading_newer(committed)
+    async with committed() as s:
+        first = (await versions.versions_of(s, owner, "alpha"))[0]
+        s.add(ProcInstance(process_key="alpha", file_hash=first.file_hash, status="running"))
+        await s.commit()
+        assert await versions.archive_dead(s) == 0
+        assert await _archived(s, owner) == {1: False, 2: False}
+        await s.execute(delete(ProcInstance))
+        await s.commit()
+
+
+async def test_many_unloadable_versions_give_one_summary_line_at_start(committed, folder, caplog):
+    owner = uuid.uuid4()
+    async with committed() as writer:
+        await versions.add_version(writer, owner, "alpha", process("alpha", "second"))
+        for word in ("third", "fourth", "fifth"):
+            await versions.add_version(writer, owner, "alpha", process("alpha", word, card="ask.other"))
+        await writer.commit()
+    configure(card_kinds=["ask.owner"])
+    versions._warned.clear()  # noqa: SLF001
+    async with committed() as s:
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            await versions.refresh(s)
+        await s.commit()
+        assert await _archived(s, owner) == {1: False, 2: False, 3: False, 4: False}  # nothing deleted or marked
+    lines = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert lines == ["skipped 3 old process versions that no longer load"]

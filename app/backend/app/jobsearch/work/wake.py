@@ -15,6 +15,20 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from app import db
+from app.jobsearch.work.engine_calls import (  # noqa: F401  (each is still read as `wake.<NAME>`)
+    ANALYSIS_ASKED,
+    CHECK_ASKED,
+    COACH_ASKED,
+    EMPLOYERS_ASKED,
+    GAPS_ASKED,
+    MAIL_ASKED,
+    PACKET_ASKED,
+    PARSE_ASKED,
+    RUN_NOW,
+    SEARCH_STARTED,
+    SITE_PROJECT,
+    TAG_ROLES,
+)
 from app.settings import settings
 
 log = logging.getLogger(__name__)
@@ -29,17 +43,10 @@ log = logging.getLogger(__name__)
 #: waiting for a session; its `project_id` is the run's or the line's.
 #: `employers_asked` is an employer waiting for the employer researcher (`research/employer.py`, the Research employers
 #: mission); its `project_id` is the first employer's.
-SEARCH_STARTED, PACKET_ASKED, ANALYSIS_ASKED, SITE_PROJECT, TAG_ROLES, PARSE_ASKED, CHECK_ASKED, GAPS_ASKED = (
-    "search_started", "packet_asked", "analysis_asked", "site_project", "tag_roles", "parse_asked", "check_asked",
-    "gaps_asked")
 #: `coach_asked` is the prep of an interview waiting for the Coach (`coach.py`); its `project_id` is the prep's.
-EMPLOYERS_ASKED = "employers_asked"
 #: `mail_asked` is mail waiting for the mail reader (`mail/haiku.py`, the Read the mail mission).
-MAIL_ASKED = "mail_asked"
-COACH_ASKED = "coach_asked"
 #: The owner's Run now: what it queued (or the browser work it asked for) is waiting for the session pool. The lanes
 #: look for work only every five minutes, so the first lane is knocked and asks the app at once.
-RUN_NOW = "run_now"
 
 
 def sign(secret: str, timestamp: str, body: bytes) -> str:
@@ -93,11 +100,14 @@ def runner_url(runner: str) -> str | None:
     return urlunsplit(parts._replace(netloc=f"[{host}]:{port}" if ":" in host else f"{host}:{port}"))
 
 
-async def command(runner: str, kind: str, claim: str, item: dict, model: str | None = None) -> bool:
+async def command(runner: str, kind: str, claim: str, item: dict, model: str | None = None) -> bool | None:
     """Tell a waiting runner to start a session for the item the app claimed for it (`dispatcher.py`): the same signed
     wake the runner already takes, carrying the claim, the kind and the item's ids. True only when the runner accepted
-    it (202): a runner that is busy, held at Claude's usage limit or down says so, and the claim is given back. Never
-    raises; sent once the caller's transaction is committed (`db.outside_transaction`)."""
+    it (202). False when the runner refused or could not be reached (busy, held at Claude's usage limit, down: an
+    answer of any other status, or a connection that failed), and the claim is given back. None when the answer is
+    unknown (it timed out or broke while being read): the runner may be starting its session already, so the claim is
+    left to lapse with its lease. Never raises; sent once the caller's transaction is committed
+    (`db.outside_transaction`)."""
     db.outside_transaction(f"a command to the {runner} lane ({kind})")
     url = runner_url(runner)
     if url is None:
@@ -117,6 +127,9 @@ async def command(runner: str, kind: str, claim: str, item: dict, model: str | N
                 headers={"Content-Type": "application/json", "x-webhook-timestamp": stamp,
                          "x-webhook-signature-v2": sign(secret, stamp, body)})
         return res.status_code == 202
+    except httpx.ConnectError as exc:
+        log.warning("couldn't command the %s lane: %s", runner, type(exc).__name__)
+        return False  # never reached: nothing started
     except httpx.HTTPError as exc:
         log.warning("couldn't command the %s lane: %s", runner, type(exc).__name__)
-        return False
+        return None  # a timeout or a read that broke: the runner may have taken it

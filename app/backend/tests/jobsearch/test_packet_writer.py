@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from process_engine.models import ProcHistory, ProcInstance, ProcWait
 from sqlalchemy import select
 
@@ -15,16 +16,20 @@ from app import db
 from app.agents import roster
 from app.jobsearch.loops.startup import run_startup_fixups
 from app.jobsearch.models import Opportunity, Packet, SeatRun
+from app.jobsearch.profile import agent_models
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import session_lifecycle
 from app.jobsearch.writing import library as story_library
 from app.jobsearch.writing import packet_writer, packets, seats
+from app.models.work import Task
 from tests.builders import (
     FACTS_CLEAN,
     LIBRARY,
+    RESEARCH,
     compose_reply,
     library_built,
     packet_setup,
+    plan_reply,
     run_seats,
     write_packet,
 )
@@ -55,14 +60,19 @@ async def test_a_clean_packet_goes_compose_once_over_gate_and_is_filed_ready_fro
     role_id = await packet_setup()
     packet_id = await _start(role_id)
     done = await write_packet()
-    assert done == ["Compose", "Facts_1"]
+    assert done == ["Plan", "Compose", "Facts_1"]
     packet = await _packet(packet_id)
-    assert packet.status == "ready"
+    assert packet.status == "ready" and all(c["ok"] for c in packet.checks if c["blocking"])
     bullets = packet.resume["roles"][0]["bullets"]
     # the library line is printed as approved, and cites the master line it rests on, not the library's id
     assert bullets == [{"text": "Led the risk working group across client engagements.", "from": ["b-risk"]}]
     assert packet.resume["summary_from"] == ["b-risk"] and packet.letter["from"] == ["b-risk"]
     assert packet.resume["roles"][0]["employer"] == "Northwind Labs"  # code prints what the master holds
+    printed = packet.resume["roles"][0]
+    assert (printed["title"], printed["start"]) == ("Senior Manager", "2022")
+    assert packet.resume["name"] == "Pat Example" and packet.resume["education"][0]["degree"] == "MS in Leadership"
+    # the app prints the contact line itself (the writer was never handed it)
+    assert packet.resume["contact"] == ["Oakfield, ST", "555-010-0199", "pat@example.test"]
     assert packet.comp["ask"] > 0  # worked out from the role's research
     assert packet.reasoning["problem"] == "They need programs that run."
     assert any(c["check"] == "The facts gate" and c["ok"] and not c["blocking"] for c in packet.checks)
@@ -72,7 +82,9 @@ async def test_a_clean_packet_goes_compose_once_over_gate_and_is_filed_ready_fro
     assert "Fix" not in path and "Mark_ready" in path
     async with db.session_factory()() as session:
         role = await session.get(Opportunity, role_id)
-        assert role.packet_complete is True
+        tasks = (await session.scalars(select(Task).where(Task.kind == "read_packet"))).all()
+        assert role.status == "second_impression" and role.packet_complete is True, "a packet moves no role: Go does"
+        assert tasks == [], "no read-the-packet task: a packet that passes is ready (path 23.2)"
 
 
 async def test_a_fractional_hourly_roles_packet_carries_no_yearly_ask(js):
@@ -93,23 +105,31 @@ async def test_every_seat_is_one_turn_with_its_model_and_the_cost_is_kept(js):
     async with db.session_factory()() as session:
         taken = (await seats.take(session, OWNER, "s-1"))["seat"]
         await session.commit()
-    assert taken["model"] == "opus" and taken["prompt"] == seats.PROMPT
+    # the owner's text is the system prompt, the role's the prompt (old: all in the system prompt; 2026-12-01)
+    assert taken["model"] == "claude-opus-5-5" and taken["prompt"].startswith(seats.PROMPT_SPLIT)
+    assert "THE POSTING" in taken["prompt"] and "THE POSTING" not in taken["system"]
     # the seat's text is its instructions, its reply shape and its inputs: the library, never the whole master
-    assert "# You compose a job application packet" in taken["system"]
+    assert "# You plan a cover letter before it is written" in taken["system"]
     assert "## Your reply" in taken["system"] and "THE RESUME LIBRARY" in taken["system"]
     assert "L001" in taken["system"] and "Led the risk working group" in taken["system"]
+    assert "THE RESUME LIBRARY" not in taken["prompt"], "the large owner blocks are in the cached part only"
     async with db.session_factory()() as session:
         # a second session is handed nothing while the first holds the seat
         assert (await seats.take(session, OWNER, "s-2"))["seat"] is None
-        await seats.answer(session, OWNER, taken["id"], {"text": json.dumps(compose_reply()),
+        await seats.answer(session, OWNER, taken["id"], {"text": json.dumps(plan_reply()),
                                                          "spend": {"cost_usd": 0.42, "input_tokens": 9,
                                                                    "output_tokens": 3}})
         await session.commit()
     async with db.session_factory()() as session:
         run = await session.get(SeatRun, uuid.UUID(taken["id"]))
-        assert run.ok is True and run.cost_usd == 0.42 and run.element == "Compose"
-        nxt = (await seats.take(session, OWNER, "s-3"))["seat"]
-        assert nxt["model"] == "sonnet" and "# You are the facts gate" in nxt["system"]
+        assert run.ok is True and run.cost_usd == 0.42 and run.element == "Plan"
+        plan_done = (await seats.take(session, OWNER, "s-3"))["seat"]
+        assert plan_done["model"] == "claude-opus-5-5"
+        assert "# You compose a job application packet" in plan_done["system"]
+        assert "THE PLAN (" in plan_done["prompt"] and "THE PLAN (" not in plan_done["system"]
+        await seats.answer(session, OWNER, plan_done["id"], {"text": json.dumps(compose_reply())})
+        nxt = (await seats.take(session, OWNER, "s-4"))["seat"]
+        assert nxt["model"] == "claude-sonnet-5-5" and "# You are the facts gate" in nxt["system"]
 
 
 async def test_assembly_resolves_ids_drops_a_second_line_of_the_same_claim_and_names_what_does_not_fit():
@@ -231,7 +251,7 @@ async def test_a_failed_gate_gets_one_fix_and_a_check_still_failing_goes_to_the_
                           {"id": "F2", "real": False, "status": "cleared", "why": "rewording"}],
               "fix_list": [{"doc": "resume", "line": "Builds programs", "change": "Builds programs."}]}
     done = await write_packet(Facts_1=failing, Fix=fixed, Facts_2=failing, Arbitrate=ruling, Final_fix=fixed)
-    assert done == ["Compose", "Facts_1", "Fix", "Facts_2", "Arbitrate", "Final_fix"]
+    assert done == ["Plan", "Compose", "Facts_1", "Fix", "Facts_2", "Arbitrate", "Final_fix"]
     packet = await _packet(packet_id)
     assert packet.status == "ready" and packet.resume["summary"] == "Builds programs that people use."
     gate = next(c for c in packet.checks if c["check"] == "The facts gate")
@@ -246,7 +266,7 @@ async def test_a_fix_that_clears_the_gate_never_reaches_the_arbitrator(js):
     fixed = {"letter": {"paragraphs": [{"text": "Dear hiring team,", "from": []},
                                        {"text": "I would like to help you run programs.", "from": ["b-risk"]}]}}
     done = await write_packet(Facts_1=failing, Fix=fixed, Facts_2=FACTS_CLEAN)
-    assert done == ["Compose", "Facts_1", "Fix", "Facts_2"]
+    assert done == ["Plan", "Compose", "Facts_1", "Fix", "Facts_2"]
     assert (await _packet(packet_id)).status == "ready"
 
 
@@ -268,7 +288,7 @@ async def test_a_reply_that_is_not_json_is_a_failed_try_and_three_close_the_pack
     role_id = await packet_setup()
     packet_id = await _start(role_id)
     done = await run_seats({"Compose": "I could not do this."})
-    assert done == ["Compose"] * seats.MAX_TRIES
+    assert done == ["Plan"] + ["Compose"] * seats.MAX_TRIES
     packet = await _packet(packet_id)
     assert packet.status == "failed"
     async with db.session_factory()() as session:
@@ -307,7 +327,7 @@ async def test_compose_waits_while_the_library_is_being_built_for_a_newer_master
         await session.commit()
     async with db.session_factory()() as session:
         o = await _next_seat(session)
-        assert o is not None and o.wait.element_id == "Compose"
+        assert o is not None and o.wait.element_id == "Plan"
 
 
 async def _next_seat(session):
@@ -319,20 +339,22 @@ async def _next_seat(session):
     return SimpleNamespace(wait=wait, instance=await session.get(ProcInstance, wait.instance_id))
 
 
-async def test_the_page_limit_is_read_from_the_owners_rules_and_code_cuts_to_it():
+async def test_the_page_limit_is_the_owners_field_not_their_wording_and_code_cuts_to_it():
     from app.jobsearch.profile.documents import Documents
 
-    docs = Documents.model_validate({"writing": {"resume_global": [
-        {"id": "len", "says": "The resume must be at most two pages."}]}})
+    docs = Documents.model_validate({"writing": {"limits": {"resume_pages_most": 2}, "resume_global": [
+        {"id": "len", "says": "The resume must be at most three pages."}]}})
     assert packet_writer.resume_page_limit(docs) == 2
-    assert packet_writer.resume_page_limit(Documents()) is None
+    assert packet_writer.resume_page_limit(Documents()) is None, "a sentence that names a number sets none"
+    assert packet_writer.resume_page_limit(Documents.model_validate({"writing": {"resume_global": [
+        {"id": "len", "says": "The resume must be at most two pages."}]}})) is None
 
 
 async def test_progress_follows_the_step_the_packet_is_at(js):
     role_id = await packet_setup()
     packet_id = await _start(role_id)
     assert packets.progress(await _packet(packet_id))["step"] == "asked"
-    await run_seats({"Compose": compose_reply()}, most=1)
+    await run_seats({"Compose": compose_reply()}, most=2)
     assert packets.progress(await _packet(packet_id))["label"] == "Its facts being checked"
 
 
@@ -496,7 +518,7 @@ async def test_a_session_that_lived_through_a_restart_of_the_app_alone_keeps_its
     await _heard("alive", "s-live")  # the lanes were never stopped: its runner still names it
     assert await _take("s-next", T0 + timedelta(minutes=1)) is None
     async with db.session_factory()() as session:
-        reply = await seats.answer(session, OWNER, taken["id"], {"text": json.dumps(compose_reply())})
+        reply = await seats.answer(session, OWNER, taken["id"], {"text": json.dumps(plan_reply())})
         await session.commit()
     assert reply == {"ok": True, "taken": True}
 
@@ -512,7 +534,7 @@ async def test_three_stops_in_a_row_at_one_seat_do_not_close_the_packet(js):
     assert await _take("s-next", T0 + timedelta(minutes=seats.MAX_TRIES)) is not None
     assert (await _packet(packet_id)).status != "failed"
     async with db.session_factory()() as session:
-        runs = (await session.scalars(select(SeatRun).where(SeatRun.element == "Compose"))).all()
+        runs = (await session.scalars(select(SeatRun).where(SeatRun.element == "Plan"))).all()
     assert len(runs) == seats.MAX_TRIES + 1 and not any(r.ok is False for r in runs)
 
 
@@ -543,7 +565,7 @@ async def test_a_noted_run_whose_runner_still_names_its_session_past_its_lease_i
         await _heard("alive", f"s-{n}", runner=f"session-{n}")
     assert await _take("s-next", T0 + seats.MAX_TRIES * step) is None
     async with db.session_factory()() as session:
-        runs = (await session.scalars(select(SeatRun).where(SeatRun.element == "Compose"))).all()
+        runs = (await session.scalars(select(SeatRun).where(SeatRun.element == "Plan"))).all()
     assert [(r.ok, r.error) for r in runs] == [(False, "no answer within the lease")] * seats.MAX_TRIES
     assert (await _packet(packet_id)).status == "failed"
 
@@ -616,7 +638,7 @@ async def test_three_stops_each_followed_by_a_second_start_with_no_seat_taken_do
     assert await _take("s-next", T0 + seats.MAX_TRIES * step) is not None
     assert (await _packet(packet_id)).status != "failed"
     async with db.session_factory()() as session:
-        runs = (await session.scalars(select(SeatRun).where(SeatRun.element == "Compose"))).all()
+        runs = (await session.scalars(select(SeatRun).where(SeatRun.element == "Plan"))).all()
     assert len(runs) == seats.MAX_TRIES + 1 and not any(r.ok is False for r in runs)
 
 
@@ -647,5 +669,452 @@ async def test_a_session_that_lived_through_a_restart_and_ends_without_an_answer
 def test_the_fix_seats_answer_on_sonnet_and_the_composer_and_arbitrator_stay_on_opus():
     pw = packet_writer
     elements = (pw.COMPOSE, pw.FIX, pw.FINAL_FIX, pw.ARBITRATE)
-    models = {e: seats.SEATS[(pw.process.PACKET, e)].model for e in elements}
-    assert models == {pw.COMPOSE: "opus", pw.FIX: "sonnet", pw.FINAL_FIX: "sonnet", pw.ARBITRATE: "opus"}
+    models = {e: agent_models.BY_KEY[agent_models.seat_key(pw.process.PACKET, e)].model for e in elements}
+    assert models == {pw.COMPOSE: agent_models.OPUS, pw.FIX: agent_models.SONNET, pw.FINAL_FIX: agent_models.SONNET,
+                      pw.ARBITRATE: agent_models.OPUS}
+
+
+async def _another_role(slug: str) -> uuid.UUID:
+    async with db.session_factory()() as session:
+        role = Opportunity(owner=OWNER, slug=slug, company=f"Co {slug}", title="Programs Lead", fit=5, origin="scout",
+                           match_key=f"{slug}|programs lead", status="second_impression", found=T0.date(),
+                           url=f"https://jobs.example.test/{slug}", description=f"Posting of {slug}. " * 4,
+                           analysis=copy.deepcopy(RESEARCH))
+        session.add(role)
+        await session.commit()
+        return role.id
+
+
+async def test_the_composers_stable_part_is_the_same_for_every_packet_of_one_owner_and_the_role_is_the_prompt(js):
+    first = await packet_setup()
+    second = await _another_role("initech")
+    await _start(first)
+    await _start(second)
+    async with db.session_factory()() as session:
+        one = (await seats.take(session, OWNER, "s-1"))["seat"]
+        two = (await seats.take(session, OWNER, "s-2"))["seat"]
+        await session.commit()
+    assert one["system"] == two["system"], "byte for byte, so Claude's cache serves the second from the first"
+    assert one["prompt"] != two["prompt"]
+    assert "Posting of initech." in one["prompt"] + two["prompt"]
+    assert "Posting of initech." not in one["system"]
+    assert "THE OWNER'S RULES" in one["prompt"], "the rules differ by the role's target, so they are the role's part"
+
+
+async def test_launch_packets_asked_together_start_their_compose_seats_one_after_the_first_by_the_stagger(js):
+    ids = [await packet_setup(), await _another_role("initech"), await _another_role("hooli")]
+    async with db.session_factory()() as session:
+        for role_id in ids:
+            packets.mark_launched(await packets.start(session, OWNER, role_id))
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert len(await seats.free(session, OWNER, T0)) == 1, "only the first compose is free at once"
+        first = (await seats.take(session, OWNER, "s-1", T0))["seat"]
+        await session.commit()
+    assert first is not None
+    for later in (timedelta(seconds=1), seats.LAUNCH_STAGGER - timedelta(seconds=1)):
+        async with db.session_factory()() as session:
+            assert (await seats.take(session, OWNER, "s-2", T0 + later))["seat"] is None, "the others wait"
+            await session.rollback()
+    async with db.session_factory()() as session:
+        assert len(await seats.free(session, OWNER, T0 + seats.LAUNCH_STAGGER)) == 2
+        second = (await seats.take(session, OWNER, "s-2", T0 + seats.LAUNCH_STAGGER))["seat"]
+        third = (await seats.take(session, OWNER, "s-3", T0 + seats.LAUNCH_STAGGER))["seat"]
+        await session.commit()
+    assert second is not None and third is not None
+    assert first["system"] == second["system"] == third["system"]
+
+
+async def test_a_packet_the_owner_asked_for_is_not_held_by_the_launch_stagger(js):
+    ids = [await packet_setup(), await _another_role("initech")]
+    async with db.session_factory()() as session:
+        for role_id in ids:
+            await packets.start(session, OWNER, role_id)
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert len(await seats.free(session, OWNER, T0)) == 2
+
+def test_without_employer_keeps_a_stop_word_first_word():
+    """The employer-name rule is the library's (`employer_names`): a first word like "The" is no name, so the master's
+    own words are not cut where they begin with it."""
+    assert packet_writer.without_employer("The risk practice ran on time", "The Acme Group") == (
+        "The risk practice ran on time")
+    assert packet_writer.without_employer("Ran the risk practice at Acme Group", "The Acme Group") == (
+        "Ran the risk practice at Acme Group")
+
+
+# --- filing and the post-compose steps keep the owner's rules (hunt-b, PRD path 43) ----------------------------------
+
+
+async def _ready_packet_with_protected(name: str = "Initech") -> tuple[uuid.UUID, str]:
+    """A filed packet whose library now keeps `name` out of writing; returns the role's id and the packet's id."""
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    await write_packet()
+    async with db.session_factory()() as session:
+        row = await story_library.newest(session, OWNER)
+        row.data = {**row.data, "rules": {**row.data["rules"], "protected": [name]}}
+        await session.commit()
+    return role_id, packet_id
+
+
+async def _name_in_summary(packet_id: str, name: str) -> None:
+    async with db.session_factory()() as session:
+        packet = await session.get(Packet, uuid.UUID(packet_id))
+        brief = json.loads(json.dumps(packet.brief))
+        brief["draft"]["resume"]["summary"] = f"Built programs for {name}."
+        packet.brief = brief
+        await session.commit()
+
+
+async def _file(packet_id: str) -> list[dict]:
+    async with db.session_factory()() as session:
+        await packet_writer.action_file(session, None, {"owner": OWNER, "packet": packet_id})
+        await session.commit()
+    return (await _packet(packet_id)).checks
+
+
+async def test_filing_reruns_the_owners_code_rules_so_a_protected_name_a_fix_missed_holds_the_packet(js):
+    _role_id, packet_id = await _ready_packet_with_protected()
+    await _name_in_summary(packet_id, "Initech")
+    checks = await _file(packet_id)
+    row = next(c for c in checks if c["check"] == "Owner's code rules")
+    assert row["blocking"] and not row["ok"] and "Initech" in row["detail"]
+    assert packets.failures(checks)
+
+
+async def test_filing_adds_no_failed_code_rules_row_to_a_clean_draft(js):
+    _role_id, packet_id = await _ready_packet_with_protected()
+    checks = await _file(packet_id)
+    assert not any(c["check"] == "Owner's code rules" and not c["ok"] for c in checks)
+    assert not packets.failures(checks)
+
+
+async def test_the_post_compose_steps_keep_the_owners_rules_while_a_library_build_is_running(js, monkeypatch):
+    _role_id, packet_id = await _ready_packet_with_protected()
+    await _name_in_summary(packet_id, "Initech")
+
+    async def building(session, owner):
+        return None
+
+    monkeypatch.setattr(story_library, "usable", building)
+    async with db.session_factory()() as session:
+        await packet_writer.action_checks(session, None, {"owner": OWNER, "packet": packet_id})
+        await session.commit()
+    gate = (await _packet(packet_id)).brief["gates"][-1]
+    assert any("'Initech'" in h for h in gate["code_hard"])
+    checks = await _file(packet_id)
+    assert any(c["check"] == "Owner's code rules" and not c["ok"] for c in checks)
+
+
+async def test_a_post_compose_step_with_no_library_at_all_holds_instead_of_checking_against_nothing(js):
+    from sqlalchemy import delete
+
+    from app.jobsearch.models import StoryLibrary
+
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    await write_packet()
+    async with db.session_factory()() as session:
+        await session.execute(delete(StoryLibrary))
+        await session.commit()
+    async with db.session_factory()() as session:
+        with pytest.raises(seats.SeatError):
+            await packet_writer.action_checks(session, None, {"owner": OWNER, "packet": packet_id})
+        with pytest.raises(seats.SeatError):
+            await packet_writer.action_file(session, None, {"owner": OWNER, "packet": packet_id})
+
+
+async def test_the_version_they_asked_to_change_is_never_a_failed_one(js):
+    role_id = await packet_setup()
+    async with db.session_factory()() as session:
+        for version, status, headline in ((1, "replaced", "ONE"), (2, "ready", "TWO"), (3, "failed", ""),
+                                          (4, "writing", "")):
+            session.add(Packet(owner=OWNER, role_id=role_id, version=version, status=status,
+                               feedback="change it" if version == 4 else "", brief={}, letter={}, comp={},
+                               reasoning={}, checks=[], resume={"headline": headline, "roles": []}))
+        await library_built(session)
+        await session.commit()
+    async with db.session_factory()() as session:
+        packet = await session.scalar(select(Packet).where(Packet.role_id == role_id, Packet.version == 4))
+        role = await session.get(Opportunity, role_id)
+        library = await story_library.usable(session, OWNER)
+        _stable, variable = await packet_writer._common(session, OWNER, packet, role, library)
+    assert "TWO" in variable and "ONE" not in variable
+
+
+async def test_a_resume_still_over_the_owners_page_limit_after_trimming_is_held(js, monkeypatch):
+    monkeypatch.setattr(packet_writer, "resume_page_limit", lambda docs: 1)
+    monkeypatch.setattr(packet_writer, "pages_of", lambda printed, docs: 3)
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    await write_packet()
+    packet = await _packet(packet_id)
+    row = next(c for c in packet.checks if c["check"] == "Resume within your page limit")
+    assert row["blocking"] and not row["ok"] and packet.status == "held"
+
+
+async def test_a_resume_within_the_page_limit_adds_no_failed_row(js, monkeypatch):
+    monkeypatch.setattr(packet_writer, "resume_page_limit", lambda docs: 1)
+    monkeypatch.setattr(packet_writer, "pages_of", lambda printed, docs: 1)
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    await write_packet()
+    packet = await _packet(packet_id)
+    assert packet.status == "ready"
+    assert not any(c["check"] == "Resume within your page limit" and not c["ok"] for c in packet.checks)
+
+
+def test_a_competency_backed_by_a_list_of_ids_is_read_not_a_crash():
+    from app.jobsearch.profile.documents import Documents
+    from tests.builders import ABOUT, RESUME
+
+    docs = Documents.model_validate({"resume": RESUME, "about": ABOUT})
+    reply = compose_reply(competencies=[{"area": "X", "items": [{"term": "Risk", "backed_by": ["L001", "L003"]},
+                                                                 {"term": "Other", "backed_by": ["L002", ["x"]]}]}])
+    draft = packet_writer.assemble(reply, LIBRARY, docs, [])
+    items = draft["resume"]["competencies"][0]["items"]
+    assert set(items[0]["backed_by"]) == {"b-risk", "a-statewide"}
+    assert items[1]["backed_by"] == ["b-kb"]
+
+
+async def test_a_reply_with_a_role_key_that_is_not_a_string_is_a_counted_try_not_a_crash(js):
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    bad = compose_reply(roles=[{"role": ["northwind-lead"], "intro": "", "lines": ["L001"]}])
+    done = await run_seats({"Compose": bad})
+    assert done == ["Plan"] + ["Compose"] * seats.MAX_TRIES
+    assert (await _packet(packet_id)).status == "failed"
+
+
+async def test_an_assembly_that_raises_a_type_error_is_a_reply_error(js, monkeypatch):
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+
+    def boom(*a, **k):
+        raise TypeError("unhashable")
+
+    monkeypatch.setattr(packet_writer, "assemble", boom)
+    async with db.session_factory()() as session:
+        instance = await session.get(ProcInstance, (await session.get(Packet, uuid.UUID(packet_id))).instance_id)
+        with pytest.raises(seats.ReplyError):
+            await packet_writer.answer_compose(session, OWNER, instance, compose_reply())
+
+
+async def test_the_trim_runs_off_the_event_loop(js, monkeypatch):
+    import asyncio
+
+    seen = []
+    real = asyncio.to_thread
+
+    async def spy(func, /, *args, **kwargs):
+        seen.append(func)
+        return await real(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", spy)
+    role_id = await packet_setup()
+    await _start(role_id)
+    await write_packet()
+    assert packet_writer.trim in seen
+
+
+def _fix_docs():
+    from app.jobsearch.profile.documents import Documents
+    from tests.builders import ABOUT, RESUME
+
+    return Documents.model_validate({"resume": RESUME, "about": ABOUT})
+
+
+def _a_draft() -> dict:
+    return packet_writer.assemble(compose_reply(), LIBRARY, _fix_docs(), [])
+
+
+def test_a_fix_reply_with_malformed_parts_keeps_what_is_readable_and_never_crashes_later():
+    docs = _fix_docs()
+    draft = _a_draft()
+    reply = {"resume": {"achievements": ["L003", {"id": "L003"}, {"text": "Led a statewide program", "from": "a-x"}],
+                        "summary_from": "b-risk", "headline": ["Programs", "Leader"], "summary": 7}}
+    fixed = packet_writer._fixed_draft(draft, reply, docs)
+    res = fixed["resume"]
+    assert res["achievements"] == [{"text": "Led a statewide program", "from": ["a-x"]}]
+    assert res["summary_from"] == ["b-risk"]
+    assert res["headline"] == draft["resume"]["headline"] and res["summary"] == draft["resume"]["summary"]
+    assert packet_writer.cut_of(fixed).achievements[0].text == "Led a statewide program"
+    packet_writer.settle(fixed, LIBRARY, docs)
+
+
+def test_a_fix_reply_with_nothing_readable_is_a_reply_error_at_once():
+    reply = {"resume": {"achievements": ["L003"], "headline": ["x"], "summary_from": {"a": 1}}}
+    with pytest.raises(seats.ReplyError):
+        packet_writer._fixed_draft(_a_draft(), reply, _fix_docs())
+    with pytest.raises(seats.ReplyError):
+        packet_writer._fixed_draft(_a_draft(), {"resume": {"roles": [{"role": ["x"]}]}}, _fix_docs())
+
+
+# --- the plan seat (arm P3; PRD path 43) ------------------------------------------------------------------------------
+
+
+async def _seat_texts(role_id) -> dict:
+    """The system and prompt text each seat of one packet is handed, by element, with a clean reply for each."""
+    texts: dict = {}
+
+    def keep(element, reply):
+        def take(text):
+            texts[element] = text
+            return reply
+        return take
+
+    await _start(role_id)
+    await run_seats({"Plan": keep("Plan", plan_reply()), "Compose": keep("Compose", compose_reply()),
+                     "Facts_1": keep("Facts_1", FACTS_CLEAN)})
+    return texts
+
+
+async def test_a_packet_runs_gather_plan_compose_and_the_plan_seat_is_registered_like_compose(js):
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    done = await write_packet()
+    assert done == ["Plan", "Compose", "Facts_1"]
+    path = await _path(packet_id)
+    assert path.index("Gather") < path.index("Plan") < path.index("Compose") < path.index("Check_1")
+    plan, compose = (seats.SEATS[(seats.process.PACKET, e)] for e in ("Plan", "Compose"))
+    assert plan.ready is compose.ready and plan.owners is compose.owners and plan.launched is compose.launched
+    assert plan.staggered and compose.staggered
+    assert (await _packet(packet_id)).status == "ready"
+
+
+async def test_the_plans_stable_text_is_byte_identical_to_composes_and_its_variable_text_equals_composes(js):
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    async with db.session_factory()() as session:
+        packet = await _packet_row(session, packet_id)
+        instance = await session.get(ProcInstance, packet.instance_id)
+        planned = await packet_writer.build_plan(session, OWNER, instance)
+        composed = await packet_writer.build_compose(session, OWNER, instance)
+    assert planned[0] == composed[0], "so Claude's cache, written by the plan turn, serves compose"
+    assert planned[1] == composed[1] and "THE PLAN" not in planned[1]
+
+
+async def test_compose_adds_the_plan_to_its_variable_part_only_and_its_stable_part_is_unchanged(js):
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    async with db.session_factory()() as session:
+        packet = await _packet_row(session, packet_id)
+        instance = await session.get(ProcInstance, packet.instance_id)
+        before = await packet_writer.build_compose(session, OWNER, instance)
+        instance.data = {**(instance.data or {}), "planned": plan_reply(key_duty="Keep the clinics' schedule running.")}
+        after = await packet_writer.build_compose(session, OWNER, instance)
+    assert after[0] == before[0]
+    assert "THE PLAN" not in before[1]
+    assert after[1].startswith(before[1]) and "THE PLAN (" in after[1]
+    assert "Keep the clinics' schedule running." in after[1]
+
+
+async def test_the_facts_fix_and_arbitrator_seats_never_carry_the_plan(js):
+    role_id = await packet_setup()
+    texts = await _seat_texts(role_id)
+    assert "THE PLAN" in texts["Compose"] and "THE PLAN" not in texts["Plan"]
+    assert "THE PLAN" not in texts["Facts_1"]
+    packet_id = await _start(await packet_setup_again())
+    async with db.session_factory()() as session:
+        packet = await _packet_row(session, packet_id)
+        instance = await session.get(ProcInstance, packet.instance_id)
+        instance.data = {**(instance.data or {}), "planned": plan_reply(key_duty="THE-PLAN-MARKER")}
+        for build in (packet_writer.build_facts, packet_writer.build_fix, packet_writer.build_arbitrate):
+            assert "THE-PLAN-MARKER" not in "".join(await build(session, OWNER, instance))
+
+
+async def packet_setup_again():
+    return await _another_role("hooli")
+
+
+async def _packet_row(session, packet_id):
+    return await session.get(Packet, uuid.UUID(packet_id))
+
+
+async def test_a_plan_answer_is_kept_as_the_instances_planned_data(js):
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    await run_seats({"Plan": plan_reply(key_duty="Run the intake desk.")}, most=1)
+    async with db.session_factory()() as session:
+        packet = await _packet_row(session, packet_id)
+        instance = await session.get(ProcInstance, packet.instance_id)
+    assert instance.data["planned"]["key_duty"] == "Run the intake desk."
+    assert instance.data["planned"]["paragraphs"][0]["block"] == "risk-a"
+
+
+@pytest.mark.parametrize("missing", ["key_duty", "claim", "paragraphs"])
+async def test_a_plan_reply_without_its_key_duty_claim_or_paragraphs_is_a_failed_try(js, missing):
+    role_id = await packet_setup()
+    await _start(role_id)
+    bad = {k: v for k, v in plan_reply().items() if k != missing}
+    done = await run_seats({"Plan": bad})
+    assert done == ["Plan"] * seats.MAX_TRIES
+    async with db.session_factory()() as session:
+        runs = (await session.scalars(select(SeatRun).where(SeatRun.element == "Plan"))).all()
+    assert [r.ok for r in runs] == [False] * seats.MAX_TRIES
+
+
+async def test_the_planner_file_renders_the_owners_block_counts_and_both_planner_files_are_the_writers(js):
+    from app.jobsearch.work.session_kinds import AGENT_KINDS, WRITER
+
+    role_id = await packet_setup()
+    texts = await _seat_texts(role_id)
+    plan = texts["Plan"]
+    assert "You plan a cover letter before it is written" in plan
+    assert "{{" not in plan, "both placeholders are rendered"
+    names = set(next(a for a in AGENT_KINDS if a.key == WRITER).files)
+    assert {("instructions", "jobsearch.planner"), ("templates", "jobsearch.plan")} <= names
+
+
+# --- the employer's stated mission and values (docs/PRD.md 43.10) -------------------------------------------------
+
+STATED = {"mission": "Make clinics run on time.", "values": [{"name": "Own the outcome", "definition": "We finish."}]}
+STATED_HEAD = "THE EMPLOYER'S STATED MISSION AND VALUES"
+
+
+async def _composed_for(values, employer: bool = True) -> str:
+    """The composer's variable text for a role whose employer holds `values` (no employer when `employer` is false)."""
+    from app.jobsearch.models import Employer
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    async with db.session_factory()() as session:
+        if employer:
+            held = Employer(owner=OWNER, key="globex", name="Globex", aliases=[], offices=[], sectors=[], events=[],
+                            sources={}, owner_fields=[], values=values)
+            session.add(held)
+            await session.flush()
+            (await session.get(Opportunity, role_id)).employer_id = held.id
+        packet = await _packet_row(session, packet_id)
+        instance = await session.get(ProcInstance, packet.instance_id)
+        return (await packet_writer.build_compose(session, OWNER, instance))[1]
+
+
+async def test_the_composer_is_given_the_employers_stated_mission_and_values_when_research_found_them(js):
+    text = await _composed_for(STATED)
+    assert STATED_HEAD in text and "Make clinics run on time." in text and "Own the outcome" in text
+
+
+@pytest.mark.parametrize("values", [None, {}, {"values": []}])
+async def test_a_blank_mission_and_values_add_no_section_so_the_letter_is_written_as_before(js, values):
+    assert STATED_HEAD not in await _composed_for(values)
+
+
+async def test_a_role_with_no_employer_record_adds_no_stated_values_section(js):
+    assert STATED_HEAD not in await _composed_for(None, employer=False)
+
+
+@pytest.mark.parametrize("values,present", [(STATED, True), (None, False)])
+async def test_the_facts_fix_and_arbitrate_seats_carry_the_stated_values_section_only_when_held(js, values, present):
+    from app.jobsearch.models import Employer
+    role_id = await packet_setup()
+    packet_id = await _start(role_id)
+    async with db.session_factory()() as session:
+        held = Employer(owner=OWNER, key="globex", name="Globex", aliases=[], offices=[], sectors=[], events=[],
+                        sources={}, owner_fields=[], values=values)
+        session.add(held)
+        await session.flush()
+        (await session.get(Opportunity, role_id)).employer_id = held.id
+        instance = await session.get(ProcInstance, (await _packet_row(session, packet_id)).instance_id)
+        for build in (packet_writer.build_facts, packet_writer.build_fix, packet_writer.build_arbitrate):
+            assert (STATED_HEAD in (await build(session, OWNER, instance))[1]) is present, build.__name__

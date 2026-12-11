@@ -17,7 +17,7 @@ from app.jobsearch.pool import routes as pool_routes
 from app.jobsearch.work import engine_calls
 from app.jobsearch.work import hours as night
 from tests.builders import analysis_setup
-from tests.split import asked_support, fresh
+from tests.split import asked_support
 from tests.split.test_route_programs import _keys
 from tests.support import OWNER
 
@@ -47,12 +47,6 @@ def test_the_page_serves_both_run_now_routes_of_the_agents_and_the_engine_serves
     page_keys, engine_keys = (set(_keys(build_app(role))) for role in ("page", "engine"))
     assert {RUN_ALL, RUN_KIND} <= page_keys
     assert not {RUN_ALL, RUN_KIND} & engine_keys
-
-
-def test_the_page_program_does_not_load_the_engines_side_of_the_agents_run_now():
-    (loaded,) = fresh.loaded_after_importing("app.jobsearch.page")
-    assert "app.jobsearch.pool.routes" in loaded, "the page did not load the pool routes"
-    assert "app.jobsearch.pool.asked" not in loaded, "the page loaded the engine side of Run now"
 
 
 async def test_the_engine_queues_a_kinds_work_and_the_page_answers_what_the_route_always_did(js, monkeypatch):

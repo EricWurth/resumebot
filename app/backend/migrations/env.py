@@ -49,8 +49,16 @@ def _migrate(connection: Connection) -> None:
     if is_empty(connection):
         # A new file is made from the models and stamped at head: the migrations before it are Postgres-era and never
         # run on SQLite.
-        create_schema(connection)
-        context.get_context().stamp(ScriptDirectory.from_config(config), "head")
+        # The tables and the stamp are one transaction (deep review 2, item 64): the driver begins none of its own
+        # before DDL, so each table would be its own commit, and a start killed partway left a file that is no longer
+        # empty and that no later start would finish. A killed start now leaves the file as it was.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            create_schema(connection)
+            context.get_context().stamp(ScriptDirectory.from_config(config), "head")
+        except BaseException:
+            connection.rollback()
+            raise
         connection.commit()
         return
     with context.begin_transaction():

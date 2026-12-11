@@ -17,7 +17,7 @@ from app.jobsearch import stages
 from app.jobsearch.models import BrowserItem
 from app.jobsearch.pipeline import quiet
 from app.settings import settings
-from tests.jobsearch.test_quiet_posting_went import READ, SEEN, _role
+from tests.jobsearch.quiet_support import READ, SEEN, _role
 from tests.support import OWNER, a_backend_waits_for_a_lock
 
 
@@ -61,6 +61,6 @@ async def test_a_run_and_a_refresh_of_the_browser_queue_that_take_the_roles_in_a
 
     got = await asyncio.wait_for(asyncio.gather(the_refresh(), the_run(), return_exceptions=True), 30)
     assert not [g for g in got if isinstance(g, BaseException)], got
-    assert (got[1].went, got[1].silent) == (0, 0)
+    assert got[1].silent == 0
     async with db.session_factory()() as session:
         assert set((await session.scalars(select(BrowserItem.role_id))).all()) == {low, high}

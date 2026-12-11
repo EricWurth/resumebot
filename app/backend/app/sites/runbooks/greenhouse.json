@@ -6,7 +6,9 @@
   "hosts": [
     "greenhouse.io"
   ],
+  "stop_scope": "board",
   "order": 1,
+  "public_api": true,
   "mail": {
     "kind": "system",
     "senders": [
@@ -57,6 +59,15 @@
         "capture": {
           "ext_id": "query:token"
         }
+      },
+      {
+        "path": "(?:(?!jobs/)[^/]+/)*[^/]*",
+        "query": {
+          "gh_jid": "digits"
+        },
+        "capture": {
+          "ext_id": "query:gh_jid"
+        }
       }
     ],
     "board_url": [
@@ -72,6 +83,7 @@
     "kind": "request",
     "url": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true",
     "items": "jobs",
+    "updated": "updated_at",
     "fields": {
       "ext_id": "id",
       "title": "title",
@@ -114,17 +126,13 @@
         "location": [
           "location.name",
           "location"
-        ]
+        ],
+        "department": "departments.0.name"
       },
       "work_mode": {}
     }
   },
   "flags": {
-    "drawn": true,
-    "probe_names": true
-  },
-  "probe": {
-    "url": "https://boards-api.greenhouse.io/v1/boards/{slug}",
-    "name": "name"
+    "drawn": true
   }
 }

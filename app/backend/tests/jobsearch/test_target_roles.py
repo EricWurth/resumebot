@@ -20,6 +20,7 @@ from app.jobsearch.models import JobPosting, Mission, Opportunity, RoleTagJob, S
 from app.jobsearch.work import hand_outs, housekeeping, session_kinds, tagging, titles
 from app.jobsearch.work import hours as night
 from app.settings import settings
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import EXAMPLE_SYSTEM, OWNER, PROFILE, bare, load_profile
 
 NOW = datetime.now(UTC)
@@ -34,15 +35,15 @@ async def _postings(session, n=3, route="roles", start=1, **more):
     rows = []
     for i in range(start, start + n):
         title = f"Title Role {i}"
-        rows.append(JobPosting(
+        rows.append(holding(JobPosting(
             owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=f"T-{i}", company=employer.name,
             title=title,
             match_key=match_key(employer.name, title), location="Remote", work_mode="remote",
             url=f"https://jobs.example.test/T-{i}", last_seen=NOW, filtered_at=NOW, links=[], route=route,
-            route_why="unsure", fit_prob=0.4 + i / 100, first_seen=NOW + timedelta(seconds=i),
-            text=f"The start of the posting for {title}. " + "More words. " * 40, **more))
+            route_why="unsure", fit_prob=0.4 + i / 100, first_seen=NOW + timedelta(seconds=i), **more),
+            f"The start of the posting for {title}. " + "More words. " * 40))
     session.add_all(rows)
-    await session.flush()
+    await enter_texts(session)
     return rows
 
 
@@ -261,7 +262,7 @@ async def test_an_open_search_keeps_the_tagging_waiting_until_it_ends(client, kn
 async def test_the_tagging_holds_in_peak_hours_and_while_the_scout_is_paused_and_touches_no_mission(
         client, knocks, monkeypatch):
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, criteria=TWO_ROLES, settings={})
+        await load_profile(session, OWNER, criteria=TWO_ROLES, settings={"avoid_peak": True})
         await missions.ensure(session, OWNER)
         rows = (await session.scalars(select(Mission).where(Mission.owner == OWNER))).all()
         await missions.pause(session, rows[0], by="Tester")

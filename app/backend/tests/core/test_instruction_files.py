@@ -165,6 +165,13 @@ async def test_the_runners_door_gives_the_saved_version_else_the_shipped_file(cl
     assert (await client.get("/api/v1/agent/instructions", params={"names": names})).status_code == 401
 
 
+async def test_the_runners_door_fills_the_owners_numbers_into_a_sessions_instructions(client, monkeypatch):
+    monkeypatch.setattr("app.jobsearch.routes.runner.token_ok", lambda header: True)
+    got = (await client.get("/api/v1/agent/instructions", params={
+        "names": "jobsearch.gaps.instructions.md,jobsearch.coach.clarify.instructions.md"})).json()["files"]
+    assert got and all("{{" not in f["text"] for f in got.values()), "no placeholder reaches a session's prompt"
+
+
 # --- history and restore -------------------------------------------------------------------------------------------
 
 
@@ -393,3 +400,9 @@ async def test_the_scoring_text_a_release_changes_replaces_the_owners_edited_cop
     async with db.session_factory()() as session:
         assert await instruction_files.read(session, OWNER, "instructions", SCORING) == "New shipped scoring words."
     assert await shipped_offers(client) == []
+
+
+async def test_a_file_version_number_past_the_database_integer_is_no_such_version(client):
+    got = await client.get(file_url("instructions", SCOUT_FILE, "/versions/99999999999999999999"))
+    missing = await client.get(file_url("instructions", SCOUT_FILE, "/versions/99"))
+    assert got.status_code == missing.status_code != 500

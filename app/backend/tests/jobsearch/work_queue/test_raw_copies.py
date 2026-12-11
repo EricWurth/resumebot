@@ -15,7 +15,7 @@ from app import db
 from app.jobsearch.adapters import _posting
 from app.jobsearch.adapters._common import Detailed
 from app.jobsearch.models import CleansedPosting, JobPosting, Todo
-from app.jobsearch.postings import cleansed, hold, raw_copies
+from app.jobsearch.postings import hold, raw_copies
 from tests.jobsearch.work_queue import scan
 from tests.jobsearch.work_queue.support import OWNER, make_posting, make_role, without_links
 
@@ -66,7 +66,7 @@ async def test_a_detail_answer_a_read_keeps_settles_the_role_of_its_posting(js):
         more = Detailed(text=WHOLE)
         more.raw = {"id": 1, "content": WHOLE}
         assert await hold.hold(
-            session, await session.get(JobPosting, posting_id), hold.answer(more), copy_text=WHOLE, now=NOW) == 1
+            session, await session.get(JobPosting, posting_id), hold.answer(more), now=NOW) == 1
 
     assert await _posted_by(write) == [("role.settle", str(role_id), "copies.made"),
                                        ("pool.owed", "", "copies.made")]
@@ -83,31 +83,20 @@ async def test_a_report_a_reader_gave_settles_the_role_of_its_posting(js):
                                        ("pool.owed", "", "copies.made")]
 
 
-async def test_a_posting_held_before_the_copies_existed_settles_its_role_when_its_text_is_entered(js):
-    role_id, _posting_id = await _a_role_and_its_posting(text=WHOLE)
+async def test_a_text_the_app_holds_settles_the_role_of_its_posting_when_it_is_entered(js):
+    role_id, posting_id = await _a_role_and_its_posting()
 
     async def write(session):
-        assert await raw_copies.keep_legacy(session, OWNER, NOW) == 1
-
-    assert await _posted_by(write) == [("role.settle", str(role_id), "copies.made"),
-                                       ("pool.owed", "", "copies.made")]
-
-
-async def test_the_whole_text_a_posting_now_holds_settles_the_role_that_held_a_snippet(js):
-    assert len(WHOLE) >= cleansed.MIN_TEXT
-    role_id, _posting_id = await _a_role_and_its_posting(text=WHOLE)
-
-    async def write(session):
-        assert await raw_copies.keep_whole_text(session, OWNER, [role_id], NOW) == 1
+        assert await raw_copies.keep_text(session, await session.get(JobPosting, posting_id), WHOLE, NOW) == 1
 
     assert await _posted_by(write) == [("role.settle", str(role_id), "copies.made"),
                                        ("pool.owed", "", "copies.made")]
 
 
 async def test_a_copy_made_again_from_the_raw_rows_settles_the_role_of_its_posting(js):
-    role_id, _posting_id = await _a_role_and_its_posting(text=WHOLE)
+    role_id, posting_id = await _a_role_and_its_posting()
     async with db.session_factory()() as session:
-        assert await raw_copies.keep_legacy(session, OWNER, NOW) == 1
+        assert await raw_copies.keep_text(session, await session.get(JobPosting, posting_id), WHOLE, NOW) == 1
         await session.execute(delete(CleansedPosting))  # as a new cleaner version leaves them: none at its version
         await session.commit()
 
@@ -158,12 +147,12 @@ def test_every_function_of_raw_copies_that_saves_a_copy_tells_the_roles():
     tree = ast.parse(MODULE.read_text(encoding="utf-8"))
     functions = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)}
     savers = {name for name, node in functions.items() if name not in MAKERS and _calls(node) & SAVES}
-    assert {"keep_items", "keep_legacy", "recleanse", "_keep_sent"} <= savers, "the read of the module finds them"
+    assert {"keep_items", "recleanse", "_keep_sent"} <= savers, "the read of the module finds them"
     silent = sorted(name for name in savers if not _calls(functions[name]) & TELLS)
     assert not silent, f"saves a copy of a posting and does not tell the roles it was made for: {silent}"
     # the entry points that hand the work to `_keep_sent` are told through it
     assert "_copy_made" in _calls(functions["_keep_sent"]) and "post" in _calls(functions["_copy_made"])
-    for name in ("_keep_detail", "_keep_report", "keep_whole_text"):
+    for name in ("_keep_detail", "_keep_report", "keep_text"):
         assert "_keep_sent" in _calls(functions[name]), f"{name} no longer goes through the one that tells the roles"
 
 

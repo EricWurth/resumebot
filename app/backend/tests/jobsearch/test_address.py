@@ -35,6 +35,11 @@ ROWS = [
     # a job system's embed on an employer's own page names its post; on a board's host the same query is refused
     ("https://www.contoso.example.test/careers?gh_jid=12", (), False, True),
     ("https://www.board.test/company/contoso/?gh_jid=12", (), True, False),
+    # a host's root with an id query is a placeholder, not a posting (the owner, 2026-12-08, bug hunt; PRD 32.6): the id
+    # names a posting only below a path
+    ("https://www.contoso.example.test?jobId=123", (), False, False),
+    ("https://www.contoso.example.test/?jobId=123", (), False, False),
+    ("https://www.contoso.example.test/careers/job?jobId=4821937", (), False, True),
     # not an address, not public, a sign-in
     ("", (), False, False),
     ("   ", (), False, False),

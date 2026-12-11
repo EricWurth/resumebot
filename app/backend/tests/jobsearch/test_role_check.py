@@ -29,6 +29,7 @@ from app.jobsearch.work import job_queue, session_kinds, wake
 from app.planengine.budget import payload_chars
 from app.settings import settings
 from tests.builders import MINUTE, POSTING_TEXT, api_url, parse_sweep, settle_housekeeping
+from tests.jobsearch.text_layers import enter_texts, holding
 from tests.support import AUTH, EXAMPLE_SYSTEM, OWNER, PROFILE, TOKEN, load_profile
 
 NOW = datetime.now(UTC)
@@ -111,6 +112,7 @@ async def _stopped_postings(title_stops=10, code_stops=4, start=1) -> list[JobPo
         rows.append(_posting(employer, 900, filtered_by="not your kind of job: a nurse", closed_at=NOW))
         rows.append(_posting(employer, 901, filtered_by=None, route="reader"))
         session.add_all(rows)
+        await enter_texts(session, *rows, now=NOW)
         await session.commit()
         return rows
 
@@ -125,11 +127,11 @@ def _judged_by(why: str | None) -> str | None:
 def _posting(employer, i: int, **more) -> JobPosting:
     title = f"Stopped Title {i}"
     more.setdefault("judged_by", _judged_by(more.get("filtered_by")))
-    return JobPosting(
+    return holding(JobPosting(
         owner=OWNER, employer_id=employer.id, ats=EXAMPLE_SYSTEM, ext_id=f"S-{i}", company=employer.name, title=title,
         match_key=match_key(employer.name, title), location="Remote", work_mode="remote",
         url=f"https://jobs.example.test/S-{i}", last_seen=NOW, first_seen=NOW - timedelta(minutes=i), filtered_at=NOW,
-        links=[], text=f"The start of the posting for {title}. " + "More words. " * 40, **more)
+        links=[], **more), f"The start of the posting for {title}. " + "More words. " * 40)
 
 
 async def _job(state=role_check.WAITING, *, age=timedelta(0), taken_ago=None, touched_ago=None, scope="pursued",
@@ -236,7 +238,7 @@ async def test_a_check_waits_for_claudes_peak_hours_to_pass_and_says_until_when(
     await _pursued_scenario()
     await _runner()
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, criteria=TWO_ROLES, settings={})  # the default: peak hours avoided
+        await load_profile(session, OWNER, criteria=TWO_ROLES, settings={"avoid_peak": True})  # peak hours avoided
         await session.commit()
     in_peak = datetime(2026, 7, 1, 13, 0, tzinfo=UTC)  # 6:00 Pacific on a summer day
     async with db.session_factory()() as session:

@@ -75,10 +75,76 @@ export interface About {
   notes: ProfileNote[];
 }
 
+/** How long a line of the resume may be, in words: the library writer is told these, and code holds every line to them. */
+export interface LineLengths {
+  bullet_most: number;
+  achievement_most: number;
+  scope_most: number;
+  fewest: number;
+  /** A tailored resume's bullet longer than this is noted, never refused. */
+  packet_bullet_note: number;
+}
+
+/** The shape of a cover letter: the words in a story block, the blocks in a letter, the words in the letter where no rule of the owner's sets a length, and the rows of Core Competencies. */
+export interface LetterShape {
+  block_words_fewest: number;
+  block_words_most: number;
+  blocks_fewest: number;
+  blocks_most: number;
+  words_fewest: number;
+  words_most: number;
+  competency_rows_fewest: number;
+  competency_rows_most: number;
+}
+
+/** What the packet is held to, in numbers the owner sets: the most pages (Resume Rules), the fewest and most words of the letter (Cover Letter Rules), empty for no limit, and the "I" check's two numbers. */
+export interface Limits {
+  resume_pages_most: number | null;
+  letter_words_fewest: number | null;
+  letter_words_most: number | null;
+  /** A letter block fails when this many sentences in a row open with "I". */
+  i_in_a_row: number;
+  /** A letter block fails when at least this percent of its sentences open with "I". */
+  i_share_percent: number;
+}
+
+/** Where a finished packet is saved and what its files are called (Document Creation Rules). `folder` empty: nothing is saved. The patterns name their parts in braces. */
+export interface PacketFiles {
+  folder: string;
+  file_pattern: string;
+  file_pattern_unnamed: string;
+  folder_pattern: string;
+  part_most: number;
+  /** `pdf` and `docx`: the formats each packet is saved in (at least one). */
+  formats: string[];
+}
+
+/** A section of the resume the owner names and puts in order: `key` is one of summary, competencies, achievements, roles, education. */
+export interface SectionName {
+  key: string;
+  name: string;
+}
+
+/** How the built resume looks: font, sizes and spaces in points, and the sections in the order they print, each under its own name. */
+export interface DocumentLook {
+  font: string;
+  size: number;
+  name_size: number;
+  contact_size: number;
+  headline_size: number;
+  heading_size: number;
+  heading_before: number;
+  heading_after: number;
+  line_after: number;
+  bullet_after: number;
+  sections: SectionName[];
+}
+
 /** The writing rules, in six sections: one-point rules for your voice, ATS screening, the resume (Global, then one list for each of its sections, then rules for a target role; Global holds the rules for
  * documents Settings once held) and cover letters (the same shape: Global, a list for each part of the letter, rules for a target role), then settings for QA of documentation (`review_steps`,
  * `drift_patterns`, `review_flags`, `banned`, `humanizing`, `style_off` and `credentials`). `page_margin_inches` is the Word export's margin on all four
- * sides (0.25 to 1.5), or null for the export's own. */
+ * sides (at least 0.25, no most), or null for the export's own. `line_lengths` (Resume Rules), `letter_shape` (Cover Letter Rules) and `look` (Document Creation
+ * Rules) are the numbers and the look that were once fixed in code; each starts at what the app always did. */
 export interface Writing {
   voice_rules: { id: string; says: string }[];
   ats_rules: { id: string; says: string }[];
@@ -94,6 +160,9 @@ export interface Writing {
   /** Rules for tailoring a resume for one target role, by the role's id. A role deleted in Search Settings keeps its rules. */
   role_rules: Record<string, { id: string; says: string }[]>;
   page_margin_inches: number | null;
+  line_lengths: LineLengths;
+  letter_shape: LetterShape;
+  look: DocumentLook;
   letter_global: { id: string; says: string }[];
   letter_header: { id: string; says: string }[];
   letter_greeting: { id: string; says: string }[];
@@ -113,6 +182,12 @@ export interface Writing {
   /** The ids of the style rules (`StyleRule.id`) the owner has switched off. Empty is every rule on, which is how a writing document
    * saved before the style rules loads. An id this page does not know (a rule from another version of the app) is kept as it is. */
   style_off: string[];
+  /** The ids of the four built-in never-write checks (`RuleCheck.id`) the owner has switched off. Empty is every check on. */
+  built_in_off: string[];
+  /** The words behind each style rule that is a list of phrases, by the rule's id: the owner's own list, which starts as the app's. */
+  style_words: Record<string, string[]>;
+  limits: Limits;
+  files: PacketFiles;
   /** The owner's own certification and licence names, checked beside the app's list: a packet that names one the master does not hold is refused. */
   credentials: { id: string; name: string }[];
   notes: ProfileNote[];

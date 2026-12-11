@@ -18,7 +18,7 @@ from app.harness.kinds import result_problems
 from app.harness.loader import Harness
 from app.jobsearch.work import queue
 from app.models.agent import AgentConnection
-from app.sites import round_process
+from app.sites import oversight, round_process
 from app.sites.base import _VALID_OUTCOMES, OPEN_STATUSES, PLAN_ITEM_DATA_MAX_BYTES, PlanEngineError
 from app.sites.check_flow import advance_plan_checks
 from app.sites.checkout import checkout_next_task
@@ -57,6 +57,9 @@ async def next_task_or_reason(
         # Agents page Pause: task.next hands a paused connection nothing at all -- not even a task it already holds --
         # rather than mutate anything.
         return None, "paused"
+    review = await oversight.open_review(session, project)
+    if review is not None and not oversight.may_take(review):
+        return None, "review_elsewhere"  # the stronger agent's review is for the session claimed for it, not this one
     task = await checkout_next_task(session, project, connection_id)
     if task is not None:
         return task, None
@@ -85,6 +88,8 @@ async def next_task_or_reason(
     _made, reason = await advance_plan_checks(session, project, approved)
     if reason is not None:
         return None, reason  # "act_ready" / "plan_ready" / "finished": a fresh session takes the next step
+    if project.finished_at is not None:
+        return None, "finished"  # the round ended the project itself (a rest)
     if await _open_review_work_exists(session, project.id, approved.id):
         return None, "none_left"
     if await _open_post_report_task(session, project.id, approved.id) is not None:

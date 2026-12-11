@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { api } from "../../api/client";
 import type { Writing } from "../../api/types/me";
 import type { TargetRole } from "../../api/types/profile";
@@ -8,9 +7,9 @@ import { useResource } from "../../lib/useResource";
 import SaveBar from "./SaveBar";
 import FoldPart, { useFolds } from "./FoldPart";
 import { MeSection } from "./MeSection";
-import { Field } from "../primitives/fields";
 import RuleList from "./RuleList";
-import { FOLD_OVER_LINES, RULE_DOCS, linesOf, preview, pruneWriting, type RuleDoc, type TabProps } from "./meParts";
+import { LetterLimitsFields, LetterShapeFields, LineLengthsFields, PagesField } from "./WritingSettings";
+import { FOLD_OVER_LINES, LETTER_SHAPE_PART, LINE_LENGTHS_PART, RULE_DOCS, linesOf, preview, pruneWriting, type RuleDoc, type TabProps } from "./meParts";
 import { useMeDoc } from "./useMeDoc";
 
 type Rules = { id: string; says: string }[];
@@ -23,46 +22,12 @@ const wordsOf = (id: string) => id.replace(/-+/g, " ").trim() || "a role";
 /** Where the writer's instruction file and its response template are edited. */
 const HOW_THEY_WORK = serializeRoute(routeFor("agents", { agentsHow: true, howPath: ["jobsearch_packet"] }));
 
-const marginText = (n: number | null) => (n === null ? "" : String(n));
-
-/** The page margin of the Word export, in inches: kept as typed while editing ("0." is not yet a number), and an emptied
- * box is no margin (null), which leaves the export its own. A number out of range is left for the save to refuse, in
- * words, in the save bar. */
-function MarginField({ value, onChange }: { value: number | null; onChange: (next: number | null) => void }) {
-  const [text, setText] = useState(marginText(value));
-  // Changed from outside (put back by Undo): show it, unless what is typed already says it.
-  const [seen, setSeen] = useState(value);
-  if (value !== seen) {
-    setSeen(value);
-    if ((text === "" ? null : Number(text)) !== value) setText(marginText(value));
-  }
-  return (
-    <Field label="Page margins (inches)" hint="From 0.25 to 1.5, on all four sides of the Word resume and cover letter. Leave empty for the default margins.">
-      {({ id, describedBy }) => (
-        <input
-          id={id}
-          aria-describedby={describedBy}
-          type="number"
-          inputMode="decimal"
-          step={0.05}
-          className="fi-input fi-me-number"
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            const n = e.target.value === "" ? null : Number(e.target.value);
-            if (n === null || Number.isFinite(n)) onChange(n);
-          }}
-          onBlur={() => setText(marginText(value))}
-        />
-      )}
-    </Field>
-  );
-}
-
 /** Which parts start open: the short ones. A target role's rules start open when it has some. */
 function foldDefaults(w: Writing, doc: RuleDoc): Record<string, boolean> {
   const open = (lines: number) => lines <= FOLD_OVER_LINES;
   const out: Record<string, boolean> = { global: open(linesOf(...sayings(w[doc.globalField]))) };
+  out[LINE_LENGTHS_PART.id] = true;
+  out[LETTER_SHAPE_PART.id] = true;
   for (const s of doc.sections) out[s.id] = open(linesOf(...sayings(w[s.field])));
   for (const [id, rules] of Object.entries(w[doc.roleField])) out[roleFoldId(id)] = rules.length > 0;
   return out;
@@ -177,8 +142,6 @@ export default function SectionedRulesTab({ saved, version, onSaved, kind }: Tab
             count={plural(globalRules(w).length, "rule")}
             summary={preview(sayings(globalRules(w)), 3)}
           >
-            {/* One margin serves the Word resume and the Word letter, so it is set here on the resume's page only. */}
-            {kind === "resume" && <MarginField value={w.page_margin_inches} onChange={(page_margin_inches) => set({ page_margin_inches })} />}
             <RuleList items={globalRules(w)} onChange={(items) => set({ [doc.globalField]: items })} noun="rule" label="Global rule" />
             <h3 className="fi-me-list-name">
               Rules for each role <span className="fi-me-count">{roles.length + gone.length}</span>
@@ -192,6 +155,34 @@ export default function SectionedRulesTab({ saved, version, onSaved, kind }: Tab
               {gone.map((id) => roleFold(id, `For ${wordsOf(id)} roles`, doc.goneNote))}
             </ul>
           </FoldPart>
+
+          {kind === "resume" ? (
+            <FoldPart
+              id={LINE_LENGTHS_PART.id}
+              title={LINE_LENGTHS_PART.title}
+              hint={LINE_LENGTHS_PART.hint}
+              open={folds.isOpen(LINE_LENGTHS_PART.id)}
+              onToggle={() => folds.toggle(LINE_LENGTHS_PART.id)}
+              dirty={me.dirtyIds.includes(LINE_LENGTHS_PART.id)}
+              summary={`A bullet is at most ${w.line_lengths.bullet_most} words, an achievement ${w.line_lengths.achievement_most}, a scope line ${w.line_lengths.scope_most}.`}
+            >
+              <LineLengthsFields value={w.line_lengths} onChange={(line_lengths) => set({ line_lengths })} />
+              <PagesField value={w.limits} onChange={(limits) => set({ limits })} />
+            </FoldPart>
+          ) : (
+            <FoldPart
+              id={LETTER_SHAPE_PART.id}
+              title={LETTER_SHAPE_PART.title}
+              hint={LETTER_SHAPE_PART.hint}
+              open={folds.isOpen(LETTER_SHAPE_PART.id)}
+              onToggle={() => folds.toggle(LETTER_SHAPE_PART.id)}
+              dirty={me.dirtyIds.includes(LETTER_SHAPE_PART.id)}
+              summary={`${w.letter_shape.blocks_fewest} to ${w.letter_shape.blocks_most} story blocks of ${w.letter_shape.block_words_fewest} to ${w.letter_shape.block_words_most} words.`}
+            >
+              <LetterShapeFields value={w.letter_shape} onChange={(letter_shape) => set({ letter_shape })} />
+              <LetterLimitsFields value={w.limits} onChange={(limits) => set({ limits })} />
+            </FoldPart>
+          )}
 
           {doc.sections.map((s) => (
             <FoldPart

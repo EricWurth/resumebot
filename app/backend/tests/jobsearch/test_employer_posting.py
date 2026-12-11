@@ -360,7 +360,7 @@ async def test_an_apply_link_on_the_employers_job_system_is_taken_with_no_listin
         employer = await _employer(session)  # no website known: a job system's own host needs none
         role = await _role(session, employer, apply_url=link)
         assert await ep.follow_roles(session, OWNER) == {"looked": 1, "followed": 1}
-        assert (role.url, role.board_url) == (link, BOARD)
+        assert (role.url, role.board_url) == (link.split("?")[0], BOARD), "its tracking is not part of the link"
 
 
 async def test_an_apply_link_on_the_employers_own_site_gives_an_employer_with_no_board_that_sites_careers_page(js):
@@ -472,8 +472,8 @@ def test_a_job_system_found_gives_the_employer_its_careers_page_where_it_has_non
     resolve._set(employer, "feedsys", {"slug": "fabrikam"}, "link")
     assert employer.board_url == SYSTEM_BOARD and employer.careers_url == SYSTEM_BOARD
     assert employer.sources["careers_url"]["source"] == "its job system's board"
-    resolve._set(employer, "slugsys", {"slug": "fabrikam"}, "link")  # a later find of another system changes no page
-    assert employer.careers_url == SYSTEM_BOARD
+    resolve._set(employer, "slugsys", {"slug": "fabrikam"}, "link")  # pointed at another board, the old page goes
+    assert employer.careers_url == "https://jobs.slugsys.test/fabrikam"
     partial = Employer(owner=OWNER, key="x", name="X", board={}, owner_fields=[], sources={})
     resolve._set(partial, "hostsys", {"host": "x.hostsys.test"}, "link")  # an address that is not whole names no page
     assert partial.board_url == "https://x.hostsys.test/" and partial.careers_url is None

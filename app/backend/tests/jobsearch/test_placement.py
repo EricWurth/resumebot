@@ -41,14 +41,15 @@ HONOURED_AT = {
     Purpose.REREAD: {Hold.OPENED: EVERYWHERE, Hold.PLACED: {S, R}},
     Purpose.DROP: {Hold.OPENED: EVERYWHERE, Hold.PLACED: {S, R}},
     Purpose.LIMIT: {Hold.PLACED: {F, S, R}},
-    Purpose.GATES: {Hold.MOVED: EVERYWHERE},
+    # The owner, 2026-11-19 (PRD 23.8, 39.14): a hand move holds nothing at Followup needed.
+    Purpose.GATES: {Hold.MOVED: EVERYWHERE - {stages.FOLLOWUP_NEEDED}},
 }
 #: A town in a job system's order that the made-up owner did not list: only remote can pass there, so a role that holds
 #: it and no way of working has an undecided work location gate.
 FENWICK = "US, WA, Fenwick"
 MUST_YEARS = {"id": "must-years", "kind": "job_fact", "section": "posting", "fact": "experience_years", "op": "<=",
               "value": 5}
-GAP = "a place at an employer applied to within the gap is not offered"
+GAP = "a place at an employer with two applications within the gap is not offered"
 YEARS = "waiting for the years of experience asked"
 PLACE = "where the work is (the work location gate cannot be decided yet)"
 
@@ -159,8 +160,16 @@ async def test_no_hand_holds_a_role_at_followup_needed_or_landing_zone(js):
     await _by_hand(ids["landing"], stages.LANDING_ZONE)
     for purpose in (*PLACED_AT, Purpose.GATES):
         held = await _held(purpose)
-        expected = Hold.MOVED if purpose is Purpose.GATES else None
-        assert held == {"followup": expected, "landing": expected}, purpose
+        assert held == {"followup": None, "landing": Hold.MOVED if purpose is Purpose.GATES else None}, purpose
+
+
+async def test_a_hand_move_holds_a_role_from_the_gates_at_first_impression_but_not_at_followup_needed(js):
+    """The owner, 2026-11-19 (PRD 23.8, 39.14): a role in Followup needed that fails a gate is closed, so a move back
+    from Closed holds nothing there; the same line at First Impression still holds."""
+    ids = await _make(_role("followup", F), _role("first", S))
+    await _by_hand(ids["followup"], stages.FOLLOWUP_NEEDED)
+    await _by_hand(ids["first"], F)
+    assert (await _held(Purpose.GATES)) == {"followup": None, "first": Hold.MOVED}
 
 
 async def test_only_the_owners_board_move_is_a_hand_move(js):
@@ -235,11 +244,11 @@ async def test_a_star_beats_go_opened_and_a_hand_move_and_the_role_counts_once_a
     assert (await _held(Purpose.GATES))["all-three"] is Hold.MOVED, "the gates read the owner's hand only"
 
 
-async def test_a_ready_role_go_skipped_is_held_in_the_queue_takes_no_place_and_is_not_held_by_the_stage_rule(js):
+async def test_a_ready_role_go_skipped_is_held_in_the_queue_keeps_its_ready_seat_and_is_not_held_by_the_stage_rule(js):
     await _make(_role("skipped", R, go_skip="no apply link", **counted()),
                 _role("deck", S, go_skip="no apply link"))
     queue = await _stand(Purpose.QUEUE)
-    assert (queue["skipped"].held, queue["skipped"].seat) == (Hold.SKIPPED, None)
+    assert (queue["skipped"].held, queue["skipped"].seat) == (Hold.SKIPPED, R), "every role in Ready holds a seat"
     assert queue["deck"].held is None, "Go skips only what sits in Ready to Launch"
     assert (await _held(Purpose.STAGE)) == {"skipped": None, "deck": None}
 
@@ -299,7 +308,8 @@ async def test_every_hold_at_every_status_is_honoured_where_each_purpose_says_an
 
 
 async def test_a_role_at_an_employer_applied_to_within_the_gap_is_off_the_deck_in_the_queue_until_the_days_pass(js):
-    await _make(_role("applied", stages.APPLIED, company="Globex"), _role("deck", S, company="Globex"),
+    await _make(_role("applied", stages.APPLIED, company="Globex"),
+                _role("applied2", stages.APPLIED, company="Globex"), _role("deck", S, company="Globex"),
                 _role("other", S, company="Initech"),
                 _role("opened", R, company="Globex", go_opened_at=datetime.now(UTC), **counted()),
                 days_between_employer_applications=7)
@@ -314,6 +324,7 @@ async def test_a_role_at_an_employer_applied_to_within_the_gap_is_off_the_deck_i
 
 async def test_the_gap_is_the_only_reason_when_it_applies(js):
     await _make(_role("applied", stages.APPLIED, company="Globex"),
+                _role("applied2", stages.APPLIED, company="Globex"),
                 _role("both", S, company="Globex", gate_facts={}, location=FENWICK, **counted(place="stated")),
                 gates=_with_must(), days_between_employer_applications=7)
     assert (await _stand(Purpose.QUEUE))["both"].off_deck == GAP, "it waits for a fact too, and the gap alone is said"
@@ -321,7 +332,9 @@ async def test_the_gap_is_the_only_reason_when_it_applies(js):
 
 
 async def test_a_blank_gap_bars_nothing(js):
-    await _make(_role("applied", stages.APPLIED, company="Globex"), _role("deck", S, company="Globex"))
+    await _make(_role("applied", stages.APPLIED, company="Globex"),
+                _role("applied2", stages.APPLIED, company="Globex"),
+                _role("deck", S, company="Globex"))
     assert {s.off_deck for s in (await _stand(Purpose.QUEUE)).values()} == {None}
 
 
@@ -369,6 +382,7 @@ async def test_a_role_with_a_strong_hold_is_never_barred_and_a_weak_hold_yields_
         _role("own", S, origin=ORIGIN_TRACKER, gate_facts={}),
         _role("reading", S, analysis_state=analysis.WAITING, gate_facts={}),
         _role("applied", stages.APPLIED, company="Globex"),
+                _role("applied2", stages.APPLIED, company="Globex"),
         gates=_with_must(), days_between_employer_applications=7)
     await _by_hand(ids["placed"], S)
     strong = ("star", "opened", "placed", "skipped")
@@ -400,13 +414,14 @@ async def test_the_queue_is_told_which_roles_are_free_to_move_which_stay_and_whi
     to move and competes for nothing; the rest compete."""
     now = datetime.now(UTC)
     await _make(
-        _role("applied", stages.APPLIED, company="Globex"), _role("star", F, favorited_at=now, **counted()),
+        _role("applied", stages.APPLIED, company="Globex"),
+                _role("applied2", stages.APPLIED, company="Globex"), _role("star", F, favorited_at=now, **counted()),
         _role("opened", R, go_opened_at=now, **counted()), _role("skipped", R, go_skip="no apply link", **counted()),
         _role("own", S, origin=ORIGIN_TRACKER), _role("reading", S, analysis_state=analysis.WAITING),
         _role("own-gapped", S, origin=ORIGIN_TRACKER, company="Globex"), _role("gapped", S, company="Globex"),
         _role("plain", S), _role("unread", F), days_between_employer_applications=7)
     queue = await _stand(Purpose.QUEUE)
-    got = {slug: (s.free, s.stays, s.competes) for slug, s in queue.items() if slug != "applied"}
+    got = {slug: (s.free, s.stays, s.competes) for slug, s in queue.items() if slug not in ("applied", "applied2")}
     assert got == {
         "star": (False, False, False), "opened": (False, False, False), "skipped": (False, False, False),
         "own": (True, True, False), "reading": (True, True, False),

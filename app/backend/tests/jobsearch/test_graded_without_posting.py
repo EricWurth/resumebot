@@ -24,6 +24,7 @@ from app.jobsearch.browser import reader
 from app.jobsearch.missions import core as missions
 from app.jobsearch.models import BrowserItem, JobPosting, Opportunity, posting_not_found
 from app.jobsearch.postings import index as postings_index
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import analysis, requirement_lines
 from app.jobsearch.writing import packets
@@ -71,8 +72,10 @@ async def _posting(role_id, ext_id: str, text: str, system: str = EXAMPLE_SYSTEM
         posting = JobPosting(
             owner=OWNER, employer_id=uuid.uuid4(), ats=system, ext_id=ext_id, company="Fabrikam",
             title="Programs Lead", match_key="fabrikam|programs lead", url=f"https://jobs.example.test/{ext_id}",
-            text=text, detail_at=now, links=[], first_seen=now, last_seen=now, filtered_at=now, opportunity_id=role_id)
+            detail_at=now, links=[], first_seen=now, last_seen=now, filtered_at=now, opportunity_id=role_id)
         session.add(posting)
+        await session.flush()
+        await raw_copies.keep_text(session, posting, text, now)
         await session.commit()
         return posting.id
 
@@ -104,7 +107,9 @@ async def test_findings_that_grade_nothing_of_a_text_with_no_requirement_lines_s
     assert NOTES in (said.detail or ""), "the analyst's words stay in the role's history"
     assert not await _events(role_id, "analysed")
     await pipeline_turn()
-    assert (await _fresh(role_id)).status == stages.FIRST_IMPRESSION, "it is no longer on deck"
+    # Was First Impression (its rank stood). New (PRD 24.24, the owner, 2026-11-30): no text of the posting, no place in
+    # First Impression: it waits in Followup needed for the text the analyst sent it back for.
+    assert (await _fresh(role_id)).status == stages.FOLLOWUP_NEEDED, "it is no longer on deck"
 
 
 async def test_a_role_sent_back_is_one_the_browser_reads_at_its_source(js):
@@ -132,14 +137,15 @@ async def test_a_posting_holding_another_text_keeps_it_and_the_role_holds_that_t
     await _submit(role_id)
 
     async with db.session_factory()() as session:
-        assert (await session.get(JobPosting, same)).text is None
-        assert (await session.get(JobPosting, same)).detail_at is None
-        assert (await session.get(JobPosting, other)).text == real
+        let_go = await session.get(JobPosting, same)
+        assert let_go.current_cleansed_id is None and let_go.text_let_go_at is not None, "its text was let go"
+        assert let_go.detail_at is None
+        assert await raw_copies.raw_text(session, await session.get(JobPosting, other)) == real.strip()
         role = await session.get(Opportunity, role_id)
         assert (await posting_text.held(session, role)).text == real
-        assert (await analysis.resume_waiting(session, OWNER, [role_id])) == 0, (
-            "the take reads the role's source, never a posting at another address: that text does not put it back in "
-            "line (it would be started to wait again, PRD 39.30)")
+        assert (await analysis.resume_waiting(session, OWNER, [role_id])) == 1, (
+            "a whole text a posting of the role holds at another address puts it back in line: the take falls back to "
+            "that posting when its source gives none, so it is not started to wait again (PRD 39.30, 0f04e5ad2)")
 
 
 async def test_an_empty_report_for_a_text_that_has_requirement_lines_is_refused_as_before(js):
@@ -252,7 +258,8 @@ async def _the_app_reads_the_page_back(posting_id) -> int:
     puts the roles that waited for text in the analyst's line. Returns how many were put there."""
     async with db.session_factory()() as session:
         posting = await session.get(JobPosting, posting_id)
-        posting.text, posting.detail_at = CAREERS, datetime.now(UTC)
+        await raw_copies.keep_text(session, posting, CAREERS)
+        posting.detail_at = datetime.now(UTC)
         put = await analysis.resume_waiting(session, OWNER)
         await session.commit()
     return put
@@ -289,7 +296,8 @@ async def test_findings_that_grade_nothing_of_the_same_page_again_stop_the_role_
     assert not await _events(role_id, "analysed")
     assert await _browser_asks(role_id) == {"source": False, "full": False, "item": False}, "no read of any kind"
     await pipeline_turn()
-    assert (await _fresh(role_id)).status == stages.FIRST_IMPRESSION, "it did not come back to the deck's top"
+    # Was First Impression (PRD 24.24 now: no text of the posting, so Followup needed)
+    assert (await _fresh(role_id)).status == stages.FOLLOWUP_NEEDED, "it did not come back to the deck's top"
     assert await _browser_brings_the_page_back(role_id) == 0, "a hand-back that comes late puts it nowhere"
     assert (await _fresh(role_id)).analysis_state == analysis.NO_TEXT
 
@@ -502,9 +510,9 @@ async def test_the_nights_read_of_descriptions_leaves_the_postings_of_a_stopped_
 
     async def fill(_session, _fetch, waiting):
         asked.extend(p.id for p in waiting)
-        return 0
+        return postings_index.DetailsTold()
 
-    monkeypatch.setattr(actions.postings, "fill_details", fill)
+    monkeypatch.setattr(actions.postings, "fill_details_told", fill)
 
     async def night() -> list[uuid.UUID]:
         asked.clear()

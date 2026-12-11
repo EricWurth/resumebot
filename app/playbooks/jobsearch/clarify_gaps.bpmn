@@ -63,7 +63,7 @@ Rules:
 1. To ask, the Coach writes one or two specific questions for each theme it was given: a question names the ask and, for a Transferable theme, the master line that bridges it, and asks for what the owner did, in their own words. It asks nothing for a theme it was not given.
 2. To propose, it reads the owner's answers and proposes master lines in the owner's own words, minimally trimmed: a line is the answer cut at its ends and nothing else, never reworded and never joined, and cites the answer it came from. It says where each goes: a new line under a named job, or evidence on one of that job's existing lines.
 3. Code checks what it sends when it is sent and sends it back with every problem named until it passes (three refusals fail the job). It checks that each question is about a theme it was given and each theme has one or two; that each proposal's words are found whole inside its answer, that its job is in the master and that evidence goes on one of that job's lines.
-4. It uses no web tools, and never applies, fills a form, solves a CAPTCHA, gets around a block or sends anything. It changes nothing in the owner's documents.
+4. It uses no web tools, and never applies, fills a form, solves a CAPTCHA or sends anything. It changes nothing in the owner's documents.
 Outputs: `found.submitted`.
 What the owner sees: the cards, or the proposals, on the run.</bpmn:documentation>
       <bpmn:outgoing>S_Coach_clarifies__File_clarify</bpmn:outgoing>

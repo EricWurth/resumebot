@@ -65,8 +65,8 @@ async def test_the_queues_plan_reads_as_a_reader_and_its_write_takes_the_turn(js
     async def reads_as(session) -> bool:
         return bool((await session.connection()).sync_connection.get_execution_options().get("db_read_only"))
 
-    async def watched_wanted(session, owner, sites):
-        found = await wanted(session, owner, sites)
+    async def watched_wanted(session, owner, sites, **more):
+        found = await wanted(session, owner, sites, **more)
         seen["plan"] = await reads_as(session)
         return found
 

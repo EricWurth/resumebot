@@ -1,7 +1,7 @@
 """Working a listing page the way a visitor would, while a recording is made (`recipe_record.capture_page`).
 
 A site that renders its first results on the server and calls its search API only when a visitor interacts shows a
-passive load nothing. So the recording's tab, in the app's own Chrome, does a handful of things a visitor does on a
+passive load nothing. So the recording's tab, in the page browser, does a handful of things a visitor does on a
 public page, once each and in this order, and then stops: run the site's own job search (its search box, first left as
 it is, an empty query; only when that brings no results does one keyword from the owner's own target roles go in, given
 by the caller, never a word in code), go to the next page of results, apply one filter, and open one job.
@@ -23,10 +23,10 @@ changed to a value other than the one it had, and looked at the same way, so tha
 request moved with it (`{since}`); never a field that is not part of the search form, never one of a sign-in, an
 application or a post. No form is
 submitted but the site's search box, none that asks for a password, and no cookie or consent control, newsletter or
-alert is touched, except one: a cookie banner is declined, once, before the steps (`decline_consent`; the owner,
-2026-11-04: deny the tracking cookies and move on), by clicking only its control that refuses non-essential cookies
-("Reject all", "Decline", "Necessary only"), never one that accepts, and never counted among the actions. A banner with
-no such control is left, and the steps go on under it. After each action the
+alert is touched, except one: a cookie banner is accepted, once, before the steps (`accept_consent`; the owner,
+2026-11-24; the page browser keeps its cookies across nights, 2026-11-29), by clicking only its control that accepts the
+cookies ("Accept all", "I agree", "Got it"), never one that refuses or only keeps the necessary ones, and never counted
+among the actions. A banner with no such control is left, and the steps go on under it. After each action the
 traffic is looked at: a refusal (401, 403 or 429 on a page, 429 on any request to the host) is a stop for the whole
 recording.
 
@@ -48,6 +48,7 @@ from urllib.parse import urlsplit
 from app.jobsearch import consent
 from app.jobsearch.browser import code as bc
 from app.jobsearch.fetch.polite import public_url
+from app.jobsearch.profile.schema import POSTED_WITHIN_DAYS
 from app.sites import registry, search_fill
 
 #: The most actions, the most seconds, the pause between two actions, and how long the page is given to answer one.
@@ -200,7 +201,7 @@ return pick(el, 'a job');
 
 # A cookie banner's controls, found by what the banner calls itself (its id, class or label) or, for a dialog, by what
 # it says; nothing is clicked here (`consent_find.js`). Each control that is in a banner is marked with its number and
-# answered with its label, so the code (`consent.is_decline`) can tell which one refuses cookies. A banner is a small
+# answered with its label, so the code (`consent.is_accept`) can tell which one accepts cookies. A banner is a small
 # element that talks about cookies or tracking: the page's own wrapper (a class like "has-cookie-banner" on the whole
 # app) is too big to be one. `consent_click.js` clicks the control marked with `%NUMBER%` and takes every mark off.
 # Both are files beside this module, read once, so the scout's node tests (`app/scout/consent-find.test.mjs`) run the
@@ -223,7 +224,7 @@ _CLICK = f"""
         (b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.value || '')));
     if (near) near.click();
     else if (form && form.requestSubmit) form.requestSubmit();
-    else {{ for (const t of ['keydown', 'keypress', 'keyup'])
+    else {{ for (const t of ['keydown', 'keyup'])
       el.dispatchEvent(new KeyboardEvent(t, {{key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}})); }}
   }} else el.click();
   return JSON.stringify({{clicked: true}}); }})()
@@ -306,8 +307,6 @@ _SUBMIT = ("(() => { const NEVER = new RegExp(" + json.dumps(NEVER) + ", 'i'); "
            "if (btn) btn.click(); else if (form && form.requestSubmit) form.requestSubmit(); "
            "else return JSON.stringify({clicked: false}); return JSON.stringify({clicked: true}); })()")
 
-#: How far back a recording sets a recency filter that takes a number or a date (a week).
-RECENCY_DAYS = 7
 
 #: Whether the page shows a field for a password: nothing is typed on such a page.
 _PASSWORD = ("(() => { const shown = [...document.querySelectorAll('input[type=password]')].some((el) => { "
@@ -332,13 +331,13 @@ class Snapshot:
 class Outcome:
     """What the interaction did: the steps taken (`done`), the steps skipped with why (`skipped`), the page as it stood
     after the load and after each step (`snapshots`), the status of a refusal that stopped it (`stop`), and whether a
-    cookie banner was declined first (`declined`, no step of its own)."""
+    cookie banner was accepted first (`accepted`, no step of its own)."""
 
     done: list[str]
     skipped: dict[str, str]
     snapshots: list[Snapshot]
     stop: int | None = None
-    declined: bool = False
+    accepted: bool = False
     #: What the visitor typed (`search_fill.clean_typed`'s shape: phrase, second, place), None when nothing was, and
     #: which typing each data request followed (request id -> one of `search_fill.AFTER`).
     typed: dict | None = None
@@ -392,12 +391,19 @@ def board_link(html: str, page_url: str) -> str | None:
 def refused(requests: list[dict], host: str, statuses: tuple[int, ...] = BLOCKED_STATUSES) -> int | None:
     """The status of a refusal in what the page asked for: a page answered 401, 403 or 429 (or one of `statuses`, the
     refusal table's: `sites/refusals.py`), or any request to the page's own host answered 429."""
+    got = refusal(requests, host, statuses)
+    return got[0] if got else None
+
+
+def refusal(requests: list[dict], host: str, statuses: tuple[int, ...] = BLOCKED_STATUSES) -> tuple[int, str] | None:
+    """`refused`, with the address that refused: the request's own address, which for a page that was redirected is the
+    final one (DevTools keeps a request's id through its redirects), so the stop falls on the host that answered."""
     for r in requests:
         status = r.get("status")
         if r.get("kind") == "Document" and status in statuses:
-            return status
+            return status, r.get("url") or ""
         if status == 429 and (urlsplit(r.get("url") or "").hostname or "") == host:
-            return 429
+            return 429, r.get("url") or ""
     return None
 
 
@@ -431,22 +437,28 @@ async def click(tools: Any, sid: str) -> bool:
     return bool(isinstance(got, dict) and got.get("clicked"))
 
 
-async def decline_consent(tools: Any, sid: str) -> bool:
-    """Decline a cookie banner the page shows: its control that refuses non-essential cookies is clicked (`is_decline`:
-    "Reject all", "Decline", "Necessary only"), once, and True is the answer. A page with no banner, or a banner that
-    offers only accept, is left as it is (False): nothing is ever accepted, and what the banner hides is read past, not
-    waited for. The page is looked at once, with no wait, and a failed look is no banner."""
+async def _answer_consent(tools: Any, sid: str, wanted: Any) -> bool:
+    """Click the first control of a cookie banner whose label `wanted` approves, once; True when it was clicked. The
+    page is looked at once, with no wait, and a failed look is no banner."""
     try:
         labels = await _value(tools, sid, _CONSENT_FIND)
         if not isinstance(labels, list):
             return False
         for number, label in enumerate(labels):
-            if consent.is_decline(label if isinstance(label, str) else None):
+            if wanted(label if isinstance(label, str) else None):
                 got = await _value(tools, sid, _CONSENT_CLICK.replace("%NUMBER%", str(number)))
                 return bool(isinstance(got, dict) and got.get("clicked"))
     except bc.BrowserUnavailable:  # the tab went: the page's own reading reports it
         return False
     return False
+
+
+async def accept_consent(tools: Any, sid: str) -> bool:
+    """Accept a cookie banner the page shows (`is_accept`), once; the one consent path of every browser the app drives
+    (the owner, 2026-11-24; the page browser keeps its cookies across nights, so an accepted banner does not show again,
+    2026-11-29). A page with no banner, or one with no accept control, is left as it
+    is (False)."""
+    return await _answer_consent(tools, sid, consent.is_accept)
 
 
 def clean_keyword(word: str | None) -> str | None:
@@ -505,11 +517,12 @@ async def _search_for(tools: Any, sid: str, keyword: str, new_traffic: Callable[
     return refused(new_traffic(), host)
 
 
-def recency_plan(found: dict, today: date) -> dict | None:
+def recency_plan(found: dict, today: date, days: int = POSTED_WITHIN_DAYS) -> dict | None:
     """What to change a recency filter to, from what the page showed of it (`_FIND["recency"]`): {format, before,
     after[, choices]} (`search_fill.clean_since`'s shape), or None when the control is no usable recency filter: a list
     needs two choices whose labels say how far back they reach and one other than the one it has; a number says
-    in its label whether it counts days or seconds; a date is set a week back."""
+    in its label whether it counts days or seconds; a date is set `days` back (the owner's "Posted within"), and the
+    choice taken is the one nearest that."""
     kind, before = found.get("kind"), found.get("value") if isinstance(found.get("value"), str) else ""
     hint = str(found.get("hint") or "")
     if kind == "select":
@@ -517,16 +530,16 @@ def recency_plan(found: dict, today: date) -> dict | None:
         limited = [c for c in choices if c["seconds"] is not None and c["value"] != before]
         if len(choices) < 2 or not limited:
             return None
-        pick = min(limited, key=lambda c: abs(c["seconds"] - RECENCY_DAYS * 86400))
+        pick = min(limited, key=lambda c: abs(c["seconds"] - days * 86400))
         raw = {"format": "choices", "before": before, "after": pick["value"], "choices": choices}
     elif kind == "date":
-        raw = {"format": "date", "before": before, "after": (today - timedelta(days=RECENCY_DAYS)).isoformat()}
+        raw = {"format": "date", "before": before, "after": (today - timedelta(days=days)).isoformat()}
     elif kind == "number":
         unit = next((u for u, word in (("days", r"\bdays?\b"), ("seconds", r"\bseconds?\b"))
                      if re.search(word, hint, re.I)), None)
         if unit is None:
             return None
-        raw = {"format": unit, "before": before, "after": str(RECENCY_DAYS if unit == "days" else RECENCY_DAYS * 86400)}
+        raw = {"format": unit, "before": before, "after": str(days if unit == "days" else days * 86400)}
     else:
         return None
     if raw["after"] == raw["before"]:
@@ -536,7 +549,7 @@ def recency_plan(found: dict, today: date) -> dict | None:
 
 async def _typed_search(tools: Any, sid: str, words: list[str], places: list[str], out: Outcome,
                         new_traffic: Callable[[], list[dict]], settle: Callable[..., Awaitable[None]],
-                        host: str, today: date | None = None) -> None:
+                        host: str, today: date | None = None, days: int = POSTED_WITHIN_DAYS) -> None:
     """The first recording of an added site's search: type the first title in the search box and submit, then the
     second title when there is one, then the places: the first in a plain location box; in a box that shows the
     site's own list of suggestions, each place (at most `search_fill.PLACES_MAX`) is typed and the entry of the list
@@ -554,7 +567,7 @@ async def _typed_search(tools: Any, sid: str, words: list[str], places: list[str
         if found is None:
             out.skipped["since"] = "the page has no recency filter in its search form"
             return
-        plan = recency_plan(found, today or datetime.now(UTC).date())
+        plan = recency_plan(found, today or datetime.now(UTC).date(), days)
         if plan is None:
             out.skipped["since"] = "its recency filter cannot be read (no two choices that say how far back they reach)"
             return
@@ -696,7 +709,8 @@ async def _typed_search(tools: Any, sid: str, words: list[str], places: list[str
 async def work(tools: Any, sid: str, page_url: str, *, new_traffic: Callable[[], list[dict]],
                allowed: Callable[[str], Awaitable[bool]] | None = None, settle: Callable[..., Awaitable[None]],
                steps: tuple[str, ...] = STEPS, keyword: str | None = None, phrases: tuple[str, ...] = (),
-               place: str | None = None, more_places: tuple[str, ...] = (), today: date | None = None) -> Outcome:
+               place: str | None = None, more_places: tuple[str, ...] = (), today: date | None = None,
+               days: int = POSTED_WITHIN_DAYS) -> Outcome:
     """Do the steps on the page the tab is on. `new_traffic()` gives the requests the page made since the last call (to
     look for a refusal), `allowed(url)` says whether robots.txt allows a link, and `settle(seconds)` lets the page's
     data requests finish. `keyword` is one word from the owner's own target roles, typed in the search box only when the
@@ -704,14 +718,14 @@ async def work(tools: Any, sid: str, page_url: str, *, new_traffic: Callable[[],
     used) and `place` (the owner's first place) are for an added site's first recording: the search is then not run
     empty first but typed (`_typed_search`), and `keyword` is not used; with no title nothing is typed at all.
     `more_places` (the owner's other places) are typed only where the site shows its own list of suggestions to pick
-    from."""
+    from. `days` is the owner's "Posted within": the recency filter is set about that far back."""
     keyword = clean_keyword(keyword)
     words = list(dict.fromkeys(w for w in (clean_keyword(p) for p in phrases) if w))[:2]
     wanted = list(dict.fromkeys(w for w in (clean_keyword(p) for p in (place, *more_places)) if w))
     host = urlsplit(page_url).hostname or ""
     out = Outcome([], {}, [])
-    if await decline_consent(tools, sid):  # a cookie banner is no stop and no step: refuse its cookies and go on
-        out.declined = True
+    if await accept_consent(tools, sid):  # a cookie banner is no stop and no step: accept its cookies and go on
+        out.accepted = True
         new_traffic()  # what the banner's own answer asked for is not a step's
         await settle(ACTION_SETTLE)
     first = await snapshot(tools, sid)
@@ -729,7 +743,7 @@ async def work(tools: Any, sid: str, page_url: str, *, new_traffic: Callable[[],
         if out.done:
             await bc.sleep(ACTION_GAP)
         if step == "search" and words:  # an added site's first recording: the owner's own words, typed and looked at
-            await _typed_search(tools, sid, words, wanted, out, new_traffic, settle, host, today)
+            await _typed_search(tools, sid, words, wanted, out, new_traffic, settle, host, today, days)
             if out.stop is not None:
                 break
             if snap := await snapshot(tools, sid):

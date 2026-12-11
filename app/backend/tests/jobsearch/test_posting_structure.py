@@ -15,6 +15,7 @@ from app.jobsearch.doors import scout as mcp_server
 from app.jobsearch.jobs import parse as role_parse
 from app.jobsearch.jobs import posting_structure as ps
 from app.jobsearch.models import JobPosting, Opportunity, ParseJob, StructuredRecord
+from app.jobsearch.postings import raw_copies
 from app.jobsearch.postings import record as sr
 from app.settings import settings
 from tests.builders import MINUTE, parse_runner
@@ -267,9 +268,12 @@ async def test_a_role_with_only_a_listing_snippet_is_structured_as_partial(agent
     role = await _role(None, slug="snippet")
     async with db.session_factory()() as session:
         now = datetime.now(UTC)
-        session.add(JobPosting(owner=OWNER, opportunity_id=role.id, employer_id=uuid.uuid4(), ats="browser",
-                               ext_id="1", company="Globex", title="Lead", first_seen=now, last_seen=now, links=[],
-                               text="Programs Lead\nLead the programs team and write the weekly summary."))
+        snippet = JobPosting(owner=OWNER, opportunity_id=role.id, employer_id=uuid.uuid4(), ats="browser",
+                             ext_id="1", company="Globex", title="Lead", first_seen=now, last_seen=now, links=[])
+        session.add(snippet)
+        await session.flush()
+        await raw_copies.keep_text(session, snippet, "Programs Lead" + chr(10)
+                                   + "Lead the programs team and write the weekly summary.", now)
         await session.commit()
     assert await _queue() == 1
     taken = await mcp_server.jobs_parse_next(door)

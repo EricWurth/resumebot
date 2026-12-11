@@ -2,8 +2,8 @@
 request, an html and a page recipe each tell a page that says there is nothing from a refusal, rest on a 429 or 503 and
 end the run after three in a row, skip a search a sign-in page took and stop the host on a bot check, and the night
 never counts an empty page as a bad night nor a refusal as an empty page. A learned table can only make the read more
-careful. Every site, page and word is made up (`example.test`); `Scripted` is the polite fetcher and `FakeChrome` the
-app's Chrome, so nothing reaches the network or a real browser."""
+careful. Every site, page and word is made up (`example.test`); `Scripted` is the polite fetcher and `FakeBrowser` the
+page browser, so nothing reaches the network or a real browser."""
 
 import json
 from datetime import timedelta
@@ -21,12 +21,12 @@ from app.jobsearch.fetch import host_stops, polite
 from app.jobsearch.models import JobPosting
 from app.jobsearch.postings import site_reads
 from app.sites import recipes, refusals, search_fill, skills
-from app.sites.models import Site, SiteRecipe, SiteSkill
+from app.sites.models import Site, SiteRecipe, SiteRecording, SiteSkill
 from tests.builders import browser_world
 from tests.jobsearch.test_html_recipes import HOST, NOW, START, _live_site, _parsed, _recipe, listing, shell
 from tests.jobsearch.test_page_recipes import RECIPE as PAGE_RECIPE
-from tests.jobsearch.test_page_recipes import FakeChrome, row
-from tests.support import OWNER
+from tests.jobsearch.test_page_recipes import FakeBrowser, row
+from tests.support import OWNER, scripted_tab
 
 EMPTY_PAGE = "<html><body><ul class='results'></ul><p>No results found for your search.</p></body></html>"
 SIGNIN_PAGE = "<html><body><h1>Please sign in to continue</h1></body></html>"
@@ -89,7 +89,7 @@ def stops(monkeypatch):
     """What the read told the host-stop record: (host, status)."""
     told: list[tuple[str, int]] = []
 
-    async def record(host: str, status: int) -> None:
+    async def record(host: str, status: int, why=None, via=None) -> None:
         told.append((host, status))
 
     monkeypatch.setattr(host_stops, "record_fetch_refusal", record)
@@ -267,8 +267,8 @@ async def test_request_a_json_answer_that_says_please_sign_in_with_no_postings_i
 # --- a page recipe --------------------------------------------------------------------------------
 
 
-class Said(FakeChrome):
-    """`FakeChrome` that answers a look at the page with a page of its own."""
+class Said(FakeBrowser):
+    """`FakeBrowser` that answers a look at the page with a page of its own."""
 
     html = "<html><body><p>raw</p></body></html>"
 
@@ -278,8 +278,8 @@ class Said(FakeChrome):
         return await super().call(method, params, session_id)
 
 
-def chrome(monkeypatch, fake: FakeChrome) -> FakeChrome:
-    monkeypatch.setattr(page_recipe, "make_tools", lambda: fake)
+def scripted(monkeypatch, fake: FakeBrowser) -> FakeBrowser:
+    scripted_tab(monkeypatch, fake)
     return fake
 
 
@@ -290,7 +290,7 @@ def page(**over) -> skills.PageRecipe:
 
 
 async def test_page_a_rest_waits_and_loads_the_page_again_and_three_in_a_row_end_the_run(stops, monkeypatch):
-    fake = chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}, status=503))
+    fake = scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}, status=503))
     with pytest.raises(skills.SkillError) as end:
         await page_recipe.run(page(), ["a"])
     assert end.value.status == 503 and len(fake.navigated) == 3 and recipes.blocked(end.value) is True and stops == []
@@ -298,27 +298,27 @@ async def test_page_a_rest_waits_and_loads_the_page_again_and_three_in_a_row_end
 
 @pytest.mark.parametrize("status", [401, 403])
 async def test_page_a_refusal_stops_the_host(stops, monkeypatch, status):
-    chrome(monkeypatch, FakeChrome({"a": [[row(1)]]}, status=status))
+    scripted(monkeypatch, FakeBrowser({"a": [[row(1)]]}, status=status))
     with pytest.raises(skills.SkillError) as stop:
         await page_recipe.run(page(), ["a"])
     assert stop.value.status == status and stops == [("careers.example.test", status)]
 
 
 async def test_page_a_search_that_shows_a_page_saying_there_is_nothing_is_an_empty_read(stops, monkeypatch):
-    fake = chrome(monkeypatch, Said({"a": [[]]}))
+    fake = scripted(monkeypatch, Said({"a": [[]]}))
     fake.html = EMPTY_PAGE
     got = await page_recipe.run(page(), ["a"])
     assert got.postings == [] and refusals.said(got) is True
 
 
 async def test_page_a_search_that_shows_a_page_nothing_explains_is_not_said_empty(stops, monkeypatch):
-    chrome(monkeypatch, Said({"a": [[]]}))
+    scripted(monkeypatch, Said({"a": [[]]}))
     got = await page_recipe.run(page(), ["a"])
     assert got.postings == [] and refusals.said(got) is False
 
 
 async def test_page_a_sign_in_page_with_no_postings_is_a_refusal_never_an_empty_read(stops, monkeypatch):
-    fake = chrome(monkeypatch, Said({"a": [[]]}))
+    fake = scripted(monkeypatch, Said({"a": [[]]}))
     fake.html = SIGNIN_PAGE + " No results found"
     with pytest.raises(skills.SkillError) as end:
         await page_recipe.run(page(), ["a"])
@@ -326,7 +326,7 @@ async def test_page_a_sign_in_page_with_no_postings_is_a_refusal_never_an_empty_
 
 
 async def test_page_a_bot_check_with_no_postings_stops_the_host(stops, monkeypatch):
-    fake = chrome(monkeypatch, Said({"a": [[]]}))
+    fake = scripted(monkeypatch, Said({"a": [[]]}))
     fake.html = CHECK
     with pytest.raises(skills.SkillError) as end:
         await page_recipe.run(page(), ["a"])
@@ -334,7 +334,7 @@ async def test_page_a_bot_check_with_no_postings_stops_the_host(stops, monkeypat
 
 
 async def test_page_a_term_with_postings_is_read_whatever_the_page_says(stops, monkeypatch):
-    fake = chrome(monkeypatch, Said({"a": [[row(1), row(2)]]}))
+    fake = scripted(monkeypatch, Said({"a": [[row(1), row(2)]]}))
     fake.html = SIGNIN_PAGE
     got = await page_recipe.run(page(), ["a"])
     assert len(got.postings) == 2 and refusals.said(got) is False
@@ -416,3 +416,23 @@ async def test_a_board_that_had_roles_and_says_there_are_none_is_no_fault_but_on
     counts = await _night(Scripted({START: [(200, listed)]}), 1)
     assert bool(counts["faults"]) is fault and counts["failed"] == 0
 
+
+
+async def test_nights_the_app_itself_could_not_read_are_no_bad_nights_and_ask_no_rerecord(js, stops):
+    """site-learning-03: a busy database spent re-record sessions; only a site's own answer can make a night bad."""
+    from app.errors import Busy
+
+    class Busy_(Scripted):
+        async def request(self, method: str, url: str, **_kw) -> httpx.Response:
+            raise Busy()
+
+    await browser_world(extra_sites=False)
+    live = await _live_site()
+    for day in range(3):
+        counts = await _night(Busy_({}), day)
+        assert counts["failed"] == 0 and counts["faults"] == [] and counts["unread"] == 1
+    row_ = await _recipe_row(live.id)
+    assert row_.state == "live" and (row_.bad_nights or 0) == 0 and not row_.health
+    async with db.session_factory()() as session:
+        asked = (await session.scalars(select(SiteRecording))).all()
+    assert [r.reason for r in asked if r.state == "requested"] == []

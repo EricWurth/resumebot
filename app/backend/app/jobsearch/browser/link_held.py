@@ -125,8 +125,9 @@ def posting_answer(posting: JobPosting, *, already: bool) -> dict:
     elif already:
         said = f"{called} is already on your pipeline, in {label}."
     elif stage == ADDED_LINKS:
-        said = ("Added, and waiting in the Added links list for its page to be read. It goes through the same steps as "
-                "any posting the scout finds: the gates, the title check, then reading and research.")
+        said = ("Added, and waiting in the Added links list for its page to be read at your next ticked hour. It goes "
+                "through the same steps as any posting the scout finds: the gates, the title check, then reading and "
+                "research.")
     else:
         said = (f"Added to {label}. It goes through the same steps as any posting the scout finds: the gates, the "
                 "title check, then reading and research.")

@@ -157,15 +157,15 @@ async def test_profile_with_a_search_open_hands_over_the_task_and_the_response_s
 
 
 async def test_profile_reply_is_the_owners_whole_text_however_long(js, door):
-    """The profile is the owner's own text, not a batch of items: a long one is sent whole, loose notes too,
-    and nothing says it was cut."""
-    notes = [{"id": f"n{n}", "text": "an old note " * 200} for n in range(30)]
-    await _profile_and_search(criteria={**PROFILE["criteria"], "notes": notes})
+    """The profile is the owner's own text, not a batch of items: a long one is sent whole, and nothing says it was
+    cut."""
+    roles = [{**PROFILE["criteria"]["target_roles"][0], "id": f"role-{n}", "name": f"Role {n}",
+              "description": "a long made-up description " * 200} for n in range(20)]
+    await _profile_and_search(criteria={**PROFILE["criteria"], "target_roles": roles})
     await _start()
     reply = await mcp_server.jobs_profile(door)
     assert AGENT_PAYLOAD_BUDGET_CHARS < payload_chars(reply) < REPLY_CEILING_CHARS
-    placed = reply["profile"]["not_placed_yet"]
-    assert "cut_to_fit" not in reply["profile"] and sum(n.startswith("an old note") for n in placed) == 30
+    assert "cut_to_fit" not in reply["profile"] and "not_placed_yet" not in reply["profile"]
     looks = reply["profile"]["what_to_look_for"]
     role = looks["target_roles"][0]
     assert role["description"] and role["titles"] and role["qualifications"], "what the owner looks for is never cut"

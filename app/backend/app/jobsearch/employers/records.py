@@ -20,21 +20,23 @@ sites that moved change which employer has a role in play. Services flush; the r
 """
 
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
 
+from app import night_log
 from app.jobsearch import ats
 from app.jobsearch.actors import BY_APP, BY_OWNER, actor_name
 from app.jobsearch.employers import core as employers
 from app.jobsearch.employers.core import EmployerError, NoSuchEmployer, key_of
 from app.jobsearch.models import Employer, JobPosting, Opportunity
 from app.jobsearch.postings import raw_copies
+from app.jobsearch.postings import text as role_text
 from app.jobsearch.stages import GATED_OUT
 from app.jobsearch.work import queue
 from app.models.work import Notification, Task, TrailEvent
@@ -47,7 +49,7 @@ LINK = "employer"
 
 #: Facts that are one value each: the owner's word first, then the record that is kept, then the other record's.
 _ONE = ("website", "careers_url", "reviews_url", "headquarters", "work_style", "employees", "founded", "industry",
-        "ownership", "ai_native", "group")
+        "ownership", "ai_native", "group", "values")
 #: Facts that are lists: the entries of both records.
 _MANY = ("offices", "sectors", "events")
 #: The job system a record posts on, taken or left as one piece (a board address without its read is of no use).
@@ -55,6 +57,8 @@ _BOARD = ("ats", "board", "board_url", "ats_found_by", "fetched_at", "fetch_ok",
           "open_roles")
 #: The most characters of a name the Activity line repeats.
 _SHORT = 40
+#: An automatic merge that moves more postings than this is a WARNING line.
+BIG_MERGE_POSTINGS = 200
 
 
 @dataclass(frozen=True)
@@ -133,7 +137,8 @@ def _union(first: list, second: list) -> list:
 
 
 def _blank(field: str, value) -> bool:
-    return value is None or value == "" or value == [] or (field in ("work_style", "ownership") and value == "unknown")
+    return (value is None or value == "" or value == [] or value == {}
+            or (field in ("work_style", "ownership") and value == "unknown"))
 
 
 def _fullness(name: str) -> int:
@@ -325,33 +330,21 @@ def _board_rank(employer: Employer) -> tuple[bool, bool, bool, bool]:
 # --- postings and sites ----------------------------------------------------------------------------------------------
 
 
-def _fold(kept: JobPosting, other: JobPosting, texts: tuple[str, str] | None = None) -> None:
+def _fold(kept: JobPosting, other: JobPosting, fuller: bool = False) -> None:
     """`other` is the same posting as `kept` (the same system's id, read under two records): what only it knew is kept
-    on `kept`, the role it became first. `texts` is given when `kept` is given `other`'s text as its copy
-    (`raw_copies.fuller_text`): each posting's own text, `kept`'s and `other`'s. What the posting holds with that text
-    goes with it: `other`'s own text when `kept`'s is shorter, and when it was read when `kept` was read before it or
-    never."""
+    on `kept`, the role it became first. `fuller` is true when `kept` is given `other`'s text as a row of its own
+    (`raw_copies.fuller_text`, `keep_text`: the text lives in the raw row and the copy, never in the posting's column).
+    When it was read goes with that text: `other`'s date when `kept` was read before it or never."""
     if kept.opportunity_id is None and other.opportunity_id is not None:
         kept.opportunity_id = other.opportunity_id
-    if texts is not None:
-        mine, theirs = texts
-        if len(theirs) > len(mine):
-            kept.text = theirs
-        if other.detail_at is not None and (kept.detail_at is None or kept.detail_at < other.detail_at):
-            kept.detail_at = other.detail_at
+    if fuller and other.detail_at is not None and (kept.detail_at is None or kept.detail_at < other.detail_at):
+        kept.detail_at = other.detail_at
     kept.owner_override = bool(kept.owner_override or other.owner_override)
     kept.first_seen = min(kept.first_seen, other.first_seen)
     kept.last_seen = max(kept.last_seen, other.last_seen)
     if kept.closed_at is not None:
         kept.closed_at = None if other.closed_at is None else max(kept.closed_at, other.closed_at)
     kept.links = _union(list(kept.links or []), list(other.links or []))
-
-
-async def _own_texts(session: AsyncSession, kept: JobPosting, other: JobPosting) -> tuple[str, str]:
-    """Each posting's own text, `kept`'s and `other`'s: read here because `_move_postings` loads them without it."""
-    texts = {posting_id: text or "" for posting_id, text in (await session.execute(
-        select(JobPosting.id, JobPosting.text).where(JobPosting.id.in_([kept.id, other.id])))).all()}
-    return texts.get(kept.id, ""), texts.get(other.id, "")
 
 
 def _moved(to_id: uuid.UUID, from_id: uuid.UUID) -> list[tuple[str, list[object]]]:
@@ -387,10 +380,10 @@ async def _move_postings(session: AsyncSession, owner: str, to_id: uuid.UUID, fr
     total = len(went)
     there = select(JobPosting.ext_id).where(JobPosting.owner == owner, JobPosting.employer_id == to_id)
     clashing = (await session.scalars(
-        select(JobPosting).where(*wanted, JobPosting.ext_id.in_(there)).options(defer(JobPosting.text)))).all()
+        select(JobPosting).where(*wanted, JobPosting.ext_id.in_(there)))).all()
     twins = {t.ext_id: t for t in (await session.scalars(select(JobPosting).where(
         JobPosting.owner == owner, JobPosting.employer_id == to_id,
-        JobPosting.ext_id.in_([p.ext_id for p in clashing] or [""])).options(defer(JobPosting.text)))).all()}
+        JobPosting.ext_id.in_([p.ext_id for p in clashing] or [""])))).all()}
     #: The twins that hold stored copies of their own, by id (an address's rows, whatever posting they name).
     holds = await raw_copies.heads(session, owner, to_id, [
         p.ext_id for p in clashing if p.ext_id in twins and twins[p.ext_id].ats == p.ats])
@@ -400,14 +393,17 @@ async def _move_postings(session: AsyncSession, owner: str, to_id: uuid.UUID, fr
         if twin is not None and twin.ats == posting.ats:
             #: The folded posting's text, when both hold copies and its is the fuller: the twin is given it.
             fuller = await raw_copies.fuller_text(session, twin, posting) if twin.ext_id in holds else None
-            _fold(twin, posting, await _own_texts(session, twin, posting) if fuller else None)
+            _fold(twin, posting, fuller=bool(fuller))
             if twin.ext_id in holds:
                 del went[posting.ext_id]  # its rows are not the twin's: a copy is made of one posting's rows
             else:
                 went[posting.ext_id] = (twin.id, twin.ext_id)  # the twin has none: the rows and their copy are its
-            await session.delete(posting)
             if fuller:  # after `_fold`: the twin has the role by now, and the role is told of its new copy
                 await raw_copies.keep_text(session, twin, fuller)
+            # The roles that name the folded posting for their text are handed it first (the twin when its copy is
+            # whole, else the text itself): `fuller_text` says None when the twin's copy is as long, and that copy may
+            # not be whole.
+            await role_text.delete_posting(session, posting, twin=twin)
             folded += 1
         else:  # the same id in another job system: a different posting, so it keeps its own id
             was = posting.ext_id
@@ -516,6 +512,7 @@ async def _merge(session: AsyncSession, owner: str, keep: Employer, away: Employ
     away_named = "name" in (away.owner_fields or []) and name == away_name
     away_name_source = (away.sources or {}).get("name")
     roles = (await tally(session, owner, away_id))["roles"]
+    before = await tally(session, owner, keep.id)
     await session.execute(update(Opportunity).where(
         Opportunity.owner == owner, Opportunity.employer_id == away_id).values(employer_id=keep.id)
         .execution_options(synchronize_session="fetch"))
@@ -556,7 +553,29 @@ async def _merge(session: AsyncSession, owner: str, keep: Employer, away: Employ
     await trail.record(session, owner, event="employer_merged", sentence=sentence, tier="result",
                        link=(LINK, keep.id), detail="\n".join(line for line in lines if line), **who)
     await session.flush()
-    return Merged(True, keep, roles, postings, folded, sites + folded_sites, tuple(keep.aliases), gated_out)
+    done = Merged(True, keep, roles, postings, folded, sites + folded_sites, tuple(keep.aliases), gated_out)
+    _night_merge(keep.id, away_id, by, done, before, await tally(session, owner, keep.id))
+    return done
+
+
+def _night_merge(keep_id: uuid.UUID, away_id: uuid.UUID, by: str, done: Merged, before: dict[str, int],
+                 after: dict[str, int]) -> None:
+    """The night line for a merge: `keep` and `away` by employer8 (no names), who did it, what moved, the keeper's
+    counts before and after as roles/postings/sites, and how many roles the hard pass then gated out. A WARNING when
+    roles moved and the hard pass gated some out, or when an automatic merge moved over `BIG_MERGE_POSTINGS` postings.
+    Never raises."""
+    try:
+        warn = (done.roles > 0 and done.gated_out > 0) or (by != BY_OWNER and done.postings > BIG_MERGE_POSTINGS)
+        fields = {
+            "keep": str(keep_id)[:8], "away": str(away_id)[:8], "by": by, "roles": str(done.roles),
+            "postings": str(done.postings), "folded": str(done.folded), "sites": str(done.sites),
+            "gated_out": str(done.gated_out),
+            "before": "/".join(str(before[k]) for k in ("roles", "postings", "sites")),
+            "after": "/".join(str(after[k]) for k in ("roles", "postings", "sites"))}
+        logging.getLogger(f"{night_log.LOGGER}.employers").log(
+            logging.WARNING if warn else logging.INFO, night_log.line("employer.merge", **fields))
+    except Exception:  # a log that fails says nothing
+        return
 
 
 async def _repoint(session: AsyncSession, owner: str, keep_id: uuid.UUID, away_id: uuid.UUID) -> None:
@@ -570,9 +589,11 @@ async def _repoint(session: AsyncSession, owner: str, keep_id: uuid.UUID, away_i
         await session.execute(update(Notification).where(
             Notification.owner == owner, Notification.link_kind == LINK, Notification.link_id == away_id)
             .values(link_id=keep_id))
+        # The kind is written into the statement, not bound: only then does it name the partial index of the lines about
+        # an employer (`ix_trail_events_employer_lines`), and the history is not read through.
         await session.execute(update(TrailEvent).where(
-            TrailEvent.owner == owner, TrailEvent.link_kind == LINK, TrailEvent.link_id == away_id)
-            .values(link_id=keep_id))
+            TrailEvent.owner == owner, TrailEvent.link_kind == literal_column(f"'{LINK}'"),
+            TrailEvent.link_id == away_id).values(link_id=keep_id))
     await employer_pairs.forget(session, owner, keep_id, away_id)
 
 

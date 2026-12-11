@@ -18,7 +18,7 @@ from app.jobsearch.work import availability, session_kinds
 from app.jobsearch.work import hours as night
 from app.jobsearch.writing import packets
 from tests.builders import save_documents
-from tests.support import OWNER, fake_go_window, load_profile
+from tests.support import OWNER, fake_open_links, load_profile
 
 
 async def _setup(roles: int = 1) -> list[Opportunity]:
@@ -100,7 +100,7 @@ async def test_with_no_limit_the_asked_packets_seat_is_handed_to_a_writer_sessio
 async def test_a_packet_no_session_began_never_blocks_its_role_go_asks_for_another(js, monkeypatch):
     """Found with the nightly packets, which counted such a packet as the role's failure for the night: it is swept as
     failed after the limit held, no session ever began it (`attempts` 0), and Go simply asks again."""
-    monkeypatch.setattr(apply_go, "go_window", fake_go_window([]))
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links([]))
     (role,) = await _setup()
     async with db.session_factory()() as session:
         for version, hours in ((1, 30), (2, 6)):  # two earlier nights; the usage limit held and no session began them

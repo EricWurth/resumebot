@@ -23,9 +23,6 @@ export default defineConfig({
     },
   },
   build: {
-    // Two pages: the app's shell, and the first tab of the browser jobs' window (browser-window.html: plain words in the app's
-    // look, no script), which the app serves beside the shell (backend/app/web.py) and the browser bridge opens (app/scout/own-chrome.mjs).
-    rollupOptions: { input: { index: "index.html", "browser-window": "browser-window.html" } },
     // The app is served locally, so the biggest chunk (573 kB) is no problem; the default 500 kB warning in the
     // setup build only reads like a failure to someone installing it.
     chunkSizeWarningLimit: 600,
@@ -35,23 +32,26 @@ export default defineConfig({
     globals: true,
     // The package's own tests run with the app's (the package is linked from ../packages/process-view).
     include: ["src/**/*.{test,spec}.{ts,tsx}", "../packages/*/src/**/*.test.{ts,tsx}"],
-    // Two of the package's test files read the BPMN files of the project this package came from (../playbooks/*.bpmn, found by name: check_one_item
-    // and eight more), which this repo does not have: its own processes are in playbooks/jobsearch. They cover the
-    // package's editor and BPMN round trip, which this app does not use (How they work only reads).
+    // Six of the package's test files stay out: they were written against the playbooks of the project this package
+    // came from (steps such as Gw_checker, whole files such as equip_a_skill.bpmn, files with lanes, a pa: namespace, a
+    // default arrow and a meaning on every way out), and this app's own playbooks (jobsearch/ and sites/) do not have
+    // that shape, so they fail on the files, not on the code (checked 2026-12-06: bpmn 20 failing cases, engineParity 5,
+    // fieldRoundTrip 43, BpmnProcessView 7, viewState 7, fileDamage cannot load). specRoundTrip.test.ts runs.
     exclude: [
       ...configDefaults.exclude,
       "../packages/process-view/src/__tests__/bpmn.test.ts",
       "../packages/process-view/src/__tests__/BpmnProcessView.test.tsx",
-      // Five more read that project's playbooks (see app/PROVENANCE.md).
       "../packages/process-view/src/__tests__/engineParity.test.ts",
       "../packages/process-view/src/__tests__/fieldRoundTrip.test.ts",
       "../packages/process-view/src/__tests__/fileDamage.test.ts",
-      "../packages/process-view/src/__tests__/specRoundTrip.test.ts",
       "../packages/process-view/src/__tests__/viewState.test.tsx",
     ],
     // vmThreads reuses one jsdom per worker instead of building it per file
     // (jsdom setup was ~half of the run time); tests stay isolated by VM context.
     pool: "vmThreads",
+    // At most four test workers (the default is one for each core): the whole check runs the page's tests beside the
+    // backend's eight pytest workers, which are its longest side, and vitest took the cores they needed.
+    maxWorkers: 4,
     setupFiles: ["./src/test-setup.ts"],
     // Stylesheets reach tests as empty modules by default; src/visually-hidden.test.ts reads the shared ones.
     css: { include: [/src\/styles\/.*\.css/] },

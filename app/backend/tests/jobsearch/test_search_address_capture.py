@@ -1,5 +1,5 @@
 """The address a typed search leaves in the address bar, kept by the recording as a template for the page's own HTML
-(`recipe_record.capture_page`, `recipe_record.record_by_code`). The browser is scripted: no network, no Chrome, a
+(`recipe_record.capture_page`, `recipe_record.record_by_code`). The browser is scripted: no network, no browser, a
 made-up site on `example.test`."""
 
 import json

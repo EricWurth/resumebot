@@ -14,8 +14,6 @@ from sqlalchemy import select, text
 
 from app import db
 from app.agents import roster
-from app.errors import Busy
-from app.jobsearch.browser import reader as browser_reader
 from app.jobsearch.missions import core as missions
 from app.jobsearch.models import Mission, Opportunity, SearchRun
 from app.jobsearch.research import analysis
@@ -86,7 +84,7 @@ async def test_a_role_taken_and_never_sent_is_handed_over_again_after_its_lease_
         # the session died: after the lease the role is free again, and each take is counted
         for taken, minutes in ((2, 21), (3, 42)):
             again = await analysis.claim_next(session, OWNER, now=first + timedelta(minutes=minutes))
-            assert again is not None and again.analysis["claims"] == taken
+            assert again is not None and again.id == ids["Fabrikam"] and again.analysis["claims"] == taken
         assert await analysis.claim_next(session, OWNER, now=first + timedelta(minutes=63)) is None, "taken 3 times"
         await session.commit()
     assert await _state(ids["Fabrikam"]) == analysis.FAILED, "no session manages to finish it: it is not handed again"
@@ -248,17 +246,6 @@ async def test_the_tool_hands_sessions_that_call_at_the_same_moment_a_role_each(
     handed = [r["role"]["id"] for r in (one, two, three) if r.get("task", 1) is not None]
     assert sorted(handed) == sorted(str(i) for i in ids.values() if i != ids["Hooli"]), "each role to one session"
     assert sum(1 for r in (one, two, three) if r.get("task", 1) is None) == 1, "the third was told to stop"
-
-
-async def test_a_role_whose_session_went_silent_is_handed_to_another_after_its_lease(js):
-    ids = await _in_line("Fabrikam")
-    async with db.session_factory()() as session:
-        taken = await analysis.claim_next(session, OWNER)
-        await session.commit()
-        assert await analysis.claim_next(session, OWNER) is None, "its session has it"
-        assert await analysis.claim_next(session, OWNER, now=taken.analysis_claimed_at + timedelta(minutes=19)) is None
-        again = await analysis.claim_next(session, OWNER, now=taken.analysis_claimed_at + timedelta(minutes=21))
-        assert again.id == ids["Fabrikam"] and again.analysis["claims"] == 2
 
 
 async def test_a_role_that_cannot_be_closed_does_not_keep_the_next_from_its_session(js, monkeypatch, caplog):
@@ -529,36 +516,15 @@ async def test_a_start_report_that_found_the_writer_busy_is_refused_and_sent_aga
     assert (await _claimed_by(held))[0] is None, "the same report, sent again: the earlier start's role is free"
 
 
-async def test_a_start_report_refused_at_its_second_step_keeps_nothing_of_its_first(
-        js, client, scout_token, monkeypatch):
-    held = await _held_by_an_earlier_start()
-    report = {**START_REPORT, "browser_mode": "profile"}
-
-    async def busy(*_args):
-        raise Busy("another runner is checking which browser the jobs use; nothing was changed")
-
-    with monkeypatch.context() as patched:
-        patched.setattr(browser_reader, "browser_mode_seen", busy)
-        refused = await client.post("/api/v1/agent/heartbeat", json=report, headers=scout_token)
-    assert refused.status_code == 503
-    assert (await _claimed_by(held))[0] is not None, "the roles freed in the first step were not saved"
-    again = await client.post("/api/v1/agent/heartbeat", json=report, headers=scout_token)
-    assert again.status_code == 200
-    assert (await _claimed_by(held))[0] is None, "the report sent again does both steps"
-
-
 async def test_a_start_report_whose_steps_fail_some_other_way_is_still_answered_and_the_failures_logged(
         js, client, scout_token, monkeypatch, caplog):
     async def broken(*_args):
         raise RuntimeError("made up")
 
     monkeypatch.setattr(analysis, "release_runner", broken)
-    monkeypatch.setattr(browser_reader, "browser_mode_seen", broken)
-    sent = await client.post("/api/v1/agent/heartbeat", json={**START_REPORT, "browser_mode": "profile"},
-                             headers=scout_token)
+    sent = await client.post("/api/v1/agent/heartbeat", json=START_REPORT, headers=scout_token)
     assert sent.status_code == 200 and sent.json() == {"ok": True, "stop": False}
     assert "couldn't release the roles runner analysis-1 had" in caplog.text
-    assert "couldn't note which Chrome the browser jobs use" in caplog.text
 
 
 async def test_the_tool_takes_the_session_and_runner_a_call_names_in_its_headers(js, scout_token, monkeypatch):
@@ -634,3 +600,31 @@ async def test_a_take_next_whose_only_role_is_on_a_site_in_use_still_waits_and_t
         assert await analysis.claim_next(session, OWNER) is None, "Initech is on Exboard, in use: it waits"
         await session.commit()
     assert not _locks(transactions.timeline)
+
+
+async def test_a_higher_number_put_in_line_later_is_claimed_before_an_older_lower_one(js):
+    """The analyst's line goes by the stored number before the time of the ask (docs/PRD.md 24.15b)."""
+    ids = await _in_line("Fabrikam", "Initech")
+    async with db.session_factory()() as session:
+        old, late = await session.get(Opportunity, ids["Fabrikam"]), await session.get(Opportunity, ids["Initech"])
+        old.analysis_asked_at, late.analysis_asked_at = datetime.now(UTC) - timedelta(hours=5), datetime.now(UTC)
+        old.queue_points, late.queue_points = 40, 90
+        await session.commit()
+    async with db.session_factory()() as session:
+        taken = await analysis.claim_next(session, OWNER)
+        assert taken is not None and taken.id == ids["Initech"]
+        await session.commit()
+
+
+async def test_a_role_the_owner_asked_for_is_claimed_before_a_higher_number(js):
+    """The owner's asks come first, whatever the stored number (docs/PRD.md 24.15b)."""
+    ids = await _in_line("Fabrikam", "Initech")
+    async with db.session_factory()() as session:
+        asked, high = await session.get(Opportunity, ids["Fabrikam"]), await session.get(Opportunity, ids["Initech"])
+        asked.analysis = {**(asked.analysis or {}), analysis.ASKED_BY: analysis.ASKED_BY_OWNER}
+        asked.queue_points, high.queue_points = 10, 95
+        await session.commit()
+    async with db.session_factory()() as session:
+        taken = await analysis.claim_next(session, OWNER)
+        assert taken is not None and taken.id == ids["Fabrikam"]
+        await session.commit()

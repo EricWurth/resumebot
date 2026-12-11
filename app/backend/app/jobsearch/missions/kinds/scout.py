@@ -23,7 +23,7 @@ from app.jobsearch.missions import boards_night, record
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.missions.kinds.base import Kind, Seed, Start, by_words, finish, is_limit, limit
 from app.jobsearch.missions.record import SCOUT, STOPS, Woken
-from app.jobsearch.models import Mission, MissionRun, Opportunity, SearchRun
+from app.jobsearch.models import Employer, Mission, MissionRun, Opportunity, SearchRun
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
 from app.jobsearch.work import availability
@@ -54,27 +54,39 @@ async def _search(session: AsyncSession, owner: str, focus: str | None, by: str)
                                  focus=focus or None)
 
 
+async def _nothing_to_search(session: AsyncSession, owner: str) -> bool:
+    """No employer waits for a job board and no read is adding postings, whose employers may be new: a session now
+    would have nothing to do (`_nothing_more` ends a night at the same test). Gates the schedule's and the pool's
+    starts, never the owner's own (deep review 2, item 76)."""
+    return (not await door_tools.boards_waiting(session, owner, None)
+            and not await boards_night.being_read(session, owner))
+
+
 async def start_search(session: AsyncSession, owner: str, *, by: str) -> SearchRun:
     """Start a search round the way the Scout mission does: its focus, Claude's usage limit, one at a time. With no
     mission row the round is the owner's plain one. Raises `run.RunError` when it cannot start."""
     mission = await session.scalar(select(Mission).where(Mission.owner == owner, Mission.key == SCOUT))
     if mission is None:
         return await run.start_round(session, owner, started_by="manual")
+    if by == "pool" and await _nothing_to_search(session, owner):
+        raise run.RunError("no employer waits for its job board to be found")
     return await _search(session, owner, mission.settings.get("focus"), by)
 
 
-async def start_sites(session: AsyncSession, owner: str) -> list[str]:
+async def start_sites(session: AsyncSession, owner: str, *, scheduled: bool = False) -> list[str]:
     """The night's one chance for a site to get a project (docs/PRD.md 29.1): each site the owner switched on that never
     had one, or whose last project ended with no skill and was switched on again since, up to the owner's sites to
     learn a night (`Settings.site_projects_per_night`; the sites switched on longest ago first, the rest wait for the
-    next night). A switch starts nothing; this does, inside the scout mission only. A site whose employer is on a job
+    next night; then, within the same number, the employers a waiting role depends on, PRD 32.3e). A switch starts
+    nothing; this does, inside the scout mission only. A site whose employer is on a job
     system the server has no reader for goes to the owner's browser first (`read_probe.hand_no_reader`, as the night's
     read does): its project could not succeed and would take a slot from one that can. Returns the new projects' ids;
     the caller wakes the scout for them after its commit."""
     await read_probe.hand_no_reader(session, owner)
     per_night = (await profile_store.current(session, owner)).settings.site_projects_per_night
     made = await autostart.ensure_projects(
-        session, owner, limit=None if limits.unlimited(per_night) else per_night, by_switch=True)
+        session, owner, limit=None if limits.unlimited(per_night) else per_night, by_switch=True, scheduled=scheduled,
+        waiting=True)
     return [str(p.id) for p in made]
 
 
@@ -104,19 +116,26 @@ def _work_ended(started: dict) -> datetime | None:
         return None
 
 
-def _matches_words(started: dict) -> str:
-    """"12 of 20 matches" while a number of matches is wanted and short of it, else "12 matches"."""
-    done, target = int(started.get("done") or 0), int(started.get("target") or 0)
-    if 0 < target and done < target:
-        return f"{done} of {target} matches"
-    return f"{done} {'match' if done == 1 else 'matches'}"
+def _employers_words(count: int) -> str:
+    return f"{count} employer{'' if count == 1 else 's'}"
 
 
-def _reached(started: dict) -> str:
-    """What a scout night produced, for its summary: "Reached 12 matches in 3 searches (31 new roles kept)"."""
-    searches, kept = len(started.get("search_runs", [])), int(started.get("kept") or 0)
-    return (f"Reached {_matches_words(started)} in {searches} {'search' if searches == 1 else 'searches'} "
-            f"({kept} new {'role' if kept == 1 else 'roles'} kept)")
+async def _reached(session: AsyncSession, entry: MissionRun) -> str:
+    """What a scout night produced, for its summary (the owner, 2026-11-28; the diagnosis's F7): the scout finds job
+    boards, not roles, so the night says how many employers it was handed to find a board for and how many of them it
+    answered: "Handed over 12 employers to find job boards for, 9 answered, in 3 searches"."""
+    started = entry.started or {}
+    searches = len(started.get("search_runs", []))
+    handed = int(await session.scalar(select(func.count()).select_from(Employer).where(
+        Employer.owner == entry.owner,
+        Employer.sources[door_tools.OFFERED]["night"].as_string() == str(entry.id))) or 0)
+    answered = int(await session.scalar(select(func.count()).select_from(Employer).where(
+        Employer.owner == entry.owner, Employer.sources[door_tools.OFFERED]["night"].as_string() == str(entry.id),
+        Employer.sources[door_tools.ASKED]["at"].as_string() >= door_tools.utc_instant(entry.started_at))) or 0)
+    where = f"in {searches} {'search' if searches == 1 else 'searches'}"
+    if not handed:
+        return f"Handed over no employers to find job boards for, {where}"
+    return f"Handed over {_employers_words(handed)} to find job boards for, {answered} answered, {where}"
 
 
 async def _stalled(session: AsyncSession, owner: str, started: dict, waiting: list[str]) -> bool:
@@ -172,11 +191,17 @@ class ScoutBoards(Kind):
         return f"{f'{said}, or ' if said else ''}every site searched{by_words(settings)}"
 
     async def start(self, session: AsyncSession, owner: str, mission: Mission, by: str) -> Start:
-        sites = await start_sites(session, owner)
+        sites = await start_sites(session, owner, scheduled=by == "schedule")
+        if by == "schedule" and await _nothing_to_search(session, owner):
+            # The owner's own ask still starts one (deep review 2, item 76).
+            return Start("skipped", "No search: no employer waits for its job board to be found."
+                         + _sites_words(len(sites)), {"site_projects": sites})
         try:
             search = await _search(session, owner, mission.settings.get("focus"), by)
         except run.RunError as exc:
-            return Start("skipped", f"No search: {exc}.{_sites_words(len(sites))}", {"site_projects": sites})
+            # A search already running is not the day's run: the schedule starts again in its next ticked hour.
+            state = {"site_projects": sites, **({"search_running": True} if isinstance(exc, run.SearchRunning) else {})}
+            return Start("skipped", f"No search: {exc}.{_sites_words(len(sites))}", state)
         target = int(mission.settings.get("keep_target") or self.defaults["keep_target"])
         goal = "" if limits.unlimited(target) else f" (to reach {target} matches)"
         return Start("running", f"Started a search{goal}.{_sites_words(len(sites))}", {
@@ -186,25 +211,16 @@ class ScoutBoards(Kind):
 
     async def hold(self, session: AsyncSession, owner: str, mission: Mission, now: datetime,
                    due_at: datetime) -> Literal["wait", "skip"] | None:
-        """Whether a scout night that is due waits for Claude's usage limit, as a catch-up holds it: the limit lifts
-        before the night's finish time, so the night starts when it lifts (it stays due; a search started into the limit
-        would only sit with no session until the stuck sweep closed it as failed, ending the night). A limit that
-        outlasts the finish time is not waited for: the night is skipped and says why (`_search`), as one that could
-        not start always is.
+        """Whether a scout run that is due waits for Claude's usage limit, as a catch-up holds it: the limit lifts
+        before the run's finish time, so it starts when it lifts (it stays due; a search started into the limit would
+        only sit with no session until the stuck sweep closed it as failed). A limit that outlasts the finish time is
+        not waited for: the run is skipped and says why (`_search`), as one that could not start always is.
 
-        A night found due after its time has passed (the computer slept through its start) is skipped, as Go's
-        morning is: when the finish time has gone by, or it is outside the owner's off hours, nobody would work the
-        round it started, and the stuck sweep would close it as failed and hold Run now for two hours."""
-        end = night.finish_moment(due_at, mission.settings.get("finish_by"))
-        profile = await profile_store.current(session, owner)
-        if end is not None and now >= end:
-            return "skip"
-        if mission.schedule.get("kind") == "daily" and not night.in_off_hours(profile.settings, now):
-            # A night on a daily slot found outside the owner's window (an "every N hours" schedule has no slot of its
-            # own: the pool's window holds its work). Before the window opens it waits for it (a window later than the
-            # slot); one that will not open before the finish time gives the night up.
-            opens = night.next_off_hours_start(profile.settings, now)
-            return "wait" if end is None or opens < end else "skip"
+        Whether the clock reads a ticked hour of the scout's grid is the pass's own gate (`core.waits_for_its_hours`:
+        a mission outside its hours waits there, writing nothing, so the slot is never lost), so a run that is due is
+        found in a ticked hour; its finish time is counted from that start (the earlier of it and the block's end,
+        `core.advance`)."""
+        end = night.finish_moment(now, mission.settings.get("finish_by"))
         lifts = await availability.limit_until(session, owner, now=now)
         if lifts is None:
             return None
@@ -249,9 +265,10 @@ class ScoutBoards(Kind):
             if waiting and not (0 < target <= found) and not await _stalled(session, entry.owner, started, waiting):
                 return
             why = (search.summary or "it failed").rstrip(". ")
-            record.end(entry, "done", f"{_reached(started)}; the last search failed: {why}.", at=search.ended_at)
+            reached = await _reached(session, entry)
+            record.end(entry, "done", f"{reached}; the last search failed: {why}.", at=search.ended_at)
         elif target > 0 and found >= target:
-            record.end(entry, "done", f"{_reached(started)}.", "target", at=search.ended_at)
+            record.end(entry, "done", f"{await _reached(session, entry)}.", "target", at=search.ended_at)
 
     async def tend(self, session: AsyncSession, owner: str, mission: Mission, entry: MissionRun, peak: bool,
                    now: datetime) -> Woken:
@@ -261,24 +278,25 @@ class ScoutBoards(Kind):
             return []
         most = int(mission.settings.get("max_sessions") or 1)
         if not limits.unlimited(most) and len(started.get("search_runs", [])) >= most:
-            record.end(entry, "done", f"{_reached(started)}.", "cap", at=_work_ended(started))
+            record.end(entry, "done", f"{await _reached(session, entry)}.", "cap", at=_work_ended(started))
             return []
         if peak:
-            record.end(entry, "done", f"{_reached(started)}.", "peak", at=_work_ended(started))
+            record.end(entry, "done", f"{await _reached(session, entry)}.", "peak", at=_work_ended(started))
             return []
         waiting = await door_tools.boards_waiting(session, owner, entry.id)
         over = await _nothing_more(session, owner, entry, waiting)
         if over == WAIT:
             return []
         if over:
-            record.end(entry, "done", f"{_reached(started)}.", over, at=_work_ended(started))
+            record.end(entry, "done", f"{await _reached(session, entry)}.", over, at=_work_ended(started))
             return []
         if await availability.limit_until(session, owner, now=now) is not None:
             return []  # the next search waits for Claude's usage limit; the finish time still ends the night
         try:
             search = await _search(session, owner, mission.settings.get("focus"), entry.started_by)
         except run.RunError as exc:
-            record.end(entry, "done", f"{_reached(started)}; no more searches: {exc}.", at=_work_ended(started))
+            reached = await _reached(session, entry)
+            record.end(entry, "done", f"{reached}; no more searches: {exc}.", at=_work_ended(started))
             return []
         entry.started = {**started, "between": False, "search_run": str(search.id),
                          "search_runs": [*started["search_runs"], str(search.id)],
@@ -301,7 +319,7 @@ class ScoutBoards(Kind):
         await self.settle(session, entry)  # counts the search that was wound down (and may close the run as failed)
         await session.flush()
         if entry.outcome == "running":
-            record.end(entry, "done", f"{_reached(entry.started or {})}.{note}", stop)
+            record.end(entry, "done", f"{await _reached(session, entry)}.{note}", stop)
         return True
 
     async def strays(self, session: AsyncSession, owner: str, stop: Literal["finish", "usage"], note: str = "") -> None:

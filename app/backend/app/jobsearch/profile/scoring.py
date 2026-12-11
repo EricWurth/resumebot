@@ -5,8 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from app.jobsearch.profile import gate_words
-from app.jobsearch.profile.base import SECTIONS, FactOp, Note, Part, SectionId
+from app.jobsearch.profile import gate_words, scoring_switches
+from app.jobsearch.profile.base import SECTIONS, FactOp, Part, SectionId, drop_gone_fields
 
 # --- scoring: how good a fit ----------------------------------------------------------------------------------------
 
@@ -32,9 +32,14 @@ class Ask(Part):
     facts. Mechanisms: `fact`/`op`/`value` (an employer fact the record holds, docs/PRD.md 21.4), `days`/`above` (a
     posting's age: older than so many days, or with `above` false within the last so many, docs/PRD.md 30.6),
     `amount`/`above` (a pay tier on the likely ask) and `from_classes` (the analyst's classes of the required items,
-    docs/PRD.md 25.5). An ask has no switch of its own: its section has one (`Scoring.sections_off`)."""
+    docs/PRD.md 25.5). An ask has its own tick, `on` (the owner, 2026-11-17/18: one checklist, each row ticked): off, it
+    counts for nothing (no points and no possible points) and stays on the page. Its section's switch
+    (`Scoring.sections_off`) is still read: a document that names an off section loads as that section's rows unticked
+    (`scoring_switches.fold`, and migration 0173 wrote the stored ones)."""
 
     section: SectionId = "description"
+    #: The row's tick. A document saved before it reads as on, as it always counted.
+    on: bool = True
     says: str
     #: The owner's Verify line (the owner, 2026-10-14): exactly how to check this ask against a posting, so the same
     #: posting gets the same answer every time. The reader is sent it and applies it exactly: met only when the posting
@@ -167,6 +172,9 @@ class Group(Part):
 
     kind: GroupKind
     section: SectionId = "description"
+    #: The row's tick (one for the whole row; its statements have none of their own). A document saved before it reads
+    #: as on.
+    on: bool = True
     roles: list[str] = []
     points: int = 0
     members: list[Ask]
@@ -286,6 +294,10 @@ class RequirementsGrade(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     on: bool = False
+    #: The ticks of the two rows of the checklist (the owner, 2026-11-17/18): the required items and the preferred items
+    #: each count when the setting is on and their own tick is. A document saved before them reads as on for both.
+    required_on: bool = True
+    preferred_on: bool = True
     required_proven: int
     required_transferable: int
     required_unproven: int
@@ -347,9 +359,6 @@ class Scoring(BaseModel):
     #: One role's own switches, by the role's id; a role with every part on has no entry.
     by_role: dict[str, RoleSwitches] = {}
     old_scale: OldScale | None = None
-    #: Anything from an older scoring that no field holds now (the base levels, the order of work), kept word for word
-    #: until the owner turns it into asks.
-    notes: list[Note] = []
     #: The built-in asks (an `Ask.derived`) this scoring has been given, by kind. A built-in ask is made once, for a
     #: scoring that has never had it; one that was given it and lacks it had it removed by the owner, and it is not made
     #: again. Only a scoring saved before built-in asks existed has no record, and it is given the ask when it is read.
@@ -359,6 +368,19 @@ class Scoring(BaseModel):
     #: graded required items; the rest is the share of the owner's other asks it earned. A saved version without it
     #: reads as `MATCH_WEIGHT_DEFAULT`.
     match_weight: float = Field(default=MATCH_WEIGHT_DEFAULT, ge=0, le=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_gone(cls, data):
+        """A stored version may still hold `notes`, which no longer exist: read past, left out by the next save."""
+        return drop_gone_fields(data)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _switches_onto_rows(cls, data):
+        """A section switch that is off is read as the rows of that section unticked (`scoring_switches.fold`), so a
+        document stored with switches, a restored one and a save from an old page all load as ticks."""
+        return scoring_switches.fold(data)
 
     @field_validator("sections_off")
     @classmethod
@@ -397,11 +419,13 @@ class Scoring(BaseModel):
     def item_on(self, item: "Item", target_role: str | None = None) -> bool:
         """Whether an ask's or a group's part is on for a role with this target role: the role's own switches for an
         item that names roles, All's for one that names none."""
-        return self.section_on(item.section, target_role if item.roles else None)
+        return item.on and self.section_on(item.section, target_role if item.roles else None)
 
     def item_on_anywhere(self, item: "Item") -> bool:
         """Whether an ask or a group counts for anyone: its part is on in All's switches (it names no role), or in the
-        switches of any role it names."""
+        switches of any role it names, and the row itself is ticked."""
+        if not item.on:
+            return False
         if not item.roles:
             return self.section_on(item.section)
         return any(self.section_on(item.section, r) for r in item.roles)
@@ -415,15 +439,17 @@ class Scoring(BaseModel):
         return self.item_on_anywhere(ask)
 
     def grades_required(self) -> bool:
-        """Whether the app grades a role's required items: "grade the requirements for me" is on and Qualifications, the
-        part the required items belong to, is on (in All's switches: the row names no role)."""
+        """Whether the app grades a role's required items: "grade the requirements for me" is on, its Required items
+        row is ticked and Qualifications, the part the required items belong to, is on (in All's switches: the row
+        names no role)."""
         grade = self.grade_requirements
-        return grade is not None and grade.on and self.section_on("qualifications")
+        return grade is not None and grade.on and grade.required_on and self.section_on("qualifications")
 
     def grades_preferred(self) -> bool:
-        """Whether the app grades a role's preferred items: the setting is on and Preferred is on."""
+        """Whether the app grades a role's preferred items: the setting is on, its Preferred items row is ticked and
+        Preferred is on."""
         grade = self.grade_requirements
-        return grade is not None and grade.on and self.section_on("preferred")
+        return grade is not None and grade.on and grade.preferred_on and self.section_on("preferred")
 
     @model_validator(mode="after")
     def _built_in(self):

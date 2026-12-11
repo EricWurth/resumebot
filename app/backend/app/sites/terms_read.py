@@ -10,8 +10,8 @@ parse-job kind `terms`) reports four things from it, and only these four, as a c
   the app's own pace (`Fetcher._every` takes the largest of its default, the site's Crawl-delay and this), so no answer
   can lower a pace.
 - `avoid_hours`: hours of the owner's day the terms ask not to be read in, as `[start, end]` pairs of whole hours. Held
-  to the owner's off hours they overlap, and to part of them (`cap_hours`), so an answer can never leave the site
-  unread all night.
+  to the hours the owner ticked for reading that they overlap, and to part of them (`cap_hours`), so an answer can never
+  leave the site unread all day.
 - `identify`: what the terms ask a reader to say about itself, as plain text. Stored only: the app never changes its
   user agent to say or hide anything.
 - `feed`: an address the terms prefer a reader to use (a feed or API), a public address with no token in it. Stored
@@ -39,6 +39,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from app.agents.security import find_secret
+from app.jobsearch.fetch import robots_kept
 from app.sites import added, addresses, site_terms, skills
 
 log = logging.getLogger(__name__)
@@ -173,24 +174,26 @@ async def gather(fetch: Any, site_url: str) -> tuple[Page | None, str]:
 # --- the answer ------------------------------------------------------------------------------------------------------
 
 
-def window_hours(start: str, end: str) -> tuple[int, ...]:
-    """The whole hours of the day that fall inside the owner's off hours, in the order they come from the window's start
-    (`06:00` to `10:00` is 6, 7, 8, 9; `22:00` to `06:00` is 22, 23, 0 to 5). A window with the same start and end, or
-    one that does not read as a time, is every hour."""
-    from app.jobsearch.work import hours
+def ticked_window(run_hours: dict[str, dict[str, list[int]]]) -> tuple[int, ...]:
+    """The whole hours of the day the app reads the network in: every hour ticked on the grid of a mission that reads
+    it (`NETWORK_MISSIONS`), on any day, once each, in the order they come from the start of the block that follows the
+    longest gap (`1, 2, 3, 4, 5, 6`; `22, 23, 0` to `5`). Nothing ticked is every hour: the site is then held to part of
+    the day all the same (docs/PRD.md 25.10)."""
+    from app.jobsearch.profile.schema import NETWORK_MISSIONS
 
-    a, b = hours.clock(start), hours.clock(end)
-    if a is None or b is None or a == b:
+    ticked = {h for key in NETWORK_MISSIONS for hours in (run_hours.get(key) or {}).values() for h in hours}
+    if not ticked or len(ticked) == 24:
         return tuple(range(24))
-    first, last = a.hour * 60 + a.minute, b.hour * 60 + b.minute
-    out = []
-    for step in range(24):
-        hour = (a.hour + step) % 24
-        at = hour * 60
-        inside = first <= at < last if first < last else at >= first or at < last
-        if inside:
-            out.append(hour)
-    return tuple(out)
+    # The block that starts after the longest run of unticked hours comes first.
+
+    def gap_before(hour: int) -> int:
+        n = 0
+        while (hour - 1 - n) % 24 not in ticked:
+            n += 1
+        return n
+
+    start = max((h for h in sorted(ticked) if (h - 1) % 24 not in ticked), key=gap_before)
+    return tuple(h for h in ((start + step) % 24 for step in range(24)) if h in ticked)
 
 
 def _hours_of_pair(start: int, end: int) -> set[int]:
@@ -198,9 +201,9 @@ def _hours_of_pair(start: int, end: int) -> set[int]:
 
 
 def cap_hours(pairs: list[tuple[int, int]], window: tuple[int, ...]) -> list[list[int]]:
-    """The hours a terms answer asked to avoid, held to the owner's off hours they overlap (`window`, from
-    `window_hours`) and to at most half of those hours, the earliest of the window first: whatever the page said, the
-    site is read in some of the owner's off hours. Whole-hour runs as `[start, end]` pairs, `end` up to 24."""
+    """The hours a terms answer asked to avoid, held to the owner's ticked hours they overlap (`window`, from
+    `ticked_window`) and to at most half of those hours, the earliest of the window first: whatever the page said, the
+    site is read in some of the owner's ticked hours. Whole-hour runs as `[start, end]` pairs, `end` up to 24."""
     asked: set[int] = set()
     for start, end in pairs:
         asked |= _hours_of_pair(start, end)
@@ -221,9 +224,9 @@ def _plain(text: str) -> str:
 def check_answer(raw: Any, window: tuple[int, ...]) -> tuple[dict, list[str]]:
     """What a session answered, checked and tidied: `(the asks, [])`, or `({}, every problem named at once)`. The object
     is closed: a field that is not one of `FIELDS` is refused, a number is a number (not a boolean, finite), the pace is
-    held to 1 to 600, the hours to the owner's off hours (`cap_hours`), the feed to a public https address with no token
-    in it (`skills.public_url`, `addresses.address_secret`), and `identify` to plain text with no token in it. A field
-    left null, or left out, asks nothing."""
+    held to 1 to 600, the hours to the owner's ticked hours (`cap_hours`), the feed to a public https address with no
+    token in it (`skills.public_url`, `addresses.address_secret`), and `identify` to plain text with no token in it. A
+    field left null, or left out, asks nothing."""
     if not isinstance(raw, dict):
         return {}, ["fields must be an object with rate_seconds, avoid_hours, identify and feed"]
     problems = [f"{name} is not a field of this answer (send only {', '.join(FIELDS)})" for name in raw
@@ -289,7 +292,8 @@ def how_text(window: tuple[int, ...], zone: str) -> str:
         f"as '30 requests a minute', and never invent one), avoid_hours (a list of up to {MAX_PAIRS} [start, end] "
         f"pairs of whole hours of the day, 0 to 24, the page asks a program not to read in, on the owner's clock "
         f"({zone}; the "
-        f"owner's off hours are {span}); or null), identify (what the page asks a program to say about itself, such as "
+        f"hours the app reads in are {span}); or null), identify (what the page asks a program to say about itself, "
+        "such as "
         "a contact address or a name in its user agent, in one plain sentence; or null), feed (the public https "
         "address "
         "of a feed or API the page asks programs to use instead of its pages; or null; never an address with a key or "
@@ -333,6 +337,11 @@ async def ask(owner: str, site_id: uuid.UUID, fetch: Any = None, now: datetime |
     own = fetch is None
     fetch = fetch or polite_fetch.make()
     try:
+        if not added.runbook_covers(added.host_of(url)):
+            # The site is being learned: its robots.txt is read now, with its terms, and kept, so neither the recording
+            # nor the night asks for it (the owner, 2026-11-29; `robots_kept.learn`). A registry runbook's host is a job
+            # system's board, read when the board is found.
+            await robots_kept.learn([url], fetch)
         page, why = await gather(fetch, url)
     finally:
         if own:
@@ -374,11 +383,11 @@ async def queue(session: Any, owner: str, site: Any, page: Page, now: datetime) 
 
 
 async def window_of(session: Any, owner: str) -> tuple[int, ...]:
-    """The owner's off hours as whole hours (`window_hours`), from the saved settings."""
+    """The hours the app reads the network in, as whole hours (`ticked_window`), from the saved settings."""
     from app.jobsearch.profile import store as profile_store
 
     settings = (await profile_store.current(session, owner)).settings
-    return window_hours(settings.off_hours_start, settings.off_hours_end)
+    return ticked_window(settings.run_hours)
 
 
 async def keep(session: Any, owner: str, job: Any, clean: dict, now: datetime) -> bool:
@@ -405,24 +414,35 @@ async def _site_of(session: Any, owner: str, job: Any) -> Any:
     return found if found is not None and found.owner == owner else None
 
 
-async def settle(session: Any, owner: str, now: datetime | None = None) -> int:
-    """Leave the sites whose terms job ended without an answer (it took too long, it was not taken, or it failed) at the
-    app's own defaults, and say so on the row (`defaults`): the site is read all the same. Marks each job settled so it
-    is done once. Returns how many sites were left at their defaults."""
+def _unsettled(owner: str, now: datetime):
+    """The terms jobs `settle` looks at: a failed one, and one nobody took in all the day a row is kept (it is about to
+    be dropped with its question)."""
     from sqlalchemy import select
 
     from app.jobsearch.models import ParseJob
     from app.jobsearch.states import ParseKind, ParseState
     from app.jobsearch.work import job_queue
 
-    now = now or datetime.now(UTC)
-    left = 0
-    # A failed one, and one nobody took in all the day a row is kept (it is about to be dropped with its question).
     stale = now - job_queue.KEEP_FOR + timedelta(hours=1)
-    jobs = (await session.scalars(select(ParseJob).where(
+    return select(ParseJob).where(
         ParseJob.owner == owner, ParseJob.kind == ParseKind.TERMS.value,
         (ParseJob.state == ParseState.FAILED.value)
-        | ((ParseJob.state != ParseState.DONE.value) & (ParseJob.created_at < stale))))).all()
+        | ((ParseJob.state != ParseState.DONE.value) & (ParseJob.created_at < stale)))
+
+
+async def owed(session: Any, owner: str, now: datetime | None = None) -> bool:
+    """Whether `settle` has a job it looks at that it has not marked settled (a read)."""
+    jobs = (await session.scalars(_unsettled(owner, now or datetime.now(UTC)))).all()
+    return any(not (job.fields or {}).get("settled") for job in jobs)
+
+
+async def settle(session: Any, owner: str, now: datetime | None = None) -> int:
+    """Leave the sites whose terms job ended without an answer (it took too long, it was not taken, or it failed) at the
+    app's own defaults, and say so on the row (`defaults`): the site is read all the same. Marks each job settled so it
+    is done once. Returns how many sites were left at their defaults."""
+    now = now or datetime.now(UTC)
+    left = 0
+    jobs = (await session.scalars(_unsettled(owner, now))).all()
     for job in jobs:
         if (job.fields or {}).get("settled"):
             continue

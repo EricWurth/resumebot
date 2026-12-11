@@ -46,3 +46,6 @@ blocks:
     field: education
     degree: {bold: true}
     school_prefix: ", "
+  # The standard lines for the sentences planted in the posting (docs/PRD.md 43.11): made by code, one line each, the
+  # last lines of the resume. A resume with none draws nothing here.
+  - {kind: paragraphs, field: footer, size: 9, italic: true, before: 6, after: 0}

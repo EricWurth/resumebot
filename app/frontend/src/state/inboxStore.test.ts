@@ -160,4 +160,50 @@ describe("the inbox store", () => {
     expect(close).toHaveBeenCalled();
     expect(store.getState().status).toBe("ready");
   });
+  it("a refused Done puts back only its own task and keeps what the stream added meanwhile", async () => {
+    let refuse: (e: Error) => void = () => {};
+    const taskDone = vi.fn(() => new Promise<Task>((_, no) => (refuse = no)));
+    const { store, push } = await started({ taskDone }, { mine: [task("a"), task("b")] });
+    const pending = store.done(task("a"));
+    push("task", task("c"));
+    refuse(new ApiError("too large", 413));
+    expect(await pending).toBe(false);
+    expect(store.getState().mine.map((t) => t.id).sort()).toEqual(["a", "b", "c"]);
+    expect(needsYou(store.getState())).toBe(3);
+    expect(store.getState().done).toEqual([]);
+  });
+
+  it("a refused Mark all read keeps a notification the stream added meanwhile and counts right", async () => {
+    let refuse: (e: Error) => void = () => {};
+    const readAllNotifications = vi.fn(() => new Promise<{ changed: number }>((_, no) => (refuse = no)));
+    const { store, push } = await started({ readAllNotifications }, { notes: [note("n1"), note("n2")], unread: 2 });
+    const pending = store.readAll();
+    push("notification", { ...note("n3"), was_read: null });
+    refuse(new Error("down"));
+    expect(await pending).toBe(false);
+    const s = store.getState();
+    expect(s.notifications.map((n) => n.id).sort()).toEqual(["n1", "n2", "n3"]);
+    expect(s.notifications.every((n) => n.read_at === null)).toBe(true);
+    expect(s.unread).toBe(3);
+  });
+
+  it("drops a Show earlier page that lands after the first page was read again", async () => {
+    const rec = (title: string, at: string) => ({ at, title, decision: "Yes", decided_by: "You", why: null, link: null });
+    let release: (v: unknown) => void = () => {};
+    const history = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [rec("One", "2026-10-22T08:00:00Z")], next_before: "c1" })
+      .mockImplementationOnce(() => new Promise((r) => (release = r)))
+      .mockResolvedValueOnce({ items: [rec("Fresh", "2026-10-23T08:00:00Z")], next_before: "c-fresh" });
+    const { store } = await started({ inboxHistory: history });
+    await store.loadPast();
+    const earlier = store.loadEarlier();
+    await store.loadPast();
+    release({ items: [rec("Old page", "2026-10-01T08:00:00Z")], next_before: null });
+    await earlier;
+    const past = store.getState().past;
+    expect(past.items.map((r) => r.title)).toEqual(["Fresh"]);
+    expect(past.next).toBe("c-fresh");
+    expect(past.loadingMore).toBe(false);
+  });
 });

@@ -23,6 +23,7 @@ engine was down, is answered. Facts older than a day are forgotten by the hour t
 import asyncio
 import json
 import logging
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
@@ -32,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db, notice
 from app.jobsearch import facts
+from app.jobsearch.fetch import robots_kept
 from app.jobsearch.work import engine_calls
 from app.jobsearch.work.queue import topics
 
@@ -66,6 +68,33 @@ async def run_here(session: AsyncSession, owner: str, name: str, args: dict[str,
     result = await _asks[name](session, owner, args)
     await session.commit()
     return json.loads(json.dumps(result))
+
+
+#: What `run_apart` began and has not finished (a task is only weakly held by the loop), so `settled` can wait for it.
+_apart: set[asyncio.Task] = set()
+
+
+def run_apart(owner: str, name: str, args: dict[str, Any]) -> None:
+    """The one-program run of an ask nobody waits for (`engine_calls.ask` with no wait): the function runs as a task of
+    its own, in a session of its own, so the request that asked answers at once. A failure is logged and loses nothing
+    the ask wrote (the caller's work is saved before it)."""
+
+    async def run() -> None:
+        try:
+            async with db.session_factory()() as session:
+                await run_here(session, owner, name, args)
+        except Exception:
+            log.warning("engine ask %s failed when run apart", name, exc_info=True)
+
+    task = asyncio.get_running_loop().create_task(run())
+    _apart.add(task)
+    task.add_done_callback(_apart.discard)
+
+
+async def settled() -> None:
+    """Wait for the asks `run_apart` began (a test, a stop)."""
+    while _apart:
+        await asyncio.gather(*list(_apart), return_exceptions=True)
 
 
 async def unanswered(owner: str, keys: Iterable[str], now: datetime) -> list[tuple[str, dict[str, Any]]]:
@@ -111,6 +140,30 @@ _answering: set[str] = set()
 SLOTS = 2
 
 
+def _clock() -> float:
+    return time.monotonic()
+
+
+def _today():
+    from app.jobsearch.work import hours  # late: `hours` reads the profile
+
+    return hours.day_of()
+
+
+def _time_it(name: str, seconds: float) -> None:
+    """Tally how long an ask took the engine (G15, docs/PRD.md 50.5): `ask:<name>:n`, `:seconds`, and the day's longest
+    `:max_s`. Never raises: a count that fails says nothing."""
+    try:
+        from app.jobsearch.work import day_tally
+
+        day = _today()
+        day_tally.add(day, f"ask:{name}:n")
+        day_tally.add(day, f"ask:{name}:seconds", seconds)
+        day_tally.top(day, f"ask:{name}:max_s", seconds)
+    except Exception:
+        log.debug("engine ask timing failed", exc_info=True)
+
+
 async def answer(owner: str, ask_id: str, ask: dict[str, Any]) -> None:
     """Run the function of the ask, save its return value as `answer:<id>` in the same transaction, commit, then tell
     the page. Raises `LookupError` when nothing is registered under the ask's name. An ask this process is answering
@@ -124,7 +177,9 @@ async def answer(owner: str, ask_id: str, ask: dict[str, Any]) -> None:
     _answering.add(ask_id)
     try:
         async with db.session_factory()() as session:
+            began = _clock()
             result = await fn(session, owner, ask.get("args") or {})
+            _time_it(name, _clock() - began)
             await facts.put(session, owner, f"answer:{ask_id}", json.dumps(result))
             await session.commit()
     finally:
@@ -185,15 +240,79 @@ register("profile.after_save", _profile_after_save)
 # the function, so loading this file loads none of them.
 
 
+async def schedule_open(session: AsyncSession, owner: str) -> bool:
+    """Whether a site the owner added or switched on may be fetched now: inside a ticked hour of the grids of the
+    missions that search, or the owner started the pathfinder lately (Run now, Wake up). Outside it nothing
+    fetches the site's pages (the owner, 2026-11-23: "if i add a site, or ask you to add it, it waits until midnight.
+    Thats the point of the timebox"; 2026-11-28: it waits for the next ticked hour; PRD 37.16, 55.12)."""
+    from app.jobsearch.pool import core as pool
+    from app.jobsearch.profile import store as profile_store
+    from app.jobsearch.work import schedule_gate
+
+    if await pool.owner_running(session, owner, pool.PATHFINDER):
+        return True
+    settings = (await profile_store.current(session, owner)).settings
+    return await schedule_gate.running(session, owner, settings, schedule_gate.SEARCHING)
+
+
+async def learn_first(owner: str, site_id: uuid.UUID) -> None:
+    """The site's first fetches, in the grid's hours, just before its first recording: its terms are read and waited for
+    (`_terms_first`) and the server tests it (`read_probe.settle`). The recording item calls it for a site the owner
+    added, whose terms and test have not been done yet (`site.learn` outside the window made only the request)."""
+    from app.sites import added, read_probe, terms_read
+    from app.sites.models import Site
+
+    async with db.read_session_factory()() as reader:
+        site = await reader.get(Site, site_id)
+        if site is None or site.owner != owner:
+            return
+        polite = site.polite if isinstance(site.polite, dict) else {}
+        open_job = bool(polite.get("asked_at")) and not polite.get("read_at")  # `site.learn` posted it, no answer yet
+        if terms_read.settled(site.polite) and not open_job and (site.read_found is not None or site.read_by != "auto"):
+            return
+    if open_job:
+        await _wait_terms(owner, site_id)  # the answer sets the pace and hours the first listing page is loaded at
+    else:
+        await _terms_first(owner, site_id)
+    async with db.read_session_factory()() as reader:
+        site = await reader.get(Site, site_id)
+        if site is None or site.read_found is not None or site.read_by != "auto":
+            return
+    async with db.session_factory()() as session:
+        site = await session.get(Site, site_id)
+        if site is None:
+            return
+        await added.reload()
+        await read_probe.settle(session, site)
+        await session.commit()
+
+
 async def _site_probe(session: AsyncSession, owner: str, args: dict[str, Any]) -> dict[str, Any]:
     """`site.probe`, args `{site_id}`: test an `auto` site that has not been tested, from here (`read_probe.settle`: the
     polite fetch, at most 15 seconds) and write what was found on its row. Answers `{read, note}`; both are None when
-    the site is gone, is not `auto`, or was tested already."""
-    from app.sites import read_probe
+    the site is gone, is not `auto`, or was tested already, or when it is not the grid's hours (nothing is fetched then:
+    the test is made when the site's first recording is, `learn_first`)."""
+    from app.sites import added, read_probe
     from app.sites.models import Site
 
     site = await session.get(Site, uuid.UUID(args["site_id"]))
     if site is None or site.owner != owner:
+        return {"read": None, "note": None}
+    if site.read_by == "auto" and site.read_found is None and not await schedule_open(session, owner):
+        from app.sites import where
+
+        if await where.adapter_system(session, site) is None:  # code reads that one: the answer needs no fetch
+            return {"read": None, "note": None}
+    from app.sites import where
+
+    board = await where.adapter_system(session, site) is not None  # a board link of a job system
+    address = site.url if board else None
+    await db.release(session)
+    if address:  # the board is new to the app: its host's robots.txt is read once now and kept (`robots_kept.learn`)
+        await robots_kept.learn([address])
+    await added.reload()  # the site was saved just before this ask: the overlay knows its host before it is tried
+    site = await session.get(Site, site.id)
+    if site is None:
         return {"read": None, "note": None}
     found = await read_probe.settle(session, site)
     return {"read": found.read if found else None, "note": found.note if found else None}
@@ -255,6 +374,8 @@ async def _learn_problem(session: AsyncSession, owner: str, site_id: uuid.UUID) 
         return "off"
     if await where.adapter_system(session, site) is not None:
         return "adapter"
+    if added.runbook_covers(added.host_of(site.url)):  # a runbook of the registry reads it (docs/PRD.md 29.11)
+        return "runbook"
     if await skills.current_skill(session, site.id) is not None or await session.scalar(
             select(SiteRecipe.id).where(SiteRecipe.site_id == site.id, SiteRecipe.retired_at.is_(None),
                                         SiteRecipe.state == "live").limit(1)) is not None:
@@ -269,14 +390,17 @@ async def _learn_problem(session: AsyncSession, owner: str, site_id: uuid.UUID) 
     return None
 
 
-async def _terms_first(owner: str, site_id: uuid.UUID) -> None:
+async def _terms_first(owner: str, site_id: uuid.UUID, *, wait: bool = True) -> None:
     """Read the added site's terms before its first recording, and wait for the answer: the pace and hours they ask for
     are then known to the recording. Success or failure, the wait ends; a read that fails leaves the site at the app's
-    own defaults, and its row says so (`terms_read.settle`). Reads on readers and waits with no transaction open."""
+    own defaults, and its row says so (`terms_read.settle`). Reads on readers and waits with no transaction open.
+    `wait` false (`site.learn`, which runs in the ask lane of width two, deep review 2, item 66): the terms job is
+    posted and the parse session woken, and it returns at once; the recording item reads the answer
+    (`learn_first`)."""
     from sqlalchemy import select
 
     from app.jobsearch.models import ParseJob
-    from app.jobsearch.states import ParseKind, ParseState
+    from app.jobsearch.states import ParseKind
     from app.sites import terms_read
     from app.sites.models import Site
 
@@ -296,12 +420,40 @@ async def _terms_first(owner: str, site_id: uuid.UUID) -> None:
     job_id, _, _ = await state()
     if job_id is not None:
         await engine_calls.knock(str(job_id), reason=engine_calls.PARSE_ASKED)  # a parse session is woken for it
+    if not wait:
+        return
+    await _wait_terms(owner, site_id)
+
+
+async def _wait_terms(owner: str, site_id: uuid.UUID) -> None:
+    """Wait (up to `TERMS_WAIT_S`, no transaction open) until the terms job of a site is answered or has ended, then
+    leave a job that failed at the defaults (`terms_read.settle`). The recording item calls it (`learn_first`)."""
+    from sqlalchemy import select
+
+    from app.jobsearch.fetch import time_box
+    from app.jobsearch.models import ParseJob
+    from app.jobsearch.states import ParseKind, ParseState
+    from app.sites import terms_read
+    from app.sites.models import Site
+
+    role = f"{terms_read.ROLE_PREFIX}{site_id}"
+
+    async def state() -> tuple[str | None, Any]:
+        async with db.read_session_factory()() as reader:
+            job = await reader.scalar(select(ParseJob).where(
+                ParseJob.owner == owner, ParseJob.kind == ParseKind.TERMS.value,
+                ParseJob.role_id == role).order_by(ParseJob.created_at.desc()).limit(1))
+            site = await reader.get(Site, site_id)
+            read_at = site.polite.get("read_at") if site is not None and isinstance(site.polite, dict) else None
+            return (job.state if job is not None else None), read_at
+
     waited = 0.0
     while waited < TERMS_WAIT_S:
-        _, job_state, read_at = await state()
+        job_state, read_at = await state()
         if read_at or job_state in (ParseState.DONE.value, ParseState.FAILED.value):
             break
-        await asyncio.sleep(TERMS_POLL_S)
+        async with time_box.waiting("the site's terms read"):  # a wait, not work: it never eats the item's box
+            await asyncio.sleep(TERMS_POLL_S)
         waited += TERMS_POLL_S
     async with db.session_factory()() as session:  # a job that failed leaves its site at the defaults, and says so
         if await terms_read.settle(session, owner):
@@ -310,17 +462,19 @@ async def _terms_first(owner: str, site_id: uuid.UUID) -> None:
 
 async def _site_learn(session: AsyncSession, owner: str, args: dict[str, Any]) -> dict[str, Any]:
     """`site.learn`, args `{site_id}`: a site the owner added to search (or switched on again) is learned at once, not
-    in some night's slot. In this order: the site's terms are read and waited for (`_terms_first`: success or
-    failure), the server tests it as `site.probe` does (`read_probe.settle`), and a first recording of its listing page
-    is asked
-    for (`record.request`, reason `first`: the `record` item is the owner's own, taken at any hour but those its terms
-    ask not to be read in, `record.wanted`). It uses none of the night's project slots, and a recording that fails does
-    not count toward the browser's `LEARN_TRIES`: the site stays listed, and can be switched off and on again to try
-    again. A site that has an adapter reader, a recipe, an open project or recording, that is to avoid, or that the
+    in some night's slot. In this order: the site's terms job is posted and the parse session woken, without waiting for
+    it (`_terms_first`, `wait` false: the ask lane is two wide and a terms read may take minutes, deep review 2,
+    item 66), and a first recording of its listing page is asked
+    for (`record.request`, reason `first`: the `record` item is the owner's own, first in the line but taken only in the
+    grid hours, `record.wanted`; the terms' answer and the server's test (`read_probe.settle`) are taken when that item
+    runs, `learn_first`).
+    It uses none of the night's project slots, and a recording that fails does
+    not count toward the browser's `learn_tries` setting: the site stays listed, and can be switched off and on again to
+    try again. A site that has an adapter reader, a recipe, an open project or recording, that is to avoid, or that the
     app added itself, is left alone, and so is a second ask for a site being learned now. Answers `{learning, why}`:
     `why` is the word for what kept it from starting (`learning` false)."""
     from app.jobsearch.browser.recipes import record as recipe_record
-    from app.sites import read_probe
+    from app.sites import added, where
     from app.sites.models import Site
 
     site_id = uuid.UUID(args["site_id"])
@@ -331,16 +485,29 @@ async def _site_learn(session: AsyncSession, owner: str, args: dict[str, Any]) -
     try:
         async with db.read_session_factory()() as reader:
             why = await _learn_problem(reader, owner, site_id)
+        if why == "adapter":  # code reads its job system: the night reads the site by an adapter skill made from it
+            site = await session.get(Site, site_id)
+            if site is not None:
+                await where.adapter_skill(session, site)
         if why is not None:
             return {"learning": False, "why": why}
+        if not await schedule_open(session, owner):
+            # Nothing fetches the site now: only the request for its first recording is made, and the item waits for the
+            # grid hours (`record.wanted`, `takeable.map_held`); `learn_first` reads its terms and tests it then.
+            site = await session.get(Site, site_id)
+            if site is None:
+                return {"learning": False, "why": "gone"}
+            await added.reload()
+            await recipe_record.request(session, owner, site, "first")
+            return {"learning": True, "why": None}
         await db.release(session)
-        await _terms_first(owner, site_id)
+        await _terms_first(owner, site_id, wait=False)  # posts the terms job and returns: the ask lane is not held
         site = await session.get(Site, site_id)  # the engine's turn: look again at the row it goes on to change
         why = await _learn_problem(session, owner, site_id)
         if why is not None or site is None:
             return {"learning": False, "why": why or "gone"}
-        await read_probe.settle(session, site)
-        await recipe_record.request(session, owner, site, "first")
+        await added.reload()  # the overlay knows the site's host before its terms and its test (docs/PRD.md 29.11)
+        await recipe_record.request(session, owner, site, "first")  # terms and test come with it (`learn_first`)
         return {"learning": True, "why": None}
     finally:
         _learning.discard(key)
@@ -424,6 +591,23 @@ async def _role_settle(session: AsyncSession, owner: str, args: dict[str, Any]) 
     return {"said": settled.gated.get(role.id)}
 
 
+async def _role_regate(session: AsyncSession, owner: str, args: dict[str, Any]) -> dict[str, Any]:
+    """`role.regate`, args `{role_id}`: the page moved a role back from Closed (`board.move_back` with `defer_reads`).
+    Run the gates on it again (`regate.one_role`), so a gate that still stops it closes it at once, and commit.
+    Answers `{said}`, the line the gates wrote in its history, or None when they wrote none or the role is gone or is
+    no longer where the move put it."""
+    from app.jobsearch.gating import regate
+    from app.jobsearch.models import Opportunity
+    from app.jobsearch.pipeline import board
+
+    role = await session.get(Opportunity, uuid.UUID(args["role_id"]), populate_existing=True)
+    if role is None or role.owner != owner:
+        return {"said": None}
+    said = await regate.one_role(session, owner, role, cause=board.MOVED_BACK_CAUSE)
+    await session.commit()
+    return {"said": said}
+
+
 async def _role_read_first(session: AsyncSession, owner: str, args: dict[str, Any]) -> dict[str, Any]:
     """`role.read_first`, args `{role_id}`: the page saved a move to Ready to Launch that was held for the read
     (`board.move` with `defer_reads`: `Opportunity.ready_asked_at` is the mark). Put the role at the front of what it
@@ -473,6 +657,7 @@ async def _employer_refresh(session: AsyncSession, owner: str, args: dict[str, A
 
 register("role.research", _role_research)
 register("role.settle", _role_settle)
+register("role.regate", _role_regate)
 register("role.read_first", _role_read_first)
 register("role.fast_track", _role_fast_track)
 register("employer.refresh", _employer_refresh)

@@ -51,7 +51,7 @@ async def test_the_login_handled_keys_and_candidates_are_read_without_the_writer
 
     got: list[tuple] = []
 
-    def read_new(who, since, handled, keys):
+    def read_new(who, since, handled, keys, leave_out=()):
         got.append((since, set(handled), list(keys)))
         return []
 

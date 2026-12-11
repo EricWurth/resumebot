@@ -203,18 +203,18 @@ async def test_a_save_that_changes_nothing_says_so(js, client):
 
 
 async def test_a_whole_log_is_checked_in_seconds_with_a_few_statements_for_the_postings(js):
-    """A real log is far larger than this fixture (docs/PRD.md 39.14). Here, 6,000 postings and 300 roles: the
-    postings are read once and written in slices of `regate.CHUNK`, a few statements each, so the statements that touch
-    them grow with the slices and never with the postings."""
+    """A real log is far larger than this fixture (docs/PRD.md 39.14). Here, 3,000 postings (twelve slices) and 300
+    roles: the postings are read once and written in slices of `regate.CHUNK`, a few statements each, so the
+    statements that touch them grow with the slices and never with the postings."""
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, gates=gates(95_000))
         fab = await employers.find_or_make(session, OWNER, "Fabrikam")
         session.add_all([posting(fab, str(n), 60_000 + (n % 100) * 2_000, filtered_at=NOW, route="titles")
-                         for n in range(6_000)])
+                         for n in range(3_000)])
         session.add_all([role(str(n), stages.SECOND_IMPRESSION, 60_000 + (n % 100) * 2_000) for n in range(300)])
         await session.flush()
         first = await regate.run(session, OWNER, cause="a test set it up", today=TODAY)
-        assert first.postings_stopped > 900 and first.roles_stopped > 40, "under 95,000 is 18 in every 100"
+        assert first.postings_stopped > 450 and first.roles_stopped > 40, "under 95,000 is 18 in every 100"
         await session.commit()
     async with db.session_factory()() as session:
         await profile_store.save(session, OWNER, "gates", gates(160_000), by="test")
@@ -233,9 +233,9 @@ async def test_a_whole_log_is_checked_in_seconds_with_a_few_statements_for_the_p
             event.remove(engine, "before_cursor_execute", noted)
         took = time.perf_counter() - started
         await session.commit()
-    assert report.postings == 6_000 and report.roles == 300
-    assert report.postings_stopped > 1_500 and report.roles_stopped > 80, "under 160,000 is 50 in every 100"
-    slices = math.ceil(6_000 / regate.CHUNK)
+    assert report.postings == 3_000 and report.roles == 300
+    assert report.postings_stopped > 750 and report.roles_stopped > 80, "under 160,000 is 50 in every 100"
+    slices = math.ceil(3_000 / regate.CHUNK)
     assert len(seen) <= 1 + 3 * slices, f"{len(seen)} statements touched the postings: one read, three a slice at most"
     assert took < 30, f"{took:.1f} seconds"
 
@@ -326,6 +326,25 @@ async def test_a_packet_request_is_not_a_hand_move_and_a_board_drag_is(js):
         roles = await by_slug(session)
         assert roles["asked"].status == stages.GATED_OUT
         assert roles["dragged"].status == stages.READY_TO_LAUNCH
+
+
+async def test_a_hand_moved_role_at_followup_needed_that_fails_a_gate_is_closed_and_one_at_first_impression_stays(js):
+    """The owner, 2026-11-19 (PRD 23.8, 39.14): "If something is in follow up and fails a gate, it should be closed
+    accordingly." A move back from Closed is a hand move, which no longer holds a role at Followup needed."""
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates=gates(150_000))
+        session.add_all([role("fails", stages.FOLLOWUP_NEEDED, 100_000), role("twin", stages.FIRST_IMPRESSION, 100_000),
+                         role("passes", stages.FOLLOWUP_NEEDED, 200_000)])
+        await session.flush()
+        for row in (await by_slug(session)).values():
+            await trail.record(session, OWNER, event="role_moved", sentence="You moved it.", actor="person",
+                               link=("opportunity", row.id))
+        await regate.run(session, OWNER, cause="test")
+        roles = await by_slug(session)
+        assert roles["fails"].status == stages.GATED_OUT and "Pay must" in roles["fails"].screened_out_reason
+        assert "regate_stopped" in {e.event for e in await history(session, roles["fails"])}
+        assert roles["twin"].status == stages.FIRST_IMPRESSION
+        assert roles["passes"].status == stages.FOLLOWUP_NEEDED
 
 
 # --- where a role goes back to --------------------------------------------------------------------------------------

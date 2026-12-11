@@ -31,7 +31,7 @@ NIGHT = datetime(2026, 7, 1, 8, 0, tzinfo=UTC)
 
 async def _setup(found=(("Fabrikam", 4), ("Initech", 4), ("Hooli", 4))) -> None:
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER, settings={})  # these tests are about peak hours: the default box, ticked
+        await load_profile(session, OWNER, settings={"avoid_peak": True})  # about peak hours: the box ticked
         await save_documents(session)
         await roster.ensure_roster(session, OWNER)
         for company, fit in found:
@@ -52,7 +52,7 @@ async def _mission(session, key) -> Mission:
 
 
 def test_the_peak_window_is_read_in_its_own_zone_and_shown_in_the_owners():
-    s = Settings()
+    s = Settings(avoid_peak=True)
     assert night.in_peak(s, IN_PEAK) and not night.in_peak(s, NIGHT)
     assert not night.in_peak(Settings(avoid_peak=False), IN_PEAK), "the box unticked holds nothing"
     winter = datetime(2026, 1, 15, 14, 0, tzinfo=UTC)  # 6:00 Pacific standard time
@@ -64,7 +64,7 @@ def test_the_peak_window_is_read_in_its_own_zone_and_shown_in_the_owners():
 
 
 def test_the_peak_window_is_for_weekdays_only_but_is_still_told_on_a_weekend():
-    s = Settings()
+    s = Settings(avoid_peak=True)
     saturday = datetime(2026, 7, 4, 13, 0, tzinfo=UTC)  # 6:00 Pacific on a Saturday
     assert not night.in_peak(s, saturday) and night.blackout(s, saturday) is None
     assert night.peak_ends(s, saturday) is None
@@ -132,7 +132,8 @@ async def test_the_scouts_number_of_matches_counts_roles_that_reached_needs_draf
         await missions.advance(session, OWNER, scout, entry, False, datetime.now(UTC))
         assert entry.started["done"] == 1 and entry.started["kept"] == 14, "1 match among 14 roles kept"
         assert entry.outcome == "done" and entry.started["stopped"] == "searched", "1 match of 3: not 'target met'"
-        assert entry.summary == "Reached 1 of 3 matches in 1 search (14 new roles kept). Stopped: every site searched."
+        assert entry.summary == (
+            "Handed over no employers to find job boards for, in 1 search. Stopped: every site searched.")
 
         second = await missions.start(session, OWNER, scout, by="you")
         search = await session.get(SearchRun, uuid.UUID(second.started["search_runs"][0]))
@@ -143,7 +144,7 @@ async def test_the_scouts_number_of_matches_counts_roles_that_reached_needs_draf
         await missions.advance(session, OWNER, scout, second, False, datetime.now(UTC))
         assert second.outcome == "done" and second.started["stopped"] == "target"
         assert second.started["done"] == 3 and second.started["kept"] == 4
-        assert second.summary == "Reached 3 matches in 1 search (4 new roles kept). Stopped: target met."
+        assert second.summary == "Handed over no employers to find job boards for, in 1 search. Stopped: target met."
         assert missions.run_view(second, missions.SCOUT)["progress"] == {"done": 3, "target": 3}
 
 

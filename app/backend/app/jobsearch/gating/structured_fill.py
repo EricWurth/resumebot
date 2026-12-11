@@ -1,7 +1,7 @@
 """Code fillers for the structured record: pay, years of
 experience, degree, work mode and travel, each with the line of the posting it came from; the title from the listing,
 never from the text. Pay, work mode and travel are `posting_facts` (and `gates.parse_comp_text` under pay); years and
-degree are read here.
+degree are read here. The years figure follows the gate's reading: no employer-age sentence, none over 40.
 
 What a posting does not state stays empty. A line that says "preferred", "a plus" or "nice to have" is not a
 requirement, so it fills neither years nor degree. When one line gives several years figures the largest of the stated
@@ -16,7 +16,6 @@ from app.jobsearch.postings import stems
 from app.jobsearch.postings.record import Field, Record
 
 _SPLIT = re.compile(r"(?<=[.!?])\s+|\n")
-_EXPERIENCE_OR_YEARS = re.compile(r"experience|years", re.I)
 _OPTIONAL = re.compile(r"prefer|a plus|nice to have|bonus", re.I)
 _YEARS = re.compile(r"(\d{1,2})\s*\+?\s*(?:(?:-|to)\s*(\d{1,2})\s*)?(?:\+\s*)?years?", re.I)
 #: Degree levels, highest first.
@@ -39,9 +38,15 @@ def _sentences(text: str | None) -> tuple[str, ...]:
 
 
 def _says_years(sentence: str) -> bool:
-    """Whether the sentence says "experience" or "years": `_EXPERIENCE_OR_YEARS`, asked of a plain word test first."""
+    """Whether the sentence is one the gate reads years from: it says "years" and holds "experience" or a stated
+    minimum (`posting_facts._EXPERIENCE`, `_YEARS_MIN`), and is not about the employer's own age
+    (`posting_facts._NOT_YEARS`)."""
     low = stems.folded(sentence)
-    return bool(_EXPERIENCE_OR_YEARS.search(sentence)) if low is None else "experience" in low or "years" in low
+    if low is not None and "year" not in low:
+        return False
+    if pf._NOT_YEARS.search(sentence):
+        return False
+    return bool(pf._EXPERIENCE.search(sentence) or pf._YEARS_MIN.search(sentence))
 
 
 def years_from_text(text: str | None) -> Field | None:
@@ -53,6 +58,8 @@ def years_from_text(text: str | None) -> Field | None:
             continue
         low, extra = [], []
         for m in _YEARS.finditer(sentence):
+            if not 0 < int(m[1]) <= pf.MOST_YEARS:
+                continue
             low.append(int(m[1]))
             if m[2]:
                 extra.append(int(m[2]))

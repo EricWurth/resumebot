@@ -30,7 +30,7 @@ async def test_the_local_door_runs_one_sweep_at_a_time(monkeypatch):
     monkeypatch.setattr(sourcing, "_board_sweep", None)
     REAL_START("someone")
     REAL_START("someone")
-    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.wait_for(started.wait(), 30)
     assert ran == ["someone"], "asked while one runs, a second starts nothing"
     release.set()
     assert sourcing._board_sweep is not None

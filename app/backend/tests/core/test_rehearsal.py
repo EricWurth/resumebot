@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -106,13 +107,6 @@ def test_the_fake_claude_can_print_undefined_bytes_refuse_one_address_and_be_a_b
     assert claude("--version", broken=True).returncode == 1
 
 
-def test_two_cheap_scenarios_run_end_to_end(capsys):
-    # Over a second: it builds a local git repository and runs the script twice (the reason, per docs/testing.md).
-    assert rehearse.main(["concurrent-install", "utf16-settings-file"]) == 0
-    out = capsys.readouterr().out
-    assert "ok     concurrent-install" in out and "ok     utf16-settings-file" in out
-
-
 def test_the_port_range_is_a_block_no_other_stage_draws_from():
     # The runner tests (app/scout) draw from 20000 to 39999, the stack-setup tests from 41000 up; the rehearsal's ports
     # once sat inside the first, and a runner test took one the stand-in app was about to bind.
@@ -156,3 +150,194 @@ def test_a_port_pair_claimed_by_another_process_is_not_picked(monkeypatch):
         assert rehearse.free_ports() == taken  # the claim ended with the process that held it
     finally:
         rehearse.release_ports(taken)
+
+
+class FakePc:
+    def __init__(self):
+        self.variable = "C:/owner/data"
+        self.tasks = {"resumebot": None, "resumebot-start": "<task/>"}
+        self.held = {"resumebot.lnk": b"link"}
+
+    def get_variable(self, name):
+        return self.variable
+
+    def set_variable(self, name, value):
+        self.variable = value
+
+    def get_task(self, name):
+        return self.tasks.get(name)
+
+    def set_task(self, name, xml):
+        self.tasks[name] = xml
+
+    def task_names(self):
+        return [name for name, xml in self.tasks.items() if xml is not None]
+
+    def shortcuts(self):
+        return dict(self.held)
+
+    def set_shortcuts(self, held):
+        self.held = dict(held)
+
+
+def test_a_real_pc_rehearsal_that_fails_puts_the_variable_the_tasks_and_the_shortcuts_back():
+    pc = FakePc()
+    with pytest.raises(RuntimeError):
+        with rehearse.keep_pc_as_found(pc):
+            pc.variable = "C:/throwaway"
+            pc.tasks["resumebot"] = "<new/>"
+            pc.tasks["resumebot-start"] = None
+            pc.held = {"resumebot-x.lnk": b"other"}
+            raise RuntimeError("the install broke")
+    assert pc.variable == "C:/owner/data"
+    assert pc.tasks == {"resumebot": None, "resumebot-start": "<task/>"}
+    assert pc.held == {"resumebot.lnk": b"link"}
+
+
+def test_a_real_pc_rehearsal_removes_a_hashed_start_task_it_made_and_restores_one_it_removed():
+    pc = FakePc()
+    pc.tasks["resumebot-start-aaaa1111"] = "<owner/>"
+    with rehearse.keep_pc_as_found(pc):
+        pc.tasks["resumebot-start-bbbb2222"] = "<made/>"
+        del pc.tasks["resumebot-start-aaaa1111"]
+    assert pc.task_names() == ["resumebot-start", "resumebot-start-aaaa1111"]
+    assert pc.tasks["resumebot-start-aaaa1111"] == "<owner/>"
+
+
+def _fake_powershell(monkeypatch, scripts, code=0, out=""):
+    def run(command, **kwargs):
+        scripts.append(command[-1])
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="boom")
+
+    monkeypatch.setattr(rehearse.subprocess, "run", run)
+
+
+def test_the_restored_variable_keeps_its_backslashes_and_doubles_only_the_quote(monkeypatch):
+    scripts: list[str] = []
+    _fake_powershell(monkeypatch, scripts)
+    rehearse.RealPc().set_variable("RESUMEBOT_DATA_DIR", r"D:\Data\x's\data")
+    assert r"'D:\Data\x''s\data'" in scripts[0]
+
+
+def test_a_failed_powershell_call_raises_instead_of_leaving_the_pc_changed(monkeypatch):
+    _fake_powershell(monkeypatch, [], code=1)
+    with pytest.raises(RuntimeError):
+        rehearse.RealPc().set_task("resumebot", None)
+
+
+def test_an_empty_desktop_lookup_raises_so_no_shortcut_is_looked_for_in_the_current_folder(monkeypatch):
+    _fake_powershell(monkeypatch, [], out="")
+    with pytest.raises(RuntimeError):
+        rehearse.RealPc().desktop()
+
+
+def _real_pc_run(monkeypatch, tmp_path, *command):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(rehearse.subprocess, "run", run)
+    monkeypatch.setattr(rehearse, "RealPc", FakePc)
+    return calls, rehearse.main(["real-pc", *command])
+
+
+def test_real_pc_starts_its_command_with_the_rehearsal_guard_in_the_environment(monkeypatch, tmp_path):
+    calls, code = _real_pc_run(monkeypatch, tmp_path, "install-it", "--data", str(tmp_path / "data"))
+    assert code == 0
+    assert calls[0][1]["env"]["RESUMEBOT_REHEARSAL"] == "1"
+
+
+def test_real_pc_refuses_a_data_folder_whose_token_file_is_not_token_shaped(monkeypatch, tmp_path, capsys):
+    secrets = tmp_path / "data" / "secrets"
+    secrets.mkdir(parents=True)
+    (secrets / "claude-oauth-token").write_text("dummy", encoding="utf-8")
+    calls, code = _real_pc_run(monkeypatch, tmp_path, "install-it", "--data", str(tmp_path / "data"))
+    assert code != 0 and calls == []
+    assert "token-shaped" in capsys.readouterr().err
+
+
+def test_real_pc_accepts_a_data_folder_with_no_token_file_or_a_token_shaped_one(monkeypatch, tmp_path):
+    calls, code = _real_pc_run(monkeypatch, tmp_path, "install-it", "--data", str(tmp_path / "none"))
+    assert code == 0 and len(calls) == 1
+    rehearse.seed_token_shaped(tmp_path / "seeded")
+    calls, code = _real_pc_run(monkeypatch, tmp_path, "install-it", f"--data={tmp_path / 'seeded'}")
+    assert code == 0 and len(calls) == 1
+
+
+def test_a_seeded_token_is_token_shaped_and_not_a_real_value(tmp_path):
+    from app import setup_cli
+
+    rehearse.seed_token_shaped(tmp_path)
+    install = setup_cli.Install(tmp_path)
+    assert setup_cli.token_is_stored(install)
+    assert install.agent_token_path.read_text(encoding="utf-8") == "sk-ant-" + "x" * 48
+
+
+def _no_setup_cli(monkeypatch):
+    def refuse():
+        raise AssertionError("the real-pc path must not import app.setup_cli (it needs httpx)")
+
+    monkeypatch.setattr(rehearse, "setup_cli", refuse)
+
+
+def test_real_pc_runs_without_importing_setup_cli(monkeypatch, tmp_path, capsys):
+    _no_setup_cli(monkeypatch)
+    secrets = tmp_path / "bad" / "secrets"
+    secrets.mkdir(parents=True)
+    (secrets / "claude-oauth-token").write_text("dummy", encoding="utf-8")
+    calls, code = _real_pc_run(monkeypatch, tmp_path, "install-it", "--data", str(tmp_path / "bad"))
+    assert code != 0 and calls == []
+    rehearse.seed_token_shaped(tmp_path / "seeded")
+    calls, code = _real_pc_run(monkeypatch, tmp_path, "install-it", "--data", str(tmp_path / "seeded"))
+    assert code == 0 and len(calls) == 1
+    calls, code = _real_pc_run(monkeypatch, tmp_path, "install-it", "--data", str(tmp_path / "none"))
+    assert code == 0 and len(calls) == 1
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b"dummy", ("sk-ant-" + "x" * 48).encode(), ("sk-ant-" + "x" * 10).encode(),
+    ("sk-ant-xx sk-ant-" + "x" * 40).encode(), ("sk-ant-" + "x" * 20 + " " + "y" * 30).encode(),
+    b"\xef\xbb\xbf" + ("sk-ant-" + "x" * 48).encode(), b"\xef\xbb\xbf  \n", ("  sk-ant-" + "x" * 48 + "\n").encode(),
+    b"\xff\xfe\x00",
+])
+def test_the_stdlib_token_check_agrees_with_setup_cli(tmp_path, raw):
+    from app import setup_cli
+
+    target = tmp_path / "secrets" / "claude-oauth-token"
+    target.parent.mkdir()
+    target.write_bytes(raw)
+    stored = setup_cli.token_is_stored(setup_cli.Install(tmp_path))
+    try:
+        empty = not raw.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:
+        empty = True
+    unsafe = rehearse.unsafe_token_seed(["x", "--data", str(tmp_path)])
+    assert (unsafe is None) == (stored or empty)
+
+
+def test_a_missing_token_file_is_not_unsafe(tmp_path):
+    assert rehearse.unsafe_token_seed(["x", "--data", str(tmp_path)]) is None
+
+
+def test_the_settings_seed_names_the_owner_and_zone_init_gives_and_never_overwrites(tmp_path):
+    from app import setup_cli
+
+    path = rehearse.seed_settings_file(tmp_path)
+    install = setup_cli.Install(tmp_path)
+    assert path == tmp_path / ".env"
+    assert install.env["JOBSEARCH_OWNER"] == rehearse.OWNER_NAME
+    assert install.env["JOBSEARCH_TIMEZONE"] == rehearse.ZONE
+    assert install.env_problem is None
+    path.write_text("JOBSEARCH_OWNER=Someone\n", encoding="utf-8")
+    rehearse.seed_settings_file(tmp_path)
+    assert path.read_text(encoding="utf-8") == "JOBSEARCH_OWNER=Someone\n"
+
+
+def test_a_real_pc_rehearsal_fails_when_the_install_registered_a_watch_task_and_still_removes_it():
+    pc = FakePc()
+    with pytest.raises(RuntimeError, match="watch task"):
+        with rehearse.keep_pc_as_found(pc):
+            pc.tasks["resumebot-start-watch"] = "<made/>"
+    assert "resumebot-start-watch" not in pc.task_names()

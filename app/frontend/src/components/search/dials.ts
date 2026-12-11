@@ -1,14 +1,12 @@
 // The measurable dials (docs/PRD.md path 46) as Search Settings shows them: one row for each, with its choice (Must, Prefer,
 // Don't care: Avoid is gone, Prioritization only adds points, 30.10) and its band or pick list. A dial is not a new kind of
 // stored thing: a Must is a line of Hard pass (a gate on the dial's fact) and a Prefer a line of Prioritization (an ask the app
-// decides, with points), and
-// this file reads those lines as a dial and writes a dial back as them. The table and the sentences are the server's
+// decides, with points), and this file reads those lines as a dial. The table and the sentences are the server's
 // (`app/jobsearch/measures/dials.py`); the app checks each against a stored fact, never a reader.
 
-import type { Ask, Gate, GateSet, Profile, Scoring } from "../../api/types/profile";
+import type { Gate } from "../../api/types/profile";
 
 export type Choice = "must" | "prefer" | "dont_care";
-export const CHOICE_WORDS: Record<Choice, string> = { must: "Must", prefer: "Prefer", dont_care: "Don't care" };
 
 export interface Option {
   value: string;
@@ -117,7 +115,7 @@ export function opFor(dial: DialSpec): string {
   return dial.id === "pay" ? ">=" : "<=";
 }
 
-const wordsOf = (value: unknown) => String(value ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+export const wordsOf = (value: unknown) => String(value ?? "").split(",").map((v) => v.trim()).filter(Boolean);
 
 const SENTENCE_OP: Record<string, string> = { "<=": "within", "<": "under", ">=": "at least", ">": "more than" };
 
@@ -143,22 +141,10 @@ export function dialSays(dial: DialSpec, value: string | number, except = ""): s
   return `${noun} is ${dial.lead?.toLowerCase() ?? SENTENCE_OP[opFor(dial)]} ${shown}.`;
 }
 
-/** A dial as the stored lines hold it. `gate` and `ask` are the lines it came from. */
-export interface DialState {
-  dial: DialSpec;
-  choice: Choice;
-  value: string | number;
-  points: number;
-  /** Title words' exceptions: phrases a listed word is no hit inside. Empty for every other dial. */
-  except: string;
-  gate?: Gate;
-  ask?: Ask;
-}
-
 /** Whether a stored line is a dial this page can show: on the dial's fact, with the comparison the page writes, and, for a pick
  * list, only values the list has. Anything else (an employer rule written before the dials, a value the list lacks) stays in its
  * own list, as it was. */
-function reads(dial: DialSpec, line: { fact?: string | null; op?: string | null; value?: unknown }): boolean {
+export function reads(dial: DialSpec, line: { fact?: string | null; op?: string | null; value?: unknown }): boolean {
   if (line.fact !== dial.fact || line.op !== opFor(dial)) return false;
   if (dial.kind === "number") return line.value !== "" && line.value !== null && Number.isFinite(Number(line.value));
   if (dial.kind === "words") return wordsOf(line.value).length > 0;
@@ -168,39 +154,6 @@ function reads(dial: DialSpec, line: { fact?: string | null; op?: string | null;
   return values.length > 0 && values.every((v) => known.has(v));
 }
 
-const isMust = (dial: DialSpec, g: Gate) =>
-  g.kind === (dial.side === "job" ? "job_fact" : "employer_fact") && !(g.roles ?? []).length && reads(dial, g);
-const isAsk = (dial: DialSpec, a: Ask, scope: Scoring) =>
-  !(a.roles ?? []).length && !(scope.groups ?? []).some((g) => g.members.some((m) => m.id === a.id)) &&
-  a.points > 0 && reads(dial, a);
-
-/** Each dial as the profile holds it: the first line of Hard pass or Prioritization on its fact that the row can show. A dial
- * with no such line is Don't care. */
-export function readDials(profile: Profile): DialState[] {
-  return DIALS.map((dial) => {
-    const gate = profile.gates.other.find((g) => isMust(dial, g) && dial.choices.includes("must"));
-    const ask = profile.scoring.asks.find((a) => isAsk(dial, a, profile.scoring));
-    if (gate) return { dial, choice: "must", value: dial.kind === "number" ? Number(gate.value) : String(gate.value), points: 0, except: gate.except_words ?? "", gate };
-    if (ask) {
-      return {
-        dial, choice: "prefer", value: dial.kind === "number" ? Number(ask.value) : String(ask.value),
-        points: ask.points, except: "", ask,
-      };
-    }
-    return { dial, choice: "dont_care", value: dial.kind === "number" ? "" : "", points: 0, except: "" };
-  });
-}
-
-/** The ids of the lines the rows show, so the lists do not show them twice. */
-export function claimed(profile: Profile): Set<string> {
-  const ids = new Set<string>();
-  for (const s of readDials(profile)) {
-    if (s.gate) ids.add(s.gate.id);
-    if (s.ask) ids.add(s.ask.id);
-  }
-  return ids;
-}
-
 /** Whether a dial set this way says enough to be stored: a value, and points for a Prefer. Until it does it is only
  * what the user has typed. */
 export const complete = (dial: DialSpec, choice: Choice, value: string | number, points: number) =>
@@ -208,34 +161,34 @@ export const complete = (dial: DialSpec, choice: Choice, value: string | number,
   ((dial.kind === "number" ? value !== "" && Number.isFinite(Number(value)) && Number(value) >= 0 : wordsOf(value).length > 0) &&
     (choice === "must" || (Number.isInteger(points) && points > 0)));
 
-/** The two documents with this dial set: its old lines taken out, and its new one put in (a Must in Hard pass, a Prefer in
- * Prioritization). A document the change does not touch is returned as it was. When the choice and the value are
- * what the old ask already held, its sentence stays (the owner's words); a new condition is said in the dial's own words. */
-export function applyDial(
-  profile: Profile, state: DialState, choice: Choice, value: string | number, points: number, except = state.except,
-): { gates: GateSet; scoring: Scoring } {
-  const { dial } = state;
-  let gates = profile.gates;
-  let scoring = profile.scoring;
-  const sameCondition = state.choice === choice && String(state.value) === String(value);
-  if (state.gate) gates = { ...gates, other: gates.other.filter((g) => g.id !== state.gate?.id) };
-  if (state.ask) scoring = { ...scoring, asks: scoring.asks.filter((a) => a.id !== state.ask?.id) };
-  if (choice === "must") {
-    const section = dial.side === "job" ? "posting" : "company";
-    const line: Gate = {
-      id: state.gate?.id ?? `dial-${dial.id}-must`, kind: dial.side === "job" ? "job_fact" : "employer_fact", section, text: "",
-      fact: dial.fact, op: opFor(dial), value, roles: [],
-    };
-    if (dial.takesExcept && wordsOf(except).length > 0) line.except_words = wordsOf(except).join(", ");
-    gates = { ...gates, other: [...gates.other, line] };
-  } else if (choice !== "dont_care") {
-    const signed = Math.abs(points);
-    const line: Ask = {
-      id: state.ask?.id ?? `dial-${dial.id}`, section: dial.side === "job" ? "posting" : "company",
-      says: sameCondition && state.ask ? state.ask.says : dialSays(dial, value), points: signed, checked_by: "app",
-      fact: dial.fact, op: opFor(dial), value, roles: [],
-    };
-    scoring = { ...scoring, asks: [...scoring.asks, line] };
-  }
-  return { gates, scoring };
+/** The dials a Hard pass row can be made from: the ones that take a Must, of the employer's or of the job's. */
+export const mustDials = (side: DialSpec["side"]): DialSpec[] => DIALS.filter((d) => d.side === side && d.choices.includes("must"));
+
+/** The dial a line of Hard pass is, when the page can show it as one (the line is on the dial's fact, with the comparison the
+ * page writes and a value the dial holds): its row is then edited with the dial's own value box. A line of any tab. */
+export function dialOfGate(g: Gate): DialSpec | undefined {
+  if (g.kind !== "job_fact" && g.kind !== "employer_fact") return undefined;
+  const side = g.kind === "job_fact" ? "job" : "employer";
+  return mustDials(side).find((d) => reads(d, g));
 }
+
+/** The dial a terms gate stands in for: Leads business development and Main work are stored as `posting_terms` lines whose
+ * `fact` is the dial's, not as the dial's own `job_fact` line. Hard pass's Job fact list uses it to leave such a dial out
+ * once its terms gate is there, so the dial is not added a second time. It is never a dial row (its box is the terms box). */
+export function dialOfTermsGate(g: Gate): DialSpec | undefined {
+  if (g.kind !== "posting_terms" || !g.fact) return undefined;
+  return mustDials("job").find((d) => d.fact === g.fact);
+}
+
+/** A Hard pass line made from a dial and its value: `id` and `roles` as the line has them (a new one on All is the dial's own id). */
+export function dialGate(dial: DialSpec, value: string | number, except: string, roles: string[], id: string, on = true): Gate {
+  const line: Gate = {
+    id, kind: dial.side === "job" ? "job_fact" : "employer_fact", section: dial.side === "job" ? "posting" : "company", text: "",
+    fact: dial.fact, op: opFor(dial), value: dial.kind === "flag" ? "yes" : value, roles, on,
+  };
+  if (dial.takesExcept && wordsOf(except).length > 0) line.except_words = wordsOf(except).join(", ");
+  return line;
+}
+
+/** Whether a dial's value says enough for a Hard pass line: a number from 0, a pick or some words; a flag has nothing to set. */
+export const dialComplete = (dial: DialSpec, value: string | number): boolean => dial.kind === "flag" || complete(dial, "must", value, 0);

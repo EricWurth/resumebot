@@ -50,64 +50,25 @@
       "Opportunity"
     ]
   },
-  "app/jobsearch/browser/tabs.py::close_for_roles": {
-    "exempt": [
-      "no loop reads the tab register: a row only says what is open"
+  "app/jobsearch/browser/queue.py::_note_aging": {
+    "exempt": [],
+    "posts": [
+      "DECK_DIRTY",
+      "post"
     ],
-    "posts": [],
-    "statements": 1,
+    "statements": 2,
     "targets": [
-      "OpenTab"
+      "Opportunity"
     ]
   },
-  "app/jobsearch/browser/tabs.py::drop_missing": {
+  "app/jobsearch/browser/recipes/live.py::with_details": {
     "exempt": [
-      "no loop reads the tab register: a row only says what is open"
+      "a text tried and not read moves no role: the retry to-do beside it is its only ask"
     ],
     "posts": [],
     "statements": 1,
     "targets": [
-      "OpenTab"
-    ]
-  },
-  "app/jobsearch/browser/tabs.py::expired": {
-    "exempt": [
-      "no loop reads the tab register: a row only says what is open"
-    ],
-    "posts": [],
-    "statements": 1,
-    "targets": [
-      "OpenTab"
-    ]
-  },
-  "app/jobsearch/browser/tabs.py::keep_list": {
-    "exempt": [
-      "no loop reads the tab register: a row only says what is open"
-    ],
-    "posts": [],
-    "statements": 1,
-    "targets": [
-      "OpenTab"
-    ]
-  },
-  "app/jobsearch/browser/tabs.py::release_owner": {
-    "exempt": [
-      "no loop reads the tab register: a row only says what is open"
-    ],
-    "posts": [],
-    "statements": 1,
-    "targets": [
-      "OpenTab"
-    ]
-  },
-  "app/jobsearch/browser/tabs.py::remove": {
-    "exempt": [
-      "no loop reads the tab register: a row only says what is open"
-    ],
-    "posts": [],
-    "statements": 1,
-    "targets": [
-      "OpenTab"
+      "JobPosting"
     ]
   },
   "app/jobsearch/employers/not_checked.py::settle": {
@@ -153,6 +114,17 @@
       "Notification",
       "Task",
       "TrailEvent"
+    ]
+  },
+  "app/jobsearch/fetch/host_stops.py::settle_old_stops": {
+    "exempt": [],
+    "posts": [
+      "DECK_DIRTY",
+      "post"
+    ],
+    "statements": 1,
+    "targets": [
+      "Opportunity"
     ]
   },
   "app/jobsearch/gaps/coach.py::answer_card": {
@@ -237,7 +209,7 @@
       "JobPosting"
     ]
   },
-  "app/jobsearch/imports/tracker.py::_import_rows": {
+  "app/jobsearch/imports/tracker.py::_write_plan": {
     "exempt": [],
     "posts": [
       "post_new_roles"
@@ -329,6 +301,16 @@
       "JobPosting"
     ]
   },
+  "app/jobsearch/postings/site_reads.py::_mark_tried.mark": {
+    "exempt": [
+      "a text tried and not read moves no role: the retry to-do beside it is its only ask"
+    ],
+    "posts": [],
+    "statements": 1,
+    "targets": [
+      "JobPosting"
+    ]
+  },
   "app/jobsearch/profile/store.py::release_tabs": {
     "exempt": [],
     "posts": [
@@ -384,12 +366,24 @@
       "entity"
     ]
   },
+  "app/jobsearch/work/hand_outs.py::end_taken": {
+    "exempt": [],
+    "posts": [
+      "POOL_OWED",
+      "post",
+      "ready"
+    ],
+    "statements": 1,
+    "targets": [
+      "HandOut"
+    ]
+  },
   "app/jobsearch/work/hand_outs.py::expire": {
     "exempt": [
       "a lapsed claim already holds nothing back (`held` reads the lease): the rows are only tidied"
     ],
     "posts": [],
-    "statements": 1,
+    "statements": 2,
     "targets": [
       "HandOut"
     ]
@@ -486,5 +480,14 @@
       "ProcFile"
     ],
     "unwatched": "proc_files keeps the text of each process file by its hash, read back only by the engine to finish an instance on the file it started on; nothing waits on a row of it and its table is not on the watch list"
+  },
+  "packages/process-engine/src/process_engine/versions.py::archive_dead": {
+    "exempt": [],
+    "posts": [],
+    "statements": 1,
+    "targets": [
+      "ProcVersion"
+    ],
+    "unwatched": "proc_versions rows are only marked archived (never deleted or edited) so a dead stored version stops being built and warned about on each refresh; nothing waits on that mark and the table is not on the watch list"
   }
 }

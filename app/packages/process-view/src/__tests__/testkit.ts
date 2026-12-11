@@ -1,11 +1,11 @@
-// Shared by the package's tests: the BPMN files the host app ships (../../../../playbooks) and a line diff.
+// Shared by the package's tests: the BPMN files the host app ships (../../../../playbooks/jobsearch and sites) and a line diff.
 import { parseBpmn } from '../bpmn/parse'
 import { hasSpecHeadings } from '../bpmn/spec'
 import type { BpmnModel, BpmnNode, BpmnProcess } from '../bpmn/model'
 
-const shipped = import.meta.glob('../../../../playbooks/*.bpmn', { query: '?raw', import: 'default', eager: true }) as Record<string, string>
+const shipped = import.meta.glob('../../../../playbooks/{jobsearch,sites}/*.bpmn', { query: '?raw', import: 'default', eager: true }) as Record<string, string>
 
-/** Every BPMN file in playbooks/, as [file name, text]. */
+/** Every BPMN file in playbooks/jobsearch/ and playbooks/sites/, as [file name, text]. */
 export const playbooks: [string, string][] = Object.entries(shipped)
   .map(([path, text]): [string, string] => [path.split('/').pop()!, text])
   .sort((a, b) => a[0].localeCompare(b[0]))

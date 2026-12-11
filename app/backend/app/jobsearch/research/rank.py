@@ -4,7 +4,7 @@ from 0 to 100 against the owner's short profile, about 25 roles to one Haiku ses
 (`pipeline/deck.py`). Nothing here closes a role: a role is never gated on a score.
 
 **The short profile** is made by code from what the owner already saved, never written by hand and never holding
-anyone's preferences in code: the positioning and kind of employer, each target role (its name, example titles and
+anyone's preferences in code: the kind of employer, each target role (its name, example titles and
 its words), and every gate that is on, each as one plain sentence. A gate is a hard no, level and field exclusions
 among them (the owner's gate rules, the work location and the pay): a posting that clearly hits one scores 0 and says
 so, and one that does not clearly hit it passes the gate. It is stored as a versioned text (`ProfileVersion`, kind
@@ -45,14 +45,17 @@ from app.jobsearch import off_turn
 from app.jobsearch.measures.pay_place import mostly_below_floor
 from app.jobsearch.models import CleansedPosting, Opportunity, ParseJob, ProfileVersion, RoleRank
 from app.jobsearch.postings import cleansed
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import gates as profile_gates
 from app.jobsearch.profile import schema
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.resume import cleansed_master
 from app.jobsearch.stages import PRE_READY
 from app.jobsearch.states import ParseKind, ParseState
+from app.jobsearch.work import hours
 from app.jobsearch.work import queue as todo_queue
 from app.planengine.budget import REPLY_CEILING_CHARS, payload_chars
+from app.timeutil import utc_now
 
 log = logging.getLogger(__name__)
 
@@ -72,11 +75,34 @@ WHY_CHARS, WHY_LINES = 300, 2
 #: What the line of why that names a gate starts with: a posting that clearly hits a gate scores 0 and says so.
 GATE_MARK = "Gate:"
 
+def scale(bands) -> str:
+    """The ranking scale in words, from the owner's bands (`Settings.ranking_bands`, Agent Settings): each band from its
+    least score to the one under the band above it (the top one to 100), highest first, "90 to 100 squarely one of the
+    target roles ...; 70 to 89 strong". It is filled into the ranker's text, the tool reply's and the instruction file's
+    (`{{ranking_scale}}`)."""
+    ordered = sorted(bands, key=lambda b: -b.least)
+    top = 100
+    parts = []
+    for band in ordered:
+        parts.append(f"{band.least} to {max(top, band.least)} {band.meaning}")
+        top = band.least - 1
+    return "; ".join(parts)
+
+
+def how(bands) -> str:
+    """What a ranker is told with a batch (`jobs.parse_next`): the scale is the owner's (`scale`)."""
+    return HOW.replace("{{ranking_scale}}", scale(bands))
+
+
+async def how_for(session: AsyncSession, owner: str) -> str:
+    """`how` under the owner's bands as they stand now."""
+    return how((await profile_store.current(session, owner)).settings.ranking_bands)
+
+
 HOW = (
     "The text is a candidate profile and then job postings, numbered from 1. Score each posting from 0 to 100 for how "
     "well it fits the profile, judging only from the posting's own text and the profile; you are given no outcomes and "
-    "no history. Scale: 90 to 100 squarely one of the target roles at a level the candidate wants; 70 to 89 strong; "
-    "50 to 69 plausible with a stretch; 30 to 49 weak; 0 to 29 not a fit. Use the whole range: most postings in a "
+    "no history. Scale: {{ranking_scale}}. Use the whole range: most postings in a "
     "typical pile score below 40. A posting that clearly hits a gate of the profile scores 0 and the first of its two "
     f"lines of why starts with \"{GATE_MARK}\" and names the gate; when it is not clear that it hits a gate, it passes "
     "the gate and is scored on fit alone. Score each posting on its own, whatever the others are. Send them with "
@@ -151,8 +177,6 @@ def render_profile(profile: schema.Profile, claims: str = "") -> str:
     if not roles and not gates:
         return ""
     out = ["CANDIDATE PROFILE"]
-    if c.positioning.strip():
-        out.append(f"Positioning: {c.positioning.strip()}")
     if c.company.strip():
         out.append(f"Kind of employer wanted: {c.company.strip()}")
     if roles:
@@ -261,12 +285,17 @@ def batches[T](sized: Sequence[tuple[T, int]], limit: int) -> tuple[list[list[T]
     return made, refused
 
 
-async def _open_roles(session: AsyncSession, owner: str) -> set[str]:
-    """The roles an open rank job holds."""
+async def _open_roles(session: AsyncSession, owner: str, now: datetime | None = None) -> set[str]:
+    """The roles an open rank job holds, and those of a rank job that failed today (the owner's day): a batch that
+    failed is not built again at once, for it would only pay another session to fail the same way."""
     out: set[str] = set()
-    for fields in (await session.scalars(select(ParseJob.fields).where(
+    today = hours.day_of(now or utc_now())
+    for state, finished, fields in (await session.execute(select(
+            ParseJob.state, ParseJob.finished_at, ParseJob.fields).where(
             ParseJob.owner == owner, ParseJob.kind == ParseKind.RANK,
-            ParseJob.state.in_((ParseState.WAITING, ParseState.READING))))).all():
+            ParseJob.state.in_((ParseState.WAITING, ParseState.READING, ParseState.FAILED))))).all():
+        if state == ParseState.FAILED and (finished is None or hours.day_of(finished) != today):
+            continue
         out.update(str(i["role_id"]) for i in (fields or {}).get("items", []))
     return out
 
@@ -274,7 +303,9 @@ async def _open_roles(session: AsyncSession, owner: str) -> set[str]:
 async def unranked(session: AsyncSession, owner: str, version: int) -> list[tuple[uuid.UUID, uuid.UUID]]:
     """The roles with a current cleansed copy and no rank for it at this profile version, the newest posting first (its
     posted date, else the day the app found it, then when the role was made), with the copy: `(role id, cleansed
-    id)`. Roles an open job already holds are left out.
+    id)`. Roles an open job already holds are left out, and so is a role whose posting text the app does not hold (the
+    owner, 2026-11-30, docs/PRD.md 24.24: a copy made of a listing row's blurb or a search snippet is not a text to
+    rank, and a rank of it would not count: `deck.ranks`).
 
     The database does the narrowing: one statement gives the roles in play that have a copy and hold no rank for
     and the rest is decided over it here."""
@@ -289,7 +320,8 @@ async def unranked(session: AsyncSession, owner: str, version: int) -> list[tupl
         RoleRank.profile_version == version, RoleRank.text_cut.is_(False))
     rows = await off_turn.rows_in_slices(session, select(
         current.c.role_id, current.c.cleansed_id, Opportunity.posted, Opportunity.found, Opportunity.created_at,
-    ).join(Opportunity, Opportunity.id == current.c.role_id).where(~ranked))
+    ).join(Opportunity, Opportunity.id == current.c.role_id).where(
+        ~ranked, posting_text.role_holds_posting_text_sql()))
     if not rows:
         return []
     # Each role's posted day, else the day the app found it, then when it was made, which orders the line.
@@ -407,14 +439,17 @@ FIRST = "first"
 async def ask_first(session: AsyncSession, owner: str, role: Opportunity) -> bool:
     """The rank of one starred role, first in the line (the owner, 2026-10-28: a star runs First Impression first): a
     waiting rank job of that one role, handed out before the batches the pool queued. Nothing is made when the role has
-    no usable current cleansed copy (the research reads the posting itself then), when a first job or a session holds it
-    already, when there is no profile to rank against, or when the posting is too big for a job alone (the log says so;
-    it is never cut). A role an ordinary batch holds that no session has taken is
+    no usable current cleansed copy or no text of the posting itself (the research reads the posting itself then), when
+    a first job or a session holds it already, when there is no profile to rank against, or when the posting is too
+    big for a job alone (the log says so; it is never cut). A role an ordinary batch holds that no session has taken is
     still asked here: whichever job is reported first ranks it, and a second report of the same role stands
     (`keep`). Returns whether a job was made. Services flush."""
     copy = await cleansed.copy_of(session, owner, role.id)
     if copy is None or len(copy.text_clean or "") < cleansed.MIN_TEXT:
         return False
+    if await session.scalar(select(Opportunity.id).where(
+            Opportunity.id == role.id, posting_text.role_holds_posting_text_sql())) is None:
+        return False  # no text of the posting itself (a blurb is not one): nothing to rank, and no number
     held = str(role.id)
     for state, fields in (await session.execute(select(ParseJob.state, ParseJob.fields).where(
             ParseJob.owner == owner, ParseJob.kind == ParseKind.RANK,

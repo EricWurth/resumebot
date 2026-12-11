@@ -6,12 +6,13 @@ import type { WritingPage } from "../../lib/route";
 import { plural } from "../../lib/text";
 import SaveBar from "./SaveBar";
 import FoldPart, { useFolds } from "./FoldPart";
-import { Check, Text } from "../primitives/fields";
+import { Check, Terms, Text } from "../primitives/fields";
 import ItemList, { nameOf } from "./ItemList";
+import { FilesFields, LookFields } from "./WritingSettings";
 import RuleList from "./RuleList";
 import {
-  ATS_PART, BANNED_LINE, BLANK_BANNED, BLANK_CREDENTIAL, BLANK_DRIFT, CHECKED_LINE, CREDENTIALS_LINE, FOLD_OVER_LINES, INTERVIEW_PART, QA_LINE, QA_PART,
-  REVIEW_LINE, STYLE_LINE, VOICE_PART, WRITING_PAGE_PARTS, linesOf, preview, pruneWriting, withStyleSwitch, type PartDef, type TabProps,
+  ATS_PART, BANNED_LINE, BLANK_BANNED, BLANK_CREDENTIAL, BLANK_DRIFT, CHECKED_LINE, CREDENTIALS_LINE, FILES_PART, FOLD_OVER_LINES, INTERVIEW_PART, LOOK_PART, QA_LINE, QA_PART,
+  REVIEW_LINE, STYLE_LINE, STYLE_WORDS_LINE, VOICE_PART, WRITING_PAGE_PARTS, linesOf, preview, pruneWriting, withStyleSwitch, type PartDef, type TabProps,
 } from "./meParts";
 import { useMeDoc } from "./useMeDoc";
 
@@ -40,6 +41,8 @@ function foldDefaults(w: Writing): Record<string, boolean> {
     ats: open(linesOf(...sayings(w.ats_rules))),
     interview: open(linesOf(...sayings(w.interview_rules))),
     qa: open(linesOf(...qaLines(w))),
+    look: false,
+    files: false,
   };
 }
 
@@ -154,6 +157,14 @@ export default function WritingTab({ saved, version, onSaved, page }: TabProps<W
                         onChange={(on) => set({ style_off: withStyleSwitch(w.style_off, styleRules, s.id, on) })}
                       />
                       <span>{s.rule}</span>
+                      {w.style_words[s.id] && (
+                        <Terms
+                          label={`Phrases for ${s.name}`}
+                          hint={STYLE_WORDS_LINE}
+                          items={w.style_words[s.id]}
+                          onChange={(items) => set({ style_words: { ...w.style_words, [s.id]: items } })}
+                        />
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -178,7 +189,11 @@ export default function WritingTab({ saved, version, onSaved, page }: TabProps<W
                 <ul className="fi-me-fixed">
                   {checks.data.checks.map((c) => (
                     <li key={c.id}>
-                      <strong>{c.name}</strong>
+                      <Check
+                        label={c.name}
+                        checked={!w.built_in_off.includes(c.id)}
+                        onChange={(on) => set({ built_in_off: withStyleSwitch(w.built_in_off, checks.data?.checks ?? [], c.id, on) })}
+                      />
                       <span>{c.rule}</span>
                     </li>
                   ))}
@@ -205,6 +220,18 @@ export default function WritingTab({ saved, version, onSaved, page }: TabProps<W
             {listName("Humanizing documents", w.humanizing.length)}
             {rulesList("humanizing", "rule", "Humanizing rule")}
           </>,
+        )}
+
+        {shows(LOOK_PART) && part(
+          LOOK_PART,
+          { summary: `${w.look.font}, ${w.look.size} points. ${w.page_margin_inches === null ? "Default margins" : `Margins ${w.page_margin_inches} inches`}.` },
+          <LookFields w={w} onChange={set} />,
+        )}
+
+        {shows(FILES_PART) && part(
+          FILES_PART,
+          { summary: w.files.folder ? `Saved to ${w.files.folder}.` : "Not saved to a folder." },
+          <FilesFields value={w.files} onChange={(files) => set({ files })} />,
         )}
       </div>
 

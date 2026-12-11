@@ -62,9 +62,6 @@ DECIDED, AGENCY, CONTRADICTED, BRAND, TAGGED = "decided", "agency", "contradicte
 SAME_NAME, WEBSITE_AND_NAMES, CONFIRMED_WEBSITE, SAME_ACCOUNT = (
     "same_name", "website_and_names", "confirmed_website", "same_account")
 WEBSITE_UNCONFIRMED, NAMES, CAREERS, NOTHING = "website_unconfirmed", "names", "careers", "nothing"
-#: No code reads this tuple: the tests do, to check that the table has a case for every rule.
-RULES = (DECIDED, AGENCY, CONTRADICTED, BRAND, TAGGED, SAME_NAME, WEBSITE_AND_NAMES, CONFIRMED_WEBSITE, SAME_ACCOUNT,
-         WEBSITE_UNCONFIRMED, NAMES, CAREERS, NOTHING)
 
 #: Why code did not merge a pair: the words stay on the `Decision` (the researcher's brief, the tests).
 _WHY = {

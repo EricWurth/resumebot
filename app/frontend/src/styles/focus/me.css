@@ -119,6 +119,10 @@ button[aria-expanded="false"] > .fi-me-chevron { transform: rotate(-90deg); }
 .fi-me .fi-me-label { color: var(--fi-soft); font-size: var(--fi-size-s); font-weight: var(--fi-weight-semi); }
 .fi-me .fi-me-field-hint { margin: 0; color: var(--fi-soft); font-size: var(--fi-size-s); }
 .fi-me .fi-me-number { inline-size: 7em; }
+.fi-me .fi-me-settings { display: grid; gap: var(--fi-s5); }
+.fi-me .fi-me-sections { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--fi-s4); }
+.fi-me .fi-me-sections > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--fi-s4); align-items: end; }
+.fi-me .fi-me-section-moves { display: inline-flex; gap: var(--fi-s3); }
 .fi-me .fi-me-note .fi-input, .fi-me-bullet-meta .fi-input { font-size: var(--fi-size-s); }
 .fi-me-check { display: inline-flex; align-items: center; gap: var(--fi-s4); min-block-size: 36px; color: var(--fi-soft); font-weight: var(--fi-weight-semi); cursor: pointer; }
 .fi-me-check span { min-inline-size: 0; }

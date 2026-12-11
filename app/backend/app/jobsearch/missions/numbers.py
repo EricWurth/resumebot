@@ -5,6 +5,10 @@ page is gone: each field moved to the mission whose work reads it, and Claude's 
 that needs Claude, to a section of their own. Storage did not change: a save here is the next version of the
 Settings document, with every other field kept, so the history is the profile's.
 
+The four numbers of the queue's order (stale days, stale penalty, first hours, first-hours bonus) are no longer here:
+they sit at the foot of Prioritization (docs/PRD.md 30.6, the owner, 2026-11-18) and save as the profile's Settings
+document like any other part. `jobsearch/pipeline/deck.py` reads them from `profile.Settings` unchanged.
+
 **Adding a setting to a mission is one line in `NUMBERS` below.** The registry drives the API (`fields` says what the
 screen draws; `check` refuses what doesn't fit its kind and limits) and the screen draws whatever the API says, so
 the frontend needs nothing. The field itself must exist on `profile.Settings` (a test checks that).
@@ -27,16 +31,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import DomainError
 from app.jobsearch import limits
-from app.jobsearch.missions.record import ANALYSE, GO, READ, READ_MAIL, SCOUT
+from app.jobsearch.missions.record import ANALYSE, BROWSER, GO, READ, READ_MAIL, SCOUT
 from app.jobsearch.profile import store as profile_store
-from app.jobsearch.profile.schema import Settings
+from app.jobsearch.profile.schema import Criteria, Settings
 
 #: The section for Claude's peak hours, which applies to every mission that needs Claude. The missions' own keys are
 #: `missions/record.py`'s.
 PEAK = "peak_hours"
+#: The section for what Find Gaps reads and what the Coach asks about the gaps it finds (not a mission: it runs when the
+#: owner asks, from My Resume).
+GAPS = "find_gaps"
 
 #: What an input is: a whole number, a number from 0 to 1, a yes or no, a time of day (HH:MM) or a time zone name.
-KINDS = ("whole", "fraction", "flag", "time", "zone")
+KINDS = ("whole", "fraction", "flag", "time", "zone", "choice")
 _CLOCK = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)")
 
 
@@ -64,6 +71,8 @@ class Number:
     optional: bool = False
     #: Whether it is a count limit, which takes -1 for no limit as well as a number in its range (`limits.py`).
     unlimited: bool = False
+    #: For a `choice`: the values it takes, each with the words the screen shows.
+    choices: tuple[tuple[str, str], ...] = ()
 
 
 #: The registry: for each mission key, the Settings fields it governs, in the order the screen shows them.
@@ -76,42 +85,44 @@ NUMBERS: dict[str, tuple[Number, ...]] = {
                "How many days an Applied role can go without a reply before it moves to Gone Quiet. The days count "
                "from the day you applied or the last mail from the employer, whichever is later. Blank: never.",
                "whole", 1, 3650, " days", optional=True),
+        Number("board_searches_a_night", "Most searches a night",
+               "The most searches the night's read of a job board makes. Each of your titles in each place you "
+               "search is one search; a night that runs out of room carries on where it stopped the next night.",
+               "whole", 1),
+        Number("board_read_grace_minutes", "Time given to finish after that",
+               "A read still running this long after the night's end (the end of the off hours) is stopped, and the "
+               "run is closed as failed with the step it was at.", "whole", 1, unit=" minutes"),
+        Number("board_read_resume_hours", "A cut-short read carries on for",
+               "A read the app's restart cut short carries on if it began no longer ago than this; an older one is "
+               "closed as failed.", "whole", 1, unit=" hours"),
     ),
-    READ_MAIL: (
-        Number("email_lookback_days", "Days of mail to look at",
-               "How many days back each read of your mail looks. The first read looks back 14 days, and a read after "
-               "a gap reaches back to the last good one. Blank: 3.", "whole", 1, 60, " days", optional=True),
-    ),
+    READ_MAIL: (),  # its days of mail are on Notifications (`Settings.email_lookback_days`)
     SCOUT: (
         Number("site_projects_per_night", "Sites to learn a night",
                "How many of the sites you switched on that have no way to be read yet the scout starts learning in a "
                "night, the ones switched on longest ago first. -1 for no limit.",
                "whole", 1, 100, unlimited=True),
+        Number("idle_search_gap_hours", "Gap between searches with no schedule",
+               "How long an idle pool leaves between one search for new roles and the next when this mission has no "
+               "\"every N hours\" schedule.", "whole", 1, unit=" hours"),
+    ),
+    BROWSER: (
+        Number("unreadable_retry_hours", "Try an unreadable role again after",
+               "A role the browser could not read, or whose posting it could not find, waits this long before its next "
+               "try.", "whole", 1, unit=" hours"),
+        Number("unreadable_tries", "Tries before a role is given up on",
+               "After this many tries that found nothing, the role is left as it is with the reason on its card.",
+               "whole", 1, unit=" tries"),
     ),
     ANALYSE: (),  # the roles to research a night is on the mission itself
     GO: (
         Number("second_impression_size", "Roles in Second Impression",
                "How many roles are on deck: the next best after Ready to Launch, each read line by line by the "
-               "analyst. It is also how many roles the analyst reads at a time. Blank: 15.",
-               "whole", 1, 500, optional=True),
+               "analyst. It is also how many roles the analyst reads at a time.",
+               "whole", 1, unit=" roles"),
         Number("ready_to_launch_size", "Roles in Ready to Launch",
-               "How many roles are in Ready to Launch: the day's list Launch in Browser builds packets for and opens. "
-               "Blank: 15.", "whole", 1, 500, optional=True),
-        Number("stale_days", "A posting is stale after",
-               "How many days old a posting can be before it is stale, counted from when it was posted, else from when "
-               "the app found it. A stale posting loses points in the order (below). Default 30.",
-               "whole", 1, 3650, " days"),
-        Number("stale_penalty", "A stale posting loses",
-               "The points a stale posting loses from its score in the order of First Impression, Second Impression "
-               "and Ready to Launch, so a fresher role within that many points sorts above it. Default 21.",
-               "whole", 0, 100, " points"),
-        Number("golden_hours", "A posting found in the last",
-               "How many hours a posting counts as new: it gains points in the order (the next setting) and its card "
-               "wears the gold edge. 0 turns the boost off. Default 72.", "whole", 0, 8760, " hours"),
-        Number("golden_bonus", "A recent posting gains",
-               "The points a new posting gains in the order of First Impression, Second Impression and Ready to "
-               "Launch, so getting in early is worth something. 0 turns the boost off. Default 20.",
-               "whole", 0, 100, " points"),
+               "How many roles are in Ready to Launch: the day's list Launch in Browser builds packets for and opens.",
+               "whole", 1, unit=" roles"),
         Number("research_start_multiple", "Start new research when First Impression holds",
                "New reads wait until First Impression holds at least this many times the Second Impression size in "
                "ranked roles, so the best of many is read first. 0: new reads never wait. Default 3.",
@@ -125,9 +136,60 @@ NUMBERS: dict[str, tuple[Number, ...]] = {
                "role in Second Impression are always chased. With no Freshness hard pass set, every such role "
                "is chased. Default 3.", "whole", 0, 3650, " days of freshness are left"),
         Number("days_between_employer_applications", "Days between applications to the same employer",
-               "Launch in Browser and the 6:30 tabs skip a role at an employer you applied to within this many days, "
-               "and open the next role instead. The skipped role stays in Ready to Launch. Blank: off.",
+               "Launch in Browser and the 6:30 tabs skip a role at an employer you applied to twice within this many "
+               "days, and open the next role instead; a rejection frees a spot. The skipped role stays in Ready to "
+               "Launch. Blank: off.",
                "whole", 1, 3650, " days", optional=True),
+        Number("launch_browser", "Browser Launch opens its tabs in",
+               "The first role opens in a new window of your own Chrome or Firefox, and each later one as a new tab of "
+               "that window. The app reads nothing in them. If the browser isn't installed, the pages open in your "
+               "default browser and the run says so.", "choice",
+               choices=(("chrome", "Chrome"), ("firefox", "Firefox"))),
+        Number("morning_tabs_late_minutes", "Morning tabs may still open after their time, for",
+               "When the app was down at the time set for the morning tabs, it opens them on starting if no more than "
+               "this long has passed; later, that morning is skipped.", "whole", 1, unit=" minutes"),
+        Number("posting_check_from", "Morning posting check starts at",
+               "The time of day, in your time zone, from which the night's check that each role's posting is still "
+               "open may start.", "time"),
+        Number("posting_check_until", "Morning posting check stops starting at",
+               "The time of day, in your time zone, after which the night's posting check no longer starts.", "time"),
+        Number("posting_check_fresh_hours", "A posting check stays good for",
+               "A role whose posting was checked this recently is not checked again by Launch.", "whole", 1,
+               unit=" hours"),
+        Number("postings_per_check", "Roles checked in one call",
+               "How many roles one posting check takes when roles come into Ready to Launch; the rest wait for the "
+               "next call.", "whole", 1, unit=" roles"),
+    ),
+    GAPS: (
+        Number("gap_postings_most", "Postings a Find Gaps run reads, at most",
+               "The most postings one run reads for a role, one from each employer. More give a truer picture and "
+               "cost more.", "whole", 1, unit=" postings"),
+        Number("gap_postings_fewest", "Postings a Find Gaps run needs, at least",
+               "A run with fewer postings than this is not started, or is sent to look for more.", "whole",
+               1, unit=" postings"),
+        Number("coach_questions_per_theme", "Questions the Coach asks for one gap theme, at most",
+               "The most questions the Coach may ask for one Transferable or Unproven theme of a Find Gaps run.",
+               "whole", 1, unit=" questions"),
+        Number("opener_seconds_fewest", "Interview prep opener, spoken, at least",
+               "The shortest the opener of an interview prep may run when spoken.", "whole", 1, unit=" seconds"),
+        Number("opener_seconds_most", "Interview prep opener, spoken, at most",
+               "The longest the opener of an interview prep may run when spoken.", "whole", 1, unit=" seconds"),
+        Number("opener_words_fewest", "Interview prep opener, written, at least",
+               "The fewest words the opener of an interview prep may have.", "whole", 1, unit=" words"),
+        Number("opener_words_most", "Interview prep opener, written, at most",
+               "The most words the opener of an interview prep may have.", "whole", 1, unit=" words"),
+        Number("coach_first_recruiter_screen", "First-choice questions to ask a recruiter screen, at most",
+               "The most questions the Coach marks first choice for the owner to ask in a recruiter screen.",
+               "whole", 1, unit=" questions"),
+        Number("coach_first_hiring_manager", "First-choice questions to ask a hiring manager, at most",
+               "The most questions the Coach marks first choice for the owner to ask in a hiring manager round.",
+               "whole", 1, unit=" questions"),
+        Number("coach_first_panel", "First-choice questions to ask a panel, at most",
+               "The most questions the Coach marks first choice for the owner to ask in a panel round.", "whole", 1,
+               unit=" questions"),
+        Number("coach_first_executive", "First-choice questions to ask an executive, at most",
+               "The most questions the Coach marks first choice for the owner to ask in an executive round.",
+               "whole", 1, unit=" questions"),
     ),
     PEAK: (
         Number("avoid_peak", "Avoid Claude's peak hours",
@@ -138,10 +200,6 @@ NUMBERS: dict[str, tuple[Number, ...]] = {
         Number("peak_end", "Peak hours end", "A time of day, in the time zone below.", "time"),
         Number("peak_zone", "Time zone",
                "The zone the peak hours are read in, by its name (Anthropic gives them in Pacific time).", "zone"),
-        Number("off_hours_start", "Off hours start",
-               "Your own time of day. Outside your off hours the agents start no work of their own; what you start "
-               "(Run now, an ask, Launch in Browser, a link you added) still runs.", "time"),
-        Number("off_hours_end", "Off hours end", "Your own time of day.", "time"),
     ),
 }
 
@@ -155,14 +213,36 @@ for _section in NUMBERS.values():
         BY_NAME[_number.name] = _number
 
 
-def fields(key: str, settings: Settings) -> list[dict]:
-    """What the screen draws for one mission (or `PEAK`): each setting, with its value now. Empty for a mission that
-    has none."""
+def searches_made(criteria: Criteria) -> int:
+    """How many searches the owner's titles and places make: each title (`search_phrases`) in each place of "Locations
+    to search", or in no place when there are none."""
+    return len(criteria.search_phrases()) * max(1, len(criteria.search_locations))
+
+
+def notes(settings: Settings, criteria: Criteria | None) -> dict[str, str]:
+    """A line of fact beside a setting, by its name: how many searches the titles and places make beside "Most searches
+    a night", so the owner can see whether the night has room for them. Empty without the criteria."""
+    if criteria is None:
+        return {}
+    made = searches_made(criteria)
+    room = settings.board_searches_a_night
+    plural = "search" if made == 1 else "searches"
+    line = f"Your titles and places make {made:,} {plural}."
+    if made > room:
+        line += f" That is more than {room:,}, so each night reads {room:,} of them and the next carries on after."
+    return {"board_searches_a_night": line}
+
+
+def fields(key: str, settings: Settings, criteria: Criteria | None = None) -> list[dict]:
+    """What the screen draws for one mission (or `PEAK`): each setting, with its value now, and (`note`) the line of
+    fact beside it when it has one (`notes`, which needs the criteria). Empty for a mission that has none."""
+    said = notes(settings, criteria)
     out = []
     for n in NUMBERS.get(key, ()):
         out.append({"name": n.name, "label": n.label, "help": n.help, "kind": n.kind, "low": n.low, "high": n.high,
                     "unit": n.unit, "optional": n.optional, "unlimited": n.unlimited,
-                    "value": getattr(settings, n.name)})
+                    "value": getattr(settings, n.name), "note": said.get(n.name),
+                    **({"choices": [{"value": v, "label": t} for v, t in n.choices]} if n.kind == "choice" else {})})
     return out
 
 
@@ -204,6 +284,10 @@ def _one(n: Number, raw):
             raise NumbersError(f"{n.label}: {_limits(n)}")
         return number
     text = str(raw).strip()
+    if n.kind == "choice":
+        if text not in dict(n.choices):
+            raise NumbersError(f"{n.label}: one of {', '.join(v for v, _ in n.choices)}")
+        return text
     if n.kind == "time":
         m = _CLOCK.fullmatch(text)
         if not m:
@@ -226,11 +310,25 @@ def check(values: dict) -> dict:
     return {name: _one(BY_NAME[name], raw) for name, raw in values.items()}
 
 
+def _in_order(merged: dict) -> None:
+    """The settings that are a pair must make sense together: the fewest postings of a Find Gaps run is not over its
+    most,
+    and the morning posting check starts before it stops starting."""
+    if merged["gap_postings_fewest"] > merged["gap_postings_most"]:
+        raise NumbersError("Postings a Find Gaps run needs can't be more than the most it reads")
+    for kind in ("seconds", "words"):
+        if merged[f"opener_{kind}_fewest"] > merged[f"opener_{kind}_most"]:
+            raise NumbersError(f"The fewest {kind} of the opener can't be more than the most")
+    if merged["posting_check_from"] >= merged["posting_check_until"]:
+        raise NumbersError("The morning posting check must start before it stops starting")
+
+
 async def save(session: AsyncSession, owner: str, values: dict, *, by: str, why: str = "") -> int | None:
     """Store the values as the next version of the Settings document, every other field as it was. Returns the new
     version, or None when nothing changed."""
     checked = check(values)
     current = (await profile_store.current(session, owner)).settings
+    _in_order({**current.model_dump(mode="json"), **checked})
     labels = ", ".join(BY_NAME[name].label.lower() for name in checked if getattr(current, name) != checked[name])
     try:
         return await profile_store.save(

@@ -7,6 +7,7 @@
     "workable.com"
   ],
   "order": 4,
+  "stop_scope": "board",
   "mail": {
     "kind": "system",
     "senders": [
@@ -21,7 +22,7 @@
       },
       {
         "host": "apply\\.workable\\.com",
-        "path": "(?P<slug>(?!j(?:/|$))[^/]+)(?:/(?s:.*))?",
+        "path": "(?P<slug>(?!j(?:/|$))(?!api(?:/|$))[^/]+)(?:/(?s:.*))?",
         "capture": {
           "slug": "group:slug"
         }
@@ -37,10 +38,16 @@
     "one_posting": [
       {
         "host": "apply\\.workable\\.com",
-        "path": "j/[^/]+"
+        "path": "j/(?P<ext_id>[^/]+)",
+        "capture": {
+          "ext_id": "group:ext_id"
+        }
       },
       {
-        "path": "[^/]+/(?:[^/]+/)*?j/[^/]+(?:/(?s:.*))?"
+        "path": "[^/]+/(?:[^/]+/)*?j/(?P<ext_id>[^/]+)(?:/(?s:.*))?",
+        "capture": {
+          "ext_id": "group:ext_id"
+        }
       }
     ],
     "apply_page": [
@@ -128,15 +135,19 @@
           "mode": "remote"
         }
       ]
+    },
+    "detail": {
+      "from_list": true,
+      "take": [
+        "text",
+        "posted",
+        "location",
+        "work_mode"
+      ]
     }
   },
-  "flags": {
-    "probe_names": true
-  },
+  "flags": {},
   "probe": {
-    "proves_board": false,
-    "url": "https://apply.workable.com/api/v1/widget/accounts/{slug}",
-    "present": "jobs",
-    "name": "name"
+    "proves_board": false
   }
 }

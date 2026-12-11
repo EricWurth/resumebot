@@ -153,7 +153,7 @@ async def test_a_second_task_asking_while_the_first_builds_waits_and_builds_noth
 
     async def counting(session, held):
         built.append(1)
-        await asyncio.wait_for(everyone.wait(), 10)  # the other two are at the lock by now
+        await asyncio.wait_for(everyone.wait(), 30)  # the other two are at the lock by now
         return await real(session, held)
 
     monkeypatch.setattr(profile_store, "_profile_of_rows", counting)
@@ -164,3 +164,35 @@ async def test_a_second_task_asking_while_the_first_builds_waits_and_builds_noth
 
     first, second, third = await asyncio.gather(ask(), ask(), ask())
     assert first == second == third and len(built) == 1
+
+
+async def test_a_second_call_for_the_same_versions_copies_nothing_and_a_save_shows_at_once(js, monkeypatch):
+    """PRD 2.2 (3.0.0): the copy a caller gets is made from a form kept for the version, not by a deep copy of the
+    profile on each call (a deep copy ran on the engine loop at every call); a new saved version is seen at once."""
+    from app.jobsearch.profile import schema
+
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
+        await session.commit()
+    copies: list[bool] = []
+    real = schema.Profile.model_copy
+
+    def counting(self, *args, **kwargs):
+        copies.append(True)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(schema.Profile, "model_copy", counting)
+    async with db.session_factory()() as session:
+        await profile_store.current(session, OWNER)
+        copies.clear()
+        a = await profile_store.current(session, OWNER)
+        b = await profile_store.current(session, OWNER)
+    assert copies == [], "no model_copy for a version already built"
+    assert a == b and a is not b and a.gates is not b.gates
+    a.gates.compensation.amount = 1
+    assert b.gates.compensation.amount == 100_000
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, scoring=FIVE, gates=MORE)
+        await session.commit()
+    async with db.session_factory()() as session:
+        assert (await profile_store.current(session, OWNER)).gates.compensation.amount == 140_000

@@ -1,6 +1,7 @@
-"""The sample a Find Gaps run reads (docs/PRD.md 38.1): up to 10 stored postings for one target role, at most one from
-each employer, so that one organisation's wording does not weigh more than another's and the themes show what the market
-asks, not what one employer repeats. At least 5 are needed.
+"""The sample a Find Gaps run reads (docs/PRD.md 38.1): up to the owner's most (Missions, Find Gaps) stored postings
+for one target role, at most one from each employer, so that one organisation's wording does not weigh more than
+another's and the themes show what the market asks, not what one employer repeats. At least the owner's fewest are
+needed.
 
 A stored posting for a role is a role in the Pipeline matched to it that kept its text (`Opportunity.description`), or
 a posting the app read from an employer's board that the title pass matched to it and that has its text
@@ -12,14 +13,15 @@ is not the agent's judgement. Nothing here writes.
 import random
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch.employers import core as employers
-from app.jobsearch.models import JobPosting, Opportunity
+from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity
+from app.jobsearch.postings import role_postings
+from app.jobsearch.postings import text as posting_text
+from app.jobsearch.profile import store as profile_store
 
-#: The most postings a run reads, and the fewest it will run on.
-MAX_POSTINGS, MIN_POSTINGS = 10, 5
 #: The most of a posting's text a run keeps and an agent is handed (the qualifications are often at the end).
 TEXT_CHARS = 8_000
 
@@ -50,26 +52,34 @@ def _kept(text: str | None) -> str:
 
 async def stored(session: AsyncSession, owner: str, role_id: str) -> list[Stored]:
     """Every stored posting for the target role with this id that has its text."""
-    roles = (await session.execute(
-        select(Opportunity.id, Opportunity.company, Opportunity.title, Opportunity.url, Opportunity.description)
-        .where(Opportunity.owner == owner, Opportunity.target_role == role_id, Opportunity.description.is_not(None))
-        .order_by(Opportunity.id))).all()
-    out = [Stored(FROM_ROLE, str(r.id), r.company, r.title, r.url, _kept(r.description))
-           for r in roles if _kept(r.description)]
+    roles = list((await session.scalars(
+        select(Opportunity).where(Opportunity.owner == owner, Opportunity.target_role == role_id,
+                                  posting_text.role_has_text_sql()).order_by(Opportunity.id))).all())
+    held = await posting_text.role_texts(session, roles)
+    out = [Stored(FROM_ROLE, str(r.id), r.company, r.title, r.url, _kept(held[r.id]))
+           for r in roles if _kept(held[r.id])]
     as_roles = {r.id for r in roles}
     posts = (await session.execute(
-        select(JobPosting.id, JobPosting.company, JobPosting.title, JobPosting.url, JobPosting.text,
-               JobPosting.opportunity_id)
-        .where(JobPosting.owner == owner, JobPosting.target_role == role_id, JobPosting.text.is_not(None))
-        .order_by(JobPosting.id))).all()
-    out += [Stored(FROM_POSTING, str(p.id), p.company, p.title, p.url, _kept(p.text))
-            for p in posts if _kept(p.text) and p.opportunity_id not in as_roles]
+        select(JobPosting, CleansedPosting.text_clean)
+        .outerjoin(CleansedPosting, and_(CleansedPosting.id == JobPosting.current_cleansed_id,
+                                         CleansedPosting.owner == JobPosting.owner))
+        .where(JobPosting.owner == owner, JobPosting.target_role == role_id).order_by(JobPosting.id))).all()
+    out += [Stored(FROM_POSTING, str(p.id), p.company, p.title, p.url, _kept(words))
+            for p, copy in posts if (words := role_postings.working_text(p, copy)) and p.opportunity_id not in as_roles]
     return out
 
 
-def draw(found: list[Stored], avoid: set[str] | None = None, rng: random.Random | None = None
+async def reads(session: AsyncSession, owner: str) -> tuple[int, int]:
+    """(the fewest, the most) postings a run reads, the owner's (`gap_postings_fewest`, `gap_postings_most`). The
+    fewest is
+    never over the most."""
+    settings = (await profile_store.current(session, owner)).settings
+    return min(settings.gap_postings_fewest, settings.gap_postings_most), settings.gap_postings_most
+
+
+def draw(found: list[Stored], avoid: set[str] | None = None, rng: random.Random | None = None, *, most: int
          ) -> tuple[list[Stored], int]:
-    """(the sample, how many employers had a stored posting): one posting from each of up to `MAX_POSTINGS` employers,
+    """(the sample, how many employers had a stored posting): one posting from each of up to `most` employers,
     drawn at random. `avoid` holds the ids of the postings the sample before read: an employer with another posting is
     read through that one, and an employer none of whose postings was read last time comes first."""
     rng = rng or random.Random()
@@ -85,4 +95,4 @@ def draw(found: list[Stored], avoid: set[str] | None = None, rng: random.Random 
         (fresh if unread else again).append((unread or members)[0])
     rng.shuffle(fresh)
     rng.shuffle(again)
-    return [*fresh, *again][:MAX_POSTINGS], len(by_employer)
+    return [*fresh, *again][:most], len(by_employer)

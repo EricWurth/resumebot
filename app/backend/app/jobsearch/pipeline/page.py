@@ -6,14 +6,15 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.jobsearch import stages
 from app.jobsearch.employers import core as employers
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.fit import freshness, scoring
 from app.jobsearch.gating.role_gates import gate_results
 from app.jobsearch.interviews import core as interviews
-from app.jobsearch.models import ORIGIN_OWNER, ORIGIN_TRACKER, Employer, SearchRun
+from app.jobsearch.models import ORIGIN_EMAIL, ORIGIN_OWNER, ORIGIN_TRACKER, Employer, SearchRun
 from app.jobsearch.models import Opportunity as Role
-from app.jobsearch.pipeline import board, ended, scout_line
+from app.jobsearch.pipeline import board, ended, placement, posting_asks, scout_line
 from app.jobsearch.pipeline import row as role_row
 from app.jobsearch.postings import cleansed, whole
 from app.jobsearch.postings import text as posting_text
@@ -37,14 +38,15 @@ async def detail(session: AsyncSession, owner: str, role_id: uuid.UUID) -> dict:
     employer = await session.get(Employer, role.employer_id) if role.employer_id else None
     office = (employer.headquarters or (employer.offices or [None])[0]) if employer else None
     # The top of the page is the role's row, the one its column shows (`role_row`); what follows is the page's own.
-    facts: dict = dict(await role_row.row(session, owner, role_id))
+    boards = await employer_posting.job_board_hosts(session, owner)  # once for the page: the row and the links use it
+    facts: dict = dict(await role_row.row(session, owner, role_id, boards=boards))
     facts.update({
         "notes": role.notes, "found": role.found.isoformat() if role.found else None,
         "posted": role.posted.isoformat() if role.posted else None, "board_found_on": role.board, "ats": role.ats,
         "level": role.level, "sector": role.sector, "landed_interview": role.landed_interview,
         # The role's two links: the employer's own posting (none until it is found) and the job board it was found
         # on (none for a role found on the employer's own site). `url` is the one read and opened.
-        **employer_posting.links_of(role, await employer_posting.job_board_hosts(session, owner)),
+        **employer_posting.links_of(role, boards),
     })
     breakdown = role.fit_breakdown or {}
     # The text the app holds of the posting: the role's own, else a posting of the role's (docs/PRD.md 39.29: the role
@@ -55,18 +57,28 @@ async def detail(session: AsyncSession, owner: str, role_id: uuid.UUID) -> dict:
     # Whose copy the text is, when it is not the posting's own source's: the board's, while the employer's could not be
     # read (the owner, 2026-11-05, the board's copy hook). A posting that holds the employer's text is shown in
     # its place.
-    facts["description_from"] = role.description_from if text and text == (role.description or "").strip() else None
+    own = await posting_text.own_text(session, role)
+    facts["description_from"] = role.description_from if text and text == own else None
     # The pay expectation names the place of work: the role's own, else the employer's headquarters (a guess the
     # expectation may make; the row says only what the role says).
     work = {**facts["work"], "place": facts["work"]["place"] or office}
     return {
         "role": facts,
+        # Why the role is held and not stopped (docs/PRD.md 46.7): the fact it waits for, as its history line says it.
+        "held": await held_reason(session, owner, role),
         "employer": employers.view(employer) if employer else None,
         "scoring": scoring_panel(role, breakdown, profile, span),
         "gates": gate_results(role, profile, on, employer, await cleansed.gate_copy_of(session, owner, role.id),
-                              await freshness.posted_of(session, role)),
+                              (await freshness.posted_by_role(session, owner, [role], boards=boards))[role.id],
+                              text=text or None),
         # The pay ask worked out at final scoring (docs/PRD.md 25.6), before any packet.
         "final_ask": (role.analysis or {}).get("ask") or None,
+        # Sentences planted in the posting, as the analyst listed them (docs/PRD.md 43.11); none for a role researched
+        # before, which reads as none known.
+        "posting_asks": posting_asks.listed(role),
+        "posting_asks_keys": [posting_asks.normalize(str(a.get("ask") or "")) for a in posting_asks.listed(role)],
+        # The asks of AI tools the owner said yes to on this role (normalized), which a new research does not lose.
+        "posting_asks_yes": posting_asks.yes_set(role),
         # The three lines at the top of the role's pane (`role_summary`), or None; `summary_askable` says the pane may
         # ask for one (researched, none, not asked yet).
         "summary": role_summary.view(role),
@@ -86,13 +98,22 @@ async def detail(session: AsyncSession, owner: str, role_id: uuid.UUID) -> dict:
     }
 
 
+async def held_reason(session: AsyncSession, owner: str, role: Role) -> str | None:
+    """"waiting for <fact>" when a Must waits for a fact the role or its posting does not state yet, or its work
+    location cannot be decided: the role is kept, takes no place on the deck and is not counted as stopped. None for
+    a role that is not held, and for one that is Gated out or ended."""
+    if role.status in stages.CLOSED:
+        return None
+    return (await placement.one(session, owner, role, placement.Purpose.DROP)).off_deck
+
+
 def scoring_panel(role: Role, breakdown: dict, profile, span) -> dict:
     """A role's fit for its panel (docs/PRD.md 30.6). `kind` says how it was scored: `asks` (each of the owner's asks
     with its answer, the points it earned and why, grouped by the part of a posting), `old` (the base score and
     modifiers it had before asks, as it was stored, and its percent on the old scale) or `none` (only a fit)."""
     target = getattr(role, "target_role", None)
     own = span.for_role(target) if span is not None and hasattr(span, "for_role") else span
-    out = {"kind": "none", "total": role.fit, "percent": scoring.percent_of(role, span),
+    out = {"kind": "none", "total": scoring.own_fit(role), "percent": scoring.own_percent(role, span),
            "possible": own[1] if own and own[1] > own[0] else None, "asks": [], "old": None,
            "sections": [{"id": s, "label": label} for s, label in SECTIONS]}
     if scoring.is_asks(breakdown):
@@ -195,13 +216,16 @@ async def timeline(session: AsyncSession, owner: str, role: Role, *, text_read: 
     elif role.origin == ORIGIN_OWNER:
         events.append({"at": iso_utc(role.created_at), "kind": "arrived", "who": "You",
                        "sentence": "You added it by pasting its link.", "detail": None})
+    elif role.origin == ORIGIN_EMAIL:
+        events.append({"at": iso_utc(role.created_at), "kind": "arrived", "who": "Mail",
+                       "sentence": "Came in from a mail: its source is the email.", "detail": None})
     else:
         run = await session.get(SearchRun, role.source_run) if role.source_run else None
         how = f"Found by a search{f' looking for {run.focus}' if run and run.focus else ''}"
         where = f" on {role.board}" if role.board else ""
         events.append({"at": iso_utc(role.created_at), "kind": "arrived", "who": "Scout",
                        "sentence": f"{how}{where}.", "detail": None})
-        if role.fit is not None:
+        if scoring.own_fit(role) is not None:  # a scout fit before the first read is no score (PRD 24.24)
             events.append({"at": iso_utc(role.created_at), "kind": "scored", "who": "Scout",
                            "sentence": f"Scored {role.fit}.",
                            "detail": scout_line.shown(role.fit_evidence, text_read)})

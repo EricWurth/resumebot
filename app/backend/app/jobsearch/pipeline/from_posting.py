@@ -32,12 +32,14 @@ from app.jobsearch.imports.tracker import slugify
 from app.jobsearch.judged import ROLES
 from app.jobsearch.measures.pay_place import as_date, match_key
 from app.jobsearch.models import ORIGIN_OWNER, ORIGIN_SCOUT, Employer, JobPosting, Opportunity
+from app.jobsearch.pipeline import company_name
+from app.jobsearch.postings import role_postings, same_role, whole
 from app.jobsearch.postings import sourced as sourcing
-from app.jobsearch.postings import whole
+from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
 from app.jobsearch.stages import LANDING_ZONE
-from app.jobsearch.work import role_match, titles
+from app.jobsearch.work import role_match, schedule_gate, titles
 from app.sites import where
 from app.timeutil import owner_today
 
@@ -124,6 +126,10 @@ async def make_roles(session: AsyncSession, owner: str, limit: int | None = None
         rules = await gating.rules(reader, owner, profile)
         targets = list(profile.criteria.target_roles)
         boards = await employer_posting.job_board_hosts(reader, owner)
+        # The owner's roles in any writing, which the batch adds to as it makes roles: ingestion stores by link alone,
+        # so two postings of one role written two ways reach here together and are one role (docs/PRD.md path 28).
+        shared = await same_role.known_roles(reader, owner)
+    roles = shared.copy()  # the shared index is never added to; the batch adds to its own copy
     now = datetime.now(UTC)
     on = owner_today(now)
     order = {ident: place for place, ident in enumerate(ids)}
@@ -140,7 +146,7 @@ async def make_roles(session: AsyncSession, owner: str, limit: int | None = None
             .execution_options(populate_existing=True))).all()
         chunk = sorted((posting for posting, waits in found if waits), key=lambda p: order[p.id])
         made += await _make_slice(session, owner, chunk, rules=rules, targets=targets, boards=boards, now=now, on=on,
-                                  owners_own=owners_own, release=len(ids) > SLICE)
+                                  owners_own=owners_own, release=len(ids) > SLICE, roles=roles)
     await session.flush()
     if made:  # a role in play: its employer is watched now when the owner asked for that (docs/PRD.md 29.9)
         # Once, at the end: a failure partway leaves the slices before it saved and this not run for them. It settles
@@ -157,7 +163,7 @@ async def make_roles(session: AsyncSession, owner: str, limit: int | None = None
 
 async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPosting], *, rules: gating.Rules,
                       targets: Collection[Any], boards: frozenset[str], now: datetime, on: date, owners_own: bool,
-                      release: bool = False) -> int:
+                      roles: same_role.Known[uuid.UUID], release: bool = False) -> int:
     """`make_roles` for these postings, which are one slice of its batch: how many roles were made. The owner's roles of
     the same writing are read for this slice alone, so a role made since the last slice (by it or by another
     transaction) is found."""
@@ -168,11 +174,26 @@ async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPos
     new_employer = False
     resolved = await employers.find_many(session, owner, [p.company for p in rows])
     made_by_key: dict[str, Employer] = {}  # a company new to the owner, made once for the slice
+    pool: list[Employer] | None = None  # the owner's employers, read once for the slice when a row needs them
     for posting in rows:
         employer = resolved[posting.company]
         if employer is None:
             ekey = employers.key_of(posting.company)
-            if ekey and ekey != employers.PLACEHOLDER_KEY:
+            links = (posting.url, posting.apply_url, *(posting.links or []))
+            if employers.host_named(posting.company, links):
+                # A company that is only the host of the posting's link names no employer (2.54.4, 2.55.1): the
+                # employer the link belongs to, else the customer the link names, else none (the role is kept).
+                if pool is None:
+                    pool = await employers.owned(session, owner)
+                employer, said = await employers.of_link_or_name(session, owner, links, pool=pool)
+                if employer is None and said:
+                    skey = employers.key_of(said)
+                    employer = made_by_key.get(skey) or (await employers.find(session, owner, said))
+                    if employer is None:
+                        employer = made_by_key[skey] = await employers.make(session, owner, said)
+                        pool.append(employer)
+                        new_employer = True
+            elif ekey and ekey != employers.PLACEHOLDER_KEY:
                 employer = made_by_key.get(ekey)
                 if employer is None:
                     employer = made_by_key[ekey] = await employers.make(session, owner, posting.company)
@@ -186,7 +207,9 @@ async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPos
         Opportunity.owner == owner, Opportunity.match_key.in_([p.match_key or match_key(p.company, p.title)
                                                                for p in rows])))).all()}
     made: list[tuple[Opportunity, JobPosting]] = []
+    unread: set[uuid.UUID] = set()  # the made roles of employer-side postings a scan handed in with no text
     settled: list[tuple[JobPosting, dict]] = []  # what each posting is given once the roles are written
+    copies = await role_postings.copy_texts(session, rows)  # what each posting's copy says, and if it is whole
     for posting in rows:
         key = posting.match_key or match_key(posting.company, posting.title)
         employer = employer_of[posting.id]
@@ -199,12 +222,23 @@ async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPos
             settled.append((posting, {"opportunity_id": known[key]}))
             continue
         # only a source's own whole text is a description: a list's snippet and a page read whole are not
-        text = whole.of_posting(posting)
+        same = roles.find(posting.company, posting.title, same_role.posting_links(posting), key=key)
+        if same is not None:  # the same role in another writing, made by this batch or before it
+            settled.append((posting, {"opportunity_id": same}))
+            continue
+        # a posting whose copy holds the whole text is the role's text: the role names it and holds no description of
+        # its own (docs/PRD.md 58); a posting whose copy is not whole gives the description
+        copy, copy_whole = copies.get(posting.id, (None, False))
+        text = whole.of_text(posting, copy)
+        named = bool(text) and copy_whole
         comp = posting.comp or _comp_text(posting)
+        # A company that is only a host is the employer's name when the role has one (2.58.1)
+        company = company_name.of_employer(
+            posting.company, employer, (posting.url, posting.apply_url, *(posting.links or [])))
         added = owners_own or posting.ats == ats.OWNER
         matched = role_match.by_title(posting.title, targets)  # the free pass (docs/PRD.md 30.5)
         role = Opportunity(
-            id=uuid.uuid4(), owner=owner, slug=slugify(posting.company, posting.title), company=posting.company,
+            id=uuid.uuid4(), owner=owner, slug=slugify(company, posting.title), company=company,
             title=posting.title,
             status=LANDING_ZONE, level=None, comp=comp, comp_source="posting" if comp else None,
             location=posting.location, move_type=posting.work_mode, found=on, url=posting.url,
@@ -213,14 +247,19 @@ async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPos
             ats=posting.ats, match_key=key, origin=ORIGIN_OWNER if added else ORIGIN_SCOUT,
             posted=as_date(posting.posted),
             employer_id=employer.id if employer else None, fit_breakdown={}, gate_answers=[],
-            description=text or None, description_at=now if text else None,
+            description=None if named else text or None, text_posting_id=posting.id if named else None,
+            description_at=now if text else None,
             notes=None if posting.posted else "posting date unverified",
             target_role=matched, matched_by=role_match.CODE if matched else None,
             matched_by_version=rules.criteria if matched else None)
         session.add(role)
         settled.append((posting, {"opportunity_id": role.id}))
         known[key] = role.id
+        roles.add(role.id, posting.company, posting.title, same_role.posting_links(posting), key=key)
         made.append((role, posting))
+        if posting.ats == ats.BROWSER and not text and not added and (
+                not is_board_link(posting.url, boards) or posting.apply_url):
+            unread.add(role.id)
     # The roles first and the postings after, in a flush each: a posting's link names a role the database must hold.
     await session.flush()
     for posting, values in settled:
@@ -230,8 +269,58 @@ async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPos
     for role, posting in made:
         if owners_own or posting.ats == ats.OWNER:
             await _added_role(session, owner, role, posting)
+        elif role.id in unread:
+            if is_board_link(posting.url, boards):
+                await _board_original(session, owner, role, posting, boards)
+            else:
+                await _employer_original(session, role, posting)
     await session.flush()
     return len(made)
+
+
+def _is_board_root(url: str | None) -> bool:
+    """Whether the address is a job system's board root: the address `ats.board_url` gives for the board it names, with
+    no posting after it (judged from the address alone)."""
+    found = ats.parse(url or "")
+    if found is None or found.board is None:
+        return False
+    root = ats.board_url(found.board.system, found.board.parts) or ""
+    mine = (url or "").split("#", 1)[0].split("?", 1)[0]
+    return bool(root) and mine.rstrip("/").lower() == root.rstrip("/").lower()
+
+
+async def _employer_original(session: AsyncSession, role: Opportunity, posting: JobPosting) -> None:
+    """A role made from a posting a browser scan handed in with no text, whose address is the employer's own (or its job
+    system's): the address is the original posting, so the role is Sourced to it at once and waits in Landing Zone
+    while its page is read (the owner, 2026-11-30, docs/PRD.md 32.6a: "no reason to use that status if we can
+    immediately grab the original link"). An address that is no one posting (a careers page) is not a source: the role
+    is as before, in Followup needed; so is a job system's bare board root, the board's own listing and no posting (the
+    owner, 2026-12-07, R-ROL-07). Services flush."""
+    if _is_board_root(posting.url):
+        return
+    if posting.url:
+        await sourcing.source_given(session, role, posting.url, "code", trust_system=True)
+
+
+async def _board_original(session: AsyncSession, owner: str, role: Opportunity, posting: JobPosting,
+                          boards: frozenset[str]) -> None:
+    """A role made from a job board's row with no text whose own data gives where Apply leads (`apply_url`): it follows
+    that address at once, as the chase's Apply click would, so it never waits in Followup needed for it (the owner,
+    2026-11-30, docs/PRD.md 32.6a). The address is judged from itself (`code.original_at_hand`): an employer's or job
+    system's posting is the role's source (the board's link stays its key and its board link); an employer's site root
+    or a job system's board root is kept as the employer's career site for the next night's full read, and the role is
+    followed as before; another job board's address, or any other, leaves the role as it was, to its source item (code
+    first, then the Apply click). Services flush."""
+    from app.jobsearch.browser import code  # it reads this module's neighbours; imported here, never at the top
+
+    at_hand = code.original_at_hand(posting.apply_url or "", boards)
+    if at_hand is None:
+        return
+    kind, address = at_hand
+    if kind == "source":
+        await sourcing.source_given(session, role, address, "code", trust_system=True)
+    else:
+        await code.keep_career_site(session, owner, role.id, address)
 
 
 async def _added_role(session: AsyncSession, owner: str, role: Opportunity, posting: JobPosting) -> None:
@@ -240,4 +329,22 @@ async def _added_role(session: AsyncSession, owner: str, role: Opportunity, post
     sourced = bool(posting.url) and await sourcing.source_given(session, role, posting.url or "")
     role.analysis = {**(role.analysis or {}), analysis.ASKED_BY: analysis.ASKED_BY_OWNER}
     if sourced:
-        await analysis.start(session, owner, role)
+        await start_added(session, owner, role)
+
+
+async def start_added(session: AsyncSession, owner: str, role: Opportunity, *, by_owner: bool = False) -> bool:
+    """Put a role the owner added by its link in front of the analyst, or let it wait for the night. A role with no
+    text, by day, is not started: the analysis would read the source's page at once (`analysis.read_ahead`), and what
+    the owner adds waits for the next ticked hour (the owner, 2026-11-23: "A job i add should wait unless its urgent"),
+    when the browser's queue reads the text first (`pace.ADDED`) and the role goes into the line with it. Returns
+    whether the analysis was started (False: the role waits for its text). Services flush."""
+    hours_open = await schedule_gate.running(
+        session, owner, (await profile_store.current(session, owner)).settings, schedule_gate.SEARCHING)
+    if posting_text.role_is_thin(role) and not hours_open:
+        await analysis.wait_for_text(
+            session, role, sentence=f"{role.title} at {role.company} is read in your next ticked hour.",
+            detail="You added this job, so its posting is read in the next hour you ticked on the schedule, first, "
+                   "and the role is researched first when the text comes. Run now on the browser reads it at once.")
+        return False
+    await analysis.start(session, owner, role, by_owner=by_owner)
+    return True

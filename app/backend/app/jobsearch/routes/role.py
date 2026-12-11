@@ -12,12 +12,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import db
 from app.db import ReadSession, Session
 from app.errors import Busy, DomainError
 from app.jobsearch import off_turn
 from app.jobsearch.browser import go_status, link_held, link_text
 from app.jobsearch.models import Opportunity
-from app.jobsearch.pipeline import board, ended, favorites, live, search
+from app.jobsearch.pipeline import board, ended, favorites, live, posting_asks, search
 from app.jobsearch.pipeline import page as roles
 from app.jobsearch.pipeline import row as role_row
 from app.jobsearch.research import analysis, role_summary
@@ -52,6 +53,13 @@ class Move(BaseModel):
     #: (`stages.OWNER_END_REASONS`) and needs none; the API takes any reason in `stages.END_REASONS`, `no_reply`
     #: and `unknown` too.
     ended_reason: str | None = Field(default=None, max_length=20)
+
+
+class PostingAskYes(BaseModel):
+    #: The ask's words, as the role page shows them (matched without case or extra spaces).
+    ask: str = Field(min_length=1, max_length=400)
+    #: True to include the ask (the owner's yes), false to leave it out again.
+    yes: bool
 
 
 class Favorite(BaseModel):
@@ -91,10 +99,10 @@ async def favorites_view(session: ReadSession) -> dict:
 async def open_apply_batch(request: Request, session: Session) -> dict:
     """Press Go: ask for the day's Launch in Browser run. The page writes the owner's `GoRun` row in phase `asked`
     (`go_status.ask`), commits, and rings the engine, which checks the day's Ready to Launch roles, builds their
-    packets and opens each role in the app's Chrome as its packet is done (`browser/go.py`). This answers at once with
-    the row (`phase`, `total`, `built`, `opened`, `skipped`, `notes`). A run that goes already is answered as it
-    stands. The app runs on the user's computer; it refuses anyone who is not on this machine. With the engine stopped
-    the row stays `asked` and Go begins when the engine runs."""
+    packets and opens each role in the browser chosen for Launch as its packet is done (`browser/go.py`). This
+    answers at once with the row (`phase`, `total`, `built`, `opened`, `skipped`, `notes`). A run that goes already is
+    answered as it stands. The app runs on the user's computer; it refuses anyone who is not on this machine. With the
+    engine stopped the row stays `asked` and Go begins when the engine runs."""
     if not go_status.from_this_machine(request.client.host if request.client else None):
         raise HTTPException(status_code=403, detail="Only the app on this computer can open your browser.")
     went, ring = await go_status.ask(session, settings.owner)
@@ -151,7 +159,10 @@ async def _save_move(session: Session, role_id: uuid.UUID, done: dict) -> None:
     `board.move`): the engine is then asked to put the role at the front of what it still lacks (`role.read_first`,
     which also wakes the analyst and asks the dispatcher for a pass), and this waits `ROLE_WAIT_S` seconds for it. With
     no answer in time the move is answered as it is saved, and the ask is kept for the engine. Any other move asks
-    nothing."""
+    nothing. A move back from Closed (`board.move_back`, `done["regate"]`) first asks the engine to run the gates on the
+    role again (`role.regate`), which closes it at once when a gate still stops it."""
+    if done.get("regate"):
+        await engine_calls.ask(session, settings.owner, "role.regate", {"role_id": str(role_id)}, ROLE_WAIT_S)
     if done["asked"]:
         await engine_calls.ask(session, settings.owner, "role.read_first", {"role_id": str(role_id)}, ROLE_WAIT_S)
     else:
@@ -201,6 +212,22 @@ async def favorite_role(role_id: uuid.UUID, body: Favorite, session: Session) ->
         row = await role_row.row(reader, settings.owner, role_id)
         counts = await live.counts(reader, settings.owner)
     return {**done, "role": row, "counts": counts}
+
+
+@router.put("/roles/{role_id}/posting-asks/yes")
+async def posting_ask_yes(role_id: uuid.UUID, body: PostingAskYes) -> dict:
+    """The owner's yes, or his taking it back, on one AI-aimed ask of a posting (docs/PRD.md 43.11), named by its words
+    (`posting_asks.set_yes`). 404 for a role there is none of, 422 for an ask the role's research does not list for an
+    AI. A packet already written is not rebuilt; the next one uses it. Answers with the role's yes set. The route owns
+    its transaction, so it takes its own session rather than committing one it was handed (tests/core/
+    test_handed_commits.py)."""
+    async with db.session_factory()() as session:
+        async with off_turn.reading(session) as reader:  # refuse on a reader: the writer's turn is for the write
+            await posting_asks.check(reader, settings.owner, role_id, body.ask)
+        role = await posting_asks.set_yes(session, settings.owner, role_id, body.ask, body.yes)
+        answer = {"posting_asks_yes": posting_asks.yes_set(role)}
+        await session.commit()
+    return answer
 
 
 @router.get("/search")

@@ -22,7 +22,7 @@ from app.sites import registry
 from app.sites.schema import Runbook
 
 #: The methods of a reader that read from the site, so are given a `Ctx`.
-READS = ("read", "read_asked", "detail", "probe", "listed")
+READS = ("read", "read_asked", "detail", "listed")
 
 
 class Ctx:
@@ -90,7 +90,6 @@ def adapter_for(runbook: Runbook, module: Any) -> Adapter:
     made.drawn = flags.drawn
     made.why_not = flags.why_not
     made.places = flags.places
-    made.probe_names = flags.probe_names
     return made
 
 

@@ -48,12 +48,12 @@ async def ready(session: AsyncSession, owner: str, now: datetime | None = None) 
 
 async def queued(session: AsyncSession, owner: str, now: datetime | None = None) -> str | None:
     """The one plain sentence for a job that waits because a session of the agent is at work, or None when none is: the
-    agent says it is alive (`roster.LIVE_FOR`) in a session of some kind. A kind whose session stopped saying so (the
-    runner died) is no session at all."""
+    agent says it is alive (`roster.Clocks.stuck`) in a session of some kind. A kind whose session stopped saying so
+    (the runner died) is no session at all."""
     clock = now or datetime.now(UTC)
     conn = await roster.connection_by_slug(session, owner, roster.SCOUT)
     alive = aware(conn.checked_in_at) if conn is not None else None
-    if conn is None or not conn.session_kind or alive is None or clock - alive > roster.LIVE_FOR:
+    if conn is None or not conn.session_kind or alive is None or clock - alive > await roster.live_for(session, owner):
         return None
     # What the session is busy with, in the words of "The agent is busy ...", and how long it takes when the app can
     # tell (the analyst researches one role a session, in about three minutes): `session_kinds`.
@@ -114,6 +114,23 @@ async def late(session: AsyncSession, owner: str, job, *, working: str, finish_w
     return None
 
 
+def _old(model, owner: str, now: datetime):
+    """What makes a job's row one kept past its day (`expire` drops it; `has_old` asks whether there is one)."""
+    return (model.owner == owner, model.created_at < now - KEEP_FOR)
+
+
+async def has_old(session: AsyncSession, model, owner: str, now: datetime | None = None) -> bool:
+    """Whether `expire` has a row of this kind to drop (a read: a reader's session may ask)."""
+    old = _old(model, owner, now or datetime.now(UTC))
+    return await session.scalar(select(model.id).where(*old).limit(1)) is not None
+
+
+async def has_open(session: AsyncSession, model, owner: str, *, working: str, waiting: str = "waiting") -> bool:
+    """Whether a job of this kind is waiting or being worked: the only rows `expire` can fail as late (a read)."""
+    return await session.scalar(select(model.id).where(
+        model.owner == owner, model.state.in_((waiting, working))).limit(1)) is not None
+
+
 async def expire(session: AsyncSession, model, owner: str, *, working: str, finish_within: timedelta, not_taken: str,
                  not_finished: str, failed, waiting: str = "waiting", last_touched=lambda job: job.taken_at,
                  patient=lambda job: False, now: datetime | None = None, fail_late: bool = True,
@@ -128,7 +145,7 @@ async def expire(session: AsyncSession, model, owner: str, *, working: str, fini
     now = now or datetime.now(UTC)
     if drop_old:
         with queue.exempt("the rows of jobs kept past their day are only tidied: a job that ended is read by no loop"):
-            await session.execute(delete(model).where(model.owner == owner, model.created_at < now - KEEP_FOR))
+            await session.execute(delete(model).where(*_old(model, owner, now)))
     if not fail_late:
         return
     open_jobs = (await session.scalars(

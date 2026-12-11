@@ -44,8 +44,8 @@ from app.jobsearch.models import ORIGIN_OWNER, JobPosting, Opportunity
 from app.jobsearch.pipeline import board
 from app.jobsearch.pipeline import from_posting as role_from_posting
 from app.jobsearch.postings import dates as posted_dates
+from app.jobsearch.postings import hold, raw_copies, whole
 from app.jobsearch.postings import sourced as sourcing
-from app.jobsearch.postings import whole
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
 
@@ -75,11 +75,14 @@ async def _adopt(session: AsyncSession, owner: str, role: Opportunity, address: 
         return role_answer(role, said=brought) if brought else already_on(role)
     role.origin = ORIGIN_OWNER
     role.analysis = {**(role.analysis or {}), analysis.ASKED_BY: analysis.ASKED_BY_OWNER}
-    if role.analysis_state != analysis.WAITING:
-        await analysis.start(session, owner, role, by_owner=True)
+    waits = role.analysis_state != analysis.WAITING and not await role_from_posting.start_added(
+        session, owner, role, by_owner=True)
     await session.flush()
     where = brought or (f"{role.title} at {role.company} is already on your pipeline, in "
                         f"{stages.LABELS.get(role.status, role.status)}.")
+    if waits:  # no text yet, by day: its page is read at the next ticked hour (`start_added`)
+        return role_answer(role, said=f"{where} Your link is its source now. Its page is read at your next "
+                                      "ticked hour, and its research goes ahead of the others.")
     return role_answer(role, said=f"{where} Your link is its source now, and its research goes ahead of the others.")
 
 
@@ -103,10 +106,11 @@ def _typed(column: str, value: Any) -> Any:
     return value
 
 
-def name_posting(posting: JobPosting, facts: dict, now: datetime) -> bool:
+async def name_posting(session: AsyncSession, posting: JobPosting, facts: dict, now: datetime) -> bool:
     """Put what a page says of the job on its posting, when it names it: both the title and the employer, or nothing
     (a half name would send a placeholder to the title check). The text is kept only when it is a whole posting
-    (`whole.why_not`, `too_long`). Returns whether the posting is now named."""
+    (`whole.why_not`, `too_long`), and then as a raw row and the cleansed copy that follows it, in the same turn
+    (`hold.hold`; the posting's own `text` column is not written). Returns whether the posting is now named."""
     title, company = " ".join(str(facts.get("title") or "").split()), " ".join(str(facts.get("company") or "").split())
     if not (title and company):
         return False
@@ -117,11 +121,11 @@ def name_posting(posting: JobPosting, facts: dict, now: datetime) -> bool:
             if value is not None:
                 setattr(posting, column, value)
     text = (facts.get("text") or "").strip()
-    if (text and not (posting.text or "").strip() and whole.why_not(text) is None
-            and whole.too_long(text, "text") is None):
-        posting.text, posting.detail_at = text, now
     if posting.posted is None:
-        posting.posted = posted_dates.day_of(text or posting.text, now)
+        posting.posted = posted_dates.day_of(text, now)
+    if (text and whole.why_not(text) is None and whole.too_long(text, "text") is None
+            and not await raw_copies.raw_text(session, posting)):
+        await hold.hold(session, posting, hold.plain("browser:page"), put=hold.Put(text, now), now=now)
     return True
 
 
@@ -135,6 +139,10 @@ async def _put_through(session: AsyncSession, owner: str, posting: JobPosting, n
     if make_role:
         await role_from_posting.make_roles(session, owner, only=[posting.id], owners_own=True)
         role = await session.get(Opportunity, posting.opportunity_id) if posting.opportunity_id else None
+        if role is not None and role.analysis_state == analysis.NO_TEXT:  # no text yet, by day (`start_added`)
+            return role_answer(role, said=(
+                f"{role.title} at {role.company} is in {stages.LABELS.get(role.status, role.status)}: you asked for "
+                "it, so its page is read at your next ticked hour, and its research goes ahead of the others."))
         if role is not None:
             return role_answer(role, said=(
                 f"{role.title} at {role.company} is in {stages.LABELS.get(role.status, role.status)}: you asked for "

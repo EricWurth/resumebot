@@ -63,9 +63,18 @@ def test_title_hits_unchanged(title):
 
 
 def test_title_hits_builds_a_word_pattern_once():
-    dials._word_regex.cache_clear()
+    for cached in (dials._hits, dials._any_phrase, dials._phrases, dials._word_regex):
+        cached.cache_clear()
     dials.title_hits("Software Intern", "intern")
-    before = dials._word_regex.cache_info()
+    before = dials._phrases.cache_info(), dials._word_regex.cache_info()
     dials.title_hits("Another Intern", "intern")
-    after = dials._word_regex.cache_info()
-    assert after.hits == before.hits + 1 and after.misses == before.misses
+    after = dials._phrases.cache_info(), dials._word_regex.cache_info()
+    assert after[0].hits > before[0].hits and after[0].misses == before[0].misses
+    assert after[1].misses == before[1].misses
+
+
+def test_title_hits_keeps_no_long_text():
+    dials._hits.cache_clear()
+    body = "intern " + "x" * 1000
+    assert dials.title_hits(body, "intern") == ["intern"]
+    assert dials._hits.cache_info().currsize == 0

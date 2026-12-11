@@ -10,6 +10,7 @@
 //   employer researcher  jobs.employer_report  taken: true
 //   coach  jobs.coach_submit  taken: true
 //   browser  browser.next_item      end_session: true   (the app says stop; a "hand back what you hold first" is not it)
+//   a site project's review by the stronger agent  act.complete  end_session: true   (an ordinary Act's reply has none)
 
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -19,6 +20,7 @@ const FINISHES = {
   mcp__jobsearch__jobs_employer_report: (r) => r.taken === true,
   mcp__jobsearch__jobs_coach_submit: (r) => r.taken === true,
   "mcp__resumebot-browser__browser_next_item": (r) => r.end_session === true,
+  mcp__jobsearch__act_complete: (r) => r.end_session === true,
 };
 
 // The objects a tool's reply holds: the reply may reach a hook as the tool's JSON text, as a list of content blocks whose

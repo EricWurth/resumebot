@@ -38,11 +38,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import db
 from app.jobsearch import adapters, ats, consent
 from app.jobsearch.employers import resolve
-from app.jobsearch.fetch import polite
+from app.jobsearch.fetch import host_stops, polite
+from app.jobsearch.fetch.fault import judge as judge_fault
 from app.jobsearch.fetch.polite import Fetcher, Refused, RobotsRefused
 from app.jobsearch.models import Employer
 from app.jobsearch.postings import site_reads
-from app.sites import skills, watch_record, where
+from app.jobsearch.profile import store as profile_store
+from app.sites import skills, where
 from app.sites.models import AUTO, BY_APP, BY_BROWSER, OFF_BY_APP, SEARCH, Project, Site, read_is
 from app.timeutil import utc_now
 
@@ -169,16 +171,20 @@ def judge(reply: httpx.Response) -> Found:
     return Found(BY_APP, OPEN_NOTE)
 
 
-async def probe(url: str, fetch: Fetcher) -> Found:
+async def probe(url: str, fetch: Fetcher) -> Found | None:
     """Try one site's address from the server and say what that came to. Never raises; never takes more than
-    `PROBE_SECONDS`."""
+    `PROBE_SECONDS`. None when the app could not make the visit (its own rest of the host, a stop on record, a turn that
+    did not come, its own connection down): that is no answer of the site's, so nothing is found and it is tested
+    again (2026-12-01 code review, site-learning-08)."""
     try:
         async with asyncio.timeout(PROBE_SECONDS):
             reply = await fetch.get(url, patient=False)
-    except RobotsRefused as exc:
-        return Found(BY_BROWSER, NO_ANSWER_NOTE if exc.unreachable else ROBOTS_NOTE)
-    except Refused:  # the site answered 403, or refused us earlier in this run
-        return Found(BY_BROWSER, TURNED_AWAY_NOTE)
+    except RobotsRefused:
+        return Found(BY_BROWSER, ROBOTS_NOTE)
+    except Refused as refusal:
+        if judge_fault(refusal).no_answer:  # a rest, our queue, a stop on record, a line down: the site was not asked
+            return None
+        return Found(BY_BROWSER, TURNED_AWAY_NOTE)  # the site answered 403, or refused us earlier in this run
     except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError):
         return Found(BY_BROWSER, NO_ANSWER_NOTE)
     return judge(reply)
@@ -201,6 +207,8 @@ async def settle(session: AsyncSession, site: Site, fetch: Fetcher | None = None
     finally:
         if own:
             await fetch.close()
+    if found is None:  # the app could not visit: leave `read_found` empty so the next ask tests the site again
+        return None
     await where.set_found(session, site, found.read, found.note)
     return found
 
@@ -257,24 +265,33 @@ async def hand_no_reader(session: AsyncSession, owner: str) -> int:
     return handed
 
 
-#: A site the app switched off because it cannot be read is looked at again about this often, a few at a night.
-RECHECK_AFTER = timedelta(days=30)
-RECHECK_A_NIGHT = 10
+#: A site the app switched off because it cannot be read is looked at again about this often, a few at a night: the
+#: owner's `Settings.recheck_after_days` and `rechecks_a_night` (Where to look).
 
 
 async def recheck_unreadable(session: AsyncSession, owner: str, fetch: Fetcher | None = None) -> int:
     """Look again, from the server, at the sites the app switched off because they cannot be read, each about once a
-    month (`RECHECK_AFTER`, at most `RECHECK_A_NIGHT` a night, the longest unchecked first). One that is open to
-    apps now is switched on again, its reason cleared, and the night reads it; any other stays off with its reason,
-    and is looked at again a month on.
+    month (the owner's `recheck_after_days`, at most their `rechecks_a_night` a night, the longest unchecked first). One
+    that is open to apps now is switched on again, its reason cleared, and the night reads it; any other stays off with
+    its reason, and is looked at again that many days on.
     Nothing here tells the owner: a site that cannot be read is nothing they can act on. Returns
     how many were switched on. Services flush; the night's step commits."""
-    due = list((await session.scalars(
-        select(Site).where(
+    rules = (await profile_store.current(session, owner)).settings
+    waiting = (await session.execute(
+        select(Site, Employer.gated).outerjoin(Employer, Site.employer_id == Employer.id).where(
             Site.owner == owner, Site.list_name == SEARCH, Site.on.is_(False), Site.off_by == OFF_BY_APP,
-            or_(Site.off_at.is_(None), Site.off_at < utc_now() - RECHECK_AFTER))
-        .order_by(Site.off_at.asc().nulls_first(), Site.created_at).limit(RECHECK_A_NIGHT)
-    )).all())
+            or_(Site.off_at.is_(None), Site.off_at < utc_now() - timedelta(days=rules.recheck_after_days)))
+        .order_by(Site.off_at.asc().nulls_first(), Site.created_at)
+    )).all()
+    due: list[Site] = []
+    for site, gated in waiting:  # asked nothing of a blocked employer, a host to avoid or a host that is stopped now
+        if len(due) >= rules.rechecks_a_night:
+            break
+        if gated or host_stops.stopped_reason(site.url) is not None:
+            continue
+        if await where.clash_of(session, owner, site) is not None:
+            continue
+        due.append(site)
     if not due:
         return 0
     own = fetch is None
@@ -284,11 +301,14 @@ async def recheck_unreadable(session: AsyncSession, owner: str, fetch: Fetcher |
         for site in due:
             await db.release_if_free(session)  # each site is written in its own transaction, none held while it loads
             found = await probe(site.url, fetch)
+            if found is None:  # the app could not visit: not looked at, so looked at again next time
+                continue
             site.off_at = utc_now()
             if found.read != BY_APP:
                 continue
             try:
-                await where.switch(session, owner, site.id, True, by=watch_record.BY_PLAY)
+                # by the runbook: nobody's word on the employer's watch, so `auto_watch` never unwatches the owner's
+                await where.switch(session, owner, site.id, True, by=where.BY_RUNBOOK)
             except where.WhereError:  # its host is on the list to avoid now: it stays off
                 continue
             site.off_by = site.off_note = site.off_at = None

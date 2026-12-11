@@ -30,6 +30,7 @@ from app.jobsearch.browser import reader as browser_reader
 from app.jobsearch.browser.go_checks import _applied as go_applied
 from app.jobsearch.employers import not_checked
 from app.jobsearch.employers import records as employer_records
+from app.jobsearch.fetch import host_stops
 from app.jobsearch.gating import regate, sift
 from app.jobsearch.imports import tracker
 from app.jobsearch.jobs import parse as role_parse
@@ -73,6 +74,8 @@ from tests.builders import (
     stored_by_title,
     tab,
 )
+from tests.jobsearch import test_stop_conversion as stop_conversion
+from tests.jobsearch.test_host_stops_board_scope import shared  # noqa: F401  (fixture)
 from tests.jobsearch.work_queue import scan
 from tests.jobsearch.work_queue.support import (
     OWNER,
@@ -87,6 +90,7 @@ from tests.sites.builders import new_project
 from tests.support import (
     DEFAULT_OWNER,
     EXAMPLE_SYSTEM,
+    NO_SCREEN,
     POSTING_WORDS,
     PROFILE,
     load_profile,
@@ -127,14 +131,16 @@ FAMILIES: dict[str, tuple[str, ...]] = {
     "Go opens a role": (),
     "mail says a role was applied to": (),
     "a job's state changes": (),
-    "a claim is released": ("app/jobsearch/work/hand_outs.py::release",),
+    "a claim is released": ("app/jobsearch/work/hand_outs.py::release", "app/jobsearch/work/hand_outs.py::end_taken"),
     "a runner goes idle": ("app/agents/roster.py::note_runner",),
     "a kind is resumed": ("app/jobsearch/pool/core.py::resume",),
-    "the tracker is imported": ("app/jobsearch/imports/tracker.py::_import_rows",),
+    "the tracker is imported": ("app/jobsearch/imports/tracker.py::_write_plan",),
     "the scout's report is stored": ("app/jobsearch/actions.py::store", "app/jobsearch/actions.py::dedupe"),
     "an employer's board is no longer read": ("app/jobsearch/employers/not_checked.py::settle",),
-    "the browser's queue is made": ("app/jobsearch/browser/queue.py::_apply",),
+    "the browser's queue is made": ("app/jobsearch/browser/queue.py::_apply",
+                                    "app/jobsearch/browser/queue.py::_note_aging"),
     "a site project is paused": ("app/sites/completion.py::_stop",),
+    "the stops of the old per-host rule are settled": ("app/jobsearch/fetch/host_stops.py::settle_old_stops",),
     "the owner changes a mission's settings": (),
     "a session takes what was queued": (),
     "a job is made for a session": (),
@@ -319,7 +325,7 @@ async def _settled() -> None:
     fresh from `make_role` is moved on by it whatever the writer does), and what it changes after the writer is the
     writer's."""
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN})
         await session.commit()
     await pipeline.run_in_steps(OWNER)
 
@@ -387,7 +393,8 @@ async def test_after_the_browser_sees_a_closed_posting_again_the_old_passes_find
                 "description": None, "snippet": None, "url": "https://jobs.example.test/1"}
 
     async def write(session):
-        browser_reader._fill(await session.get(JobPosting, posting_id), sighting, datetime.now(UTC), reopen=True)
+        row = await session.get(JobPosting, posting_id)
+        browser_reader._fill(row, sighting, datetime.now(UTC), reopen=True, have="")
 
     told = await _told(write)
     assert {("posting.sift", ""), ("posting.roles", "")} <= told
@@ -971,6 +978,19 @@ async def test_after_the_browsers_queue_is_made_the_queue_leaves_the_data_where_
     await _old_turn_finds_nothing_the_writer_did_not_tell(told, DEFAULT_OWNER)
 
 
+@row("the stops of the old per-host rule are settled")
+async def test_after_the_old_host_stops_are_settled_the_queue_leaves_the_data_where_the_old_passes_would_have_left_it(
+        shared):  # noqa: F811
+    async def write(session):
+        # Made here, after the old passes were asked: their refresh would thaw the held items itself.
+        await stop_conversion._world()  # pyright: ignore[reportPrivateUsage]
+        assert await host_stops.settle_old_stops(session, DEFAULT_OWNER, stop_conversion.NOW)
+
+    told = await _told(write)
+    assert ("deck.dirty", "") in told
+    await _old_turn_finds_nothing_the_writer_did_not_tell(told)
+
+
 @row("a site project is paused")
 async def test_after_a_site_project_is_paused_the_queue_leaves_the_data_where_the_old_passes_would_have_left_it(js):
     async with db.session_factory()() as session:
@@ -1200,7 +1220,7 @@ async def _a_listing_with_a_copy_and_no_role(*, routed: bool = True) -> uuid.UUI
     """An open posting no role was made from, whose raw and cleansed copies exist (a board's read that gave its whole
     text): the pull has nothing to rank for it until a role has it. `routed`: the filter has let it through."""
     async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
+        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN})
         await session.commit()
     read = datetime.now(UTC) - timedelta(days=1)
     key = match_key("Fabrikam", "Lead")
@@ -1209,7 +1229,8 @@ async def _a_listing_with_a_copy_and_no_role(*, routed: bool = True) -> uuid.UUI
                                              text="A snippet.", **routing))
     async with db.session_factory()() as session:
         await raw_copies._keep_report(session, await session.get(JobPosting, posting_id), {"title": "Lead"},
-                                     reader="scout", text="The text of the posting, made a copy of. " * 20)
+                                     reader="scout", text="The text of the posting, made a copy of. " * 20,
+                                     kind=raw_copies.DETAIL)  # the posting's own page (an item is a blurb: PRD 24.24)
         await session.commit()
     return posting_id
 
@@ -1250,7 +1271,8 @@ async def test_after_the_scouts_dedupe_links_a_posting_that_has_a_copy_the_old_p
     role_id, posting_id = await _made(role, posting)
     async with db.session_factory()() as session:
         await raw_copies._keep_report(session, await session.get(JobPosting, posting_id), {"title": title},
-                                     reader="scout", text="The text of the posting, made a copy of. " * 20)
+                                     reader="scout", text="The text of the posting, made a copy of. " * 20,
+                                     kind=raw_copies.DETAIL)  # the posting's own page (an item is a blurb: PRD 24.24)
         await session.commit()
     await _settled()
 
