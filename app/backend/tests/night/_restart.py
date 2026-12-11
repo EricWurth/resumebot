@@ -75,6 +75,7 @@ RESTART: dict[str, str] = {
     # the browser
     _B + "camoufox:_locks": "the page browser's locks",
     _B + "camoufox:_RUNNING": "page browsers running",
+    _B + "camoufox:_camoufox_failed": "why Camoufox failed to launch in this program (the next start tries it again)",
     _B + "code:_board": "the board being read",
     _B + "code:_board_lock": "the board lock",
     _B + "code:_flying": "reads in flight",

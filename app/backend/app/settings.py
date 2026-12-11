@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: The app's name. Shown on the page and in /health.
 APP_NAME = "resumebot"
-VERSION = "3.1.6"
+VERSION = "3.2.0"
 
 #: The folder that is this install's own, outside the code (a local install: `app/scripts/local/stack.py` makes it and
 #: starts the app with this variable set). It holds the settings file `.env` (the owner, the time zone, the paths of the

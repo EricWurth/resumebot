@@ -110,11 +110,13 @@ build. Our build instructions should include where to find it and what version s
 | sha256 | `ed63ea51d2a07f99bacdae0f43b9ff5518bfc9ac2f15d84e2251fe06c7141e81` |
 | Put at | `%LOCALAPPDATA%\camoufox\camoufox\Cache\browsers\official\152.0.4-beta.31-ed63ea51` (938 MB unpacked) |
 
-Step 6 (`stack.py setup`) already fetches it when it is missing and stops unless the installed build records that sha256.
-To get it by hand, with the app environment's Python and outside the Claude desktop app (its AppData writes are
-virtualised): `app\backend\.venv\Scripts\python.exe -m camoufox fetch official/152.0.4-beta.31`, then run setup again to
-check it. Only Windows has a pinned build; on macOS the page browser is not fetched yet. More:
-[`local-instance.md`](local-instance.md).
+On macOS the two Mac archives of the same release are pinned the same way, by architecture. Mac builds (same release, same package pin): `camoufox-152.0.4-beta.31-mac.arm64.zip` (312,722,182 bytes, sha256 `7b8d12d61de9a9fbd3ce9c034399ba5307e44f4d8951873cc53ad39d20957737`) and `camoufox-152.0.4-beta.31-mac.x86_64.zip` (319,891,561 bytes, sha256 `4a6f02ffc1992a41306b00851fc0ef339ff555c92a547fe865690f89b58d8840`); the package picks the one for the machine's architecture.
+
+Step 6 (`stack.py setup`) already fetches it when it is missing and checks that the installed build records the
+pinned sha256 of the system. To get it by hand, with the app environment's Python and outside the Claude desktop
+app (its AppData writes are virtualised): `app\backend\.venv\Scripts\python.exe -m camoufox fetch official/152.0.4-beta.31` (`app/backend/.venv/bin/python` on macOS), then run setup again to check it.
+
+If Camoufox is not usable (no pinned build for the system, as on Linux; the build missing or recording another checksum; a fetch that fails; or a launch that fails), the page browser runs on Playwright's own Firefox, never Chrome (the owner, 2026-12-11). Setup then prints one line saying so and why and installs it with `python -m playwright install firefox`; the window is visible, its profile is `page-profile-firefox` beside `page-profile`, and WebRTC is off. The engine log names the browser in use at each start. More: [`local-instance.md`](local-instance.md).
 
 ## Where everything goes
 

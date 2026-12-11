@@ -1,6 +1,6 @@
 [project]
 name = "resumebot-backend"
-version = "3.1.6"
+version = "3.2.0"
 description = "resumebot 1.0: a scout-driven job search (the app, its MCP door and its process engine)"
 requires-python = ">=3.12"
 # Dependencies are hash-locked: requirements.lock (run) and requirements-dev.lock (run + test) hold the exact versions,

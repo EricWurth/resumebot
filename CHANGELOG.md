@@ -2,6 +2,15 @@
 
 The newest release is first. Each public release adds its section here.
 
+## 3.2.0
+
+- Camoufox on a Mac: setup now downloads the Camoufox build for Apple silicon or Intel Macs, the same version as on
+  Windows, and checks it against its published checksum.
+- A Firefox fallback for the page browser: when Camoufox is missing, fails its checksum or will not start, on a Mac or
+  on Windows, the page browser runs on Firefox (Playwright's own build, which setup downloads) instead of stopping.
+  It keeps every rule: a visible window with a profile of its own, your VPN, WebRTC off and muted tabs. Setup and the
+  log say which browser is in use and why. A Camoufox that would not start is not tried again until the app restarts.
+
 ## resumebot 3 (3.1.6)
 
 Everything since 2.9.2, the last public release.

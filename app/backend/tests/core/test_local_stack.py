@@ -1307,6 +1307,7 @@ def test_the_page_builds_only_on_a_node_its_tools_support(stack, version, expect
 
 
 def test_an_old_node_is_a_stop_with_the_winget_line_before_any_install(stack, monkeypatch):
+    monkeypatch.setattr(stack, "WINDOWS", True)
     monkeypatch.setattr(stack, "find_program", lambda name: f"C:/n/{name}")
     monkeypatch.setattr(stack, "quiet_run", lambda command, **kw: SimpleNamespace(returncode=0, stdout="v18.20.4\n"))
     monkeypatch.setattr(stack, "run_step", lambda *a, **k: pytest.fail("a step ran on an old Node"))
@@ -1664,12 +1665,63 @@ def test_setup_fetches_the_pinned_camoufox_build_and_requires_its_recorded_sha25
     stack.ensure_camoufox_build(cfg, probe=lambda command: next(answers), run=run)
     assert ran == [["python", "-m", "camoufox", "fetch", stack.CAMOUFOX_BUILD]]
     near = pinned[:8] + "0" * 56  # the first eight characters alone do not pin it
-    with pytest.raises(stack.Stop, match="not the pinned"):
-        stack.ensure_camoufox_build(cfg, probe=lambda command: near, run=run)
-    monkeypatch.setattr(stack.sys, "platform", "darwin")
     ran.clear()
+    stack.ensure_camoufox_build(cfg, probe=lambda command: near, run=run)  # a mismatch no longer stops setup (3.1.7)
+    assert ran[-1] == ["python", "-m", "playwright", "install", "firefox"]
+
+
+def _setup_on(stack, monkeypatch, system, machine):
+    said: list[str] = []
+    monkeypatch.setattr(stack, "say", said.append)
+    monkeypatch.setattr(stack.sys, "platform", system)
+    monkeypatch.setattr(stack.platform, "machine", lambda: machine)
+    return said, SimpleNamespace(python=Path("python"))
+
+
+MAC_ARM64 = "7b8d12d61de9a9fbd3ce9c034399ba5307e44f4d8951873cc53ad39d20957737"
+MAC_X86_64 = "4a6f02ffc1992a41306b00851fc0ef339ff555c92a547fe865690f89b58d8840"
+
+
+@pytest.mark.parametrize(("machine", "sha256"), [("arm64", MAC_ARM64), ("aarch64", MAC_ARM64), ("x86_64", MAC_X86_64)])
+def test_on_a_mac_setup_fetches_the_pinned_build_and_checks_the_sha256_of_its_architecture(
+        stack, monkeypatch, machine, sha256):
+    """The owner, 2026-12-11: the Mac builds are pinned like the Windows one (PRD 28.19)."""
+    said, cfg = _setup_on(stack, monkeypatch, "darwin", machine)
+    ran: list[list[str]] = []
+    run = lambda command, **kw: ran.append(command)  # noqa: E731
+    answers = iter([None, sha256])
+    stack.ensure_camoufox_build(cfg, probe=lambda command: next(answers), run=run)
+    assert ran == [["python", "-m", "camoufox", "fetch", stack.CAMOUFOX_BUILD]]
+    ran.clear()
+    other = MAC_X86_64 if sha256 == MAC_ARM64 else MAC_ARM64  # the other architecture's archive is not this one's
+    stack.ensure_camoufox_build(cfg, probe=lambda command: other, run=run)
+    assert ran[-1] == ["python", "-m", "playwright", "install", "firefox"], "a mismatch falls back, it does not stop"
+    assert any("Firefox" in line for line in said)
+
+
+def test_with_no_pinned_build_for_the_system_setup_installs_firefox_and_says_so_in_one_line(stack, monkeypatch):
+    said, cfg = _setup_on(stack, monkeypatch, "linux", "x86_64")
+    ran: list[list[str]] = []
+    stack.ensure_camoufox_build(cfg, probe=lambda command: None, run=lambda command, **kw: ran.append(command))
+    assert ran == [["python", "-m", "playwright", "install", "firefox"]]
+    assert len([line for line in said if "Firefox" in line]) == 1
+
+
+def test_a_camoufox_fetch_that_fails_falls_back_to_firefox_and_a_good_build_installs_no_firefox(stack, monkeypatch):
+    said, cfg = _setup_on(stack, monkeypatch, "win32", "AMD64")
+    ran: list[list[str]] = []
+
+    def run(command, **kw):
+        ran.append(command)
+        if "camoufox" in command:
+            raise stack.Stop("the fetch failed")
+
     stack.ensure_camoufox_build(cfg, probe=lambda command: None, run=run)
-    assert ran == [], "no Mac build is pinned: nothing is fetched"
+    assert ran[-1] == ["python", "-m", "playwright", "install", "firefox"]
+    assert any("Firefox" in line and "fetch failed" in line for line in said), "the reason is in the one line"
+    ran.clear()
+    stack.ensure_camoufox_build(cfg, probe=lambda command: stack.CAMOUFOX_SHA256, run=run)
+    assert ran == []
 
 
 def test_the_page_browser_pins_are_the_ones_the_install_docs_name(stack):
@@ -1681,13 +1733,15 @@ def test_the_page_browser_pins_are_the_ones_the_install_docs_name(stack):
     sha256 = "ed63ea51d2a07f99bacdae0f43b9ff5518bfc9ac2f15d84e2251fe06c7141e81"
     assert stack.CAMOUFOX_BUILD == build == page_browser.BROWSER_BUILD
     assert stack.CAMOUFOX_SHA256 == sha256
+    assert {k: v for k, v in stack.CAMOUFOX_SHA256_BY_SYSTEM.items()} == page_browser.PINNED_SHA256
     backend = Path(__file__).resolve().parents[2]
     assert '"camoufox==0.5.9"' in (backend / "pyproject.toml").read_text(encoding="utf-8")
     assert "\ncamoufox==0.5.9 " in (backend / "requirements.lock").read_text(encoding="utf-8")
     install = backend.parents[1] / "docs" / "install.md"
     if install.exists():  # the docs are not in the backend's image
         text = install.read_text(encoding="utf-8")
-        assert build in text and sha256 in text and "`camoufox` 0.5.9" in text
+        assert build in text and "`camoufox` 0.5.9" in text
+        assert all(pinned in text for pinned in stack.CAMOUFOX_SHA256_BY_SYSTEM.values())
 
 
 def test_a_child_is_asked_to_finish_once_and_a_second_ask_sends_nothing(stack, monkeypatch, tmp_path):

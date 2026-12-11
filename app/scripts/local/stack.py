@@ -1414,16 +1414,31 @@ def download(url: str) -> bytes:
 
 
 #: The browser build the page browser (`app/jobsearch/browser/camoufox.py`, `BROWSER_BUILD`) launches; a test holds the
-#: two equal. `python -m camoufox fetch` downloads it (493 MB, 938 MB unpacked), and it is pinned by hash: the install
-#: folder's `version.json` carries the archive's SHA-256, which must equal `CAMOUFOX_SHA256` in full. The asset is
-#: camoufox-152.0.4-beta.31-win.x86_64.zip of the release font-bundle-v1 (493,147,697 bytes). No Mac build is pinned
-#: yet: there the step says so and fetches nothing.
+#: two equal. `python -m camoufox fetch` downloads it (493 MB, 938 MB unpacked on Windows), and it is pinned by hash:
+#: the install folder's `version.json` carries the archive's SHA-256, which must equal the pin of this system in full.
+#: The assets are those of the release font-bundle-v1 (daijro/camoufox, mirror JWriter20/camoufox): the Windows one,
+#: camoufox-152.0.4-beta.31-win.x86_64.zip (493,147,697 bytes), and the Mac ones, -mac.arm64.zip (312,722,182 bytes) and
+#: -mac.x86_64.zip (319,891,561 bytes). The package picks the asset by the machine's architecture, the same mapping
+#: `camoufox_system` uses. A system with no pin (Linux), a build that is not installed, one that records another
+#: checksum or a fetch that fails does not stop setup: the page browser uses Playwright's Firefox (`ensure_firefox`).
 CAMOUFOX_BUILD = "official/152.0.4-beta.31"
 CAMOUFOX_SHA256 = "ed63ea51d2a07f99bacdae0f43b9ff5518bfc9ac2f15d84e2251fe06c7141e81"
+CAMOUFOX_SHA256_BY_SYSTEM = {
+    ("windows", "x86_64"): CAMOUFOX_SHA256,
+    ("macos", "arm64"): "7b8d12d61de9a9fbd3ce9c034399ba5307e44f4d8951873cc53ad39d20957737",
+    ("macos", "x86_64"): "4a6f02ffc1992a41306b00851fc0ef339ff555c92a547fe865690f89b58d8840",
+}
 #: Prints the SHA-256 the installed pinned build's `version.json` records (and fails when the build is not installed).
 _CAMOUFOX_PROBE = (
-    "import json, pathlib; from camoufox.pkgman import selected_launch_path as p; "
-    f"print(json.loads((pathlib.Path(p({CAMOUFOX_BUILD!r})).parent / 'version.json').read_text())['sha256'])")
+    "import json; from camoufox.multiversion import find_installed_version as f; "
+    f"print(json.loads((f({CAMOUFOX_BUILD!r}) / 'version.json').read_text())['sha256'])")
+
+
+def camoufox_system() -> tuple[str, str]:
+    """The operating system and architecture as the Camoufox package names them (`pkgman.ARCH_MAP`)."""
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    machine = platform.machine().lower()
+    return system, {"amd64": "x86_64", "x86": "x86_64", "aarch64": "arm64"}.get(machine, machine)
 
 
 def _camoufox_probe(command: list[str]) -> str | None:
@@ -1436,26 +1451,39 @@ def _camoufox_probe(command: list[str]) -> str | None:
     return lines[-1] if lines else None
 
 
+def ensure_firefox(config: Config, why: str, run: Callable[..., None] = run_step) -> None:
+    """The page browser will use Playwright's own Firefox build, never Chrome: one line says so and why, and the
+    environment's Playwright installs its Firefox."""
+    say(f"the page browser will use Firefox, not Camoufox: {why}")
+    run([str(config.python), "-m", "playwright", "install", "firefox"], label="installing Playwright's Firefox")
+
+
 def ensure_camoufox_build(config: Config, probe: Callable[[list[str]], str | None] = _camoufox_probe,
                           run: Callable[..., None] = run_step) -> None:
-    """At setup: the pinned Camoufox browser build is fetched when the environment's Camoufox does not find it, and the
-    build that is installed must record the pinned archive's SHA-256 in full, or setup stops. Nothing is fetched when
-    the right build is there. Run the fetch outside the Claude desktop app: its AppData writes are virtualised and the
-    app started through Explorer cannot see them."""
-    if sys.platform != "win32":
-        say("no Camoufox browser build is pinned for this system yet: the page browser is not fetched")
+    """At setup: the pinned Camoufox browser build of this system is fetched when the environment's Camoufox does not
+    find it, and the build that is installed must record the pinned archive's SHA-256 in full. Nothing is fetched when
+    the right build is there. When there is no pin for this system, the fetch fails, or the installed build is not the
+    pinned archive, setup goes on and installs Firefox for the page browser instead. Run the fetch outside the Claude
+    desktop app: its AppData writes are virtualised and the app started through Explorer cannot see them."""
+    system, machine = camoufox_system()
+    pinned = CAMOUFOX_SHA256_BY_SYSTEM.get((system, machine))
+    if pinned is None:
+        ensure_firefox(config, f"no Camoufox build is pinned for {system} {machine}", run)
         return
     command = [str(config.python), "-c", _CAMOUFOX_PROBE]
-    if probe(command) == CAMOUFOX_SHA256:
+    if probe(command) == pinned:
         return
     say(f"fetching the Camoufox browser build {CAMOUFOX_BUILD}")
-    run([str(config.python), "-m", "camoufox", "fetch", CAMOUFOX_BUILD], label="fetching the Camoufox browser build")
+    try:
+        run([str(config.python), "-m", "camoufox", "fetch", CAMOUFOX_BUILD],
+            label="fetching the Camoufox browser build")
+    except Stop as problem:
+        ensure_firefox(config, f"the Camoufox build could not be fetched ({problem})", run)
+        return
     found = probe(command)
-    if found != CAMOUFOX_SHA256:
-        raise Stop(f"the Camoufox build {CAMOUFOX_BUILD} that is installed records {found or 'no checksum'}, not the "
-                   f"pinned {CAMOUFOX_SHA256}: it is not the archive this app is made for and nothing runs on it. "
-                   "Remove that folder from the Camoufox cache, then run setup again, outside the Claude desktop app",
-                   2)
+    if found != pinned:
+        ensure_firefox(config, f"the Camoufox build {CAMOUFOX_BUILD} that is installed records "
+                               f"{found or 'no checksum'}, not the pinned {pinned}", run)
 
 
 def ensure_wireproxy(config: Config, fetch_bytes: Callable[[str], bytes] = download) -> None:

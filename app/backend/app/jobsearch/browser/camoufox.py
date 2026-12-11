@@ -10,11 +10,19 @@ https://github.com/daijro/camoufox/releases/tag/font-bundle-v1, asset camoufox-1
 `stack.py setup` fetches and checks it (`python -m camoufox fetch official/152.0.4-beta.31`, outside the Claude desktop
 app, whose AppData writes are virtualised). It installs under the user cache folder, in
 camoufox/camoufox/Cache/browsers/official/152.0.4-beta.31-ed63ea51. A launch prints a harmless "selected explicitly"
-RuntimeWarning. No Mac build is pinned yet. It runs on a profile folder of its own,
+RuntimeWarning. The two Mac builds of that release are pinned too (`PINNED_SHA256`: -mac.arm64.zip, -mac.x86_64.zip).
+It runs on a profile folder of its own,
 `<data folder>/page-profile`, apart from the board's, with its own fixed identity (a fingerprint preset of that build's
 Firefox version, chosen once and saved in the profile as `identity.json`, never replaced) and `humanize=True`. One lock
 for each profile folder (`profile_lock`) lets one launch use it at a time: a driver holds it from `start` to `stop`.
 Camoufox is imported only when a launch starts, so the app runs and type-checks without it.
+
+**The fallback is Playwright's own Firefox, never Chrome** (the owner, 2026-12-11). When the pinned build is not
+installed, records another checksum, has no pin for this system (`build_problem`), or Camoufox fails to launch, the page
+browser runs on Firefox (`firefox_launcher`): visible, on a profile folder of its own beside the Camoufox one
+(`FIREFOX_PROFILE_FOLDER`), the same proxy, WebRTC off, tabs muted, the same window size, its cookies kept across
+nights. The fingerprint, its identity and `humanize` are Camoufox's alone and are skipped. One INFO line at each start
+names the browser and, for Firefox, why. There is no setting for it.
 
 **Through the tunnel** (docs/PRD.md 28.14) the launch passes the tunnel's proxy and nothing else: the launch makes no
 request of its own, no address or time-zone lookup (the owner, 2026-11-29: "no extra side requests to confirm
@@ -42,6 +50,7 @@ import importlib.util
 import json
 import logging
 import os
+import platform
 import random
 import sys
 import time
@@ -63,9 +72,24 @@ from app.sites import refusals
 
 log = logging.getLogger(__name__)
 PROFILE_FOLDER = "page-profile"
+#: The Firefox fallback's profile, beside `PROFILE_FOLDER` (a Camoufox profile is not shared with Firefox).
+FIREFOX_PROFILE_FOLDER = "page-profile-firefox"
 #: The browser build every launch uses, as Camoufox's `browser=` option and `camoufox fetch` name it.
 BROWSER_BUILD = "official/152.0.4-beta.31"
 IDENTITY_FILE = "identity.json"
+#: The SHA-256 of the pinned build's archive for each (operating system, architecture) that has one, as the install
+#: folder's `version.json` records it; `stack.py` holds the same table (a test holds them equal).
+PINNED_SHA256 = {
+    ("windows", "x86_64"): "ed63ea51d2a07f99bacdae0f43b9ff5518bfc9ac2f15d84e2251fe06c7141e81",
+    ("macos", "arm64"): "7b8d12d61de9a9fbd3ce9c034399ba5307e44f4d8951873cc53ad39d20957737",
+    ("macos", "x86_64"): "4a6f02ffc1992a41306b00851fc0ef339ff555c92a547fe865690f89b58d8840",
+}
+#: The most seconds Camoufox gets to come up before the Firefox fallback is tried in what is left of `LAUNCH_SECONDS`.
+CAMOUFOX_TRY_SECONDS = 60.0
+#: Why Camoufox failed to launch in this program, once it has: every later start of the page browser (its hourly and
+#: idle restarts) goes straight to Firefox rather than spend another try on it; the app's next start tries it again
+#: (the owner, 2026-12-11, "why wait").
+_camoufox_failed: dict[str, str] = {}
 LOAD_TIMEOUT_MS = 60_000
 #: How long past `LOAD_TIMEOUT_MS` a load that the browser never answers is waited for (seconds).
 LOAD_GRACE_SECONDS = 15.0
@@ -200,6 +224,35 @@ class ProfileFileLock:
 
 def _host_os() -> str:
     return {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+
+
+def _system() -> tuple[str, str]:
+    """The operating system and architecture as the Camoufox package names them."""
+    machine = platform.machine().lower()
+    return _host_os(), {"amd64": "x86_64", "x86": "x86_64", "aarch64": "arm64"}.get(machine, machine)
+
+
+def build_problem() -> str | None:
+    """Why the pinned Camoufox build cannot be used on this system, or None when it can: the package is missing, there
+    is no pin for the system, the build is not installed, or it records another checksum than the pin. Reads two small
+    files; no browser starts and nothing is fetched."""
+    if importlib.util.find_spec("camoufox") is None:
+        return "the camoufox package is not installed"
+    system, machine = _system()
+    pinned = PINNED_SHA256.get((system, machine))
+    if pinned is None:
+        return f"no Camoufox build is pinned for {system} {machine}"
+    try:
+        folder = importlib.import_module("camoufox.multiversion").find_installed_version(BROWSER_BUILD)
+        record = json.loads((Path(folder) / "version.json").read_text(encoding="utf-8")) if folder else {}
+        recorded = record.get("sha256")
+    except Exception:
+        recorded, folder = None, None
+    if not folder:
+        return f"the Camoufox build {BROWSER_BUILD} is not installed"
+    if recorded != pinned:
+        return f"the Camoufox build {BROWSER_BUILD} records the checksum {recorded or 'none'}, not the pinned one"
+    return None
 
 
 def preset_os(preset: Any) -> str | None:
@@ -375,6 +428,62 @@ def launcher(profile: Path) -> Any:
                                 **launch_options())
 
 
+def firefox_options(profile: Path) -> dict[str, Any]:
+    """Playwright's Firefox launch options for the page browser: visible, the page browser's tabs-not-windows and memory
+    prefs, muted, WebRTC off always (not only with a tunnel: the fallback has no other guard), the tunnel's proxy alone
+    and the window at the size the Camoufox identity claims (`window_size`). No fingerprint and no `humanize`: those are
+    Camoufox's."""
+    try:
+        preset = json.loads((profile / IDENTITY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        preset = {}
+    width, height = window_size(preset)
+    prefs = {**FIREFOX_PREFS, "media.peerconnection.enabled": False}
+    return {"headless": False, "firefox_user_prefs": prefs, "env": {**os.environ, **BROWSER_ENV},
+            "no_viewport": True, "args": ["-width", str(width), "-height", str(height)], **proxy_options()}
+
+
+class FirefoxLaunch:
+    """Playwright's Firefox on a persistent profile, shaped like `AsyncCamoufox`: `__aenter__` gives the browser context
+    and `__aexit__` closes it and stops Playwright's driver."""
+
+    def __init__(self, profile: Path, options: dict[str, Any]) -> None:
+        self.profile, self.options = profile, options
+        self._playwright: Any = None
+        self._context: Any = None
+        self._connection: Any = None  # the driver's connection, where `driver_process` looks for its process
+
+    async def __aenter__(self) -> Any:
+        module = importlib.import_module("playwright.async_api")
+        self._playwright = await module.async_playwright().start()
+        self._connection = getattr(self._playwright, "_connection", None)
+        try:
+            self._context = await self._playwright.firefox.launch_persistent_context(str(self.profile), **self.options)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self._playwright.stop()
+            raise
+        return self._context
+
+    async def __aexit__(self, *exc: Any) -> None:
+        try:
+            if self._context is not None:
+                await self._context.close()
+        finally:
+            if self._playwright is not None:
+                await self._playwright.stop()
+
+
+def firefox_launcher(profile: Path) -> Any:
+    """The Firefox fallback for the Camoufox profile `profile`: its own folder beside it (`FIREFOX_PROFILE_FOLDER`),
+    never a window size or place a previous run saved."""
+    folder = profile.parent / FIREFOX_PROFILE_FOLDER
+    options = firefox_options(profile)
+    folder.mkdir(parents=True, exist_ok=True)
+    forget_window(folder)
+    return FirefoxLaunch(folder, options)
+
+
 OPEN_TAB_MS = 10_000
 STOP_SECONDS = 2.0
 
@@ -489,8 +598,8 @@ def browser_memory(profile: Path | None) -> int | None:
     try:
         import subprocess
         if sys.platform == "win32":
-            script = ("Get-CimInstance Win32_Process -Filter \"Name='camoufox.exe'\" | Select-Object ProcessId,"
-                      "ParentProcessId,PrivatePageCount,CommandLine | ConvertTo-Json -Compress")
+            script = ("Get-CimInstance Win32_Process -Filter \"Name='camoufox.exe' OR Name='firefox.exe'\" | "
+                      "Select-Object ProcessId,ParentProcessId,PrivatePageCount,CommandLine | ConvertTo-Json -Compress")
             done = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True,
                                   timeout=20, creationflags=0x08000000, check=False)
             if done.returncode != 0:
@@ -628,6 +737,11 @@ class PageDriver:
 
     def __init__(self, profile: Path | None = None) -> None:
         self.profile = profile or profile_dir()
+        #: the Camoufox profile, kept when the Firefox fallback moves `profile` to its own folder
+        self._base_profile: Path | None = None
+        #: which browser the last start used, and why it is Firefox when it is
+        self.browser_name = "Camoufox"
+        self.fallback_why: str | None = None
         self._launch: Any = None
         self._proc: Any = None  # the Playwright driver's process (`driver_process`)
         self.context: Any = None
@@ -709,12 +823,35 @@ class PageDriver:
     def launch(self) -> Any:
         if self.profile is None:
             raise bc.BrowserUnavailable("the app has no data folder to keep the page browser's profile in")
-        return launcher(self.profile)
+        if self._base_profile is not None:
+            self.profile = self._base_profile
+        self.browser_name, self.fallback_why = "Camoufox", None
+        why = build_problem()
+        if why is None and (earlier := _camoufox_failed.get("why")):
+            why = f"{earlier}, earlier in this run; Camoufox is tried again when the app next starts"
+        if why is None:
+            proxy_options()  # a tunnel that is down refuses here, before either browser is tried
+            try:
+                return launcher(self.profile)
+            except Exception as exc:
+                why = _camoufox_failed["why"] = f"Camoufox could not be set up ({type(exc).__name__}: {exc})"
+        return self._firefox(why)
+
+    def _firefox(self, why: str) -> Any:
+        """The Firefox fallback, for `why`."""
+        if self._base_profile is None:
+            self._base_profile = self.profile
+        assert self._base_profile is not None
+        self.browser_name, self.fallback_why = "Firefox", why
+        launch = firefox_launcher(self._base_profile)
+        self.profile = launch.profile
+        return launch
 
     async def start(self) -> None:
         if self.profile is None:
             raise bc.BrowserUnavailable("the app has no data folder to keep the page browser's profile in")
-        lock = profile_lock(self.profile)
+        base = self._base_profile or self.profile  # a fallback moved self.profile; the base is what launches share
+        lock = profile_lock(base)
         try:  # another launch in this program may hold the profile for as long as its browser stays open
             with clock.wait("lease"):
                 await asyncio.wait_for(lock.acquire(), LAUNCH_SECONDS)
@@ -724,7 +861,7 @@ class PageDriver:
             ) from exc
         self._lock = lock
         try:
-            self._file_lock = ProfileFileLock(self.profile)
+            self._file_lock = ProfileFileLock(base)
             await self._file_lock.acquire(LAUNCH_SECONDS)
             await asyncio.wait_for(self._open(), LAUNCH_SECONDS)
         except BaseException as exc:
@@ -747,9 +884,26 @@ class PageDriver:
 
     async def _open(self) -> None:
         self._stopped = False
-        self._launch = await asyncio.get_running_loop().run_in_executor(None, functions.carrying(self.launch))
-        self.context = await self._launch.__aenter__()
+        loop = asyncio.get_running_loop()
+        self._launch = await loop.run_in_executor(None, functions.carrying(self.launch))
+        if self.browser_name == "Camoufox" and getattr(self.launch, "__func__", None) is PageDriver.launch:
+            try:
+                self.context = await asyncio.wait_for(self._launch.__aenter__(), CAMOUFOX_TRY_SECONDS)
+            except Exception as exc:  # Camoufox would not come up: Playwright's Firefox, never Chrome
+                failed, self._launch = self._launch, None
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await self._close_launch(failed, driver_process(failed), "a Camoufox launch that failed")
+                why = _camoufox_failed["why"] = f"Camoufox failed to launch ({type(exc).__name__}: {exc})"
+                self._launch = await loop.run_in_executor(None, functions.carrying(self._firefox, why))
+                self.context = await self._launch.__aenter__()
+        else:
+            self.context = await self._launch.__aenter__()
         self._proc = driver_process(self._launch)
+        if self.fallback_why:
+            log.info("the page browser runs on Firefox, not Camoufox: %s (program=%s)", self.fallback_why,
+                     program.PROGRAM)
+        else:
+            log.info("the page browser runs on %s (program=%s)", self.browser_name, program.PROGRAM)
 
     async def _close_launch(self, launch: Any, proc: Any, why: str) -> None:
         """Close a launched browser, once, and say how it went (one INFO line each time). A browser that will not close
