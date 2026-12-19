@@ -117,8 +117,8 @@ def test_the_same_inputs_always_give_the_same_breakdown():
 def test_a_score_keeps_what_it_was_worked_out_from():
     scored = work(grouped_profile(), AS_PICKS, version=13)
     assert list(scored) == ["asks", "earned", "decided", "possible", "coverage", "percent", "total", "version", "math"]
-    assert (scored["version"], scored["math"]) == (13, 5)
-    assert scoring.MATH == 5, "the queue number weighs duties first: a score kept under 4 is worked out again"
+    assert (scored["version"], scored["math"]) == (13, 4)
+    assert scoring.MATH == 4, "the card reads the preferred classes: a score kept under 3 is worked out again"
     assert "version" not in work(grouped_profile(), AS_PICKS)
 
 
@@ -341,7 +341,7 @@ def test_a_role_with_every_ask_unknown_scores_zero_from_its_asks_and_the_probabi
 
 
 def test_a_score_keeps_the_number_of_the_arithmetic_it_was_worked_out_by():
-    assert work(profile_of(asks=[ask("a", 1)]), said(a="met"))["math"] == scoring.MATH == 5
+    assert work(profile_of(asks=[ask("a", 1)]), said(a="met"))["math"] == scoring.MATH == 4
 
 
 def test_compute_has_no_policy_and_no_probability_to_score_by():

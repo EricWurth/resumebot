@@ -569,7 +569,6 @@ async def refresh(session: AsyncSession, owner: str, fetch: Fetcher, reads: list
         await read_progress.note_sites(session, finished)
         await tonight.save_requests(session, owner)
 
-    pause_ends: list[datetime] = []  # when the pause of each site left unread by a first refusal is over
     # Each site is saved once it is written (`finished_first` releases the session before each wait), never held while
     # the others are read.
     async for place, (item, listing, error, kind) in postings.finished_first(
@@ -580,8 +579,6 @@ async def refresh(session: AsyncSession, owner: str, fetch: Fetcher, reads: list
         if listing is postings.NOT_BEGUN:  # the night's time ran out before it was begun (`_read`); nothing changes
             told.not_begun(item.group_key, kind)
             counts["unread"] += 1
-            if kind == "stop" and (ends := host_stops.stop_ends(item.site.url)) is not None:
-                pause_ends.append(ends)  # a pause that ends: the schedule starts the read again then (`ReadBoards`)
             if error:  # a rest left it unread: said in the night's summary, no fault, no refusal
                 counts["rested"] += 1
                 rests[error] = None
@@ -645,7 +642,7 @@ async def refresh(session: AsyncSession, owner: str, fetch: Fetcher, reads: list
             fault(place, item, error[:500], kind)
             continue
         assert listing is not None  # no error: the read answered
-        # The board is saved a slice at a time (`store`: each slice is committed), so what the site's
+        # The board is saved a slice at a time (`store` with `sliced`: each slice is committed), so what the site's
         # recipe and employer wrote above is committed first (`recipe_live.settle` has written what it needs) and the
         # baseline is counted with no turn held. The fault unit is the slice, as in `postings.refresh`: a failed slice
         # is logged, the slices before it stay, and the next read fills the rest.
@@ -663,7 +660,8 @@ async def refresh(session: AsyncSession, owner: str, fetch: Fetcher, reads: list
             after = await postings.store(
                 session, owner, listing, source_id=item.source_id, ats_name=item.system, company=item.name, now=now,
                 counts=counts, company_from_postings=employer is None,
-                reader=f"recipe:{kind_of(item.skill)}:{item.skill.id}", reader_version=item.skill.version)
+                reader=f"recipe:{kind_of(item.skill)}:{item.skill.id}", reader_version=item.skill.version,
+                sliced=True)
             async with session.begin_nested():
                 # It had roles and answered none: a fault, as in postings.refresh. Unless the site said there is nothing
                 # (an empty results page, `sites/refusals.py`): that is its answer, and no bad read.
@@ -698,8 +696,6 @@ async def refresh(session: AsyncSession, owner: str, fetch: Fetcher, reads: list
     told.lines("deadline" if timeup(fetch) else "complete")
     await read_progress.note_sites(session, finished)
     await tonight.save(session, owner)
-    if pause_ends:  # the run says when to start the read again (`ReadBoards.starts_again`)
-        await read_progress.note_pause_end(session, min(pause_ends))
     return {**counts, "faults": [told for _, told in sorted(faults, key=lambda f: f[0])],
             "reasons": reasons, "rests": list(rests), "requests": fetch.requests}
 

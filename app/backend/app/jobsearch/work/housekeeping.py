@@ -54,24 +54,17 @@ LEASES = ("leases",)
 last_pass: datetime | None = None
 
 
-def _jobs() -> tuple:
-    """The kinds of job that expire (each module has `expire`, `owed_late` and `owed_old`), in the order the pass runs
-    them. Imported here, never at the top: they read this module."""
-    from app.jobsearch.gaps import coach as gap_coach
-    from app.jobsearch.gaps import drafts as gap_drafts
-    from app.jobsearch.gaps import runs as find_gaps
-    from app.jobsearch.jobs import check as role_check
-    from app.jobsearch.jobs import parse as role_parse
-
-    return role_parse, role_check, find_gaps, gap_drafts, gap_coach
-
-
 def _checks(owner: str) -> dict[str, Callable[[AsyncSession], Awaitable[bool]]]:
     """The look of each part that runs every minute or hour and mostly finds nothing to do, by name: whether the part
     would write, asked on a reader. Each is exactly the condition under which its part writes, so a part never skips
     what it would have done; a part with no look here always begins."""
     from app.agents import roster
     from app.jobsearch.browser import leases as browser_leases
+    from app.jobsearch.gaps import coach as gap_coach
+    from app.jobsearch.gaps import drafts as gap_drafts
+    from app.jobsearch.gaps import runs as find_gaps
+    from app.jobsearch.jobs import check as role_check
+    from app.jobsearch.jobs import parse as role_parse
     from app.jobsearch.missions import catch_up
     from app.jobsearch.missions import search_run as run
     from app.jobsearch.resume import cleansed_master, structured_profile
@@ -82,16 +75,15 @@ def _checks(owner: str) -> dict[str, Callable[[AsyncSession], Awaitable[bool]]]:
         return open_run is not None and roster.is_stale(open_run, (await roster.clocks(looking, owner)).stuck)
 
     async def late_owed(looking: AsyncSession) -> bool:
-        for kind in _jobs():
-            if await kind.owed_late(looking, owner):
-                return True
-        return False
+        return (await role_parse.owed_late(looking, owner) or await role_check.owed_late(looking, owner)
+                or await find_gaps.owed_late(looking, owner) or await gap_drafts.owed_late(looking, owner)
+                or await gap_coach.owed_late(looking, owner))
 
     async def old_owed(looking: AsyncSession) -> bool:
-        for kind in _jobs():
-            if await kind.owed_old(looking, owner):
-                return True
-        return (await cleansed_master.needed(looking, owner) is not None
+        return (await role_parse.owed_old(looking, owner) or await role_check.owed_old(looking, owner)
+                or await find_gaps.owed_old(looking, owner) or await gap_drafts.owed_old(looking, owner)
+                or await gap_coach.owed_old(looking, owner)
+                or await cleansed_master.needed(looking, owner) is not None
                 or await structured_profile.needed(looking, owner) is not None)
 
     return {
@@ -121,6 +113,11 @@ async def settle(session: AsyncSession, owner: str, parts: tuple[str, ...] | Non
     from app.agents import roster
     from app.jobsearch.browser import leases as browser_leases  # they read this module
     from app.jobsearch.figures import silent  # the day's count of what a part fixed without saying so
+    from app.jobsearch.gaps import coach as gap_coach  # they read this module
+    from app.jobsearch.gaps import drafts as gap_drafts  # they read this module
+    from app.jobsearch.gaps import runs as find_gaps  # they read this module
+    from app.jobsearch.jobs import check as role_check  # they read this module
+    from app.jobsearch.jobs import parse as role_parse  # they read this module
     from app.jobsearch.missions import catch_up  # they read this module
     from app.jobsearch.missions import search_run as run  # they read this module
     from app.jobsearch.resume import cleansed_master, structured_profile  # they read this module
@@ -160,31 +157,42 @@ async def settle(session: AsyncSession, owner: str, parts: tuple[str, ...] | Non
             silent.note("searches_resumed")
         return 1
 
-    async def expire_jobs(**half: bool) -> int:
-        first, *rest = _jobs()
-        await first.expire(session, owner, **half)
+    async def expire_jobs() -> int:
+        await role_parse.expire(session, owner)
         await cleansed_master.ensure(session, owner)   # the master's claims job, for a Sonnet session
         await structured_profile.ensure(session, owner)  # the master's own job, remade if it was lost or failed
-        for kind in rest:
-            await kind.expire(session, owner, **half)
+        await role_check.expire(session, owner)
+        await find_gaps.expire(session, owner)
+        await gap_drafts.expire(session, owner)
+        await gap_coach.expire(session, owner)
         return 1
 
     async def fail_late_jobs() -> int:
         """The failing half of `expire_jobs`, for the minute tick: the jobs no session took or finished in time."""
-        for kind in _jobs():
-            await kind.expire(session, owner, drop_old=False)
+        await role_parse.expire(session, owner, drop_old=False)
+        await role_check.expire(session, owner, drop_old=False)
+        await find_gaps.expire(session, owner, drop_old=False)
+        await gap_drafts.expire(session, owner, drop_old=False)
+        await gap_coach.expire(session, owner, drop_old=False)
         return 1
 
     async def drop_old_jobs() -> int:
         """The rest of `expire_jobs`, for the hour tick: the rows of ended jobs, and the master's jobs made again."""
-        return await expire_jobs(fail_late=False)
+        await role_parse.expire(session, owner, fail_late=False)
+        await cleansed_master.ensure(session, owner)
+        await structured_profile.ensure(session, owner)
+        await role_check.expire(session, owner, fail_late=False)
+        await find_gaps.expire(session, owner, fail_late=False)
+        await gap_drafts.expire(session, owner, fail_late=False)
+        await gap_coach.expire(session, owner, fail_late=False)
+        return 1
 
     async def browser() -> int:
-        await leases()
+        silent.note("leases_expired", await browser_leases.expire(session, owner, datetime.now(UTC)))
         return 1
 
     async def leases() -> int:
-        """The expiry of the browser's leases: the items whose lease ran out go back to the queue."""
+        """The same expiry with its own count, for the minute tick: the items whose lease ran out go back."""
         expired = await browser_leases.expire(session, owner, datetime.now(UTC))
         silent.note("leases_expired", expired)
         return expired

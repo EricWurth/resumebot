@@ -133,7 +133,7 @@ employer, the site or its job system off, the app turned the site off, or the em
 is not closed, since nothing says the employer took it down: no stage works it and
 the log counts it as open nowhere. Reading its board again opens the ones that board lists.
 
-## Gone Quiet, and "No word came back"
+## Gone Quiet, "No word came back", and "Still worth it?"
 
 **Noise** (end reason `noise`, "Noise" on the Pipeline, `postings/noise.py`) is a role in Followup needed whose original
 posting the app's code could not get: a role in Followup needed is sourced by code only, and after its tries the role is
@@ -141,15 +141,17 @@ closed (Gone Quiet), kept with the reason and a history line. The owner's own ro
 with a packet, or from their tracker) are never closed as noise. Not the `noise` of `migrate/noise.py`, which is the raw
 copy a migration drops.
 
-One rule ends idle roles, in code, with the reason kept (`pipeline/quiet.py`): "No word came back". **The posting
+Two rules end or question idle roles, in code, with the reason kept (`quiet.py`, `still_worth.py`). **The posting
 went** is no rule of the night since 2026-11-24 (the owner: "We don't care if a posting is 'seen' until we go to
 apply"): a role ends for it only where its posting was looked at (a text read, a browser read of its page, the check
 when it goes to apply). **No word came back** (end reason `no_reply`) moves an Applied role to Gone Quiet when it has had no word for
 the owner's number of days ("Applied roles go quiet after" on Read the employers' boards), counted from the later of the
-day it became Applied and its last matched mail. The rule never
+day it became Applied and its last matched mail (no mail is read yet, so for now from the Applied day). A rule never
 moves a role the owner moved by hand since the evidence it acts on, and never moves one back out of Gone Quiet: the
-owner does that. The "Still worth it?" band, which asked about roles idle in Ready to Apply, was removed on 2026-10-29
-(docs/PRD.md 15.1.9), and its setting the day after.
+owner does that. **Still worth it?** moves nothing by itself: a band on the Pipeline, above the rows of Ready to Apply,
+asks about a role with nothing done on it for the owner's number of days ("Still worth it? after" on Forge the night's
+packets). **Keep** leaves the role there and asks again after the same number of days; **Set aside** moves it to
+Withdrew with the reason "Not known", which teaches the classifier nothing about the kind of job.
 
 ## Starter style rules, and the integrity checks
 

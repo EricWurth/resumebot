@@ -22,9 +22,7 @@ holds as it did: the worker reads through the same `fill_details_told` the step 
 is made for every job system a plain request can read, whatever it owes at the block's start, and looks again every
 `LOOK_AGAIN` seconds until the block is over (3.0.0: a posting a board read stores in the night, once the filter lets it
 through, is owed from then); a slice holds a group's lease no longer than `groups.YIELD_SECONDS` before it hands it
-back at a posting boundary (`_read_slice`). At the block's end a worker in the middle of a text finishes it (its
-fetch and its commit) and starts nothing new, the owner's rule for a block's end; a waiting worker is cancelled.
-That step stays, for what is left (an employer's own pages, a group no
+back at a posting boundary (`_read_slice`). That step stays, for what is left (an employer's own pages, a group no
 worker took, the postings of the night's last filter) and for a read begun again after a restart.
 """
 
@@ -32,7 +30,7 @@ import asyncio
 import contextlib
 import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,8 +96,6 @@ class Worker:
         self.why: Counter = Counter()  # the unfilled by `<system>:<reason>`
         self.owed = 0
         self.ended = "complete"
-        self.closing = False  # the block is over: an item in flight finishes, nothing new starts
-        self.flying: set[asyncio.Task] = set()  # the workers in the middle of an item (its fetch and its commit)
 
     def say_ready(self) -> None:
         """Tell the groups' leases what is ready now (replaces this taker's note)."""
@@ -109,19 +105,7 @@ class Worker:
         return self.left is not None and self.left <= 0
 
     def over(self) -> bool:
-        return polite.timeup(self.fetch) or self.spent() or self.closing
-
-    @contextlib.contextmanager
-    def in_flight(self) -> Iterator[None]:
-        """The current worker is in the middle of an item: the block's end waits for it instead of cancelling it."""
-        task = asyncio.current_task()
-        if task is not None:
-            self.flying.add(task)
-        try:
-            yield
-        finally:
-            if task is not None:
-                self.flying.discard(task)
+        return polite.timeup(self.fetch) or self.spent()
 
     async def next_slice(self, system: str, tried: set) -> tuple[list[JobPosting], bool]:
         """The group's next owed postings that could run now, the likeliest first (the order the step after the boards
@@ -174,18 +158,8 @@ async def _group(work: Worker, system: str) -> None:
                 continue
             work.ready[group] = len(slice_)
             work.say_ready()
-            reserved = 0
             if work.left is not None:
-                # The night's number is reserved here, with no await between the check and the take, and what is not
-                # read is given back below: workers of other groups see only what is left (found 2026-12-11: each
-                # saw all of it and read its own slice, up to workers x SLICE over `details_per_night`).
-                reserved = min(len(slice_), max(work.left, 0))
-                work.left -= reserved
-                slice_ = slice_[:reserved]
-                if not slice_:
-                    work.ready.pop(group, None)
-                    work.say_ready()
-                    break
+                slice_ = slice_[:max(work.left, 0)]
             session.add_all(slice_)
             tried.update(row.id for row in slice_)
             # The slice holds the group's lease for all its sites, so no board's turn is handed it between two sites'
@@ -194,13 +168,7 @@ async def _group(work: Worker, system: str) -> None:
             try:
                 told = await _read_slice(work, session, group, system, slice_, session.commit)
             except groups.TurnTimeUp:
-                if work.left is not None:
-                    work.left += reserved
                 return  # the read's time ran out before the group's lease came: nothing was read
-            except BaseException:
-                if work.left is not None:
-                    work.left += reserved
-                raise
             work.filled += told.filled
             work.by_reader.update(told.by_reader)
             work.unfilled.update(told.unfilled)
@@ -209,7 +177,7 @@ async def _group(work: Worker, system: str) -> None:
             work.tried += reached
             work.owed = max(work.owed, work.tried)  # texts that came in during the night are owed too
             if work.left is not None:
-                work.left += reserved - reached  # the reserved texts not read are given back
+                work.left -= reached
             board_log.texts_slice(filled=told.filled, by_reader=told.by_reader, left=max(work.owed - work.tried, 0))
             await read_progress.note_details(session, reached)
             await session.commit()
@@ -236,17 +204,12 @@ async def _read_slice(work: Worker, session: AsyncSession, group: str, system: s
                 took = groups.now()
                 while rest:
                     chunk, rest = rest[:CHUNK], rest[CHUNK:]
-                    with work.in_flight():  # the block's end lets this item finish, fetch and commit
-                        told = await postings.fill_details_told(session, work.fetch, chunk)
-                        total.filled += told.filled
-                        total.by_reader.update(told.by_reader)
-                        total.unfilled.update(told.unfilled)
-                        total.why.update(told.why)
-                        await save()  # saved here: no write turn is held while the lease waits
-                    if rest and work.closing:
-                        total.unfilled["timeup"] += len(rest)  # given back: nothing new starts after the block's end
-                        rest = []
-                        break
+                    told = await postings.fill_details_told(session, work.fetch, chunk)
+                    total.filled += told.filled
+                    total.by_reader.update(told.by_reader)
+                    total.unfilled.update(told.unfilled)
+                    total.why.update(told.why)
+                    await save()  # saved here: no write turn is held while the lease waits
                     if rest and groups.now() - took > groups.YIELD_SECONDS:
                         handed_back = True
                         break
@@ -278,9 +241,8 @@ async def _keep_note(work: Worker) -> None:
 async def alongside(owner: str, details_per_night: int, fetch: polite.Fetcher) -> AsyncIterator[Worker | None]:
     """For the length of the block (the night's boards), the texts of every readable job system's owed postings are read
     beside them, group by group, ahead of the group's next board turn. Yields the worker (or None when nothing is owed
-    or the night's number is 0). At the block's end a worker in the middle of an item finishes that item (its fetch and
-    its commit) and starts nothing new; a worker that is waiting is cancelled; the note is taken back and the night's
-    `texts.first` line is said."""
+    or the night's number is 0). At the block's end the workers are stopped (what a slice read is kept: a slice commits
+    as it ends), the note is taken back and the night's `texts.first` line is said."""
     left = postings.pages_left(details_per_night, 0)
     if left is not None:
         left = max(0, left - await read_progress.details_before())
@@ -306,14 +268,12 @@ async def alongside(owner: str, details_per_night: int, fetch: polite.Fetcher) -
     try:
         yield work
     finally:
-        work.closing = True
         for task in tasks:
-            if task not in work.flying:  # a worker waiting (lease, LOOK_AGAIN, between items) is cancelled
-                task.cancel()
+            task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         work.ready.clear()
         work.say_ready()
-        if polite.timeup(fetch) or work.spent():
+        if work.over():
             work.ended = "deadline" if polite.timeup(fetch) else "number"
         board_log.texts_first(owed=work.owed, filled=work.filled, by_reader=work.by_reader, unfilled=work.unfilled,
                               why=work.why, left=max(work.owed - work.tried, 0), ended_by=work.ended)

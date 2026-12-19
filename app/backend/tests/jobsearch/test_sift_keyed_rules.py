@@ -15,7 +15,7 @@ from app.jobsearch.fit import classifier
 from app.jobsearch.gating import check as gating
 from app.jobsearch.gating import employer_screen, sift
 from app.jobsearch.models import Employer, JobPosting
-from app.jobsearch.postings import group_board
+from app.jobsearch.postings import group_board, same_role
 from app.jobsearch.profile import store as profile_store
 from tests.jobsearch.test_sift_known_keys import BODY, _outcome, _posting
 from tests.jobsearch.text_layers import enter_texts
@@ -26,8 +26,10 @@ NOW = datetime(2026, 12, 10, 5, 30, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def _nothing_kept():
+    same_role.clear_cache()
     classifier.clear_cache()
     yield
+    same_role.clear_cache()
     classifier.clear_cache()
 
 
@@ -302,19 +304,3 @@ async def test_a_posting_that_became_a_job_boards_after_its_ids_were_read_is_scr
         monkeypatch.setattr(sift, "_read", read)
         result = await sift.sift(session, OWNER, await profile_store.current(session, OWNER), now=NOW)
     assert calls == [1] and result["stopped"] == {employer_screen.REASON: 1}
-
-
-async def test_the_rules_kept_for_every_pass_see_a_groups_board_as_the_whole_records_do(js):
-    """B18: regate, the deck gate and gate_facts use the kept rules; a posting a group's board holds that names the
-    parent's company is the parent's on those rules as on sift's."""
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER, criteria={**PROFILE["criteria"], **NO_SCREEN})
-        made = await _employers(session, OWNER)
-        mer = made["Meridian Labs"]
-        profile = await profile_store.current(session, OWNER)
-        whole = await gating.rules(session, OWNER, profile, today=NOW.date())
-        kept = await gating.rules(session, OWNER, today=NOW.date())
-        assert kept.index.group_boards == whole.index.group_boards
-        got, want = kept.index.of(mer.id, "Holdingco"), whole.index.of(mer.id, "Holdingco")
-        assert want is not None and want.name == "Holdingco"
-        assert got is not None and got.id == want.id

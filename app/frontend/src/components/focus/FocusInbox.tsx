@@ -5,7 +5,7 @@
 // to the pieces; the pieces only draw.
 
 import { useEffect, useId, useMemo, useState } from "react";
-import type { RoleAdded } from "../../api/types/pipeline";
+import type { BoardCard, RoleAdded } from "../../api/types/pipeline";
 import { useRoute } from "../../lib/appContext";
 import { routeFor } from "../../lib/route";
 import { NARROW, useMedia } from "../../lib/useMedia";
@@ -13,7 +13,7 @@ import { FAVORITES, GROUPS, isGroup, usePipeline, usePipelineStore } from "../..
 import AddJob from "./AddJob";
 import { CrossIcon, FindIcon, PlusIcon } from "./icons";
 import LaunchButton, { launchWords } from "./LaunchButton";
-import { fromCard, fromSearch, RAIL_ENTRIES, railLabel, searchCounts, seatedFirst } from "./model";
+import { closedStatusFor, fromCard, fromSearch, RAIL_ENTRIES, railLabel, searchCounts } from "./model";
 import RoleList from "./RoleList";
 import RolePane from "./RolePane";
 import LaunchMeasure from "./LaunchMeasure";
@@ -42,6 +42,8 @@ export default function FocusInbox() {
   const search = usePipeline((s) => s.search);
   const busy = usePipeline((s) => s.busy);
   const notice = usePipeline((s) => s.notice);
+  const endedReasons = usePipeline((s) => s.endedReasons);
+  const details = usePipeline((s) => s.details);
   const went = usePipeline((s) => s.launch);
   const narrowed = usePipeline((s) => s.targetRole);
   const target = route.targetRole;
@@ -66,9 +68,7 @@ export default function FocusInbox() {
   const rows = useMemo(() => {
     if (searching) return (search.result?.items ?? []).map(fromSearch);
     // A list that mixes stages says each role's stage.
-    const out = (lane?.cards ?? []).map((c) => fromCard(c, stage === FAVORITES || isGroup(stage)));
-    // Ready to Launch: the roles Launch opened hold no seat and sit in their own group below the seated ones.
-    return stage === "ready_to_launch" ? seatedFirst(out) : out;
+    return (lane?.cards ?? []).map((c) => fromCard(c, stage === FAVORITES || isGroup(stage)));
   }, [searching, search.result, lane, stage]);
 
   // The rail's counts: the server's live counts, else what the board said.
@@ -98,9 +98,17 @@ export default function FocusInbox() {
   const firstOpenable = rows.find((r) => r.openable)?.id ?? null;
   const openId = route.roleId ?? (narrow ? null : firstOpenable);
   useEffect(() => {
-    // Only a role the address names is the owner's choice; the first row shown on its own is read, not kept as an open.
-    if (openId) store.openRole(openId, openId === route.roleId);
-  }, [openId, route.roleId, store]);
+    if (openId) store.openRole(openId);
+  }, [openId, store]);
+  const openCard = useMemo<BoardCard | null>(() => {
+    if (!openId) return null;
+    for (const l of Object.values(lanes)) {
+      const c = l.cards.find((x) => x.id === openId);
+      if (c) return c;
+    }
+    return null;
+  }, [openId, lanes]);
+
   const pin = (id: string) => {
     if (route.roleId !== id) go(routeFor("board", { roleId: id, targetRole: target }));
   };
@@ -214,13 +222,37 @@ export default function FocusInbox() {
       </section>
       {(!narrow || onRole) && (
         <RolePane
-          roleId={openId}
+          card={openCard}
+          detail={openId ? details[openId] : undefined}
+          endedReasons={endedReasons}
+          busy={!!(openId && busy[openId])}
           backLabel={searching ? "Search" : (labels[stage] ?? railLabel(stage))}
           onBack={() => go(routeFor("board", { targetRole: target }))}
-          act={(id, run) => {
-            pin(id);
-            run();
+          onStar={() => {
+            if (!openId) return;
+            pin(openId);
+            void store.toggleFavorite(openId);
           }}
+          onMove={(to) => {
+            if (!openId) return;
+            pin(openId);
+            void store.move(openId, to);
+          }}
+          onClose={(reason) => {
+            if (!openId) return;
+            pin(openId);
+            void store.move(openId, closedStatusFor(reason), reason);
+          }}
+          onMoveBack={() => openId && void store.moveBack(openId)}
+          onCorrect={(index, cls, why) => store.correctRequirement(openId!, index, cls, why)}
+          onPostingAskYes={(ask, yes) => store.setPostingAskYes(openId!, ask, yes)}
+          onAskPacket={(feedback) => openId && void store.askPacket(openId, feedback)}
+          onSavePacketFiles={(packetId) => openId && void store.savePacketFiles(openId, packetId)}
+          onAddInterview={(body) => store.addInterview(openId!, body)}
+          onEditInterview={(id, body) => store.editInterview(openId!, id, body)}
+          onRemoveInterview={(id) => store.removeInterview(openId!, id)}
+          onPrepareInterview={(id) => store.prepareInterview(openId!, id)}
+          onRefresh={() => openId && void store.reloadRole(openId)}
         />
       )}
     </div>

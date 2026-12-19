@@ -420,17 +420,14 @@ async def test_a_role_is_worked_out_again_when_the_clock_passes_the_instant_its_
         await session.commit()
         everyone = (await session.scalars(select(Opportunity).where(Opportunity.owner == OWNER))).all()
         stored = {r.slug: r for r in everyone}
-        # a day old of a 72 hour window: two thirds of the bonus are left (the bonus fades, accuracy plan 2026-12-12)
-        assert stored["first-day-2"].queue_points == 60 + 13
+        assert stored["first-day-2"].queue_points == 60 + pipeline.DEFAULT_RULES.golden_bonus
         instants = sorted({r.queue_until for r in stored.values() if r.queue_until})
-        # the bonus fades: a role in its first hours changes number at each turn of the day (of the hour, undated)
-        instants = sorted({*instants[:5], stored["first-day-2"].queue_until})
         await session.rollback()
     assert len(instants) >= 3 and all(i > utc_now() for i in instants)
     async with db.session_factory()() as session:
         assert await stored_order.settle(session, OWNER, instants[0] - timedelta(seconds=1)) == 0, "nothing is due yet"
         await session.commit()
-    for instant in instants:
+    for instant in instants[:5]:
         await _fresh_session_agrees(instant - timedelta(seconds=1))
         await _fresh_session_agrees(instant)
     async with db.session_factory()() as session:
@@ -571,7 +568,7 @@ async def test_the_hour_tick_settles_the_roles_a_turn_of_the_owners_day_has_pass
         ends = fresh.queue_until
         before = fresh.queue_points
         await session.rollback()
-    assert ends is not None and before == 60 + 13, "a day into 72 hours: two thirds of the bonus are left (fade)"
+    assert ends is not None and before == 60 + pipeline.DEFAULT_RULES.golden_bonus
     group = service.Group(owner=OWNER, topic=topics.TICK_HOUR, keys=("",), ids=(1,), causes=frozenset({"tick"}),
                           attempts=0, waiting_since=datetime.now(UTC))
     await handlers.settle_order(handlers.Run(OWNER, group, ends - timedelta(seconds=1), handlers.Tally()))
@@ -580,8 +577,7 @@ async def test_the_hour_tick_settles_the_roles_a_turn_of_the_owners_day_has_pass
         await session.rollback()
     await handlers.settle_order(handlers.Run(OWNER, group, ends, handlers.Tally()))
     async with db.session_factory()() as session:
-        two_days_in = (await session.get(Opportunity, by_slug["first-day-2"].id)).queue_points
-        assert two_days_in == 60 + 7, "and now: two days in"
+        assert (await session.get(Opportunity, by_slug["first-day-2"].id)).queue_points == 60, "and now"
         await session.rollback()
 
 

@@ -100,7 +100,7 @@ def _of(role: Opportunity) -> str:
     return f"{role.title} at {role.company}"
 
 
-def when_of(row: MailMessage) -> tuple[datetime | None, str]:
+def _when(row: MailMessage) -> tuple[datetime | None, str]:
     """The interview time a row carries (the invite's, or the model's reading), and it in words."""
     invite = row.details or {}
     try:
@@ -189,7 +189,7 @@ async def interview(session: AsyncSession, owner: str, role: Opportunity, row: M
             title=f"Interview mail from {role.company} about an ended role",
             body=f"{_of(role)} has ended and was not moved. {words_of(row)}", link=("opportunity", role.id))
         return TOLD
-    when, said = when_of(row)
+    when, said = _when(row)
     moved = role.status != stages.ACTIVE_DISCUSSION
     if moved:
         role.status = stages.ACTIVE_DISCUSSION
@@ -426,7 +426,7 @@ async def _unplaced_start(session: AsyncSession, owner: str, row: MailMessage, c
         return
     named = (f"named {company} and no job title" if company else "named a job title and no employer" if title
              else "named no employer and no job title")
-    when = when_of(row)[1]
+    when = _when(row)[1]
     line = await trail.record(
         session, owner, event=UNPLACED_EVENT, tier="needs_you" if row.kind == mail_kinds.INTERVIEW else "routine",
         sentence=(f"A mail from {scrub_quote(row.sender, 60)} about {_START_WORDS[row.kind or '']} {named}: "
@@ -446,7 +446,7 @@ async def make_from(session: AsyncSession, owner: str, row: MailMessage) -> str:
         return UNMATCHED
     company, title = await create.employer_of(session, owner, row), " ".join((row.title_said or "").split())
     if not company or not title:
-        when = when_of(row)[1]  # read before the line below, which may be the last to see the row's details
+        when = _when(row)[1]  # read before the line below, which may be the last to see the row's details
         await _unplaced_start(session, owner, row, company, title)
         if company and not title and row.kind == mail_kinds.INTERVIEW:
             # An employer found and no job title: no role exists to link, so the owner is told in the Inbox. The key

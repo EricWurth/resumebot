@@ -99,15 +99,3 @@ def test_z_valid_through_compares_the_instant_west_of_utc(west):
 def test_valid_through_epoch_compares_the_instant(east):
     assert go_checks._past(EPOCH * 1000, now=datetime.fromtimestamp(EPOCH + 60, UTC)) is not None
     assert go_checks._past(EPOCH * 1000, now=datetime.fromtimestamp(EPOCH - 60, UTC)) is None
-
-
-def test_recipe_date_cell_reads_a_day_month_year_with_a_date_label(east):
-    assert _common._loose_date("Date: 7 Oct 2026") == "2026-10-07"
-
-
-def test_recipe_date_cell_reads_dashed_day_month_year(east):
-    assert _common._loose_date("07-Oct-2026") == "2026-10-07"
-
-
-def test_recipe_date_cell_keeps_no_date_for_a_month_name_that_is_not_one(east):
-    assert _common._loose_date("07-Xyz-2026") is None

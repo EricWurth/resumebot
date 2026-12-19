@@ -765,8 +765,7 @@ async def test_a_role_is_known_under_the_name_a_merge_gave_its_employer_and_ever
         await session.commit()
         keep_id, away_id, role_id, health_id = keep.id, away.id, role.id, health_role.id
     async with db.session_factory()() as session:
-        known = await same_role.known_roles_for(
-            session, OWNER, [("Harbor Mutual Insurance", "Director, Programs", None, ())])
+        known = await same_role.known_roles(session, OWNER)
         assert known.find("Harbor Mutual Insurance", "Director, Programs") is None, "two employers until merged"
     async with db.session_factory()() as session:
         done = await employer_records.merge(session, OWNER, keep_id, away_id, why="a test")
@@ -775,17 +774,7 @@ async def test_a_role_is_known_under_the_name_a_merge_gave_its_employer_and_ever
     async with db.session_factory()() as session:
         stored = await session.get(Opportunity, role_id)
         assert stored is not None and stored.company == "Harbor Mutual", "the role keeps the company it was found under"
-        known = await same_role.known_roles_for(session, OWNER, [
-            (company, title, None, links) for company, title, links in [
-                ("Harbor Mutual Insurance", "Director, Programs", ()),
-                ("Harbor Mutual Insurance, Inc.", "Director — Programs", ()),
-                ("Harbor Insurance", "Director, Programs", ()),
-                ("Harbor Mutual", "Director, Programs", ()),
-                ("Harbor Mutual Insurance", "Head of Delivery", [f"{link}?utm_source=x"]),
-                ("Harbor Mutual Insurance", "Senior Director, Programs", ()),
-                ("Harbor Health", "Director, Programs", ()),
-                ("Harbor Health", "Head of Delivery", [link]),
-                ("Harbor Mutual Insurance Partners", "Director, Programs", ())]])
+        known = await same_role.known_roles(session, OWNER)
     assert known.find("Harbor Mutual Insurance", "Director, Programs") == role_id, "the name the record has now"
     assert known.find("Harbor Mutual Insurance, Inc.", "Director — Programs") == role_id, "in any writing of it"
     assert known.find("Harbor Insurance", "Director, Programs") == role_id, "a name it is also called"
@@ -814,8 +803,7 @@ async def test_a_name_an_employer_is_also_called_never_takes_a_key_from_a_role_f
         await session.commit()
         newer_id = newer.id
     async with db.session_factory()() as session:
-        known = await same_role.known_roles_for(session, OWNER, [
-            ("Harbor", "Director, Programs", None, ()), ("Harbor Mutual Insurance", "Director, Programs", None, ())])
+        known = await same_role.known_roles(session, OWNER)
     assert known.find("Harbor", "Director, Programs") == newer_id
     assert known.find("Harbor Mutual Insurance", "Director, Programs") == older_id
 

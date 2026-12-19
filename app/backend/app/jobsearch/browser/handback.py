@@ -212,7 +212,7 @@ async def _source(session: AsyncSession, owner: str, row: BrowserItem, role: Opp
 
 async def _read(session: AsyncSession, owner: str, row: BrowserItem, result: str, url, text, note: str, title,
                 company, now: datetime, raw: bytes | None = None, place: str | None = None,
-                way: str | None = None, posted: str | None = None) -> str:
+                way: str | None = None) -> str:
     """A `read` item handed back: the text kept, the role ended, or a retry. Returns the item's new state."""
     from app.jobsearch.research import analysis  # analysis reads the runs; imported here, never at the top
 
@@ -223,8 +223,7 @@ async def _read(session: AsyncSession, owner: str, row: BrowserItem, result: str
     if result == TEXT:
         body = _whole(text)
         if posting is not None:
-            facts = {"title": title, "company": company, "posted": posted}
-            if not await br._name_added(session, owner, posting, facts, body, now):
+            if not await br._name_added(session, owner, posting, {"title": title, "company": company}, body, now):
                 raise BrowserWorkError("send the title and the company exactly as the page shows them, both, with the "
                                        "text: this job has no name yet")
             return DONE
@@ -236,7 +235,7 @@ async def _read(session: AsyncSession, owner: str, row: BrowserItem, result: str
             role.go_check = go_checks.ENTERED
         if not posting_text.role_is_thin(role) and not is_board_copy(role):  # a usable text is kept; a snippet and
             return DONE  # the board's copy give way to the posting (`take`)
-        if await posting_text.take(session, role, posting_text.Capture(body, page=raw or None, posted=posted),
+        if await posting_text.take(session, role, posting_text.Capture(body, page=raw or None),
                                    now=now) == posting_text.FETCHED:
             role.browser_note = None
             await analysis.resume_waiting(session, owner, [role.id])
@@ -447,14 +446,13 @@ def _tally_settled(row: BrowserItem, result: str, state: str, now: datetime, own
 async def hand_back(session: AsyncSession, owner: str, item_id, result, url=None, text=None, note=None, title=None,
                     company=None, source_kind=None, now: datetime | None = None, *, sid: str | None = None,
                     raw: bytes | None = None, final: bool = False, place: str | None = None,
-                    way: str | None = None, posted: str | None = None) -> dict:
+                    way: str | None = None) -> dict:
     """What came of the item the calling session holds (the door's `browser.hand_back`), and what it does: see the
     module's text. A hand-back with a problem is refused with what to fix, and the item stays the session's. The
     domain's next page is held `PAGE_GAP` off; a block cools the domain instead (`COOLING`) and uses no try. `sid`:
     the app's own code-first worker (`browser/code.py`), which has no run of its own; else the calling session.
     `place` and `way`: what the app's code read at the top of a posting's page for `PLACE_OUT`, its one result no
-    session may send (`top_of_page`). `posted`: the day a job system's own answer gave for a text; only the app's code
-    sends it (a session's is never taken, the door has no such field)."""
+    session may send (`top_of_page`)."""
     now = now or datetime.now(UTC)
     sid = sid or browser_pace._asker()
     code = browser_pace.is_code(sid)
@@ -592,8 +590,7 @@ async def hand_back(session: AsyncSession, owner: str, item_id, result, url=None
         state = await _source(session, owner, row, role, result, url, text, kept_note, source_kind, now, raw, final)
     elif row.kind == READ:
         await _settle_now(session, owner, row, final)
-        state = await _read(session, owner, row, result, url, text, kept_note, title, company, now, raw, place, way,
-                            posted if code else None)
+        state = await _read(session, owner, row, result, url, text, kept_note, title, company, now, raw, place, way)
     elif row.kind == LISTING:
         assert role is not None
         await _settle_now(session, owner, row, final)

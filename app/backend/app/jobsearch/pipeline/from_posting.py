@@ -100,33 +100,6 @@ def newest_first() -> tuple[Any, ...]:
     return (func.coalesce(JobPosting.posted, JobPosting.seen_day).desc(), JobPosting.first_seen.desc(), JobPosting.id)
 
 
-#: What a posting is asked about the roles by (`Known.find`): its company, title, key and every address.
-_Writing = tuple[str | None, str | None, str, tuple[str | None, ...]]
-
-
-#: A role the batch made, as it is put in the index: its id, the writing of its posting and the key it is stored under.
-_Made = tuple[uuid.UUID, str | None, str | None, tuple, str]
-
-
-def _writing(posting: JobPosting) -> _Writing:
-    return (posting.company, posting.title, posting.match_key or match_key(posting.company, posting.title),
-            tuple(same_role.posting_links(posting)))
-
-
-async def _writings_of(reader: AsyncSession, ids: list[uuid.UUID]) -> set[_Writing]:
-    """What the postings of `ids` are asked about the roles by, read in slices (a statement has a parameter for each
-    id)."""
-    found: set[_Writing] = set()
-    columns = (JobPosting.company, JobPosting.title, JobPosting.match_key, JobPosting.url, JobPosting.apply_url,
-               JobPosting.links)
-    step = same_role.AT_ONCE
-    for start in range(0, len(ids), step):
-        for row in await reader.execute(select(*columns).where(JobPosting.id.in_(ids[start:start + step]))):
-            found.add((row.company, row.title, row.match_key or match_key(row.company, row.title),
-                       (row.url, row.apply_url, *(row.links or []))))
-    return found
-
-
 async def make_roles(session: AsyncSession, owner: str, limit: int | None = None,
                      only: Collection[uuid.UUID] | None = None, owners_own: bool = False) -> int:
     """Make a role of each of the next `limit` postings that wait for one, newest first; returns how many roles were
@@ -155,10 +128,8 @@ async def make_roles(session: AsyncSession, owner: str, limit: int | None = None
         boards = await employer_posting.job_board_hosts(reader, owner)
         # The owner's roles in any writing, which the batch adds to as it makes roles: ingestion stores by link alone,
         # so two postings of one role written two ways reach here together and are one role (docs/PRD.md path 28).
-        # Only the roles one of these postings could be are read (`same_role.known_roles_for`): nothing is kept.
-        prepared = await _writings_of(reader, ids)
-        roles = await same_role.known_roles_for(reader, owner, prepared)
-    made_roles: list[_Made] = []  # what the batch has put in `roles`
+        shared = await same_role.known_roles(reader, owner)
+    roles = shared.copy()  # the shared index is never added to; the batch adds to its own copy
     now = datetime.now(UTC)
     on = owner_today(now)
     order = {ident: place for place, ident in enumerate(ids)}
@@ -174,17 +145,8 @@ async def make_roles(session: AsyncSession, owner: str, limit: int | None = None
             select(JobPosting, and_(*makeable_where(owner)).label("waits")).where(JobPosting.id.in_(ids[at:at + SLICE]))
             .execution_options(populate_existing=True))).all()
         chunk = sorted((posting for posting, waits in found if waits), key=lambda p: order[p.id])
-        # A posting read again as it is now can be written another way than when the ids were read: the index is made
-        # again for what it was not made for, and the roles this batch made are put back in it.
-        new = {writing for posting in chunk if (writing := _writing(posting)) not in prepared}
-        if new:
-            prepared |= new
-            async with off_turn.reading(session) as reader:
-                roles = await same_role.known_roles_for(reader, owner, prepared)
-            for ident, company, title, links, key in made_roles:
-                roles.add(ident, company, title, links, key=key)
         made += await _make_slice(session, owner, chunk, rules=rules, targets=targets, boards=boards, now=now, on=on,
-                                  owners_own=owners_own, release=len(ids) > SLICE, roles=roles, made_roles=made_roles)
+                                  owners_own=owners_own, release=len(ids) > SLICE, roles=roles)
     await session.flush()
     if made:  # a role in play: its employer is watched now when the owner asked for that (docs/PRD.md 29.9)
         # Once, at the end: a failure partway leaves the slices before it saved and this not run for them. It settles
@@ -201,8 +163,7 @@ async def make_roles(session: AsyncSession, owner: str, limit: int | None = None
 
 async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPosting], *, rules: gating.Rules,
                       targets: Collection[Any], boards: frozenset[str], now: datetime, on: date, owners_own: bool,
-                      roles: same_role.Known[uuid.UUID], made_roles: list[_Made],
-                      release: bool = False) -> int:
+                      roles: same_role.Known[uuid.UUID], release: bool = False) -> int:
     """`make_roles` for these postings, which are one slice of its batch: how many roles were made. The owner's roles of
     the same writing are read for this slice alone, so a role made since the last slice (by it or by another
     transaction) is found."""
@@ -294,9 +255,7 @@ async def _make_slice(session: AsyncSession, owner: str, rows: Collection[JobPos
         session.add(role)
         settled.append((posting, {"opportunity_id": role.id}))
         known[key] = role.id
-        links = tuple(same_role.posting_links(posting))
-        roles.add(role.id, posting.company, posting.title, links, key=key)
-        made_roles.append((role.id, posting.company, posting.title, links, key))
+        roles.add(role.id, posting.company, posting.title, same_role.posting_links(posting), key=key)
         made.append((role, posting))
         if posting.ats == ats.BROWSER and not text and not added and (
                 not is_board_link(posting.url, boards) or posting.apply_url):

@@ -85,16 +85,11 @@ WATCH_TASK = "resumebot-start-watch"
 #: How long `start` waits for the app to answer (the same as stack.py's own wait), and how often it asks.
 START_WAIT_SECONDS = 300
 START_POLL_SECONDS = 2.0
-#: The supervisor writes the name of a program that keeps ending as it starts here (stack.py `ENDING_FILE`).
-ENDING_FILE = "keeps-ending"
 #: How long `signin` waits for the user to approve in the browser.
 SIGNIN_WAIT_SECONDS = 600
 SIGNIN_POLL_SECONDS = 0.25
 #: The file in `secrets/` the scout reads for the agents' sign-in (app/scout/scout.mjs `claudeToken`).
 TOKEN_FILE = "claude-oauth-token"
-#: The file in the data folder's `run/` that `stack.py setup` writes: the page browser it ended on
-#: (`stack.PAGE_BROWSER_FILE`).
-PAGE_BROWSER_FILE = "page-browser"
 #: What `claude setup-token` prints is one long line; anything shorter or with a space in it was cut or padded.
 TOKEN_MIN_LENGTH = 40
 
@@ -166,7 +161,7 @@ def read_env(path: Path) -> dict[str, str]:
         parts = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
         if parts:
             value = parts.group(2)
-            quoted = re.match(r"^([\"'])(.*?)\1\s*(?:#.*)?$", value)
+            quoted = re.match(r"^([\"'])(.*)\1$", value)
             found[parts.group(1)] = quoted.group(2) if quoted else re.sub(r"\s+#.*$", "", value)
     return found
 
@@ -1276,8 +1271,7 @@ def _describe(error: BaseException) -> str:
 #: - the Claude desktop app's own copy, `<root>\<version>\<build>\claude.exe`: it is a whole Claude Code (`claude auth
 #:   status` and `claude mcp add` answer from a terminal, and it shares `~/.claude.json` with the app's sessions), but
 #:   it is on no PATH and its folder is new with every update, so it is looked for each time and never kept. The
-#:   scout's `findClaude` (app/scout/scout.mjs) looks in the same places except npm's: a `.cmd` shim is never run by
-#:   the lanes, so it is not looked for there.
+#:   scout's `findClaude` (app/scout/scout.mjs) looks in the same places for the lanes.
 CLAUDE_INSTALL_FOLDER = Path(".local") / "bin"
 CLAUDE_SETUP_PAGE = "https://code.claude.com/docs/en/setup"
 CLAUDE_NOT_FOUND_WHERE = (
@@ -1892,21 +1886,12 @@ def _stack_words(data: Path, *words: str) -> list[str]:
     return [sys.executable, str(_stack_script()), "--data", str(data), *words]
 
 
-def _keeps_ending(install: Install) -> str:
-    """The program the supervisor says keeps ending as it starts, or nothing."""
-    try:
-        return (install.data / "run" / ENDING_FILE).read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
 def _bring_up(install: Install) -> int:
     """Start the app outside this session and wait until it answers (the work of `start`; `open` shares it)."""
     if app_health(install) is None:
         print(f"already running at {install.app_url}")
         return 0
     launcher: Launched | None = None
-    (install.data / "run" / ENDING_FILE).unlink(missing_ok=True)  # an earlier run's: this start is a new one
     noted_before = _last_start_note(install)  # a start that Task Scheduler runs has no handle: start.log tells it
     if sys.platform == "win32":
         program, arguments = start_command(install.data)
@@ -1945,10 +1930,6 @@ def _bring_up(install: Install) -> int:
         if launcher is None and (note := _last_start_note(install)) != noted_before:
             print(f"the app was not started: {note}\n(the launcher's own log: {install.data / 'logs' / 'start.log'})",
                   file=sys.stderr)
-            return 1
-        if program := _keeps_ending(install):
-            print(f"the app did not start: the {program} keeps ending as it starts: read "
-                  f"{install.data / 'logs' / (program + '.log')}", file=sys.stderr)
             return 1
     print(f"the app did not answer at {install.app_url} within {START_WAIT_SECONDS} seconds: see "
           f"{install.data / 'logs' / 'supervisor.log'}", file=sys.stderr)
@@ -2040,10 +2021,6 @@ def doctor(argv: list[str]) -> int:
     else:
         missing_claude = CLAUDE_NOT_FOUND_WHERE + _searched_folders()
     line(None if claude else missing_claude, f"Claude Code is installed ({claude})", "Claude Code")
-    if claude and claude.lower().endswith(".cmd") and not any(
-            not found.lower().endswith(".cmd") for found in _claude_candidates()):
-        print(f"warn     the only Claude Code found is a .cmd shim ({claude}), which the agents never run: install it "
-              f"with the native installer or winget from {CLAUDE_SETUP_PAGE}")
     if claude:
         print(f"config   Claude Code's configuration is read from {claude_config_file()}")
         try:
@@ -2102,9 +2079,6 @@ def doctor(argv: list[str]) -> int:
         file = SHORTCUT_FILE if sys.platform == "win32" else MAC_SHORTCUT_FILE
         line(PLATFORM.shortcut_problem(install), f"the desktop shortcut {file} starts this install",
              "desktop shortcut")
-    browser = page_browser_line(install.data)
-    if browser:
-        print(browser)
     print(logs_line(install.data / "logs"))
     return 1 if missing else 0
 
@@ -2139,20 +2113,6 @@ def _shortcut_problem(install: Install) -> str | None:
     if not _names_data(arguments, install.data):
         return f"it opens another data folder: run `resumebot shortcut --data \"{install.data}\"`"
     return None
-
-
-def page_browser_line(data: Path) -> str | None:
-    """One plain line saying which browser the page runs in, as setup last recorded it; None when it recorded none."""
-    try:
-        lines = (data / "run" / PAGE_BROWSER_FILE).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    if not lines:
-        return None
-    if lines[0].strip() == "camoufox":
-        return "browser  the page browser is Camoufox"
-    why = f": {lines[1].strip()}" if len(lines) > 1 and lines[1].strip() else ""
-    return f"browser  the page browser is Firefox, not Camoufox{why}"
 
 
 def logs_line(folder: Path) -> str:
@@ -2193,26 +2153,17 @@ def sqlite_problem() -> str | None:
             "the app's .venv, run  stack.py setup  with  $(uv python find --managed-python 3.12)")
 
 
-def node_is_new_enough(version: tuple[int, ...]) -> bool:
-    """Node 22.12 or newer (22 stays the documented major), or 23 and up: the same floor as install.py's prelude; the
-    launcher (`stack.py`) accepts a little more (20.19), never less."""
-    major, minor = (*version, 0, 0)[:2]
-    return (major == NODE_MAJOR and minor >= 12) or major > NODE_MAJOR
-
-
 def _node_problem() -> str | None:
     node = shutil.which("node")
-    if node is None and sys.platform == "win32":  # the install script unpacks Node here and edits no PATH
-        node = shutil.which("node", path=str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "nodejs"))
     if node is None:
         return f"not on PATH: install Node {NODE_MAJOR} or newer"
     try:
         said = _run([node, "--version"]).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return "found, but would not say its version"
-    found = re.match(r"v(\d+)(?:\.(\d+))?", said)
-    if not found or not node_is_new_enough((int(found.group(1)), int(found.group(2) or 0))):
-        return f"is {said or 'unknown'}: Node {NODE_MAJOR} or newer is needed (22.12 or later on the 22 line)"
+    found = re.match(r"v(\d+)", said)
+    if not found or int(found.group(1)) < NODE_MAJOR:
+        return f"is {said or 'unknown'}: Node {NODE_MAJOR} or newer is needed"
     return None
 
 

@@ -117,7 +117,6 @@
   "/api/v1/roles/{role_id}/interviews": ["POST"],
   "/api/v1/roles/{role_id}/move": ["POST"],
   "/api/v1/roles/{role_id}/move-back": ["POST"],
-  "/api/v1/roles/{role_id}/open": ["POST"],
   "/api/v1/roles/{role_id}/packet": ["POST"],
   "/api/v1/roles/{role_id}/posting-asks/yes": ["PUT"],
   "/api/v1/roles/{role_id}/requirements": ["POST"],

@@ -55,7 +55,7 @@ def _fetch() -> Fetcher:
 
 
 async def _try(session, posting, at):
-    return (await postings.fill_details_told(session, _fetch(), [posting], at)).filled
+    return await postings.fill_details(session, _fetch(), [posting], at)
 
 
 async def _made(session):
@@ -223,10 +223,10 @@ async def test_an_own_site_page_that_answers_with_no_posting_counts_and_one_that
         posting = await _made(session)
         posting.ats, posting.url = ats.OWN_SITE, "https://careers.example.test/jobs/p1"
         await session.flush()
-        await postings.fill_details_told(session, fetch, [posting], T0)
+        await postings.fill_details(session, fetch, [posting], T0)
         assert posting.no_text_reads == 1, "a page that answered and holds no posting counts"
         answers["status"] = 503
-        await postings.fill_details_told(session, fetch, [posting], T0 + THREE + timedelta(hours=1))
+        await postings.fill_details(session, fetch, [posting], T0 + THREE + timedelta(hours=1))
         assert not posting.no_text_reads, "a page that is down clears the count"
 
 

@@ -269,33 +269,6 @@ async def test_the_started_word_notes_the_start_and_a_partial_ended_word_is_kept
     assert len(rows) == 1 and rows[0].cost_usd == pytest.approx(3.0) and rows[0].background is True
 
 
-async def test_an_ended_word_refused_as_busy_keeps_its_start_for_the_retry(js, in_the_off_hours, monkeypatch):
-    """An `ended` word the kind's part refuses as busy rolls back, and the runner sends it again (pool-spend-02). The
-    start heard from the session stays, so the retry is classed by it and not by its end (pool-spend-03)."""
-    from app.errors import Busy
-
-    await analysis_setup()
-    await save_settings(OWNER, run_hours=WINDOW)  # analysis_setup ticks every hour
-    word = {"state": "ended", "session_id": "analyst-busy", "kind": "analyst", "spend": {"cost_usd": 2.0}}
-    budget.note_start(OWNER, "analyst-busy", _at(6, 50))  # began inside the ticked hours
-
-    async def busy(*_a, **_k):
-        raise Busy("the writer's turn did not come")
-
-    with monkeypatch.context() as m:
-        m.setattr(session_kinds, "heard", busy)
-        async with db.session_factory()() as session:
-            with pytest.raises(Busy):
-                await session_lifecycle.settle(session, OWNER, word, _at(6, 55))
-            await session.rollback()
-    async with db.session_factory()() as session:
-        await session_lifecycle.settle(session, OWNER, word, _at(7, 5))  # the retry, after the last ticked hour
-        await session.commit()
-    async with db.session_factory()() as session:
-        rows = (await session.scalars(select(AgentSpend))).all()
-    assert len(rows) == 1 and rows[0].background is True
-
-
 async def test_the_budget_is_paced_across_the_window_not_spent_in_the_first_hour(js, in_the_off_hours):
     await analysis_setup()
     await save_settings(OWNER, run_hours=WINDOW)  # (the setup saved the profile again, every hour ticked)

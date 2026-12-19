@@ -21,7 +21,6 @@ gate (`bd_lines`); code answers `no` itself where the posting has none. This mod
 """
 
 import functools
-import itertools
 import re
 from dataclasses import dataclass, field
 
@@ -34,9 +33,7 @@ from app.jobsearch.measures.pay_place import (
     PAY_CEILING,
     PAY_FLOOR,
     REMOTE_WORDS,
-    comp_ranges,
     has_figure,
-    in_other_currency,
     names_a_town,
     parse_comp_text,
     sign_of,
@@ -171,15 +168,7 @@ def _mode_of(words: str) -> str | None:
     return named.pop() if len(named) == 1 else None
 
 
-#: A sentence that says this role may be worked hybrid or remote: remote can be the way, so it is the fact.
-_SAYS_EITHER = re.compile(
-    r"\b(?:this|the)\s+(?:role|position|job)\s+(?:may|can|could)\s+be\s+(?:worked\s+)?(?:(?:either|fully)\s+)?"
-    r"(?:(?P<a>hybrid)\s*,?\s*(?:or|and/or|/)\s*remote|(?P<b>remote)\s*,?\s*(?:or|and/or|/)\s*hybrid)\b", re.I)
-
-
 def _says_mode(sentence: str) -> str | None:
-    if _SAYS_EITHER.search(sentence):
-        return "remote"
     found = _SAYS_MODE.search(sentence)
     return _mode_of(next(g for g in found.groups() if g)) if found else None
 
@@ -228,146 +217,35 @@ _NOT_PAY = re.compile(r"revenue|raised|funding|valuation|billion|million|\barr\b
 _FIGURE = re.compile(r"\$\s?\d")
 
 
-#: The longest pay a structured record may give: a pay line. A longer value is a text, not a pay.
-PAY_CHARS = LINE_CHARS
-
-
-def _believable(low: int | None, high: int | None) -> tuple[int, int] | None:
+def _band_of(line: str, currency: str = CURRENCY_DEFAULT) -> tuple[int, int] | None:
+    low, high = parse_comp_text(line, currency=currency)
     if not low or not high or low < PAY_FLOOR // 4 or high > PAY_CEILING or high < PAY_FLOOR:
         return None
     return low, high
 
 
-def _band_of(line: str, currency: str = CURRENCY_DEFAULT) -> tuple[int, int] | None:
-    return _believable(*parse_comp_text(line, currency=currency))
-
-
-def _names_place(quote: str, place: str | None) -> bool:
-    """Whether a pay line names a town of the role's place (the first piece of each of its entries that names a
-    town)."""
-    towns = {" ".join(entry.split(",")[0].split()).lower() for entry in (place or "").split(";")
-             if names_a_town(entry)}
-    low = quote.lower()
-    return any(t and re.search(rf"(?<![\w]){re.escape(t)}(?![\w])", low) for t in towns)
-
-
-#: Between two ranges of a pay line: what surely ends the words of the first (a semicolon, a bar, a full stop), a unit
-#: that belongs to the first ("a year"), and a joint (a comma, "and", "or") at either end.
-_PAY_STOP = re.compile(r"[;|\u2022]|(?<!\bSt)(?<!\bFt)(?<!\bMt)\.\s")
-_PAY_UNIT = re.compile(
-    r"\s*(?:(?:(?:US|CA|AU|NZ|SG)D|EUR|GBP|CHF|annually|yearly|hourly|annual|/\s?(?:yr|year|hr|hour)"
-    r"|(?:per|an?)\s+(?:year|annum|hour))(?![A-Za-z])\s*)+", re.I)
-_PAY_OPENS = re.compile(r"\s*(?:,|and\b|or\b)+", re.I)
-_PAY_CLOSES = re.compile(r"(?:,|\band|\bor)\s*$", re.I)
-_JOINED = re.compile(r"\b(?:and|or)\b", re.I)
-_BRACKETS = re.compile(r"\s*\([^()]*\)")
-
-
-def _flat(words: str) -> str:
-    """The words with what stands in brackets blotted out, so a comma in "(Riverton, CA)" joins nothing."""
-    return re.sub(r"\([^()]*\)", lambda m: "x" * len(m.group()), words)
-
-
-def _unit_end(words: str) -> int:
-    return m.end() if (m := _PAY_UNIT.match(words)) else 0
-
-
-def _shared(gap: str) -> tuple[int, int]:
-    """Where the words between two pay ranges part: (the end of the first range's, the start of the second's). A place
-    stands before its range ("Riverton: $1 - $2; Oakfield: $3 - $4") or after it ("$1 - $2 (Riverton), $3 - $4
-    (Oakfield)"), and the mark that joins the two says which. Words that could be either's are neither's."""
-    flat = _flat(gap)
-    if stops := list(_PAY_STOP.finditer(flat)):
-        return stops[0].start(), stops[-1].end()
-    start = _unit_end(flat)
-    if bracket := _BRACKETS.match(gap, start):  # the brackets right after a range are its own
-        return bracket.end(), bracket.end()
-    if flat.rstrip().endswith(":"):  # a label leads to the second range
-        return start, start
-    opens, closes = _PAY_OPENS.match(flat, start), _PAY_CLOSES.search(flat, start)
-    if opens and (not closes or _JOINED.search(opens.group())):
-        return start, opens.end()
-    if closes and (not opens or _JOINED.search(closes.group())):
-        return closes.start(), len(gap)
-    if not opens and (joint := _JOINED.search(flat, start)):
-        return joint.start(), joint.end()
-    return start, len(gap)
-
-
-def _own_words(line: str, ranges: list[tuple[int, int, int, int]]) -> list[str]:
-    """Each range of a pay line with the words that are its own (`_shared`), as they stand in the line. What follows
-    the last range is its own when the words after the range before it were that one's."""
-    cuts = [_shared(line[a[3]:b[2]]) for a, b in itertools.pairwise(ranges)]
-    starts = [0, *(a[3] + cut[1] for a, cut in zip(ranges, cuts, strict=False))]
-    ends = [a[3] + cut[0] for a, cut in zip(ranges, cuts, strict=False)]
-    last = ranges[-1][3]
-    before, tail = line[ranges[-2][3]:ends[-1]], line[last:]
-    if before[_unit_end(before):].strip():
-        stop = _PAY_STOP.search(_flat(tail))
-        ends.append(last + (stop.start() if stop else len(tail)))
-    else:
-        ends.append(last)
-    return [line[start:end].strip(" ;,|") for start, end in zip(starts, ends, strict=True)]
-
-
 def pay_from_text(
-        text: str | None, currency: str = CURRENCY_DEFAULT,
-        place: str | None = None) -> tuple[Found | None, list[tuple[int, int, str]]]:
-    """The pay a posting states: a line with a dollar figure (or a range with the currency after it) and a pay word
-    (the line before it may carry the word: "Pay range:" over "$90,000 - $115,000"), read as a year's pay
-    (`gates.parse_comp_text`) in the owner's `currency`. A line that holds several ranges gives each its own band, with
-    the words that are its own, before it or after it (`_own_words`). Returns one range as a fact (its value is the
-    range as written, `$90,000-$115,000`): the first, or the first whose words name a town of the role's `place` when
-    the posting states more than one, and every range stated, each with its line."""
+        text: str | None, currency: str = CURRENCY_DEFAULT) -> tuple[Found | None, list[tuple[int, int, str]]]:
+    """The pay a posting states: a line with a dollar figure and a pay word (the line before it may carry the word:
+    "Pay range:" over "$90,000 - $115,000"), read as a year's pay (`gates.parse_comp_text`) in the owner's
+    `currency`. Returns the first range as
+    a fact (its value is the range as written, `$90,000-$115,000`) and every range stated, each with its line."""
     lines = _sentences(text)
     bands: list[tuple[int, int, str]] = []
-    own: tuple[int, int, str] | None = None
     for at, line in enumerate(lines):
         if not has_figure(line, currency) or _NOT_PAY.search(line):
             continue
         before = lines[at - 1] if at and len(lines[at - 1]) <= 80 else ""
         if not (_PAY_WORD.search(line) or _PAY_WORD.search(before)):
             continue
-        lead = f"{before} " if before and not _PAY_WORD.search(line) else ""
-        ranges = comp_ranges(line, currency)
-        if ranges:
-            parts = [(_believable(r[0], r[1]), words)
-                     for r, words in zip(ranges, _own_words(line, ranges), strict=True)]
-        else:
-            parts = [(_band_of(line, currency), line)]
-        for band, words in parts:
-            if band is None:
-                continue
-            read = (*band, _clip(f"{lead}{words}"))
-            if own is None and _names_place(read[2], place):
-                own = read  # kept before the repeats go: two towns may have one range
-            if all(band != b[:2] for b in bands):
-                bands.append(read)
+        if (band := _band_of(line, currency)) is not None and all((band[0], band[1]) != (b[0], b[1]) for b in bands):
+            bands.append((band[0], band[1], _clip(f"{before} {line}" if before and not _PAY_WORD.search(line)
+                                                  else line)))
     if not bands:
         return None, []
-    low, high, quote = own or bands[0]
+    low, high, quote = bands[0]
     sign = sign_of(currency)
     return Found(f"{sign}{low:,}-{sign}{high:,}" if low != high else f"{sign}{low:,}", quote), bands
-
-
-def _printed(amount: int) -> str:
-    """The ways a posting writes a year's amount ("150,000", "150000.00", "150K"), as a pattern."""
-    short = re.escape(f"{amount / 1000:g}")
-    return rf"(?:{amount // 1000},?{amount % 1000:03d}(?:\.\d+)?|{short}(?:\.0+)?\s?k\b)"
-
-
-def states_band(text: str | None, low: int, high: int, currency: str = CURRENCY_DEFAULT) -> bool:
-    """Whether a posting's text states this band: one of the ranges read from it (`pay_from_text`), or the two figures
-    printed as one range in a form that reader does not take ("150,000.00 - 180,000.00 USD", a band for each place,
-    "150-180K"). Two ranges joined are no band it prints, and neither are the figures in another currency."""
-    if any((low, high) == (b[0], b[1]) for b in pay_from_text(text, currency)[1]):
-        return True
-    if not text or low >= high:
-        return False
-    bare = re.escape(f"{low / 1000:g}") + r"(?=\s*(?:-|–|—|to)\s*\$?\s*[\d.]+\s?k\b)"  # "150-180K"
-    ranges = re.compile(rf"(?<![\d,.])(?:{_printed(low)}|{bare})[^\d]{{0,25}}?(?:-|–|—|\bto\b|\band\b)[^\d]{{0,15}}"
-                        rf"{_printed(high)}(?!,?\d)", re.I)
-    return any(not in_other_currency(text[max(0, m.start() - 6):m.end() + 6], currency) for m in ranges.finditer(text))
 
 
 def generous(bands: list[tuple[int, int, str]]) -> tuple[int, int] | None:
@@ -425,7 +303,7 @@ _NO_TRAVEL = re.compile(
     r"\btravel(?:l?ing)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|expected|necessary)\b", re.I)
 #: A short line that is only the word, over a line that is only a figure ("Travel required" over "25%").
 _TRAVEL_HEADING = re.compile(
-    r"^\W*travel(?:\s+(?:(?:is\s+)?required|requirements?|percentage|expectations?|expected))?\W*$", re.I)
+    r"^\W*travel(?:\s+(?:required|requirements?|percentage|expectations?|expected))?\W*$", re.I)
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
 #: How far a figure may stand from the word "travel" in a sentence, and what may not lie between.
 NEAR_CHARS = 60
@@ -829,35 +707,31 @@ def structured(text: str | None) -> dict:
 
 
 def extract(text: str | None, company: str | None = None, title: str | None = None, bd_terms=(),
-            currency: str = CURRENCY_DEFAULT, place: str | None = None,
-            held: str | None = None) -> Extracted:
+            currency: str = CURRENCY_DEFAULT) -> Extracted:
     """What a posting's text states of the cheap facts, each with the line it rests on. The structured data a page
     embeds comes first, then the posting's own lines. `company` is the name the listing gives the employer: with it,
     the text is also read for whether the posting names its employer (`employer_named_from`). `title` is the role's:
     a title that holds a term of the Leads business development gate (`bd_terms`) leaves the posting to a reader
-    (`leads_bd_from_text`); with no terms the fact is not read. Pay is read in `currency` (Hard pass's Pay is in); of
-    several ranges the one whose line names the role's `place` is the pay, the place the posting states when none is
-    given. `held` is the place the role holds: a count ("3 Locations") is not answered by fewer towns
-    (`stated_place.stated`)."""
+    (`leads_bd_from_text`); with no terms the fact is not read. Pay is read in `currency` (Hard pass's Pay is in)."""
     out = Extracted()
     page = structured(text)
     if page.get("location") and names_a_town(page["location"]):
         out.place = Found(page["location"][:PLACE_CHARS], "schema.org JobPosting: jobLocation", STRUCTURED)
     if page.get("work_mode") in MODES:
         out.mode = Found(page["work_mode"], "schema.org JobPosting: jobLocationType", STRUCTURED)
-    if page.get("comp") and len(page["comp"]) <= PAY_CHARS:
+    if page.get("comp"):
         low, high = parse_comp_text(page["comp"], currency=currency)
         if low and high and PAY_FLOOR <= high <= PAY_CEILING:
             out.pay = Found(page["comp"], "schema.org JobPosting: baseSalary", STRUCTURED)
             out.bands = [(low, high, "schema.org JobPosting: baseSalary")]
     if page.get("company"):
         out.employer = Found(page["company"], "schema.org JobPosting: hiringOrganization", STRUCTURED)
-    if out.place is None and (place := stated(text, held)):
+    if out.place is None and (place := stated(text)):
         out.place = Found(place, _clip(_place_quote(text) or place))
     if out.mode is None:
         out.mode = mode_from_text(text)
     if out.pay is None:
-        out.pay, out.bands = pay_from_text(text, currency, place or (out.place.value if out.place else None))
+        out.pay, out.bands = pay_from_text(text, currency)
     out.travel = travel_from_text(text)
     out.travel_percent = travel_percent_from_text(text)
     if out.employer is None:
@@ -875,23 +749,20 @@ def extract(text: str | None, company: str | None = None, title: str | None = No
 # --- what a Haiku read is given ------------------------------------------------------------------------------------
 
 #: The words that make a line of a posting a condition of the job: where, how, pay, travel, clearance, hours.
-_CONDITION_BEFORE = re.compile(
+_CONDITION = re.compile(
     r"\bremote\b|hybrid|on[\s-]?site|in[\s-]?(?:the[\s-]?)?(?:office|person)|work(?:ing)?\s+(?:from|at)\s+home|"
     r"telecommut|relocat|\btravel|clearance|sponsor|\bvisa\b|work authori[sz]ation|\bschedule\b|\bshifts?\b|weekend|"
     r"salary|compensation|pay range|base pay|hourly|per year|per hour|\blocations?\b|\bcity\b|\boffice\b", re.I)
-#: Every sentence `has_pay_words` counts is handed too (a figure with one of `_PAY_TALK`'s words), so a pay ask is never
-#: raised by a line the read is not shown: `annual` was the one `_PAY_TALK` word this list lacked (gate facts reader 3).
-_CONDITION = re.compile(_CONDITION_BEFORE.pattern + r"|annual", re.I)
 
 
-def lines_for(text: str | None, limit: int = LINES_CHARS, *, condition: re.Pattern[str] = _CONDITION) -> str:
+def lines_for(text: str | None, limit: int = LINES_CHARS) -> str:
     """The lines a Haiku read is given of a posting: its header (the first short lines) and every other line or sentence
-    that states a condition of the job (`condition`), in the posting's order and word for word, held to `limit`
-    characters. Never the posting."""
+    that states a condition of the job, in the posting's order and word for word, held to `limit` characters. Never the
+    posting."""
     lines = _lines(text)
     keep: list[str] = [line for line in lines[:HEADER_LINES] if len(line) <= LINE_CHARS]
     for sentence in _sentences(text):
-        if sentence not in keep and len(sentence) <= 400 and condition.search(sentence):
+        if sentence not in keep and len(sentence) <= 400 and _CONDITION.search(sentence):
             keep.append(sentence)
     out: list[str] = []
     used = 0
@@ -901,9 +772,3 @@ def lines_for(text: str | None, limit: int = LINES_CHARS, *, condition: re.Patte
         out.append(line)
         used += len(line) + 1
     return "\n".join(out)
-
-
-def handed_more_than_before(text: str | None) -> bool:
-    """Whether the read is handed a line of this posting that it was not before `annual` was a condition word (reader
-    3): a role asked under the older lines is asked again only when this is so."""
-    return lines_for(text) != lines_for(text, condition=_CONDITION_BEFORE)

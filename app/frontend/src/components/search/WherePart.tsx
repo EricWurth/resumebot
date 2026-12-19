@@ -8,7 +8,6 @@ import { useCallback, useId, useState, type ReactNode } from "react";
 import type { JobSystem, Site, SiteList, SiteReadBy, TermsEntry } from "../../api/types/where";
 import { errorMessage } from "../../api/client";
 import { shortDateInWords } from "../../lib/dates";
-import { formatCount } from "../../lib/format";
 import { hostOf } from "../../lib/links";
 import { blankRoute, routeFor, serializeRoute } from "../../lib/route";
 import { effectiveRead } from "../../lib/sites";
@@ -42,8 +41,8 @@ function statusOf(site: Site): string {
   return site.status;
 }
 
-const botChecks = (n: number) => `Bot checks: ${formatCount(n)} in the last 14 days`;
-const roles = (n: number) => (n === 1 ? "1 role found" : `${formatCount(n)} roles found`);
+const botChecks = (n: number) => `Bot checks: ${n.toLocaleString()} in the last 14 days`;
+const roles = (n: number) => (n === 1 ? "1 role found" : `${n.toLocaleString()} roles found`);
 
 /** The open item: a site, a job system, or the form that adds a site. */
 type Open = { kind: "site"; site: Site } | { kind: "system"; system: JobSystem } | { kind: "add" } | { kind: "limits" } | null;
@@ -279,7 +278,7 @@ function SitePane({ site, terms }: { site: Site; terms: TermsEntry[] | undefined
       )}
       <FactStrip
         facts={[
-          ...(avoid ? [] : [{ label: "Status", value: statusOf(site) || "Waiting" }, { label: "Roles found", value: formatCount(site.roles) }]),
+          ...(avoid ? [] : [{ label: "Status", value: statusOf(site) || "Waiting" }, { label: "Roles found", value: site.roles.toLocaleString() }]),
           { label: "Added", value: shortDateInWords(site.created_at) },
           ...(avoid ? [] : [{ label: "Read", value: read === "browser" ? "In your browser" : read === "app" ? "From the server" : "Not tested yet" }]),
         ]}

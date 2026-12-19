@@ -125,20 +125,9 @@ def say_end(body: dict, word: "_Word", stop: bool) -> None:
 async def settle(session: AsyncSession, owner: str, body: dict, now: datetime | None = None) -> bool:
     """A runner's heartbeat word, settled (`_settle`); a word that ended a session is also said in the night log
     (`session.end`), once the settling has answered (a word refused as busy is sent again and said then)."""
-    from app.jobsearch.pool import budget  # late: it reads the pool, which reads the runs
-
-    word = _Word.read(body)
-    ended = word.state == "ended"
-    began = budget.started_at(owner, word.sid) if ended else None  # kept till the word settles: a Busy retry uses it
     stop = await _settle(session, owner, body, now)
-    if ended:
-        # The seconds the session held its lane, counted once, and the start forgotten so a word sent twice adds
-        # nothing the second time. After the whole word settled: one refused as busy is sent again and counted then.
-        from app.jobsearch.figures import sessions as figure
-
-        figure.note_end(owner, roster.runner_name(body), began, now)
-        budget.drop_start(owner, word.sid)
-        say_end(body, word, stop)
+    if body.get("state") == "ended":
+        say_end(body, _Word.read(body), stop)
     return stop
 
 
@@ -170,8 +159,10 @@ async def _settle(session: AsyncSession, owner: str, body: dict, now: datetime |
         await _boot(session, owner, body)
         return False
     if word.state == "ended":
-        from app.jobsearch.pool import budget  # late import: it reads the pool, which reads the runs
+        from app.jobsearch.figures import sessions as figure  # late imports: they read the pool, which reads the runs
+        from app.jobsearch.pool import budget
 
+        began = budget.started_at(owner, word.sid)  # before `record` forgets it
         if body.get("spend") is not None:
 
             async def keep() -> object:
@@ -186,6 +177,10 @@ async def _settle(session: AsyncSession, owner: str, body: dict, now: datetime |
 
             await _guarded(session, f"keep what session {body.get('session_id')} cost", keep,
                            busy=True)  # a Busy word is sent again (pool-spend-02)
+        # The seconds the session held its lane, counted once: after the cost is kept (a word refused as busy is sent
+        # again and counted then), and the start forgotten so a word sent twice adds nothing the second time.
+        figure.note_end(owner, roster.runner_name(body), began, now)
+        budget.drop_start(owner, word.sid)
     # The connection's row first, as every tool call takes it (`mcp_server._call`): two requests that take the same
     # two rows in opposite orders deadlock (a heartbeat against the scout's last
     # report), and the one the database ends is a 500.

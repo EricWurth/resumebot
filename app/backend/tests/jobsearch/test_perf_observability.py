@@ -11,11 +11,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app import db, log_setup, settings
+from app import log_setup, settings
 from app.jobsearch.fetch import groups
 from app.jobsearch.pipeline import live, live_hub
 from app.jobsearch.work import clock, windows
-from app.jobsearch.work.queue import handlers, loop, steps
+from app.jobsearch.work.queue import handlers, loop
 from tests.jobsearch.work_queue.support import OWNER
 from tests.jobsearch.work_queue.test_consumer import Clock, Spy, post, table
 
@@ -36,7 +36,6 @@ def quiet(monkeypatch, caplog):
     log_setup._routes.clear()
     live_hub._counts.clear()
     yield
-    loop.stop_tracing()  # a traced run leaves its hooks on `db` for the process
     windows._gates.clear()
     log_setup._routes.clear()
     live_hub._counts.clear()
@@ -91,140 +90,6 @@ async def test_no_handler_line_is_written_with_debug_off(js, not_debug, caplog):
     await post("test.first", "a")
     await d.pass_once()
     assert night(caplog, "handler.run") == []
-
-
-async def _one_write(_run):
-    from sqlalchemy import text
-
-    async with db.session_factory()() as session:
-        await session.execute(text("SELECT 1"))
-        await session.commit()
-
-
-async def test_a_settle_run_says_its_steps_with_their_names_and_the_turn_held_and_waited(js, debug, caplog):
-    spy = Spy(work=_one_write)
-    d = loop.Dispatcher(OWNER, clock=Clock(), table=table(("role.settle", spy)), gaps=False)
-    await post("role.settle", "*", cause="sweep")
-    await d.pass_once()
-    (line,) = night(caplog, "handler.run")
-    assert float(field(line, "turn_held_s")) >= 0 and float(field(line, "turn_wait_s")) >= 0
-    assert field(line, "turns") == "1" and field(line, "others") == "0"
-    _line_number, count, wall, held, waited = field(line, "s1").split(":")[-5:]
-    assert "test_perf_observability" in field(line, "s1") and count == "1"
-    assert float(wall) >= float(held) >= 0 and float(waited) >= 0
-    assert "SELECT" not in line, "names and counts only: never a statement or a row"
-
-
-def test_a_trace_adds_each_transaction_by_place_and_names_the_longest_steps_first():
-    trace = loop.RunTrace()
-    trace.turn("app.jobsearch.x.alpha:step_a:10 < app.jobsearch.x.alpha:run:5", 0.25, 1.5)
-    trace.turn("app.jobsearch.x.alpha:step_a:10", 0.0, 0.5)
-    trace.turn("app.jobsearch.x.beta:step_b:20", 3.0, None)  # refused: it waited and held nothing
-    trace.read("app.jobsearch.x.gamma:look:30", 0.75)
-    trace.read(None, 0.01)  # a quick reader: counted, no place
-    fields = trace.fields(10.0, steps=True)
-    assert (fields["turns"], fields["busy"], fields["reads"]) == (3, 1, 2)
-    assert (fields["turn_held_s"], fields["turn_wait_s"], fields["read_s"]) == (2.0, 3.25, 0.76)
-    assert fields["unseen_s"] == 10.0 - 2.0 - 3.25 - 0.76
-    assert fields["s1"] == "beta.step_b:20:1:3.0:0.0:3.0"
-    assert fields["s2"] == "alpha.step_a:10:2:2.25:2.0:0.25"
-    assert fields["s3"] == "gamma.look:30:1:0.75:0.0:0.0" and "s4" not in fields
-    assert "s1" not in trace.fields(10.0, steps=False)
-
-
-def steps_of(line: str) -> dict[str, list[str]]:
-    """The steps a `handler.run` line names: name -> [count, wall, held, waited]."""
-    said = dict(p.split("=", 1) for p in line.split(" ")[1:] if "=" in p)
-    parts = [v.rsplit(":", 4) for k, v in said.items() if k[0] == "s" and k[1:].isdigit()]
-    return {name: figures for name, *figures in parts}
-
-
-async def test_the_real_settle_run_names_every_step_of_the_turn_with_one_wall_time_each(js, debug, caplog):
-    """The app's own handler, through its own table: each step by its own name, whichever helper began its
-    transactions, the ones that only read too."""
-    d = loop.Dispatcher(OWNER, table={"role.settle": handlers.HANDLERS["role.settle"]}, gaps=False)
-    await post("role.settle", "*", cause="sweep")
-    await d.pass_once()
-    (line,) = night(caplog, "handler.run")
-    assert field(line, "ok") == "yes"
-    said = steps_of(line)
-    assert {"gate_facts", "stop_waiting", "built_out", "advance", "gate", "employers_for_deck", "favorites",
-            "mark_for_reads", "employer_limit", "rebalance", "ready_check"} <= set(said)
-    for name in ("advance", "rebalance", "stop_waiting"):
-        count, wall, held, waited = said[name]
-        assert int(count) >= 1 and float(wall) >= float(held) >= 0 and float(waited) >= 0, name
-    assert float(said["stop_waiting"][2]) == 0.0, "with nothing to take out it only reads, and is on the line"
-
-
-def test_the_places_left_off_the_line_are_added_up_in_a_remainder():
-    trace = loop.RunTrace()
-    for n in range(1, 7):
-        trace.turn(f"app.jobsearch.x.alpha:step_{n}:{n}", 0.5, float(n))
-    fields = trace.fields(30.0, steps=True)
-    assert fields["s1"] == "alpha.step_6:6:1:6.5:6.0:0.5" and fields["s4"].startswith("alpha.step_3:") and (
-        "s5" not in fields)
-    assert fields.get("rest") == "2:4.0:3.0:1.0", "steps 1 and 2: count, wall, held, waited"
-
-
-def test_a_step_has_one_wall_time_over_its_readers_its_turn_and_what_is_between_them(monkeypatch):
-    at = {"now": 100.0}
-    monkeypatch.setattr(steps, "PERF", lambda: at["now"])
-    trace = loop.RunTrace()
-    token = loop.RUN.set(trace)
-    try:
-        with steps.step("advance") as then:
-            trace.read("app.jobsearch.x.lifecycle:settle:30", 0.5)
-            trace.turn("app.jobsearch.x.lifecycle:settle:40", 0.25, 1.5)
-            at["now"] += 4.0
-            with steps.step("inner"):  # a step inside a step is part of it
-                at["now"] += 1.0
-            then("keep")
-            trace.turn("app.jobsearch.x.lifecycle:settle:40", 0.5, None)  # refused: it waited and held nothing
-            at["now"] += 0.5
-        trace.turn("app.jobsearch.x.coverage:judge:89", 0.0, 0.1)
-    finally:
-        loop.RUN.reset(token)
-    fields = trace.fields(6.0, steps=True)
-    assert [fields[f"s{n}"] for n in (1, 2, 3)] == [
-        "advance:1:5.0:1.5:0.25", "keep:1:0.5:0.0:0.5", "coverage.judge:89:1:0.1:0.1:0.0"]
-    assert "s4" not in fields and "rest" not in fields
-
-
-def test_a_step_outside_a_traced_run_does_nothing():
-    with steps.step("advance") as then:
-        then("keep")
-    assert loop.RUN.get() is None
-
-
-async def test_a_run_that_is_not_settle_or_details_says_no_steps_and_a_details_run_does(js, debug, caplog):
-    first = loop.Dispatcher(OWNER, clock=Clock(), table=table(("test.first", Spy(work=_one_write))), gaps=False)
-    await post("test.first", "a")
-    await first.pass_once()
-    second = loop.Dispatcher(OWNER, clock=Clock(), table=table(("role.details", Spy(work=_one_write))), gaps=False)
-    await post("role.details", "a")
-    await second.pass_once()
-    plain, details = night(caplog, "handler.run")
-    assert "s1" not in dict(p.split("=", 1) for p in plain.split(" ")[1:] if "=" in p)
-    assert field(details, "turns") == "1" and "s1" in dict(p.split("=", 1) for p in details.split(" ")[1:] if "=" in p)
-    assert field(plain, "turns") == "1", "every run says its turns; only the two named topics list steps"
-
-
-async def test_a_run_says_how_many_other_handlers_were_in_flight(js, debug, caplog):
-    release = asyncio.Event()
-
-    async def hold(_run):
-        await release.wait()
-
-    async def go(_run):
-        release.set()
-
-    slow, quick = Spy(work=hold), Spy(work=go)
-    d = loop.Dispatcher(OWNER, clock=Clock(), table=table(("test.first", slow), ("test.second", quick)), gaps=False)
-    await post("test.first", "a")
-    await post("test.second", "a")
-    await d.pass_once()
-    by_topic = {field(line, "topic"): line for line in night(caplog, "handler.run")}
-    assert field(by_topic["test.second"], "others") == "1" and field(by_topic["test.first"], "others") == "1"
 
 
 def test_a_meter_takes_wall_and_thread_cpu_once(monkeypatch):

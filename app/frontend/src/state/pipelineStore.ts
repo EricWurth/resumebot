@@ -6,7 +6,6 @@
 
 import { api as defaultApi, errorMessage } from "../api/client";
 import type { LiveConnection, LiveHandler, LiveTopic } from "../api/live";
-import { CLOSED_STATUSES } from "../lib/stages";
 import { coalesced, counted, createState, optimistic, storeContext, topicsOf, type OpenLive } from "./store";
 import type {
   ApplyGo,
@@ -26,6 +25,8 @@ import type {
 /** The list of every starred role, whatever its stage: first in the rail. */
 export const FAVORITES = "favorites";
 export const CLOSED = "closed";
+/** The statuses the board shows as one lane, Closed. */
+export const CLOSED_STATUSES = new Set(["gated_out", "rejected", "gone_quiet", "withdrew"]);
 /** The two groups the page draws apart (docs/PRD.md 24.17), each the same roles as its lanes: the ranked list (First
  * Impression, Second Impression and Ready to Launch as one list by the one number, 24.15) and work in progress (the roles
  * still being got ready, which have no number yet). The server gives each as one column of its own
@@ -48,7 +49,7 @@ export function groupOf(status: string | null | undefined): string | null {
 export type PipelineApi = Pick<
   typeof defaultApi,
   | "board" | "favorites" | "role" | "roleRow" | "search" | "setFavorite" | "moveRole" | "moveBack" | "applyGo" | "applyGoProgress"
-  | "askPacket" | "savePacketFiles" | "askSummary" | "recordOpen" | "profile" | "addRole" | "correctRequirement"
+  | "askPacket" | "savePacketFiles" | "askSummary" | "profile" | "addRole" | "correctRequirement"
   | "addInterview" | "editInterview" | "removeInterview" | "prepareInterview" | "setPostingAskYes"
 >;
 export type { OpenLive };
@@ -389,35 +390,16 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     }
   }
 
-  // Only the latest page read of a role answers: an older answer arriving late does not overwrite a newer one.
-  const detailSeq = new Map<string, number>();
   async function loadDetail(id: string): Promise<void> {
-    const seq = (detailSeq.get(id) ?? 0) + 1;
-    detailSeq.set(id, seq);
     const had = current().details[id]?.data ?? null;
     set((s) => ({ details: { ...s.details, [id]: { status: had ? "ready" : "loading", data: had, error: null } } }));
     try {
       const data = await api.role(id);
-      if (detailSeq.get(id) !== seq) return;
       set((s) => ({ details: { ...s.details, [id]: { status: "ready", data, error: null } } }));
       askSummary(id, data);
     } catch (err) {
-      if (detailSeq.get(id) !== seq) return;
       set((s) => ({ details: { ...s.details, [id]: { status: "error", data: had, error: errorMessage(err, "Couldn't load this role.") } } }));
     }
-  }
-
-  // The one role open in the pane. The live stream re-reads only its page; a held page of any other role is dropped
-  // when a message names it, and the role is then read as a row.
-  let openId: string | null = null;
-  function dropHeld(id: string): void {
-    if (id === openId || !current().details[id]) return;
-    detailSeq.delete(id);
-    set((s) => {
-      const details = { ...s.details };
-      delete details[id];
-      return { details };
-    });
   }
 
   // A researched role opened without a summary asks the analyst for one, once a page; the live stream's `summary`
@@ -429,17 +411,7 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     void api.askSummary(id).catch(() => summaryAsked.delete(id));
   }
 
-  // Roles whose open the backend has kept in this page session: one each. The first row the page shows on its own
-  // (`chosen` false) is read but is no open: the owner did not choose it.
-  const openKept = new Set<string>();
-  function openRole(id: string, chosen = true): void {
-    // The owner opened the role's page: the backend keeps the matcher's numbers for it (a POST: a GET takes no write
-    // turn). Nothing waits on it and nothing shows it.
-    if (chosen && !openKept.has(id)) {
-      openKept.add(id);
-      void Promise.resolve().then(() => api.recordOpen(id)).catch(() => undefined);
-    }
-    openId = id;
+  function openRole(id: string): void {
     const d = current().details[id];
     if (!d || d.status === "error") void loadDetail(id);
   }
@@ -450,9 +422,9 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
   // is the same row) so the page and the card change together.
   async function fetchCard(id: string): Promise<BoardCard | null> {
     try {
-      if (id !== openId) return await api.roleRow(id);
+      if (!current().details[id]) return await api.roleRow(id);
       const detail = await api.role(id);
-      set((s) => ({ details: id === openId && s.details[id] ? { ...s.details, [id]: { status: "ready", data: detail, error: null } } : s.details }));
+      set((s) => ({ details: s.details[id] ? { ...s.details, [id]: { status: "ready", data: detail, error: null } } : s.details }));
       return detail.role;
     } catch {
       return null;
@@ -461,10 +433,9 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
 
   // The server's row for a role carries its note in the server's own words, so a change the stream announces is read
   // again and the row it answers replaces the card wherever it is shown, and the open role. Only the latest read for a
-  // role is kept, and the asks of one role inside a short wait make one read.
+  // role is kept.
   const reading = new Map<string, number>();
-  const refreshing = new Map<string, ReturnType<typeof coalesced>>();
-  function readCard(id: string): void {
+  function refreshCard(id: string): void {
     const seq = (reading.get(id) ?? 0) + 1;
     reading.set(id, seq);
     void fetchCard(id).then((fresh) => {
@@ -472,20 +443,8 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
       set((s) => ({ lanes: favoritesFor(patchEverywhere(s.lanes, id, () => fresh), fresh) }));
     });
   }
-  function refreshCard(id: string): void {
-    let wait = refreshing.get(id);
-    if (!wait) {
-      wait = coalesced(() => {
-        refreshing.delete(id);
-        readCard(id);
-      }, opts.coalesceMs);
-      refreshing.set(id, wait);
-    }
-    wait.ask();
-  }
 
   function applyRole(ev: LiveRole): void {
-    dropHeld(ev.id);
     const found = find(ev.id);
     const toLane = ev.lane_to ?? (ev.to ? laneOf(ev.to) : null);
     const reread = !!found && ev.changed.length > 0;
@@ -525,7 +484,7 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
         },
       }));
     }
-    if (ev.id === openId && current().details[ev.id] && !reread) refreshCard(ev.id);
+    if (current().details[ev.id] && !reread) void loadDetail(ev.id);
   }
 
   /** The favorites list as the card's star says: added first when starred, left out when not. */
@@ -552,8 +511,7 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     // A packet that changed state is read again: its documents on an open role, and the words of the role's row, which
     // only a held or a failed packet changes (24.18: one written or still to build says nothing). While one is being
     // written, the bar and its label come from the event above.
-    dropHeld(ev.role_id);
-    if (ev.from !== ev.status && (find(ev.role_id) || ev.role_id === openId)) refreshCard(ev.role_id);
+    if (ev.from !== ev.status && (find(ev.role_id) || current().details[ev.role_id])) refreshCard(ev.role_id);
   }
 
   function applyCounts(counts: LaneCounts): void {
@@ -579,15 +537,13 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     else if (event === "packet") applyPacket(data as LiveEvents["packet"]);
     else if (event === "summary") {
       const id = (data as LiveEvents["summary"]).id;
-      dropHeld(id);
-      if (id === openId && current().details[id]) refreshCard(id);
+      if (current().details[id]) void loadDetail(id);
     }
     else if (event === "changed") {
       if ((data as LiveEvents["changed"]).area === "go") void readLaunch();
     }
     else if (event === "resync") {
       readDetailsToo = true;
-      Object.keys(current().details).forEach(dropHeld);
       readAgain.ask();
     }
   };
@@ -599,7 +555,7 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
   const readAgain = coalesced(() => {
     void reload();
     void readLaunch();
-    if (readDetailsToo && openId && current().details[openId]) void loadDetail(openId);
+    if (readDetailsToo) Object.keys(current().details).forEach((id) => void loadDetail(id));
     readDetailsToo = false;
   }, opts.coalesceMs);
 
@@ -890,8 +846,6 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     void readLaunch();
     return () => {
       readAgain.cancel();
-      refreshing.forEach((w) => w.cancel());
-      refreshing.clear();
       readDetailsToo = false;
       connection.close();
     };
@@ -905,8 +859,8 @@ export function createPipelineStore(opts: { api?: PipelineApi; openLive?: OpenLi
     /** Reads one open role again (after its qualification grade was changed). */
     reloadRole: loadDetail,
     /** Changes a required item's class with a reason; the role is read again, so the mark and the fit follow. */
-    correctRequirement: async (id: string, index: number, cls: string, why: string, section?: string) => {
-      const said = section ? await api.correctRequirement(id, index, cls, why, section) : await api.correctRequirement(id, index, cls, why);
+    correctRequirement: async (id: string, index: number, cls: string, why: string) => {
+      const said = await api.correctRequirement(id, index, cls, why);
       void loadDetail(id);
       return said;
     },

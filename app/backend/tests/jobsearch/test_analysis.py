@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app import db
 from app.jobsearch import stages
-from app.jobsearch.gating import gate_facts, role_gates
+from app.jobsearch.gating import role_gates
 from app.jobsearch.missions import core as missions
 from app.jobsearch.models import Employer, Opportunity
 from app.jobsearch.profile import store as profile_store
@@ -96,7 +96,6 @@ async def test_a_requirement_may_cite_a_role_s_evidence_and_the_page_shows_its_t
         await session.commit()
     body = findings(ids["Fabrikam"])
     body["required"][0]["from"] = ["e-board"]
-    body["required"][0]["shown"] = "Presented the risk register"  # the quote is from the cited line
     assert (await submit_findings(body))["taken"] is True
     async with db.session_factory()() as session:
         role = await session.get(Opportunity, ids["Fabrikam"])
@@ -181,86 +180,3 @@ async def test_an_analysis_never_sent_fails_in_the_sweep_and_the_mission_reports
         await missions.refresh(session, entry)
         assert entry.outcome == "done"
         assert entry.summary == "Researched: 1 Ready to Launch, 1 failed. No challenger was held. Stopped: target met."
-
-
-async def test_an_explore_read_starts_ahead_of_the_best_ranked_so_the_quota_is_delivered(js):
-    """The accuracy plan (F6c, 2026-12-12): the explore quota caps how many roles are marked, and a marked role starts
-    in the day's analyses, not after every better role. Old: picks ordered by number alone, so an explore role started
-    only with capacity left over. New: an explore role goes straight after the owner's hand."""
-    ids = await analysis_setup()
-    async with db.session_factory()() as session:
-        hooli = await session.get(Opportunity, ids["Hooli"])
-        hooli.analysis = {**(hooli.analysis or {}), "explore": True}
-        await session.commit()
-    async with db.session_factory()() as session:
-        picked = await analysis.picks(session, OWNER, 1)
-        assert [r.company for r in picked] == ["Hooli"]
-
-
-async def test_the_explore_tag_outlives_the_read_it_asked_for(js):
-    """The accuracy plan (F6c): the tag is on the role so the read's result can be measured. Old: `submit` replaced the
-    research and dropped the tag. New: it is carried across like the re-analysis snapshot."""
-    ids = await analysis_setup()
-    async with db.session_factory()() as session:
-        fabrikam = await session.get(Opportunity, ids["Fabrikam"])
-        await analysis.start(session, OWNER, fabrikam)
-        fabrikam.analysis = {**(fabrikam.analysis or {}), "explore": True}
-        await session.commit()
-    async with db.session_factory()() as session:
-        assert (await analysis.claim_next(session, OWNER)).id == ids["Fabrikam"]
-        await session.commit()
-    await submit_findings(findings(ids["Fabrikam"]))
-    async with db.session_factory()() as session:
-        assert (await session.get(Opportunity, ids["Fabrikam"])).analysis.get("explore") is True
-
-
-async def test_the_explore_boost_does_not_lift_a_role_already_read_when_it_is_read_again(js):
-    """Old: the explore tag outlives the read, so any later re-analysis of the role started ahead of better roles.
-    New: only a role not yet read gets the boost (the accuracy plan go, 2026-12-12)."""
-    ids = await analysis_setup()
-    async with db.session_factory()() as session:
-        hooli = await session.get(Opportunity, ids["Hooli"])
-        hooli.analysis_state = analysis.DONE
-        hooli.analysis = {analysis.DECK_READ: True, "explore": True, "reanalyse": True,
-                          "required": [{"item": "x", "class": "P"}]}
-        await session.commit()
-    async with db.session_factory()() as session:
-        picked = await analysis.picks(session, OWNER, 1)
-        assert [r.company for r in picked] == ["Fabrikam"], "the best-ranked role goes first, not the explore tag"
-
-
-async def _comp_source_after(text: str) -> tuple[str | None, str | None]:
-    """The pay and its source a role holds after the analyst sent the band 150,000 to 180,000 for a role holding
-    `text` and no pay."""
-    ids = await analysis_setup(text)
-    async with db.session_factory()() as session:
-        await analysis.start(session, OWNER, await session.get(Opportunity, ids["Fabrikam"]))
-        await session.commit()
-    assert (await submit_findings(findings(ids["Fabrikam"])))["taken"] is True
-    async with db.session_factory()() as session:
-        role = await session.get(Opportunity, ids["Fabrikam"])
-        return role.comp, role.comp_source
-
-
-@pytest.mark.parametrize("printed", [
-    "Pay range: $150,000 - $180,000 a year",
-    "Oakfield - 120,000.00 - 140,000.00 USD annually\nRiverton - 150,000.00 - 180,000.00 USD annually",
-    "The base salary is 150,000 USD - 180,000 USD for Level 4",
-    "The base salary range for this role is 150K-180K.",
-    "Target pay: 150-180K",
-    "The salary is between 150000 and 180000 dollars"])
-async def test_a_band_the_analyst_sends_that_the_posting_prints_is_stored_as_posted(js, monkeypatch, printed):
-    """The label said "research" for a band the posting itself states (docs/PRD.md 24.15d), most often in a form the
-    app's pay reader does not read. The reader is off here, so each form reaches the analyst with no pay on the role."""
-    monkeypatch.setattr(gate_facts, "ENABLED", False)
-    assert await _comp_source_after(f"{POSTING_WORDS}\n\n{printed}\n") == ("$150,000-$180,000", "posting")
-
-
-@pytest.mark.parametrize("printed", [
-    "Pay range: $71,000 - $84,000 a year",
-    "Oakfield - 150,000.00 - 170,000.00 annually\nRiverton - 160,000.00 - 180,000.00 annually",  # two bands joined
-    "Riverton - 150,000.00 - 180,000.00 CAD annually",  # another currency's figures
-    "Serving 1,150,000 - 180,000,000 people"])
-async def test_a_band_the_posting_does_not_print_is_still_stored_as_found_by_research(js, monkeypatch, printed):
-    monkeypatch.setattr(gate_facts, "ENABLED", False)
-    assert await _comp_source_after(f"{POSTING_WORDS}\n\n{printed}\n") == ("$150,000-$180,000", "research")

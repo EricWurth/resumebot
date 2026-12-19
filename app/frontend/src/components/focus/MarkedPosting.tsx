@@ -23,9 +23,6 @@ export function MarkedPosting({ text, graded = null, className = "" }: { text: s
   const preferred = graded?.preferred;
   const responsibilities = graded?.responsibilities;
   const hasGrades = graded !== null;
-  // A required item names no section; a preferred item or a duty names its list. A row in none of them is not editable.
-  const sectionOf = (row: RequirementRow): string | null =>
-    preferred?.includes(row) ? "preferred" : responsibilities?.includes(row) ? "responsibilities" : requirements?.includes(row) ? "" : null;
   const flat = useMemo(() => blocks.flat(), [blocks]);
   const qualificationRows = useMemo(
     () => (hasGrades ? placeMarks(flat, requirements ?? [], preferred ?? []) : new Map<number, RequirementRow>()),
@@ -52,8 +49,7 @@ export function MarkedPosting({ text, graded = null, className = "" }: { text: s
             {lines.map((l, k) => {
               const row = lineRows.get(first + k);
               return row
-                ? <MarkedLine key={k} text={l.shown} row={row} correct={graded.correct} editable={sectionOf(row) !== null}
-                    section={sectionOf(row) ?? undefined} />
+                ? <MarkedLine key={k} text={l.shown} row={row} correct={graded.correct} editable={requirements?.includes(row) ?? false} />
                 : uncompared(l, first + k)
                   ? <div key={k} className="qmark-line"><NotCompared /> {l.shown}</div>
                   : <div key={k} className="posting-line">{l.raw}</div>;

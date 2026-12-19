@@ -20,11 +20,13 @@ stays back for that closing. Rule 2 has no hand line of its own: it
 counts from the day the role became Applied, so a hand move into Applied starts the count again. A rule never moves a
 role back out of Gone Quiet either: the owner does that by hand.
 
-One run at a time for an owner (a named lock, `db.transaction_lock`, taken by `run`). **There is no row lock.**
-A rule reads the roles in its stages, decides in memory, and re-reads only the roles it will move (`as_read.lock`: id
-order, each still in the stage it was read in); the writer holds the file's one turn, so no other transaction changes a
-role between that read and the write. Days are the owner's days. Services flush; the route (or the night's step)
-commits."""
+One run at a time for an owner (a named lock, `db.transaction_lock`, taken by `run`). **No role row is waited for.** A
+rule reads the roles in its stages with nothing locked, decides in memory, and locks only the roles it will move
+(`as_read.lock`: id order,
+`FOR UPDATE SKIP LOCKED`, each still in the stage it was read in). A role another transaction holds is left for the next
+run. (Locking every role in play and waiting, to the end of the step's transaction, is half of a deadlock with the
+browser queue's refresh, whose items hold a role `FOR KEY SHARE` in the order they are listed, and it keeps every other
+write to those roles waiting.) Days are the owner's days. Services flush; the route (or the night's step) commits."""
 
 import logging
 import time

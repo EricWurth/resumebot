@@ -244,8 +244,7 @@ def reads_on(table: str):
         event.remove(engine, "before_cursor_execute", noted)
 
 
-#: The most arguments one statement may carry in the app's design (asyncpg's 16-bit count, from the Postgres era): the
-#: statement with one more was refused with
+#: The most arguments asyncpg takes in one statement (a 16-bit count): the statement with one more is refused with
 #: "the number of query arguments cannot exceed 32767".
 STATEMENT_ARGUMENT_LIMIT = 32_767
 #: What a statement that binds no list of ids carries at most: its owner, a stage or two, a limit. A test of a path that

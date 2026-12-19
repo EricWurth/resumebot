@@ -11,7 +11,6 @@ import pytest
 
 from app.jobsearch.browser import code as browser_code
 from app.jobsearch.browser import top_of_page
-from app.jobsearch.browser.camoufox import Navigated
 from app.jobsearch.gating.place_screen import PlaceScreen
 from app.jobsearch.profile.schema import Profile
 
@@ -49,7 +48,7 @@ class Driver:
     def __init__(self, answer, went=None):
         self.answer, self.scrolls, self.asked = answer, 0, []
         self.events: list[str] = []  # one ordered record of every evaluate and scroll
-        self.went = went or Navigated(status=200, url="", check=None)
+        self.went = went or types.SimpleNamespace(status=200, check="none", url="")
 
     async def navigate(self, tab, url):
         return self.went

@@ -407,11 +407,10 @@ def test_connect_stops_before_anything_when_not_set_up_or_claude_is_missing(tmp_
 DOOR_URLS = {"resumebot-owner": "http://127.0.0.1:8430/mcp-owner/", "resumebot-browser": "http://127.0.0.1:8530/mcp-browser/"}
 
 
-def fake_programs(monkeypatch, *, present=("claude", "node"), signed_in=True, node="v22.12.0", registered=True,
+def fake_programs(monkeypatch, *, present=("claude", "node"), signed_in=True, node="v22.4.0", registered=True,
                   at=None):
     """`registered` False: `claude mcp get` exits 1. `at`: the address it prints (default: this install's own)."""
-    monkeypatch.setattr(setup_cli.shutil, "which",
-                        lambda name, path=None: f"/bin/{name}" if name in present and path is None else None)
+    monkeypatch.setattr(setup_cli.shutil, "which", lambda name: f"/bin/{name}" if name in present else None)
 
     def run(command):
         said = (command[1], command[2]) if len(command) > 2 else (command[1],)
@@ -489,24 +488,6 @@ def test_doctor_catches_claude_code_missing_signed_out_and_node_too_old(tmp_path
     out = capsys.readouterr().out
     assert "MISSING  Claude Code sign-in: not signed in" in out
     assert "MISSING  Node: is v20.1.0: Node 22 or newer is needed" in out
-
-
-def test_doctor_finds_the_node_the_install_unpacked_though_it_is_on_no_path(tmp_path, monkeypatch, capsys):
-    folder = make_install(tmp_path)
-    serve_fake_app(monkeypatch, app_with_doors(tokens_of(folder)))
-    fake_programs(monkeypatch, present=("claude",))
-    assert "MISSING  Node: not on PATH" in (setup_cli.doctor(["--data", str(folder)]), capsys.readouterr().out)[1]
-    unpacked = tmp_path / "Programs" / "nodejs"
-    unpacked.mkdir(parents=True)
-    node = unpacked / "node.exe"
-    node.write_text("", encoding="utf-8")
-    monkeypatch.setattr(setup_cli.sys, "platform", "win32")
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setattr(setup_cli.shutil, "which", lambda name, path=None: str(node) if path else None)
-    monkeypatch.setattr(setup_cli, "_run", lambda command: subprocess.CompletedProcess(command, 0, "v22.24.0\n", ""))
-    capsys.readouterr()
-    setup_cli.doctor(["--data", str(folder)])
-    assert "ok       Node is there" in capsys.readouterr().out
 
 
 def test_doctor_says_when_the_app_answers_a_door_but_claude_code_does_not_have_it(tmp_path, monkeypatch, capsys):
@@ -1907,7 +1888,7 @@ def fake_run_for_doctor(claude):
         if command[1:3] == ["auth", "status"]:
             return subprocess.CompletedProcess(command, 0, "", "")
         if command[0].endswith("node"):
-            return subprocess.CompletedProcess(command, 0, "v22.12.0" + chr(10), "")
+            return subprocess.CompletedProcess(command, 0, "v22.4.0" + chr(10), "")
         return claude(command)
 
     return run
@@ -2270,40 +2251,3 @@ def test_doctor_names_the_start_log_not_another_log_that_starts_with_start(tmp_p
     other.write_text("x", encoding="utf-8")
     os.utime(other, (time.time() + 60, time.time() + 60))
     assert "start: start.log" in setup_cli.logs_line(tmp_path)
-
-
-def test_the_settings_file_reads_a_bom_and_a_comment_after_a_value_as_the_launcher_does(tmp_path):
-    (tmp_path / ".env").write_bytes(
-        "\ufeffA=1\nB=\"v\" # c\nC=v # c\nexport D='x y' #z\nE=\"a # b\"\nF=\"a # b\" # c\n".encode("utf-8"))
-    assert setup_cli.read_env(tmp_path / ".env") == {
-        "A": "1", "B": "v", "C": "v", "D": "x y", "E": "a # b", "F": "a # b"}
-
-
-def test_the_doctor_says_plainly_when_the_only_claude_code_found_is_a_cmd_shim(tmp_path, monkeypatch, capsys):
-    """The scout never runs a .cmd shim (scout.mjs `findClaude`), so a shim alone means no agent can start."""
-    folder = make_install(tmp_path)
-    serve_fake_app(monkeypatch, app_with_doors(tokens_of(folder)))
-    fake_programs(monkeypatch)
-    shim = str(tmp_path / "npm" / "claude.cmd")
-    monkeypatch.setattr(setup_cli, "find_claude", lambda: shim)
-    monkeypatch.setattr(setup_cli, "_claude_candidates", lambda: [shim])
-    setup_cli.doctor(["--data", str(folder)])
-    out = capsys.readouterr().out
-    assert "warn     the only Claude Code found is a .cmd shim" in out
-
-
-def test_doctor_says_which_browser_setup_ended_on(tmp_path, monkeypatch, capsys):
-    folder = make_install(tmp_path)
-    fake_programs(monkeypatch)
-    serve_fake_app(monkeypatch, app_with_doors(tokens_of(folder)))
-    (folder / "run").mkdir(exist_ok=True)
-    marker = folder / "run" / setup_cli.PAGE_BROWSER_FILE
-    capsys.readouterr()
-    marker.write_text("camoufox\n", encoding="utf-8")
-    assert setup_cli.doctor(["--data", str(folder)]) == 0, "either browser is a complete install"
-    assert "browser  the page browser is Camoufox" in capsys.readouterr().out.splitlines()
-    marker.write_text("firefox\nthe Camoufox build could not be fetched after 3 tries (it timed out)\n",
-                      encoding="utf-8")
-    assert setup_cli.doctor(["--data", str(folder)]) == 0
-    assert ("browser  the page browser is Firefox, not Camoufox: the Camoufox build could not be fetched after 3 "
-            "tries (it timed out)") in capsys.readouterr().out.splitlines()

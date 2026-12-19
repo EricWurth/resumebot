@@ -319,7 +319,7 @@ def serve_page(monkeypatch, body: str = PAGE, status: int = 200) -> SimpleNamesp
 def findings(role_id, **over) -> dict:
     """The analyst's findings for a role. The made-up posting states no place, so they say so (`place_not_stated`): a
     test of the place sends its own `location`, or `place_not_stated=False` to see the analyst asked for it."""
-    return _with_proof({
+    return {
         "role": str(role_id),
         "place_not_stated": True,
         "target_role": "none",  # the analyst says which target role the job matches, or none (`analysis.to_match`)
@@ -333,35 +333,13 @@ def findings(role_id, **over) -> dict:
         "notes": "A real programs role.",
         "for_owner": ["The posting asks for travel."],
         **over,
-    })
-
-
-def _with_proof(body):
-    """The proof a P or T item sends (`shown`, `missing`; docs/PRD.md 24.15d), filled in for a test that is about
-    something else: the first cited master line's words, and nothing missing. An item that sends either key, even as
-    None, is left as the test wrote it."""
-    if not isinstance(body, dict):
-        return body
-    words = {b["id"]: b["text"] for r in RESUME["roles"] for b in r["bullets"]}
-    words |= {a["id"]: a["text"] for a in RESUME["achievements"]}
-    words |= {e["id"]: f"{e['title']}: {e['text']}" for r in RESUME["roles"] for e in r["evidence"]}
-    fixed = {}
-    for part in ("required", "preferred", "responsibilities"):
-        items = body.get(part)
-        if not isinstance(items, list):
-            continue
-        fixed[part] = [
-            {**i, "shown": words.get(i["from"][0], ""), "missing": "none"}
-            if isinstance(i, dict) and i.get("class") in ("P", "T") and i.get("from")
-            and "shown" not in i and "missing" not in i else i for i in items]
-    return {**body, **fixed}
+    }
 
 
 async def submit_findings(body) -> dict:
     """Hand the analyst's findings in, as it does, and return the app's reply; then the pipeline's turn the settled
     research asks for runs, as the app's loop runs it (`schedule.pipeline_pass`), and the reply's `stage` is the one the
     role is in after it."""
-    body = _with_proof(body)
     async with db.session_factory()() as session:
         reply = await analysis.submit(session, OWNER, body)
         await session.commit()

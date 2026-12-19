@@ -68,10 +68,9 @@ report, so a dry run leaves it out."""
 
 import contextlib
 import logging
-import re
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -84,7 +83,6 @@ from sqlalchemy.orm import defer
 
 from app import db, night_log, program
 from app.jobsearch import as_read, judged, off_turn, stages
-from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.fit import classifier, freshness, scoring
 from app.jobsearch.gating import check as gating
 from app.jobsearch.gating import employer_screen, posting_terms, sift, title_screen
@@ -226,28 +224,13 @@ async def run(session: AsyncSession, owner: str, *, cause: str, today: date | No
     write (the roles are changed in memory only), so the report is what a real run would do and nothing is kept (PRD
     path 50.7). The savepoint is only a net: should anything be written, it is rolled back."""
     if dry_run:
-        if db.is_reader(session):
-            return await _planned(session, owner, cause=cause, today=today)
-        # A writer's session takes the file's one turn at its first statement and a savepoint cannot be released, so a
-        # plan made in it held the turn through every role and posting (2026-12-14: it stalled the live engine until it
-        # was restarted). The plan reads only, so it reads on a reader of its own, which takes no turn; the caller's
-        # session is not touched.
-        async with db.read_session_factory()() as reader:
-            try:
-                return await _planned(reader, owner, cause=cause, today=today)
-            finally:
-                await reader.rollback()
+        nested = await session.begin_nested()
+        try:
+            with session.no_autoflush, _planning_only():
+                return await _run(session, owner, cause=cause, today=today)
+        finally:
+            await nested.rollback()
     return await _run(session, owner, cause=cause, today=today)
-
-
-async def _planned(session: AsyncSession, owner: str, *, cause: str, today: date | None) -> Report:
-    """The run, planned only, in a reader's session (`run`): the savepoint is the net that rolls back any write."""
-    nested = await session.begin_nested()
-    try:
-        with session.no_autoflush, _planning_only():
-            return await _run(session, owner, cause=cause, today=today)
-    finally:
-        await nested.rollback()
 
 
 @contextlib.asynccontextmanager
@@ -578,20 +561,13 @@ def _say(session: AsyncSession, role: Opportunity, event: str, sentence: str, de
               link=("opportunity", role.id), detail=detail)
 
 
-def _without_days(reason: str | None) -> str:
-    """A stop's sentence with the numbers left out when it counts a posting's age (it says a day more every day, and a
-    day is no new fact); any other sentence whole, so new pay or a new place in it is a new fact."""
-    reason = reason or ""
-    return re.sub(r"\d+", "N", reason) if re.search(r"days (old|since)", reason) else reason
-
-
 _JUDGE: Any = object()  # `_check_role`'s mark for a role its caller did not judge before
 
 
 async def _check_role(session: AsyncSession, role: Opportunity, rules: gating.Rules, report: Report, cause: str,
                       packet: str | None, left: str | None, span, copy=None,
                       posted: freshness.PostedDay | None = None, stop: Any = _JUDGE,
-                      text: str | None = None, keep_same_gate: bool = False) -> str | None:
+                      text: str | None = None) -> str | None:
     """One role against the gates (on its cleansed copy `copy`, when it has one, and the day it was posted, `posted`:
     `freshness.posted_by_role`): stop it, return it, or restate its stop. The caller has left out the roles no re-run
     may move. `packet` is the state of its newest packet and `left` the stage a gate took it from, for a role that is in
@@ -620,11 +596,6 @@ async def _check_role(session: AsyncSession, role: Opportunity, rules: gating.Ru
                        f"{cause}, so the gates were checked again. {name} passes them now. It was Gated out: {was}")
             return sentence
         values = gating.role_stop_values(stop, rules)
-        if keep_same_gate and (role.screened_out_by, role.screened_out_step, role.screened_out_gate_id) == (
-                values["screened_out_by"], values["screened_out_step"], values["screened_out_gate_id"]) and (
-                _without_days(role.screened_out_reason) == _without_days(values["screened_out_reason"])
-                and (not stop.place or stop.place == role.location)):
-            return None  # the same gate still stops it on the same facts: a day counted on is no new stop
         changed = [role.screened_out_by, role.screened_out_gate_id, role.screened_out_reason] != [
             values["screened_out_by"], values["screened_out_gate_id"], values["screened_out_reason"]]
         for column, value in values.items():
@@ -760,43 +731,31 @@ async def _role_slice(session: AsyncSession, owner: str, rules: gating.Rules, re
 
 async def _roles_planned(session: AsyncSession, owner: str, rules: gating.Rules, report: Report, cause: str
                          ) -> list[Opportunity]:
-    """A dry run of `_roles`: the roles read a page (`PAGE`) at a time, as the real run reads them, and checked as they
-    were read, with no lock and no write; the roles it changed (in memory) are returned, for the employer limit. The
-    event loop is given back between roles (`Cooperate`) and the run ends between two pages when the engine is stopping
-    (`_slice_done`), so a plan over every role holds nothing for long (2026-12-14: it read them all at once)."""
+    """A dry run of `_roles`: every role read at once and checked as it was read, with no lock and no write; the roles
+    it changed (in memory) are returned, for the employer limit."""
     reads_text = rules.profile.gates.searches_text()
-    ids = list((await session.scalars(
-        select(Opportunity.id).where(*_roles_judgeable(owner, None)).order_by(Opportunity.created_at, Opportunity.id)
-    )).all())
+    read = select(Opportunity).where(*_roles_judgeable(owner, None)).options(
+        *(() if reads_text else (defer(Opportunity.description),))).order_by(Opportunity.created_at, Opportunity.id)
+    roles = (await session.scalars(read.execution_options(populate_existing=True))).all()
+    places = await placement.load(session, owner, roles, placement.Purpose.GATES)
+    packets = await _latest_packets(session, [r.id for r in roles])
+    lefts = await _left(session, [r.id for r in roles if r.status == stages.GATED_OUT])
     span = scoring.bounds(rules.profile)
-    coop = Cooperate()
+    copies = await cleansed.gate_copies_by_role(session, owner)
+    days = await freshness.posted_by_role(session, owner, roles)
+    texts = await posting_terms.texts_of(session, owner, roles) if reads_text else {}
     moved = []
-    for page in _slices(ids, PAGE):
-        _slice_done()
-        order = {role_id: at for at, role_id in enumerate(page)}
-        read = select(Opportunity).where(db.among(Opportunity.id, page)).options(
-            *(() if reads_text else (defer(Opportunity.description),)))
-        roles = sorted((await session.scalars(read.execution_options(populate_existing=True))).all(),
-                       key=lambda role: order[role.id])
-        role_ids = [r.id for r in roles]
-        places = await placement.load(session, owner, roles, placement.Purpose.GATES)
-        packets = await _latest_packets(session, role_ids)
-        lefts = await _left(session, [r.id for r in roles if r.status == stages.GATED_OUT])
-        copies = await cleansed.gate_copies_of(session, owner, role_ids)
-        days = await freshness.posted_by_role(session, owner, roles)
-        texts = await posting_terms.texts_of(session, owner, roles) if reads_text else {}
-        for role in roles:
-            await coop()
-            if places[role.id].held or (role.status == stages.GATED_OUT and (
-                    role.screened_out_step in KEPT_STEPS or role.screened_out_by == StopGate.LIMIT.value)):
-                report.roles_left += 1
-                continue
-            seen = _seen(role)
-            report.roles += 1
-            await _check_role(session, role, rules, report, cause, packets.get(role.id), lefts.get(role.id), span,
-                              copies.get(role.id), days.get(role.id), text=texts.get(role.id))
-            if _seen(role) != seen:
-                moved.append(role)
+    for role in roles:
+        if places[role.id].held or (role.status == stages.GATED_OUT and (
+                role.screened_out_step in KEPT_STEPS or role.screened_out_by == StopGate.LIMIT.value)):
+            report.roles_left += 1
+            continue
+        seen = _seen(role)
+        report.roles += 1
+        await _check_role(session, role, rules, report, cause, packets.get(role.id), lefts.get(role.id), span,
+                          copies.get(role.id), days.get(role.id), text=texts.get(role.id))
+        if _seen(role) != seen:
+            moved.append(role)
     return moved
 
 
@@ -806,7 +765,7 @@ UNREAD: Any = object()  # `one_role`'s mark for a read its caller did not make
 async def one_role(session: AsyncSession, owner: str, role: Opportunity, *, cause: str,
                    rules: gating.Rules | None = None, posted: freshness.PostedDay | None = None,
                    standing: placement.Standing | None = None, packet: str | None = UNREAD,
-                   left: str | None = UNREAD, copy=UNREAD, keep_same_gate: bool = False) -> str | None:
+                   left: str | None = UNREAD, copy=UNREAD) -> str | None:
     """The gates again for one role, as the whole re-gate does it: a corrected class changes the pay the analyst's
     work gives and a rule decided from the classes (docs/PRD.md 26, 39.14), and an employer's facts that research has
     just brought change what the employer rules read (39.18). A role no re-run may move is left. `rules` are the
@@ -816,9 +775,7 @@ async def one_role(session: AsyncSession, owner: str, role: Opportunity, *, caus
     some milliseconds a role), which a batch reads once. `packet` (`_latest_packets`),
     `left` (`_left`, read for Gated out roles alone) and `copy` (`cleansed.gate_copies_of`) are the same for a batch: a
     value given, None included (the role has none), is used as it is; left out, they are read for this role. Returns the
-    line it wrote in the role's history (the role was stopped, returned or its stop changed), or None. With
-    `keep_same_gate` a Gated out role that the same gate (step and line) still stops is left untouched, its sentence
-    and its history as they were (`recheck`: the sentence counts the days). Its callers
+    line it wrote in the role's history (the role was stopped, returned or its stop changed), or None. Its callers
     are `settle.roles`, which works the ask and the score out first (no other module calls it to settle a role), and two
     that have nothing to work out: `age_out.run`, for the roles a new day has put past the freshness pass, and
     `board.move_back`, for a role the owner has just moved back from Closed."""
@@ -838,94 +795,8 @@ async def one_role(session: AsyncSession, owner: str, role: Opportunity, *, caus
         copy = await cleansed.gate_copy_of(session, owner, role.id)
     text = await posting_terms.text_of(session, role) if rules.profile.gates.searches_text() else None
     said = await _check_role(session, role, rules, Report(), cause, packet, left, scoring.bounds(rules.profile), copy,
-                             posted if posted is not None else await freshness.posted_of(session, role), text=text,
-                             keep_same_gate=keep_same_gate)
+                             posted if posted is not None else await freshness.posted_of(session, role), text=text)
     await session.flush()
-    return said
-
-
-#: What a Gated out role's history says began the look when a posting of it joined it or changed.
-POSTING_CAUSE = "A posting of the role changed"
-#: How many Gated out roles one transaction judges again (`recheck`): the same small slice the age check takes.
-RECHECK_CHUNK = 8
-
-
-def _role_keys(keys: Iterable[object]) -> list[uuid.UUID]:
-    """The roles a group of to-dos names: its keys that are role ids. `*` (anything may have changed), an empty key and
-    the other topics' keys (an employer's id) name no role."""
-    ids: set[uuid.UUID] = set()
-    for key in keys:
-        try:
-            ids.add(uuid.UUID(str(key)))
-        except ValueError:
-            continue
-    return sorted(ids)
-
-
-async def recheck(session: AsyncSession, owner: str, keys: Iterable[object], *, cause: str = POSTING_CAUSE,
-                  failures: list[Exception] | None = None) -> int:
-    """The gates again for the Gated out roles a to-do names (`role.settle`, keyed by role: a posting joined the role or
-    changed in a date, place, way of working, pay or text copy, `watch.py`). The turn's gate step reads Cleansed Data
-    and the catch-up leaves a stop under the Hard pass in force, so without this a role stopped on its date stayed out
-    after its employer put up a newer listing (docs/PRD.md, "The days since a role was posted"). Only the roles the
-    to-dos name are read, and only those still Gated out that the re-gate itself reads (`_roles_judgeable`: no
-    `KEPT_STEPS` stop, no employer-limit stop, not every posting closed); each is judged by `one_role`, which leaves a
-    role the owner moved by hand. A stop the same gate (step and line) still makes is left as it is, with no line and
-    no write, though its sentence counts other days; a stop by another gate is restated. Which roles are Gated out is
-    read on a reader, so a look that names none takes no writer's turn; a slice's rows are locked as they are then, and
-    a role moved meanwhile is left (`as_read.lock`). A role that fails is logged by its id and rolled back alone, the
-    others go on; the first failure is raised at the end, or, with `failures`, appended to it (the caller then commits
-    what was done). Returns how many roles it wrote a line for. Services flush; the caller commits."""
-    ids = _role_keys(keys)
-    if not ids:
-        return 0
-    async with off_turn.reading(session) as reader:
-        wanted: list[uuid.UUID] = []
-        for part in _slices(ids, PAGE):
-            wanted += (await reader.scalars(select(Opportunity.id).where(
-                Opportunity.owner == owner, Opportunity.status == stages.GATED_OUT, db.among(Opportunity.id, part),
-                or_(Opportunity.screened_out_step.is_(None),
-                    Opportunity.screened_out_step.not_in([step.value for step in KEPT_STEPS])),
-                Opportunity.screened_out_by.is_distinct_from(StopGate.LIMIT.value),
-                not_(_all_postings_closed())))).all()
-        rules = await gating.rules(reader, owner) if wanted else None
-        boards = await employer_posting.job_board_hosts(reader, owner) if wanted else frozenset()
-    await db.release_if_free(session)
-    if rules is None:
-        return 0
-    said = 0
-    failed: list[Exception] = []
-    for part in _slices(wanted, RECHECK_CHUNK):
-        try:
-            held = await as_read.lock(session, Opportunity, part, defer=(Opportunity.description,),
-                                      where=(Opportunity.owner == owner, Opportunity.status == stages.GATED_OUT))
-            rows = list(held.rows.values())
-            row_ids = [row.id for row in rows]
-            places = await placement.load(session, owner, rows, placement.Purpose.GATES)
-            days = await freshness.posted_by_role(session, owner, rows, boards=boards)
-            packets = await _latest_packets(session, row_ids)
-            lefts = await _left(session, row_ids)
-            copies = await cleansed.gate_copies_of(session, owner, row_ids)
-        except Exception as error:  # the slice could not be read: logged, the next slices go on
-            log.exception("the gates were not run again for roles %s", [str(i) for i in part])
-            failed.append(error)
-            await session.rollback()
-            continue
-        for row, role_id in zip(rows, row_ids, strict=True):
-            try:
-                async with session.begin_nested():
-                    said += bool(await one_role(
-                        session, owner, row, cause=cause, rules=rules, posted=days[role_id], standing=places[role_id],
-                        packet=packets.get(role_id), left=lefts.get(role_id), copy=copies.get(role_id),
-                        keep_same_gate=True))
-            except Exception as error:  # this role alone is rolled back (its row expires); the others go on
-                log.exception("the gates were not run again for role %s", role_id)
-                failed.append(error)
-        await db.release_if_free(session)
-    if failed:
-        if failures is None:
-            raise failed[0]
-        failures.append(failed[0])
     return said
 
 

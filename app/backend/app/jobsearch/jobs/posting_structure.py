@@ -54,6 +54,10 @@ HOW = (
 )
 
 
+class StructureError(ValueError):
+    """A report that breaks the rules."""
+
+
 def fingerprint(text: str) -> str:
     """The hash of a text version: what makes a record current."""
     return hashlib.sha1(text.strip().encode("utf-8")).hexdigest()

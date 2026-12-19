@@ -10,7 +10,6 @@ export const EMPLOYER_FACTS: [string, string][] = [
   ["ownership", "Ownership (public, private, pe, vc, nonprofit, government)"],
   ["ai_native", "AI-native (true or false)"],
   ["industry", "Industry and sectors"],
-  ["own_industry", "Own industry"],
   ["local", "Local (true or false)"],
   ["work_style", "Work style (remote, hybrid, onsite, mixed)"],
   ["years_since_layoff", "Years since a layoff"],
@@ -26,17 +25,9 @@ export function factValues(fact: string | null | undefined): string {
 }
 
 export const FACT_OPS: [string, string][] = [
-  [">=", "at least"], ["<=", "at most"], [">", "more than"], ["<", "fewer than"], ["=", "is"], ["!=", "is not"], ["in", "is in"],
+  [">=", "at least"], ["<=", "at most"], [">", "more than"], ["<", "fewer than"], ["=", "is"], ["!=", "is not"],
   ["contains", "includes"], ["excludes", "doesn't include"],
 ];
-
-/** The facts held as words, the only ones a list of words can be looked for in. */
-const WORD_FACTS = new Set(["industry", "own_industry"]);
-
-/** The comparisons an employer fact can use: "is in" looks for any word of a list inside the fact, so a number or a fixed
- * choice is not offered it. A line already saved with it keeps it. */
-export const opsFor = (fact: string | null | undefined, op?: string | null): [string, string][] =>
-  FACT_OPS.filter(([v]) => v !== "in" || op === "in" || WORD_FACTS.has(fact ?? ""));
 
 
 /** The outline What to look for, Hard pass and Prioritization are all written by: the parts of a posting, in the order a posting
@@ -139,6 +130,12 @@ export const GRADE_START: RequirementsGrade = {
 /** How much "can I do it" counts against "does it fit what I want" in the order of the read roles when the server sends no
  * number (`Scoring.match_weight`): half, as the server's own default. */
 export const MATCH_WEIGHT_START = 0.5;
+
+/** The words of the grading setting, in Qualifications on All's tab. */
+export const GRADE_WORDS = {
+  check: "Let the app grade the requirements",
+  hint: "The analyst rates each requirement in a posting as Proven, Transferable or Unproven. With this on, each one earns the points set here.",
+} as const;
 
 /** The sections of Hard pass that have a switch, in the page's order: the seven of the outline. */
 export const GATE_SECTION_ORDER: SectionId[] = SECTIONS.map(([id]) => id);

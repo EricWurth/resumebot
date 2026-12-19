@@ -51,7 +51,7 @@ async def queued(session: AsyncSession, owner: str, now: datetime | None = None)
     agent says it is alive (`roster.Clocks.stuck`) in a session of some kind. A kind whose session stopped saying so
     (the runner died) is no session at all."""
     clock = now or datetime.now(UTC)
-    conn = await roster.connection_by_slug(session, owner, roster.SCOUT, writing=False)
+    conn = await roster.connection_by_slug(session, owner, roster.SCOUT)
     alive = aware(conn.checked_in_at) if conn is not None else None
     if conn is None or not conn.session_kind or alive is None or clock - alive > await roster.live_for(session, owner):
         return None
@@ -83,7 +83,7 @@ async def untaken(session: AsyncSession, owner: str, asked: datetime, now: datet
     cutoff = now - TAKE_WITHIN
     if (aware(asked) or now) >= cutoff:
         return False
-    conn = await roster.connection_by_slug(session, owner, roster.SCOUT, writing=False)
+    conn = await roster.connection_by_slug(session, owner, roster.SCOUT)
     active = aware(conn.last_seen_at) if conn is not None else None
     return active is None or active < cutoff
 

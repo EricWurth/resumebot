@@ -8,7 +8,6 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
-import pytest
 from sqlalchemy import event, select
 
 from app import db
@@ -347,9 +346,8 @@ async def test_working_every_score_out_again_reads_the_database_a_few_times_and_
         event.remove(sync, "before_cursor_execute", watch)
     assert done.scored == 120 and done.changed == 0 and done.failed == 0
     # A page (`PAGE`, 250 roles: this is one) is the owner's scores listed once, then the page's roles, their employers
-    # and their postings together, and the lock's read of the rows to write: a few reads, whatever the number of roles;
-    # 8 since 2026-12-11 (PRD 24.15c): the owner's duty prior is one more read (one aggregate query), once per pass.
-    assert len(selects) <= 8, f"the roles, their employers and their postings are read together: {len(selects)} reads"
+    # and their postings together, and the lock's read of the rows to write: a few reads, whatever the number of roles.
+    assert len(selects) <= 7, f"the roles, their employers and their postings are read together: {len(selects)} reads"
     assert took < 10, "seconds, not minutes"
 
 
@@ -579,135 +577,3 @@ async def test_a_save_that_ticks_the_box_works_every_score_out_again_and_unticki
     unticked = await client.put("/api/v1/profile/scoring", json={"data": FIVE})
     assert unticked.json()["said"] == "Worked out 2 scores again: 2 changed."
     assert await _scores() == plain, "unticking returns every score to what it was"
-
-
-def _item(cls: str, text: str = "x", **more) -> dict:
-    return {"item": text, "class": cls, "from": ["a master line"], "by": "analyst", **more}
-
-
-def test_the_grade_detail_names_the_stand_in_duties_and_the_years_credit_lost_by_section():
-    role = Opportunity(analysis={
-        "required": [_item("P", "a", from_duties=True), _item("P", "b", years_asked=10, years_have=7.5),
-                     _item("U", "c", years_asked=10, years_have=9), _item("N", "n")],
-        "responsibilities": [_item("P", "a"), _item("P", "d", years_asked=10, years_have=5)],
-        "preferred": [_item("P", "e", years_asked=4, years_have=4)]})
-    got = prioritize.grade_detail_of(role)
-    assert got["stood_in"] == {"proven": 1, "transferable": 0, "unproven": 0}
-    assert got["years_short"]["required"] == pytest.approx(0.17, abs=0.01), "P lost .17; U neither lost nor gained"
-    assert got["years_short"]["duties"] == pytest.approx(0.69, abs=0.01), "the duty at half short lost .69"
-    assert got["years_short"]["preferred"] == 0.0
-
-
-def test_years_never_lift_a_transferable_or_unproven_item_above_its_class():
-    """Found integrating 3.3.0: an Unproven item half short of its years earned queue credit while a Transferable one,
-    nearer the ask, earned none. The years only ever lower a Proven item's credit (docs/PRD.md 24.15c)."""
-    for cls in ("T", "U"):
-        role = Opportunity(analysis={"required": [_item(cls, "a", years_asked=10, years_have=6)]})
-        assert prioritize.grade_detail_of(role)["years_short"]["required"] == 0.0, cls
-
-
-def test_years_numbers_are_ignored_when_the_owner_set_the_class_or_no_line_is_cited():
-    role = Opportunity(analysis={"required": [_item("P", "a", years_asked=10, years_have=2, by="owner"),
-                                              _item("P", "b", years_asked=10, years_have=2, **{"from": []})]})
-    assert prioritize.grade_detail_of(role)["years_short"] == {"required": 0.0, "duties": 0.0, "preferred": 0.0}
-
-
-def test_the_class_gate_reads_the_classes_alone_whatever_the_years_say():
-    with_years = Opportunity(analysis={"required": [_item("P", "a", years_asked=10, years_have=1)]})
-    without = Opportunity(analysis={"required": [_item("P", "a")]})
-    assert prioritize.classes_of(with_years) == prioritize.classes_of(without) == ["P"]
-
-
-async def test_a_role_is_rescored_by_the_new_math_without_a_model_call(js):
-    async with db.session_factory()() as session:
-        profile = await _profile(session, GRADED)
-        role = await _role(session, profile, "Fabrikam", researched=True)
-        role.analysis = {"required": [_item("P", "a"), _item("U", "b")],
-                         "responsibilities": [_item("U", "d"), _item("U", "e")]}
-        prioritize.work_out(role, profile, employer=None, version=1)
-        role.fit_breakdown = {**role.fit_breakdown, "math": 4}  # kept under the arithmetic before this one
-        await session.commit()
-        assert await prioritize.stale_scores(session, OWNER, profile, 1) == 1
-        assert await prioritize.catch_up(session, OWNER) is not None
-        await session.commit()
-        await session.refresh(role)
-        assert role.fit_breakdown["math"] == scoring.MATH == 5
-        assert _graded_row(role)["stood_in"] == {"proven": 0, "transferable": 0, "unproven": 0}
-        assert await prioritize.stale_scores(session, OWNER, profile, 1) == 0
-
-
-@pytest.fixture(autouse=True)
-def _forget_priors():
-    """The duty prior is remembered per owner in the process: no test sees another's."""
-    prioritize._priors.clear()
-    yield
-    prioritize._priors.clear()
-
-
-# --- the duty prior (2026-12-11, PRD 24.15c) -------------------------------------------------------------------------
-
-
-async def _graded_roles(session, profile, count: int) -> None:
-    """`count` researched roles with two duties (one Proven) and two qualifications (both Proven): d .5, q 1."""
-    for number in range(count):
-        role = await _role(session, profile, f"Prior {number}", researched=True)
-        role.analysis = {"required": [_item("P", "a"), _item("P", "b")],
-                         "responsibilities": [_item("P", "c"), _item("U", "d")]}
-        prioritize.work_out(role, profile, employer=None, version=1)
-
-
-async def test_the_duty_prior_is_read_with_one_query_and_reaches_a_role_with_no_duties(js):
-    async with db.session_factory()() as session:
-        profile = await _profile(session, GRADED)
-        await _graded_roles(session, profile, scoring.MIN_PRIOR_ROLES)
-        bare_role = await _role(session, profile, "Bare", researched=True)
-        bare_role.analysis = {"required": [_item("P", "a"), _item("P", "b")]}
-        await session.commit()
-    reads: list[str] = []
-
-    def watch(conn, cursor, statement, parameters, context, executemany):
-        if "json_extract(j.value" in statement:
-            reads.append(statement)
-
-    sync = db.engine().sync_engine
-    event.listen(sync, "before_cursor_execute", watch)
-    try:
-        async with db.session_factory()() as session:
-            await prioritize.rescore(session, OWNER, profile, version=2)
-            await session.commit()
-    finally:
-        event.remove(sync, "before_cursor_execute", watch)
-    assert len(reads) == 1, f"one aggregate read of the stored grade rows for the whole pass: {len(reads)}"
-    async with db.session_factory()() as session:
-        role = (await session.scalars(select(Opportunity).where(Opportunity.company == "Bare"))).one()
-        assert _graded_row(role)["duty_prior"] == pytest.approx(0.5)
-        assert "duty_prior" not in _graded_row((await session.scalars(
-            select(Opportunity).where(Opportunity.company == "Prior 0"))).one()), "kept only on a row with no duties"
-
-
-async def test_a_single_role_worked_out_alone_uses_the_remembered_prior(js):
-    async with db.session_factory()() as session:
-        profile = await _profile(session, GRADED)
-        await _graded_roles(session, profile, scoring.MIN_PRIOR_ROLES)
-        role = await _role(session, profile, "Bare", researched=True)
-        role.analysis = {"required": [_item("P", "a"), _item("P", "b")]}
-        await session.commit()
-        prioritize._priors.clear()  # the profile's own save worked every score out (an empty install: prior 1.0)
-        assert await prioritize.duty_prior(session, OWNER) == pytest.approx(0.5)
-        assert prioritize.remembered_prior(OWNER) == pytest.approx(0.5), "remembered, so a single role costs no read"
-        prioritize.work_out(role, profile, employer=None, version=1)
-        assert _graded_row(role)["duty_prior"] == pytest.approx(0.5)
-
-
-async def test_settling_a_role_with_no_duties_uses_the_install_prior_when_nothing_is_remembered(js):
-    from app.jobsearch.research import settle  # the step that scores every newly researched role
-
-    async with db.session_factory()() as session:
-        profile = await _profile(session, GRADED)
-        await _graded_roles(session, profile, scoring.MIN_PRIOR_ROLES)
-        role = await _role(session, profile, "Bare", researched=True)
-        role.analysis = {"required": [_item("P", "a"), _item("P", "b")]}
-        await session.commit()
-        prioritize._priors.clear()  # a restart, or an hour since the last whole-log pass: nothing remembered
-        await settle.roles(session, [role], cause="The analyst researched it")
-        assert _graded_row(role)["duty_prior"] == pytest.approx(0.5), "settle reads the prior itself"

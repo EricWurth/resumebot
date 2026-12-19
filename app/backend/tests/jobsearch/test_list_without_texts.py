@@ -90,10 +90,10 @@ async def _acme(session):
     return acme
 
 
-async def _store(session, acme, listing, now):
+async def _store(session, acme, listing, now, *, sliced: bool):
     counts = dict.fromkeys(("seen", "new", "closed", "reopened"), 0)
     await postings.store(session, OWNER, listing, source_id=acme.id, ats_name=EXAMPLE_SYSTEM, company=acme.name,
-                         now=now, counts=counts)
+                         now=now, counts=counts, sliced=sliced)
     return counts
 
 
@@ -101,24 +101,27 @@ async def _posting(session, ext_id: str) -> JobPosting:
     return (await session.scalars(select(JobPosting).where(JobPosting.ext_id == ext_id))).one()
 
 
-async def test_a_posting_the_list_says_changed_after_the_last_list_has_its_text_marked_stale(js):
+@pytest.mark.parametrize("sliced", [True, False])
+async def test_a_posting_the_list_says_changed_after_the_last_list_has_its_text_marked_stale(js, sliced):
     first, then = datetime(2026, 11, 1, 15, tzinfo=UTC), datetime(2026, 11, 4, 14, 30, tzinfo=UTC)
     async with db.session_factory()() as session:
         acme = await _acme(session)
-        await _store(session, acme, Listing([_listed(1, first), _listed(2, first)]), NIGHT - timedelta(days=3))
+        await _store(session, acme, Listing([_listed(1, first), _listed(2, first)]), NIGHT - timedelta(days=3),
+                     sliced=sliced)
         one = await _posting(session, "1")
         assert one.listed_updated_at == first and one.text_stale_at is None, "a new posting is read as a thin one"
-        await _store(session, acme, Listing([_listed(1, then), _listed(2, first)]), NIGHT)
+        await _store(session, acme, Listing([_listed(1, then), _listed(2, first)]), NIGHT, sliced=sliced)
         one, two = await _posting(session, "1"), await _posting(session, "2")
         assert one.listed_updated_at == then and one.text_stale_at == then
         assert two.listed_updated_at == first and two.text_stale_at is None
 
 
-async def test_a_list_that_says_nothing_of_a_change_marks_nothing(js):
+@pytest.mark.parametrize("sliced", [True, False])
+async def test_a_list_that_says_nothing_of_a_change_marks_nothing(js, sliced):
     async with db.session_factory()() as session:
         acme = await _acme(session)
-        await _store(session, acme, Listing([_listed(1, None)]), NIGHT - timedelta(days=1))
-        await _store(session, acme, Listing([_listed(1, None)]), NIGHT)
+        await _store(session, acme, Listing([_listed(1, None)]), NIGHT - timedelta(days=1), sliced=sliced)
+        await _store(session, acme, Listing([_listed(1, None)]), NIGHT, sliced=sliced)
         one = await _posting(session, "1")
         assert one.listed_updated_at is None and one.text_stale_at is None
 
@@ -168,7 +171,7 @@ async def test_a_posting_with_its_text_is_read_again_only_when_the_list_said_it_
                 filtered_at=before, route="titles", detail_at=NIGHT - timedelta(hours=2), listed_updated_at=before))
         await session.flush()
         await db.release_if_free(session)
-        await _store(session, acme, Listing([_listed(1, edited), _listed(2, before)]), NIGHT)
+        await _store(session, acme, Listing([_listed(1, edited), _listed(2, before)]), NIGHT, sliced=True)
         assert await _the_set(session) == {"1", "2"}, "both are thin: neither holds a text yet"
         first = await actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": -1})
         assert first["filled"] == 2 and sorted(board.asked) == ["1", "2"]
@@ -176,10 +179,12 @@ async def test_a_posting_with_its_text_is_read_again_only_when_the_list_said_it_
         board.asked.clear()
         assert (await _posting(session, "1")).text_stale_at is None
         assert await raw_text_of(session, await _posting(session, "1"))
-        await _store(session, acme, Listing([_listed(1, edited), _listed(2, before)]), NIGHT + timedelta(days=1))
+        await _store(session, acme, Listing([_listed(1, edited), _listed(2, before)]), NIGHT + timedelta(days=1),
+                     sliced=True)
         assert await _the_set(session) == set(), "the same list the next night says nothing changed"
         later = edited + timedelta(days=1)
-        await _store(session, acme, Listing([_listed(1, later), _listed(2, before)]), NIGHT + timedelta(days=2))
+        await _store(session, acme, Listing([_listed(1, later), _listed(2, before)]), NIGHT + timedelta(days=2),
+                     sliced=True)
         assert await _the_set(session) == {"1"}, "a text that has one is read again once the list says it changed"
         await actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": -1})
         assert board.asked == ["1"]

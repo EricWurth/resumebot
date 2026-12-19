@@ -28,6 +28,7 @@ TEXT = "Lead the programs team, run the weekly review and report to the board.\n
 FIELDS = {"title": "Programs Lead", "location": "Remote", "work_mode": "remote", "comp": "$85,000 - $105,000",
           "comp_min": 85000, "comp_max": 105000, "posted": "2026-11-01", "text": TEXT,
           "url": "https://boards.example.test/acme/jobs/1"}
+PATHS = pytest.mark.parametrize("sliced", [True, False], ids=["sliced", "whole"])
 
 
 def _listed(n: int = 1, applicants: int = 0, **fields):
@@ -48,20 +49,20 @@ async def _acme(session, owner: str = OWNER) -> Employer:
     return acme
 
 
-async def _store(session, acme: Employer, listing, now=NIGHT, *, company: str | None = None,
+async def _store(session, acme: Employer, listing, now=NIGHT, *, sliced=True, company: str | None = None,
                  owner: str = OWNER) -> dict:
     counts = dict.fromkeys(("seen", "new", "closed", "reopened"), 0)
     await postings.store(session, owner, listing, source_id=acme.id, ats_name=EXAMPLE_SYSTEM,
-                         company=company or acme.name, now=now, counts=counts)
+                         company=company or acme.name, now=now, counts=counts, sliced=sliced)
     return counts
 
 
-async def _first_read(*items) -> tuple[uuid.UUID, uuid.UUID]:
+async def _first_read(sliced: bool, *items) -> tuple[uuid.UUID, uuid.UUID]:
     """Read a board once (the first night), give its posting a role, and clear what that posted: the ids of the
     employer and of the role."""
     async with db.session_factory()() as session:
         acme = await _acme(session)
-        await _store(session, acme, _listing(*(items or (_listed(),))))
+        await _store(session, acme, _listing(*(items or (_listed(),))), sliced=sliced)
         role = make_role()
         session.add(role)
         await session.flush()
@@ -72,11 +73,11 @@ async def _first_read(*items) -> tuple[uuid.UUID, uuid.UUID]:
         return acme.id, role.id
 
 
-async def _read_again(acme_id: uuid.UUID, *items, now=LATER, company: str | None = None) -> dict:
+async def _read_again(acme_id: uuid.UUID, sliced: bool, *items, now=LATER, company: str | None = None) -> dict:
     async with db.session_factory()() as session:
         acme = await session.get(Employer, acme_id)
         assert acme is not None
-        counts = await _store(session, acme, _listing(*items), now, company=company)
+        counts = await _store(session, acme, _listing(*items), now, sliced=sliced, company=company)
         await session.commit()
         return counts
 
@@ -107,17 +108,18 @@ async def _woken_by_a_copy() -> list[tuple[str, str]]:
 # --- a read that changes nothing the cleaner reads -------------------------------------------------------------------
 
 
+@PATHS
 async def test_a_read_that_changes_nothing_the_cleaner_reads_keeps_no_copy_wakes_no_role_and_still_moves_the_index_row(
-        js):
+        js, sliced):
     """Thousands of raw rows a night were written for postings whose only change
     was a count the cleaner never reads, and each woke the role's settle and its re-rank. The index row still takes
     the read: a posting that was Not checked or closed is open again; last seen is not moved (the owner, 2026-11-24)."""
-    acme_id, _role = await _first_read()
+    acme_id, _role = await _first_read(sliced)
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
         posting.closed_at = posting.not_checked_at = NIGHT
         await session.commit()
-    counts = await _read_again(acme_id, _listed(applicants=7))
+    counts = await _read_again(acme_id, sliced, _listed(applicants=7))
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
         assert (posting.last_seen, posting.closed_at, posting.not_checked_at) == (NIGHT, None, None)
@@ -126,10 +128,11 @@ async def test_a_read_that_changes_nothing_the_cleaner_reads_keeps_no_copy_wakes
     assert await _woken_by_a_copy() == [], "no role is woken for a copy that was not made"
 
 
-async def test_a_volatile_count_that_moves_every_night_adds_no_row_after_the_first(js):
-    acme_id, _role = await _first_read()
+@PATHS
+async def test_a_volatile_count_that_moves_every_night_adds_no_row_after_the_first(js, sliced):
+    acme_id, _role = await _first_read(sliced)
     for night, applicants in enumerate((3, 9, 4, 4), start=1):
-        await _read_again(acme_id, _listed(applicants=applicants), now=NIGHT + timedelta(days=night))
+        await _read_again(acme_id, sliced, _listed(applicants=applicants), now=NIGHT + timedelta(days=night))
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (1, 1)
 
 
@@ -155,11 +158,12 @@ CHANGED = {
 }
 
 
+@PATHS
 @pytest.mark.parametrize("change", list(CHANGED))
-async def test_a_read_that_changes_an_input_of_the_cleaner_keeps_a_copy_and_wakes_the_role(js, change):
-    acme_id, role_id = await _first_read()
+async def test_a_read_that_changes_an_input_of_the_cleaner_keeps_a_copy_and_wakes_the_role(js, sliced, change):
+    acme_id, role_id = await _first_read(sliced)
     company = "Acme Corporation" if change == "company" else None
-    await _read_again(acme_id, _listed(applicants=7, **CHANGED[change]), company=company)
+    await _read_again(acme_id, sliced, _listed(applicants=7, **CHANGED[change]), company=company)
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (2, 2), f"{change} is a change"
     first, second = await _copies()
     kept = ("title", "employer", "locations", "work_mode", "pay_min", "pay_max", "posted_date", "text_clean", "marks")
@@ -170,13 +174,14 @@ async def test_a_read_that_changes_an_input_of_the_cleaner_keeps_a_copy_and_wake
 # --- a later posted day is never a change --------------------------------------------------------------------------
 
 
-async def test_a_read_that_gives_a_later_posted_day_keeps_no_copy_and_leaves_the_posted_day_where_it_was(js):
+@PATHS
+async def test_a_read_that_gives_a_later_posted_day_keeps_no_copy_and_leaves_the_posted_day_where_it_was(js, sliced):
     """A site that stamps the moment of the read as the posted day (or counts
     "Posted Today" from the day of the read) gave a raw row a posting a day, each a day later than the one before.
     A day a posting is known to be posted is never moved later by a later read (docs/PRD.md 28.9, 40.1)."""
-    acme_id, _role = await _first_read()
+    acme_id, _role = await _first_read(sliced)
     for night, day in enumerate(("2026-11-02", "2026-11-03", "2026-11-04"), start=1):
-        await _read_again(acme_id, _listed(posted=day), now=NIGHT + timedelta(days=night))
+        await _read_again(acme_id, sliced, _listed(posted=day), now=NIGHT + timedelta(days=night))
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (1, 1)
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
@@ -184,9 +189,10 @@ async def test_a_read_that_gives_a_later_posted_day_keeps_no_copy_and_leaves_the
     assert await _woken_by_a_copy() == []
 
 
-async def test_a_read_that_gives_an_earlier_posted_day_moves_it_and_keeps_a_copy(js):
-    acme_id, _role = await _first_read()
-    await _read_again(acme_id, _listed(posted="2026-10-30"))
+@PATHS
+async def test_a_read_that_gives_an_earlier_posted_day_moves_it_and_keeps_a_copy(js, sliced):
+    acme_id, _role = await _first_read(sliced)
+    await _read_again(acme_id, sliced, _listed(posted="2026-10-30"))
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (2, 2)
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
@@ -208,12 +214,13 @@ def test_a_later_posted_day_is_held_at_the_known_one_and_nothing_else_is_touched
 # --- the fold, not the item against the item ------------------------------------------------------------------------
 
 
+@PATHS
 async def test_an_item_equal_to_the_last_item_but_not_to_what_the_copy_was_folded_from_is_kept_once_then_not(
-        js):
+        js, sliced):
     """A detail read lies between the two item reads and its place says other than the item's: the copy takes the
     newest row's place (`_use`: the new item moves after the detail and overrides it), so a read of an item equal to the
     last item still changes the copy once, and the read after it changes nothing."""
-    acme_id, _role = await _first_read(_listed(location="Remote"))
+    acme_id, _role = await _first_read(sliced, _listed(location="Remote"))
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
         posting.location = "Paris"  # what the posting's own page said (`keep_report` keeps the index row's fields)
@@ -221,10 +228,10 @@ async def test_an_item_equal_to_the_last_item_but_not_to_what_the_copy_was_folde
                                      kind=raw_copies.DETAIL, content_type="text/plain", now=NIGHT)
         await session.commit()
     assert (await _copies())[-1].locations == ["Paris"]
-    await _read_again(acme_id, _listed(applicants=1, location="Remote"))
+    await _read_again(acme_id, sliced, _listed(applicants=1, location="Remote"))
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (3, 3), "the item's place wins again: a copy"
     assert (await _copies())[-1].locations == ["Remote"]
-    await _read_again(acme_id, _listed(applicants=2, location="Remote"), now=LATER + timedelta(days=1))
+    await _read_again(acme_id, sliced, _listed(applicants=2, location="Remote"), now=LATER + timedelta(days=1))
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (3, 3), "and then nothing"
 
 
@@ -247,26 +254,28 @@ async def _a_posting_that_holds(kind: str) -> uuid.UUID:
         return acme.id
 
 
+@PATHS
 @pytest.mark.parametrize("kind", ["detail", "legacy"])
 async def test_the_first_item_of_a_posting_is_kept_once_whatever_it_holds_and_a_volatile_change_after_it_is_not(
-        js, kind):
+        js, sliced, kind):
     acme_id = await _a_posting_that_holds(kind)
     assert [r.kind for r in await _raw()] == [kind]
-    await _read_again(acme_id, _listed())
+    await _read_again(acme_id, sliced, _listed())
     assert [r.kind for r in await _raw()] == [kind, "item"], "the first item row is kept: the cleaner may need it"
-    await _read_again(acme_id, _listed(), now=LATER + timedelta(days=1))
-    await _read_again(acme_id, _listed(applicants=5), now=LATER + timedelta(days=2))
+    await _read_again(acme_id, sliced, _listed(), now=LATER + timedelta(days=1))
+    await _read_again(acme_id, sliced, _listed(applicants=5), now=LATER + timedelta(days=2))
     assert [r.kind for r in await _raw()] == [kind, "item"], "the same bytes and then a count: nothing"
 
 
-async def test_a_posting_with_no_copy_of_this_cleaner_version_is_written_as_before(js, monkeypatch):
+@PATHS
+async def test_a_posting_with_no_copy_of_this_cleaner_version_is_written_as_before(js, sliced, monkeypatch):
     """The rule needs the copy the newest row has: with a new cleaner version none is made, and the read writes."""
-    acme_id, _role = await _first_read()
+    acme_id, _role = await _first_read(sliced)
     monkeypatch.setattr(cleanse, "CLEANER_VERSION", cleanse.CLEANER_VERSION + 1)
-    await _read_again(acme_id, _listed(applicants=7))
+    await _read_again(acme_id, sliced, _listed(applicants=7))
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (2, 2)
     assert (await _copies())[-1].cleaner_version == cleanse.CLEANER_VERSION
-    await _read_again(acme_id, _listed(applicants=8), now=LATER + timedelta(days=1))
+    await _read_again(acme_id, sliced, _listed(applicants=8), now=LATER + timedelta(days=1))
     assert (await _count(RawPosting), await _count(CleansedPosting)) == (2, 2), "now it has one: nothing"
 
 
@@ -274,9 +283,9 @@ async def test_a_posting_with_no_copy_of_this_cleaner_version_is_written_as_befo
 
 
 async def test_a_report_a_detail_answer_and_a_reported_item_are_kept_whatever_they_change(js):
-    """Only a list read (`keep_prepared`) decides by the cleaner's input: the owner's browser, the
+    """Only a list read (`keep_items`, `keep_prepared`) decides by the cleaner's input: the owner's browser, the
     scout, a page capture and a posting's own page are each a read of their own and keep every new answer."""
-    await _first_read()
+    await _first_read(True)
     async with db.session_factory()() as session:
         posting = (await session.scalars(select(JobPosting))).one()
         for n in (1, 2):  # a reported item, a reported page: other bytes, the same fields
@@ -299,7 +308,7 @@ async def test_a_posting_decided_unchanged_that_gained_a_raw_row_since_is_writte
     """The decision was made on the rows the posting held when the board was prepared: a detail read or a hand-in that
     kept a row before the slice is written means the decision no longer holds, and the posting is written as one whose
     copy must fold the row it has now (`moved`), the sibling of the same case for a changed item."""
-    acme_id, _role = await _first_read()
+    acme_id, _role = await _first_read(True)
     real_keep, real_write = raw_copies.keep_prepared, postings._write_slice
     seen: list[bool] = []
     detail = "The whole description a reader of the posting's own page brought back, in its own words."
@@ -319,7 +328,7 @@ async def test_a_posting_decided_unchanged_that_gained_a_raw_row_since_is_writte
 
     monkeypatch.setattr(postings, "_write_slice", write_slice)
     monkeypatch.setattr(raw_copies, "keep_prepared", keep)
-    await _read_again(acme_id, _listed(applicants=7))
+    await _read_again(acme_id, True, _listed(applicants=7))
     assert seen == [True], "it was decided unchanged against the one row it held"
     raw = await _raw()
     assert [r.kind for r in raw] == ["item", "detail", "item"]
@@ -328,7 +337,7 @@ async def test_a_posting_decided_unchanged_that_gained_a_raw_row_since_is_writte
 
 
 async def test_a_posting_decided_unchanged_and_unmoved_is_not_written_by_the_slice(js, monkeypatch):
-    acme_id, _role = await _first_read()
+    acme_id, _role = await _first_read(True)
     real = raw_copies.keep_prepared
     seen: list[bool] = []
 
@@ -337,31 +346,41 @@ async def test_a_posting_decided_unchanged_and_unmoved_is_not_written_by_the_sli
         return await real(session, owner, source_id, pairs, **more)
 
     monkeypatch.setattr(raw_copies, "keep_prepared", keep)
-    await _read_again(acme_id, _listed(applicants=7))
+    await _read_again(acme_id, True, _listed(applicants=7))
     assert seen == [True] and await _count(RawPosting) == 1
 
 
-# --- the rows the reads keep ------------------------------------------------------------------------------------------
+# --- both saves do the same -----------------------------------------------------------------------------------------
 
 
-async def test_three_nights_keep_a_row_only_for_a_new_posting_and_a_change_of_place(js):
-    """Three nights of one board: a new posting, a count moving, a change of place, a count moving again, and a posting
-    that is gone: the raw rows are the first two, then the move of place."""
+async def test_the_sliced_save_and_the_one_transaction_save_keep_the_same_rows_for_the_same_reads(js):
+    """Three nights of one board under two owners, one saved a slice at a time and one in a transaction: a new posting,
+    a count moving, a change of place, a count moving again, and a posting that is gone."""
     reads = [
         [_listed(1), _listed(2)],
         [_listed(1, applicants=4), _listed(2, applicants=4)],
         [_listed(1, applicants=5, location="Paris"), _listed(2, applicants=5)],
         [_listed(1, applicants=6, location="Paris")],
     ]
-    async with db.session_factory()() as session:
-        acme = await _acme(session)
-        for step, items in enumerate(reads):
-            await _store(session, acme, _listing(*items), NIGHT + timedelta(days=step))
-            await session.commit()
-        raw = (await session.scalars(select(RawPosting).order_by(RawPosting.seq))).all()
-        rows = (await session.scalars(select(JobPosting))).all()
-    assert [r.ext_id for r in raw] == ["1", "2", "1"], "the first two, the move of place"
-    assert sorted((p.ext_id, p.location, p.closed_at) for p in rows) == [("1", "Paris", None), ("2", "Remote", None)]
+    results = {}
+    for owner, sliced in ((OWNER, True), ("another", False)):
+        async with db.session_factory()() as session:
+            acme = await _acme(session, owner)
+            counts = []
+            for step, items in enumerate(reads):
+                counts.append(dict(await _store(session, acme, _listing(*items), NIGHT + timedelta(days=step),
+                                                sliced=sliced, owner=owner)))
+                await session.commit()
+            raw = (await session.scalars(select(RawPosting).where(RawPosting.owner == owner)
+                                         .order_by(RawPosting.seq))).all()
+            copies = (await session.scalars(select(CleansedPosting).where(CleansedPosting.owner == owner))).all()
+            rows = (await session.scalars(select(JobPosting).where(JobPosting.owner == owner))).all()
+            results[owner] = {
+                "counts": counts, "raw": [(r.ext_id, r.kind, r.body_sha256) for r in raw],
+                "copies": sorted((c.title, c.locations, len(c.from_raw)) for c in copies),
+                "postings": sorted((p.ext_id, p.location, p.last_seen, p.closed_at) for p in rows)}
+    assert results[OWNER] == results["another"]
+    assert [ext for ext, _kind, _sha in results[OWNER]["raw"]] == ["1", "2", "1"], "the first two, the move of place"
 
 
 # --- the rule itself: what is compared ------------------------------------------------------------------------------

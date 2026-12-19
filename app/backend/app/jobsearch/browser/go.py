@@ -76,10 +76,9 @@ from app import db
 from app.jobsearch import go_notes, process, stages
 from app.jobsearch.actors import BY_APP
 from app.jobsearch.browser import go_checks, go_status, launch_link
-from app.jobsearch.browser.go_install_paths import MAC_APP_FOLDER, MAC_EXECUTABLE, WINDOWS_MAKER_FOLDER
 from app.jobsearch.missions import busy
 from app.jobsearch.models import GoRun, Opportunity, Packet
-from app.jobsearch.pipeline import board, snapshot
+from app.jobsearch.pipeline import board
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.states import PacketState
 from app.jobsearch.work import engine_calls, hours, stuck
@@ -101,7 +100,7 @@ def find_chrome() -> str | None:
     """Chrome's executable. On Windows: the standard folders, else the registry's App Paths entry. On macOS: the
     Applications folder, the machine's then the user's own. None elsewhere, and when it is not found."""
     if sys.platform == "darwin":
-        inside = Path(MAC_APP_FOLDER) / "Contents" / "MacOS" / MAC_EXECUTABLE
+        inside = Path("Google Chrome.app") / "Contents" / "MacOS" / "Google Chrome"
         for root in (Path("/Applications"), Path.home() / "Applications"):
             if (root / inside).is_file():
                 return str(root / inside)
@@ -111,7 +110,7 @@ def find_chrome() -> str | None:
     for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
         root = os.environ.get(var)
         if root:
-            exe = Path(root) / WINDOWS_MAKER_FOLDER / "Chrome" / "Application" / "chrome.exe"
+            exe = Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
             if exe.is_file():
                 return str(exe)
     try:
@@ -883,12 +882,6 @@ async def step_turn(owner: str, data: dict) -> dict:
     return {}
 
 
-def _opened_in(line: list[Opportunity], failed: set) -> int:
-    """The roles of the day's list that Launch opened before and that have not failed this run: they hold no seat (the
-    owner's go on the accuracy plan, 2026-12-12), so the target counts only the roles never opened."""
-    return sum(1 for r in line if r.go_opened_at is not None and r.id not in failed)
-
-
 async def step_check(owner: str, data: dict) -> dict:
     """Check_roles: the day's list, in the order the roles are taken: the roles Go opened before first, then the board's
     order (`board.ready_line`). The owner's mail for an application already sent moves its role to Applied first. No
@@ -904,7 +897,6 @@ async def step_check(owner: str, data: dict) -> dict:
         await session.commit()
     state["_examiner"] = examiner  # from here a failed step still closes it
     line = sorted(line, key=lambda r: r.go_opened_at is None)  # roles opened before keep coming first (stable)
-    target += _opened_in(line, set())  # a role opened before holds no seat: only the others count against the size
     state.update(_queue=[r.id for r in line], _target=target, _passed=0, _lost=0, _failed=set(), _handled=set(),
                  _paired=0, _pulled=set(), _laps=1, _skipped_before=0, _ready=[], _pending=[], _stopped=False)
     state.update(check_total=min(target, len(line)), checked=0)
@@ -1079,7 +1071,6 @@ async def step_refill(owner: str, data: dict) -> dict:
             await session.commit()
     line = sorted(line, key=lambda r: r.go_opened_at is None)
     handled, failed = state["_handled"], state["_failed"]
-    target += _opened_in(line, failed)
     queue = [r.id for r in line if r.id not in handled]
     state.update(_queue=queue, _target=target, _pulled=set(queue),
                  _passed=sum(1 for r in line if r.id in handled and r.id not in failed))
@@ -1172,7 +1163,6 @@ async def step_open_all(owner: str, data: dict) -> dict:
         stamp = datetime.now(UTC)
         for role_id, link in launched["links"]:
             if (found := await session.get(Opportunity, role_id)) is not None:
-                await snapshot.opened(session, owner, found, snapshot.LAUNCH)  # what the matcher said of it (0B)
                 _opened(session, owner, state, found, link, stamp,
                         "opened in Firefox" if launched["browser"] == FIREFOX else "opened in the browser")
         await session.commit()

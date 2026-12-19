@@ -489,14 +489,6 @@ def test_without_a_database_url_the_app_stops_instead_of_reaching_for_localhost(
     assert db.database_url() == "postgresql+asyncpg://x:y@db/z"
 
 
-def test_an_install_still_pointed_at_postgres_is_refused_and_told_to_copy_on_1_188_0_first():
-    with pytest.raises(RuntimeError) as refused:
-        db._new_engine("postgresql+asyncpg://x:y@db/z", 1, 1, 1, 1)
-    words = str(refused.value)
-    # 1.188.0 is the last minor whose copier takes the old database's schema; later ones refuse it.
-    assert "update it to 1.188.0 " in words and "copy-to-sqlite" in words and "SQLite" in words
-
-
 # --- any name makes a valid download header ----------------------------------------------------------------
 
 

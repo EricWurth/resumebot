@@ -70,7 +70,7 @@ def started_at(owner: str, session_id: str) -> datetime | None:
 
 
 def drop_start(owner: str, session_id: str) -> None:
-    """Forget a session's start once its ended word has settled without being refused as busy."""
+    """Forget a session's start once it is counted (`record` forgets only the ones it keeps)."""
     _STARTED.pop((owner, session_id[:80]), None)
 
 
@@ -146,8 +146,7 @@ async def record(session: AsyncSession, owner: str, session_id: str, kind: str |
                      background=await is_background(session, owner, kind, started or now), at=now)
     session.add(row)
     await session.flush()
-    # The start stays: a word refused as busy later in the call rolls this row back and is sent again, and the retry
-    # is classed by the start too. The caller forgets it once the word has settled (`drop_start`).
+    _STARTED.pop((owner, session_id[:80]), None)
     from app.jobsearch.browser.recipes import record as recipe_record  # it reads the pool, which reads this
 
     await recipe_record.add_spend(session, owner, session_id, cost)

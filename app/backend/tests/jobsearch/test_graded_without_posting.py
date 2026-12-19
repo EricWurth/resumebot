@@ -326,7 +326,7 @@ async def test_findings_that_grade_nothing_of_a_page_the_app_read_again_stop_the
 # --- a text that may be real is not let go ---------------------------------------------------------------------------
 
 
-async def test_a_role_that_holds_research_with_items_keeps_text_and_research_when_new_findings_grade_nothing(js):
+async def test_a_role_that_holds_research_with_items_keeps_the_text_when_the_new_findings_grade_nothing(js):
     ids = await analysis_setup(CAREERS)
     role_id = ids["Fabrikam"]
     await put_in_line(role_id)
@@ -336,11 +336,9 @@ async def test_a_role_that_holds_research_with_items_keeps_text_and_research_whe
 
     reply = await _submit(role_id)
 
-    # Edited 2026-12-13 (docs/PRD.md 24.13): findings that grade nothing used to be taken and replace the research; they
-    # are now never taken for a role that holds graded research (`tests/jobsearch/test_graded_research_kept.py`).
-    assert reply["taken"] is False and "sent_back" not in reply
+    assert reply["taken"] is True and "sent_back" not in reply
     role = await _fresh(role_id)
-    assert role.analysis["required"] and role.description == CAREERS
+    assert role.analysis_state == analysis.DONE and role.description == CAREERS
     assert not posting_not_found(role) and analysis.SENT_BACK not in role.analysis
 
 

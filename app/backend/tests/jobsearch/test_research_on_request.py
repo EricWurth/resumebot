@@ -1,9 +1,9 @@
 """The owner asks research of a chosen role (docs/PRD.md 39.28): any stage, Ended and Gated out included. The role is
 queued for the analyst through the same process, claims and one-site rule as every research and goes first in the line;
 a role researched already is researched again with a line in its history, which names the owner's class corrections that
-carry over to the new research; an Ended, Applied, Active Discussion or Gated out role keeps its stage and its
-reason, and the line says what research does to the role's stage by stage; asking twice queues it once; the night's own
-selection is the same as before. Every name, number and sentence is made up."""
+go with the old research; an Ended, Applied, Active Discussion or Gated out role keeps its stage and its reason, and the
+line says what research does to the role's stage by stage; asking twice queues it once; the night's own selection is
+the same as before. Every name, number and sentence is made up."""
 
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -198,7 +198,7 @@ async def test_a_role_researched_already_is_researched_again_the_new_research_re
     assert "replaces" in detail and "correction" not in detail, "none of the owner's corrections was there to go"
 
 
-async def test_the_owners_class_corrections_carry_over_the_new_research_and_the_history_of_the_ask_says_so(client):
+async def test_the_owners_class_corrections_go_with_the_old_research_and_the_history_of_the_ask_says_so(client):
     ids = await analysis_setup()
     role_id = ids["Fabrikam"]
     await _set(role_id, status=stages.REJECTED, ended_reason=stages.THEY_SAID_NO)
@@ -213,17 +213,17 @@ async def test_the_owners_class_corrections_carry_over_the_new_research_and_the_
     fixed = await client.post(f"/api/v1/roles/{role_id}/requirements", json={"index": 0, "class": "U", "why": "no"})
     assert fixed.status_code == 200
     assert [r.get("by") for r in (await _role(role_id)).analysis["required"]] == ["owner", "analyst"]
-    assert "your correction of an item's class carry over to each item it words the same" in await ask_again()
+    assert "your correction of a required item's class go with it" in await ask_again()
 
     # The analyst has not answered yet: the old research, and the correction, are still the role's page.
     assert (await _role(role_id)).analysis["required"][0]["by"] == "owner"
     await submit_findings(findings(role_id))
-    assert [r.get("by") for r in (await _role(role_id)).analysis["required"]] == ["owner", "analyst"], (
-        "the new research replaced the old; the correction carried over to the item it words the same")
+    assert [r.get("by") for r in (await _role(role_id)).analysis["required"]] == ["analyst", "analyst"], (
+        "the new research replaced the whole of the old, the correction with it")
 
     for index in (0, 1):
         await client.post(f"/api/v1/roles/{role_id}/requirements", json={"index": index, "class": "T", "why": "no"})
-    assert "your 2 corrections of an item's class carry over to each item it words the same" in await ask_again()
+    assert "your 2 corrections of a required item's class go with it" in await ask_again()
 
 
 # --- what the history of the ask says a research does to the stage, stage by stage ----------------------------

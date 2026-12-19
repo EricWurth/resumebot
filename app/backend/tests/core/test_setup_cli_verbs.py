@@ -284,27 +284,6 @@ def test_start_says_what_failed_when_nothing_answers_in_time(folder, monkeypatch
     assert clock.now >= setup_cli.START_WAIT_SECONDS
 
 
-def test_start_gives_up_at_once_when_the_supervisor_says_a_program_keeps_ending(folder, monkeypatch, capsys, clock):
-    note = folder / "run" / setup_cli.ENDING_FILE
-    note.parent.mkdir()
-    note.write_text("page", encoding="utf-8")  # left by an earlier run: the new start clears it
-    monkeypatch.setattr(setup_cli.sys, "platform", "linux")
-    monkeypatch.setattr(setup_cli, "_launch", Launches())
-    asked = []
-
-    def health(install):
-        asked.append(1)
-        if len(asked) == 3:
-            note.write_text("engine", encoding="utf-8")
-        return "the app does not answer"
-
-    monkeypatch.setattr(setup_cli, "app_health", health)
-    assert setup_cli.start(["--data", str(folder)]) == 1
-    said = capsys.readouterr().err
-    assert "the engine keeps ending as it starts" in said and str(folder / "logs" / "engine.log") in said
-    assert len(asked) == 3 and clock.now < 60
-
-
 def test_start_on_windows_says_why_at_once_when_the_launcher_it_cannot_watch_logs_a_refusal(
         folder, monkeypatch, capsys, clock):
     """The task or detached process has no handle to poll, so the refusal in start.log (a taken port) ends the wait."""

@@ -184,11 +184,3 @@ async def test_saving_the_limit_screens_out_the_roles_that_state_more_and_leaves
         assert roles["a"].screened_out_gate_id == "dial-travel-must"
         assert "40%" in roles["a"].screened_out_reason
         assert {roles[s].status for s in "bcd"} == {stages.SECOND_IMPRESSION}
-
-
-def test_a_percent_under_a_travel_is_required_line_is_the_travel_but_a_far_one_in_a_sentence_is_not():
-    found = pf.travel_percent_from_text("Details\nTravel is required\n50%\nMore.")
-    assert found is not None and found.value == "50"
-    assert pf.travel_percent_from_text("Details\nBonus is required\n50%\nMore.") is None
-    far = "Travel is occasional for this team and we are a company with a very long history of 50% growth a year."
-    assert pf.travel_percent_from_text(f"Details\n{far}\nMore.") is None  # the distance is not widened

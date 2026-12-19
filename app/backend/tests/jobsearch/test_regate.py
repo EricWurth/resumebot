@@ -1181,13 +1181,12 @@ async def _two_roles_one_the_gate_stops() -> dict[str, object]:
 
 @pytest.mark.parametrize("how", ["dry", "one transaction"])
 async def test_a_regate_and_a_pass_that_ask_for_the_roles_in_another_order_take_turns_and_both_finish(js, how):
-    """A run inside a savepoint (the start's steps) is one transaction; a dry run plans on a reader of its own (3.6.1:
-    it held the writer's turn through the whole plan), so it never waits for the pass and finishes first, with the
-    same count. The pass has the turn first and asks for the deck role and then the role the re-gate stopped; the
-    re-gate is asked for meanwhile. What was a cycle of waits for rows that the database ended with an error is a queue
-    for the turn now: the re-gate waits for the pass and neither is left waiting for the other."""
+    """A dry run, or a run inside a savepoint (the start's steps), is one transaction. The pass has the turn first and
+    asks for the deck role and then the role the re-gate stopped; the re-gate is asked for meanwhile. What was a cycle
+    of waits for rows that the database ended with an error is a queue for the turn now: the re-gate waits for the pass
+    and neither is left waiting for the other."""
     ids = await _two_roles_one_the_gate_stops()
-    holds_the_turn, order, planned = asyncio.Event(), [], asyncio.Event()
+    holds_the_turn, order = asyncio.Event(), []
 
     async def the_regate() -> regate.Report:
         await holds_the_turn.wait()
@@ -1200,25 +1199,20 @@ async def test_a_regate_and_a_pass_that_ask_for_the_roles_in_another_order_take_
                     report = await regate.run(session, OWNER, cause="a test", today=TODAY)
                 await session.commit()
         order.append("the re-gate done")
-        planned.set()
         return report
 
     async def the_pass() -> None:
         async with db.session_factory()() as session:
             await session.execute(select(Opportunity.id).where(Opportunity.id == ids["high"]))
             holds_the_turn.set()
-            if how == "dry":  # the plan reads on a reader of its own: it is over while this pass still has the turn
-                await asyncio.wait_for(planned.wait(), 20)
-            else:
-                await asyncio.sleep(0.1)  # the re-gate is asked for meanwhile, and waits
+            await asyncio.sleep(0.1)  # the re-gate is asked for meanwhile, and waits
             await session.execute(select(Opportunity.id).where(Opportunity.id == ids["low"]))
             order.append("the pass done")
             await session.commit()
 
     got = await asyncio.wait_for(asyncio.gather(the_regate(), the_pass(), return_exceptions=True), 30)
     assert not [g for g in got if isinstance(g, BaseException)], got
-    assert order == (["the re-gate done", "the pass done"] if how == "dry" else ["the pass done", "the re-gate done"])
-    assert got[0].roles_stopped == 1
+    assert order == ["the pass done", "the re-gate done"] and got[0].roles_stopped == 1
     async with db.session_factory()() as session:
         roles = await by_slug(session)
     assert roles["high"].status == stages.SECOND_IMPRESSION

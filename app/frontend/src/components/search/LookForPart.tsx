@@ -7,7 +7,6 @@ import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { errorMessage } from "../../api/client";
 import type { Criteria, FitsNone, FitsNoneItem, ParsedRole, TargetRole } from "../../api/types/profile";
 import { shortDateInWords } from "../../lib/dates";
-import { numberFrom } from "../../lib/numberText";
 import { roleAddress } from "../../lib/route";
 import { stageFor } from "../../lib/stages";
 import { useSearch, useSearchStore } from "../../state/searchStore";
@@ -37,6 +36,13 @@ const used = (label: string, how: string) => (
 /** What Gate this role says when the Title words line is switched off: the title is on the line, and nothing was gated. */
 export const GATED_OFF = "Added to Title words on Hard pass, but that rule is switched off, so nothing was gated.";
 const GATED_OFF_HELD = "That title is already in Title words on Hard pass, but that rule is switched off, so nothing was gated.";
+
+/** A number typed into one of the two search numbers: a whole number of 1 or more, else null (the box goes back to what it
+ * held). There is no most. */
+export function wholeFrom(text: string): number | null {
+  const n = Number(text.trim());
+  return text.trim() !== "" && Number.isInteger(n) && n >= 1 ? n : null;
+}
 
 /** A role's text parts, in the order a posting reads, each with its name on the page. */
 const PARTS: { key: "description" | "responsibilities" | "qualifications" | "preferred" | "compensation"; label: ReactNode }[] = [
@@ -161,7 +167,7 @@ export default function LookForPart({ open, onOpen, narrow }: PartProps) {
                   type="number"
                   value={String(criteria.posted_within_days ?? 2)}
                   onSave={(text) => {
-                    const days = numberFrom(text, 1, true);
+                    const days = wholeFrom(text);
                     if (days !== null) void store.edit("criteria", { ...criteria, posted_within_days: days }, text);
                   }}
                 />
@@ -171,7 +177,7 @@ export default function LookForPart({ open, onOpen, narrow }: PartProps) {
                   type="number"
                   value={String(criteria.max_roles_per_run ?? 400)}
                   onSave={(text) => {
-                    const most = numberFrom(text, 1, true);
+                    const most = wholeFrom(text);
                     if (most !== null) void store.edit("criteria", { ...criteria, max_roles_per_run: most }, text);
                   }}
                 />

@@ -20,7 +20,7 @@ from app.jobsearch.browser import launch_link
 from app.jobsearch.gating import check as gating
 from app.jobsearch.models import Opportunity, StageMove
 from app.jobsearch.pipeline import deck as pipeline
-from app.jobsearch.pipeline import ended, favorites, placement, snapshot
+from app.jobsearch.pipeline import ended, favorites, placement
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
 from app.timeutil import utc_now
@@ -137,7 +137,7 @@ async def ready_split(session: AsyncSession, owner: str) -> tuple[list[Opportuni
     rows = list((await session.scalars(select(Opportunity).where(
         Opportunity.owner == owner, Opportunity.status == stages.READY_TO_LAUNCH))).all())
     held = unconfirmed(rows)
-    graded = await analysis.reads_stored(session, [r.id for r in rows])  # Launch walks what the owner's hand holds
+    graded = await analysis.reads_graded(session, [r.id for r in rows])
     rechecking = [r for r in rows if r.id in held]
     ungraded = [r for r in rows if r.id not in held and not graded.get(r.id)]
     ordered = await pipeline.ordered(session, owner, [r for r in rows if r.id not in held and graded.get(r.id)])
@@ -183,12 +183,10 @@ async def move(session: AsyncSession, owner: str, role_id: uuid.UUID, to: str, n
         if not launch_link.has_link(role):  # Launch opens only a role's own link (the owner, 2026-11-21)
             raise BoardError(f"{role.title} at {role.company} stays in {LABELS.get(was, was)}: "
                              f"{launch_link.NO_LINK_WORDS}")
-    unread = to == stages.READY_TO_LAUNCH and not (await analysis.reads_stored(session, [role.id])).get(role.id)
+    unread = to == stages.READY_TO_LAUNCH and not (await analysis.reads_graded(session, [role.id])).get(role.id)
     target = (was if was in stages.PRE_APPLY else stages.FIRST_IMPRESSION) if unread else to
     if was == stages.GATED_OUT and role.screened_out_reason:
         role.notes = "; ".join(x for x in (role.notes, f"gated out first: {role.screened_out_reason}") if x)
-    if target != was:  # the owner's decision: what the matcher said of the role is kept with the move (snapshot.py)
-        await snapshot.for_move(session, owner, role)
     role.status = target
     role.ready_asked_at = utc_now() if unread else None
     if was == stages.GATED_OUT:  # the old stop no longer holds for a role out of Gated out: its reason goes
@@ -214,7 +212,6 @@ async def move(session: AsyncSession, owner: str, role_id: uuid.UUID, to: str, n
             "move is made once it is read." if unread else note.strip() if note and note.strip() else None),
     )
     await session.flush()
-    snapshot.forget_move(session, role.id)
     if unread:
         done["asked"] = True
         if not defer_reads:  # the page leaves the reads to the engine (the ask `role.read_first`)

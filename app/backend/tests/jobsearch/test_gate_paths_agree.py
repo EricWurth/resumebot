@@ -19,11 +19,11 @@ from app import db
 from app.jobsearch import stages
 from app.jobsearch.employers import core as employers
 from app.jobsearch.gating import check as gating
-from app.jobsearch.gating import gate_facts, posting_facts, regate, stated_place
+from app.jobsearch.gating import gate_facts, regate, stated_place
 from app.jobsearch.measures.pay_place import Gates, pay_check
 from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPosting
 from app.jobsearch.pipeline import deck
-from app.jobsearch.postings import cleanse, cleansed, raw_copies
+from app.jobsearch.postings import cleansed, raw_copies
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.research import settle
 from tests.support import EXAMPLE_SYSTEM, FIVE, OWNER, POSTING_WORDS, load_profile
@@ -349,23 +349,3 @@ async def test_the_recheck_does_not_send_a_role_back_to_the_analyst_for_a_place_
 
         assert await stated_place.recheck(session, OWNER, bare, cause="Before the writer") == stated_place.SENT_BACK
         assert await stated_place.recheck(session, OWNER, stated, cause="Before the writer") == stated_place.PASSED
-
-
-@pytest.mark.parametrize("line", [
-    "Pay range: Zone A $80,000 - $95,000; Riverton $115,000 - $130,000 a year",
-    "Pay range: Riverton - 80,000 - 95,000 USD; Oakfield - 115,000 - 130,000 USD a year",
-])
-async def test_a_copy_of_a_posting_with_several_ranges_is_judged_on_the_band_the_gate_facts_step_judges(js, line):
-    """The copy held the first range alone, so a role the step let through was stopped at the next re-gate on another
-    zone's range."""
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER, scoring=FIVE, gates=GATES)
-        rules = await gating.rules(session, OWNER)
-        role = await make_role(session, "contoso", posting_paying(line))
-        copy = cleanse.cleanse({"title": role.title, "company": role.company, "text": role.description})
-
-        found = posting_facts.extract(role.description)
-        assert len(found.bands) == 2
-        assert gate_facts.decide(role, rules, found, copy) is None
-        assert gating.check(gating.role_subject(role, None, copy), rules) is None
-        assert (copy.pay_min, copy.pay_max) == posting_facts.generous(found.bands)

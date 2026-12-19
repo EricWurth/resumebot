@@ -29,7 +29,6 @@ from app import jsonsql
 from app.errors import DomainError
 from app.jobsearch import stages
 from app.jobsearch.models import Opportunity
-from app.jobsearch.research import line
 from app.jobsearch.work.claim import claim_one
 
 #: Where the summary is kept on the role's analysis, and the marks of a summary alone asked for: when it was asked
@@ -74,11 +73,13 @@ def _now_text(moment: datetime) -> str:
 
 def _field(key: str):
     """What the role's analysis says under `key`, as text (SQL), or null."""
-    return line.field(key)
+    return jsonsql.field(Opportunity.analysis, key)
 
 
 def _researched():
-    return Opportunity.analysis_state == line.DONE
+    from app.jobsearch.research import analysis  # it reads this module
+
+    return Opportunity.analysis_state == analysis.DONE
 
 
 def view(role: Opportunity) -> dict | None:
@@ -109,8 +110,10 @@ def _stale_sql():
 def askable(role: Opportunity) -> bool:
     """Whether a summary alone may be asked for this role now: researched, with none, not asked already and not given
     up on. What the pane reads to ask for one when the role is opened (`ask`)."""
+    from app.jobsearch.research import analysis  # it reads this module
+
     a = role.analysis or {}
-    return (role.status in BACKFILL_STAGES and role.analysis_state == line.DONE and view(role) is None
+    return (role.status in BACKFILL_STAGES and role.analysis_state == analysis.DONE and view(role) is None
             and not a.get(WANTED_KEY) and int(a.get(TRIES_KEY) or 0) < MOST_TRIES)
 
 
@@ -244,8 +247,10 @@ def want(role: Opportunity) -> bool:
     """Ask a summary alone for a researched role in Second Impression or Ready to Launch that has no current one, once:
     one asked already, one with a current summary, and one given up on are left. A stale summary stays shown and its
     tries start again. True when it was asked. The caller flushes."""
+    from app.jobsearch.research import analysis  # it reads this module
+
     a = dict(role.analysis or {})
-    if role.status not in BACKFILL_STAGES or role.analysis_state != line.DONE or a.get(WANTED_KEY):
+    if role.status not in BACKFILL_STAGES or role.analysis_state != analysis.DONE or a.get(WANTED_KEY):
         return False
     if view(role) is not None:
         if not stale(role):

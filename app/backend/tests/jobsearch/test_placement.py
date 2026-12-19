@@ -572,47 +572,14 @@ async def test_standing_says_whether_a_read_graded_the_posting_whichever_way_the
                 _role("not-done", S, analysis_state=analysis.WAITING,
                       analysis={analysis.DECK_READ: True, "required": [{"item": "z", "class": "P"}]}))
     want = {"graded": (True, True), "nothing": (True, False), "unread": (False, False),
-            "preferred-only": (True, False), "duty-only": (True, False), "not-done": (False, False)}
+            "preferred-only": (True, True), "duty-only": (True, True), "not-done": (False, False)}
     for threshold in (1_000, 2):  # by id for a few roles, for the whole owner and intersected for many
         monkeypatch.setattr(placement, "OWNER_WIDE_AT", threshold)
         assert {slug: (s.read, s.graded) for slug, s in (await _stand(Purpose.STAGE)).items()} == want
     async with db.session_factory()() as session:
         roles = list(await session.scalars(select(Opportunity).where(Opportunity.owner == OWNER)))
-        assert {r.slug for r in roles if analysis.graded_read(r)} == {"graded"}, (
-            "a read stands on a proven, partly proven or unproven item of the duties or the requirements (F7c; the "
-            "accuracy plan, 2026-12-12): a preferred item, or one graded N, does not")
+        assert {r.slug for r in roles if analysis.graded_read(r)} == {"graded", "preferred-only", "duty-only"}, (
+            "the one definition, in Python and in SQL")
         by_ids = await analysis.reads_graded(session, [r.id for r in roles])
         assert {r.slug: graded for r in roles if (graded := by_ids.get(r.id)) is not None} == {
-            "graded": True, "nothing": False, "preferred-only": False, "duty-only": False}
-
-
-async def test_a_read_needs_a_proven_partly_proven_or_unproven_item_in_the_duties_or_the_requirements_to_count(js):
-    """F7c (the accuracy plan, 2026-12-12): a role whose only graded item is N (not measurable) is no read."""
-    def item(cls):
-        return [{"item": "x", "class": cls}]
-
-    await _make(
-        _role("only-n", S, **counted(required=item("N"))),
-        _role("n-and-n", S, **counted(required=item("N"), responsibilities=item("N"))),
-        _role("required-p", S, **counted(required=item("P"))),
-        _role("duty-t", S, **counted(required=[], responsibilities=item("T"))),
-        _role("duty-u", S, **counted(required=item("N"), responsibilities=item("U"))),
-        _role("preferred-p", S, **counted(required=[], preferred=item("P"))),
-        _role("nothing", S, **counted(required=[])))
-    async with db.session_factory()() as session:
-        roles = list(await session.scalars(select(Opportunity).where(Opportunity.owner == OWNER)))
-        assert {r.slug for r in roles if analysis.graded_read(r)} == {"required-p", "duty-t", "duty-u"}
-
-
-@pytest.mark.parametrize("purpose", [Purpose.STAGE, Purpose.QUEUE])
-async def test_the_owners_star_and_hand_move_stand_on_a_stored_read_that_measured_nothing_but_the_standing_is_ungraded(
-    js, purpose
-):
-    """Old (3.4.0): a read whose items were all N held no star or hand place. New: the holds stand on any stored read
-    as before F7c, and `Standing.graded` still says the automatic rule (the accuracy plan go, 2026-12-12)."""
-    now = datetime.now(UTC)
-    nothing = counted(required=[{"item": "x", "class": "N", "why": "y"}])
-    ids = await _make(_role("star", R, favorited_at=now, **nothing), _role("hand", R, **nothing))
-    await _hand_line(ids["hand"])
-    assert await _held(purpose) == {"star": Hold.STAR, "hand": Hold.PLACED}
-    assert {slug: s.graded for slug, s in (await _stand(purpose)).items()} == {"star": False, "hand": False}
+            "graded": True, "nothing": False, "preferred-only": True, "duty-only": True}

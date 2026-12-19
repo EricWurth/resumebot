@@ -87,8 +87,7 @@ ALSO = {
     ("BrowserItem", "next_at"): {"state": "waiting"},
     # a posting asks for the browser's look only through the role it became
     **{("JobPosting", c): {"opportunity_id": uuid.UUID(int=5)}
-       for c in ("closed_at", "not_checked_at", "url", "apply_url", "posted", "location", "work_mode", "comp",
-              "comp_min", "comp_max", "listed_updated_at")},
+       for c in ("closed_at", "not_checked_at", "url", "apply_url")},
 }
 
 COLUMNS = [(e.model, c) for e in WATCHED for c in sorted(e.watched_columns())]
@@ -249,7 +248,7 @@ async def test_a_role_moving_between_stages_the_limit_never_reads_does_not_ask_f
 
 @pytest.mark.parametrize("before", [stages.GATED_OUT, stages.READY_TO_LAUNCH, stages.REJECTED])
 async def test_a_role_that_comes_back_into_play_asks_for_the_details_its_postings_lack(js, before):
-    """`index.read_role_details` takes the postings of roles before Ready to Launch, so a role that re-enters those
+    """`index.fill_role_details` takes the postings of roles before Ready to Launch, so a role that re-enters those
     statuses (a gate that no longer stops it, the owner's move, the employer limit giving it back) may have text owed
     that the old turn read on its next pass."""
     async with db.session_factory()() as session:
@@ -390,7 +389,7 @@ async def test_a_filtered_posting_with_no_role_that_opens_again_is_asked_for_rol
 async def test_a_posting_with_a_role_that_opens_again_asks_for_the_role_s_browser_look_and_for_its_details(js, column):
     """Changed on purpose in phase 2 (the work queue spec D1): it asked only for the browser's look, and
     now it asks for the details too. A posting that is open again may hold the text its role lacks
-    (`index.read_role_details` takes the open postings of roles in play), and the old turn read it on its next pass."""
+    (`index.fill_role_details` takes the open postings of roles in play), and the old turn read it on its next pass."""
     role_id = uuid.uuid4()
     async with db.session_factory()() as session:
         await without_links(session)
@@ -418,7 +417,7 @@ async def test_a_posting_with_a_role_that_is_still_not_checked_asks_for_no_detai
 async def test_a_posting_linked_to_a_role_asks_for_the_details_that_role_lacks(js):
     """The filter's "already a role", `make_roles`, the scout's dedupe and an employer merge all link a posting to a
     role that is already there: that role's creation posted its details while no posting held text for it, and the
-    link is the change that makes one owed (`index.read_role_details` joins the posting to its role)."""
+    link is the change that makes one owed (`index.fill_role_details` joins the posting to its role)."""
     role_id = uuid.uuid4()
     async with db.session_factory()() as session:
         await without_links(session)
@@ -427,10 +426,8 @@ async def test_a_posting_linked_to_a_role_asks_for_the_details_that_role_lacks(j
         posting.opportunity_id = role_id
         await session.flush()
         assert set(await posted(session)) == {("posting.roles", ""), ("role.details", ""),
-                                              ("browser.reconcile", ""), ("pool.owed", ""),
-                                              ("role.settle", str(role_id))}, (
-            "and the browser's queue and the pool's pull, since phase 4 (the role may now have a copy to rank), "
-            "and the role is settled: a Gated out role is judged again on the posting that joined it")
+                                              ("browser.reconcile", ""), ("pool.owed", "")}, (
+            "and the browser's queue and the pool's pull, since phase 4 (the role may now have a copy to rank)")
         await session.rollback()
 
 
@@ -440,10 +437,9 @@ async def test_a_closed_posting_linked_to_a_role_asks_for_no_details(js):
         await without_links(session)
         posting = make_posting(closed_at=datetime(2026, 1, 1, tzinfo=UTC))
         await saved(session, posting)
-        role_id = posting.opportunity_id = uuid.uuid4()
+        posting.opportunity_id = uuid.uuid4()
         await session.flush()
-        assert set(await posted(session)) == {("posting.roles", ""), ("browser.reconcile", ""), ("pool.owed", ""),
-                                              ("role.settle", str(role_id))}, (
+        assert set(await posted(session)) == {("posting.roles", ""), ("browser.reconcile", ""), ("pool.owed", "")}, (
             "a closed posting's copy is the role's current one all the same (`cleansed._CURRENT`)")
         await session.rollback()
 

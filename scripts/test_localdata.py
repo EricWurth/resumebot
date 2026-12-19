@@ -42,12 +42,5 @@ class DefaultDataFolder(unittest.TestCase):
             self.assertEqual(base.default_data_dir(), Path("somewhere"))
 
 
-class SettingsFile(unittest.TestCase):
-    def test_a_bom_and_a_comment_after_a_value_read_as_the_launcher_reads_them(self):
-        text = "\ufeffA=1\nB=\"v\" # c\nC=v # c\nexport D='x y' #z\nE=\"a # b\"\nF=\"a # b\" # c\n"
-        self.assertEqual(base.parse_env(text), {
-            "A": "1", "B": "v", "C": "v", "D": "x y", "E": "a # b", "F": "a # b"})
-
-
 if __name__ == "__main__":
     unittest.main()

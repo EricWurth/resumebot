@@ -1,8 +1,9 @@
-"""The engine answers before it works out again what the last run stored. The lookup is the classifier
-(`classifier.train`): it is read on a reader, takes no writer turn, and is kept for the first pass that asks for it. It
-and the two steps that work every role out again (the stored order, the browser's queue) are made in a task of their own
-once the engine serves (`startup.finish_after_serving`), so a busy PC does not keep the page waiting minutes
-(2026-11-24: 84 to 123 s and 73 to 78 s). Everything here is made up."""
+"""The engine answers before it works out again what the last run stored. The lookups are the index of the owner's
+roles (`same_role.known_roles`) and the classifier (`classifier.train`): each is read on a reader, takes no writer
+turn, and is kept for the first pass that asks for it. They and the two steps that work every role out again (the
+stored order, the browser's queue) are made in a task of their own once the engine serves
+(`startup.finish_after_serving`), so a busy PC does not keep the page waiting minutes (2026-11-24: 84 to 123 s and 73
+to 78 s). Everything here is made up."""
 
 import asyncio
 import logging
@@ -15,6 +16,7 @@ from app.jobsearch.browser import code as browser_code
 from app.jobsearch.fit import classifier
 from app.jobsearch.loops import schedule, startup
 from app.jobsearch.pipeline import live_sink
+from app.jobsearch.postings import same_role
 from app.jobsearch.work.queue import loop as queue_loop
 from app.settings import settings
 from app.sites import asks
@@ -25,6 +27,7 @@ async def test_the_lookups_are_built_on_readers_and_take_no_writer_turn(js):
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
         await session.commit()
+    same_role.clear_cache()
     classifier.clear_cache()
     asked: list[float] = []
     db.turn_watchers.append(asked.append)
@@ -33,17 +36,25 @@ async def test_the_lookups_are_built_on_readers_and_take_no_writer_turn(js):
     finally:
         db.turn_watchers.remove(asked.append)
     assert asked == [], "a lookup asked for the writer's turn"
+    assert OWNER in same_role._KNOWN, "the roles index was not kept"
     assert OWNER in classifier._CACHE, "the classifier's answer was not kept"
 
 
-async def test_a_lookup_that_fails_is_logged_and_the_engine_starts_without_it(js, monkeypatch, caplog):
-    async def broken(session, owner):
-        raise RuntimeError("no model today")
+async def test_a_lookup_that_fails_is_logged_and_the_next_one_still_runs(js, monkeypatch, caplog):
+    reached: list[str] = []
 
-    monkeypatch.setattr(classifier, "train", broken)
+    async def broken(session, owner):
+        raise RuntimeError("no index today")
+
+    async def trained(session, owner):
+        reached.append(owner)
+
+    monkeypatch.setattr(same_role, "known_roles", broken)
+    monkeypatch.setattr(classifier, "train", trained)
     with caplog.at_level(logging.ERROR):
         await startup.build_lookups(OWNER)
-    assert "start-up lookup the classifier failed" in caplog.text
+    assert reached == [OWNER], "the classifier was not built after the roles index failed"
+    assert "start-up lookup the roles index failed" in caplog.text
 
 
 #: What starts work. Every one of them is recorded by the stand-ins below.

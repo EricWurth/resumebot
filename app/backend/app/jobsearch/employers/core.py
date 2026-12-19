@@ -21,7 +21,7 @@ from app.jobsearch.employers import not_checked
 from app.jobsearch.fetch.polite import public_url
 from app.jobsearch.measures import dials
 from app.jobsearch.measures.places import match as place_match
-from app.jobsearch.models import ADDED_LINK, OWNERSHIPS, WORK_STYLES, Employer, JobPosting, Opportunity
+from app.jobsearch.models import ADDED_LINK, OWNERSHIPS, WORK_STYLES, Employer, JobPosting, Opportunity, is_unnamed
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.schema import LAYOFF_WINDOW_DAYS
 from app.jobsearch.states import EMPLOYER_LINE, FetchKind, StopGate, StopStep
@@ -393,45 +393,24 @@ async def link_roles(session: AsyncSession, owner: str) -> int:
     The roles are taken oldest first, so a record two names share ("Globex Inc.", "GLOBEX") is named by the role that
     came first.
 
-    Which roles can be linked is a read in a reader's session (`off_turn.reading`): the unlinked roles' company and
-    links as columns, less those whose company keys to nothing (or to the placeholder's key), which `find_or_make`
-    never links. A start with none left (every role linked, the owner's added links waiting for research, or only
-    names that key to nothing) takes no writer turn here. The pass never ends its transaction: `settle` is also the
-    import's, whose caller may roll it all back (a dry run)."""
+    Whether any role has none is a read in a reader's session (`off_turn.reading`), so a start with every role linked
+    (and the owner's added links, which wait for research, are not counted) takes no writer turn here. The pass never
+    ends its transaction: `settle` is also the import's, whose caller may roll it all back (a dry run)."""
     async with off_turn.reading(session) as reader:
-        unlinked = (await reader.execute(select(
-            Opportunity.id, Opportunity.company, Opportunity.url, Opportunity.apply_url, Opportunity.board_url)
-            .where(Opportunity.owner == owner, Opportunity.employer_id.is_(None), Opportunity.company != ADDED_LINK)
-            .order_by(Opportunity.created_at, Opportunity.id))).all()
-    unlinked = [r for r in unlinked if (k := key_of(r.company)) and k != PLACEHOLDER_KEY]
-    if not unlinked:
+        waiting = (await reader.scalars(select(Opportunity.id).where(
+            Opportunity.owner == owner, Opportunity.employer_id.is_(None), Opportunity.company != ADDED_LINK)
+            .limit(1))).first()
+    if waiting is None:
         return 0
-    known = await find_many(session, owner, [r.company for r in unlinked])
-    roles = {r.id: r for r in (await session.scalars(select(Opportunity).where(
-        db.among(Opportunity.id, [r.id for r in unlinked])))).all()}
-    made: dict[str, Employer] = {}  # by key: what this pass made, which a later role of the same key is linked to
-    pool: list[Employer] | None = None  # the owner's employers, read once and only when a link needs them
+    rows = (await session.scalars(select(Opportunity).where(
+        Opportunity.owner == owner, Opportunity.employer_id.is_(None))
+        .order_by(Opportunity.created_at, Opportunity.id))).all()
     linked = 0
-    for row in unlinked:
-        role = roles.get(row.id)
-        if role is None or role.employer_id is not None:
+    for role in rows:
+        if is_unnamed(role):
             continue
-        employer = known[row.company] or made.get(key_of(row.company))
-        if employer is None:
-            links = [x for x in (row.url, row.apply_url, row.board_url) if x]
-            if host_named(row.company, links):
-                if pool is None:
-                    pool = await owned(session, owner)
-                employer, said = await of_link_or_name(session, owner, links, pool=pool)
-                if employer is None and said:
-                    employer = await find(session, owner, said)
-                    if employer is None:
-                        employer = made[key_of(said)] = await make(session, owner, said)
-                        pool.append(employer)
-            else:
-                employer = made[key_of(row.company)] = await make(session, owner, row.company)
-                if pool is not None:
-                    pool.append(employer)
+        employer = await find_or_make(session, owner, role.company,
+                                      links=(role.url, role.apply_url, role.board_url))
         if employer is not None:
             role.employer_id = employer.id
             linked += 1
@@ -516,8 +495,6 @@ def facts(employer: Employer | None, today: date | None = None,
         out["ai_native"] = employer.ai_native
     if employer.industry or employer.sectors:
         out["industry"] = " ".join([employer.industry or "", *(employer.sectors or [])]).lower()
-    if employer.industry:  # what the employer itself does, apart from the markets its sectors may name (PRD 21.4)
-        out["own_industry"] = employer.industry.lower()
     if employer.local is not None:
         out["local"] = employer.local
     if employer.work_style and employer.work_style != "unknown":
@@ -801,8 +778,6 @@ async def edit(session: AsyncSession, owner: str, employer_id: uuid.UUID, change
     unknown = sorted(set(changes) - set(EDITABLE))
     if unknown:
         raise EmployerError(f"no field called {', '.join(unknown)}")
-    if "name" in changes and not _coerce("name", changes["name"]):
-        raise EmployerError("an employer needs a name")
     if changes.get("name"):  # a name another employer already has would break the one-key-per-employer rule
         taken = await session.scalar(select(Employer).where(
             Employer.owner == owner, Employer.key == key_of(_coerce("name", changes["name"])),

@@ -74,7 +74,7 @@ OWNED_TABLES = frozenset({
     "js_gap_cards", "js_gap_not_true", "js_gap_coach_jobs", "js_proposals", "js_todos", "js_queue_dirty",
     "js_engine_facts", "js_bot_checks", "js_read_groups", "js_cloudflare_hosts",
     "js_robots_copies", "js_claude_api_requests", "js_packet_folders",
-    "js_board_reads", "js_role_opens",
+    "js_board_reads",
 })
 
 #: backend/ (the folder with alembic.ini and migrations/), from backend/app/db.py.
@@ -117,7 +117,7 @@ BACKGROUND_STATEMENT_TIMEOUT_MS = 300_000
 #: open), and in the busiest hour that is the night's read and its steps, the three code-first workers, up to ten
 #: browser sessions' calls, the five lanes' tool calls, the schedule's and housekeeping's passes and the owner's page
 #: loads.
-#: 10 + 10 covers them with room.
+#: 10 + 10 covers them with room, and with the lifeline pool (4) stays far under Postgres's 100 connections.
 POOL_SIZE, POOL_OVERFLOW, POOL_WAIT_SECONDS = 10, 10, 10
 #: The lifeline pool (/health, heartbeats): small, quick and strict.
 LIFELINE_SIZE, LIFELINE_OVERFLOW, LIFELINE_WAIT_SECONDS = 2, 2, 5
@@ -157,7 +157,6 @@ def _pragmas(busy_ms: int, ceiling_ms: int | None = None) -> Callable[[Any, Any]
             cursor.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
         finally:
             cursor.close()
-        _say_opened()
         if record is not None:  # what `_busy_for` compares against, kept in the pooled connection's info
             record.info[_BUSY_BASE] = int(busy_ms if ceiling_ms is None else ceiling_ms)
             record.info[_BUSY_NOW] = int(busy_ms)
@@ -175,49 +174,15 @@ OPTIMIZE_OPEN = "PRAGMA optimize=0x10002" if sqlite3.sqlite_version_info >= (3, 
 OPTIMIZE_CLOSE = "PRAGMA optimize"
 
 
-#: How many `PRAGMA optimize` ran and how many did not (a writer held the file, or the connection was going away), since
-#: the program began: the hour's heartbeat says the change (`work/resources.pages`).
-optimize_counts = {"ok": 0, "failed": 0}
-
-
 def optimize(cursor: Any, statement: str) -> None:
     """Say `statement` (a `PRAGMA optimize`) on `cursor` without ever waiting: its analysis writes `sqlite_stat1`, and a
-    writer holding the file answers busy at once, so the connection opens (or closes) and the next one does it. Counts
-    the ones that ran beside the ones that did not (`optimize_counts`)."""
+    writer holding the file answers busy at once, so the connection opens (or closes) and the next one does it."""
     try:
         cursor.execute("PRAGMA busy_timeout=0")
         cursor.execute(statement)
         cursor.fetchall()
-        optimize_counts["ok"] += 1
     except Exception:  # sqlite3.Error, or the driver's own when the connection is already going away
-        optimize_counts["failed"] += 1
         log.debug("%s did not run", statement, exc_info=True)
-
-
-#: The places connections were opened from that debug mode has said (`_say_opened`), at most `OPENED_SAYS` of them, and
-#: when the last connection was opened (`time.monotonic`).
-OPENED_SAYS = 16
-_opened_at: set[str] = set()
-_opened_last: list[float] = []
-
-
-def _say_opened() -> None:
-    """Debug mode only: one `conn.open` line for each distinct place that opened a connection (the checkout that found
-    the pool short), with how many seconds after the connection before it, so the checkout that opens the connection
-    that is opened every couple of minutes is named once. Places only (`module:function:line`); never raises."""
-    try:
-        if not night_log.debug_on():
-            return
-        now = time.monotonic()
-        since = now - _opened_last[-1] if _opened_last else 0.0
-        _opened_last[:] = [now]
-        place = (_place_of_turn() or "?").split(" < ")[0]
-        if place in _opened_at or len(_opened_at) >= OPENED_SAYS:
-            return
-        _opened_at.add(place)
-        night_log.emit_debug("db", "conn.open", at=place, since_s=round(since, 1), program=program.PROGRAM)
-    except Exception:
-        return
 
 
 #: Why `PRAGMA optimize` leaves `sqlite_stat1` at old row counts (measured on SQLite 3.49: a table analysed at 100,000
@@ -278,11 +243,7 @@ def _optimize_at_close(dbapi_connection: Any, _record: Any) -> None:
 def _new_engine(url: str, size: int, overflow: int, wait: int, busy_ms: int, *, lifeline: bool = False,
                 ceiling_ms: int | None = None) -> AsyncEngine:
     if not url.startswith("sqlite+aiosqlite:"):
-        raise RuntimeError(
-            "the app's database is SQLite, and JOBSEARCH_DATABASE_URL does not name one. An install that still "
-            "points at Postgres has not been moved yet: update it to 1.188.0 first (later copiers refuse the old "
-            "schema), run `resumebot copy-to-sqlite` there and set JOBSEARCH_DATABASE_URL to the new "
-            "sqlite+aiosqlite URL, then update to this version. Nothing was started and no database was made.")
+        raise RuntimeError("the app's database is SQLite: set JOBSEARCH_DATABASE_URL to a sqlite+aiosqlite URL")
     made = create_async_engine(url, pool_pre_ping=True, pool_size=size, max_overflow=overflow, pool_timeout=wait)
     _time_pool(made.sync_engine.pool)
     event.listen(made.sync_engine, "connect", _pragmas(busy_ms, ceiling_ms))
@@ -701,8 +662,7 @@ ending_stmt: float = 0.0
 ending_file_wait: float = 0.0
 #: How many frames of the app's code name where a turn was taken (`_place_of_turn`).
 _PLACE_FRAMES = 4
-_NOT_A_PLACE = ("app.db", "app.jobsearch.as_read", "app.jobsearch.off_turn", "app.turn_log",
-                "sqlalchemy", "asyncio", "greenlet", "contextlib")
+_NOT_A_PLACE = ("app.db", "app.jobsearch.as_read", "app.turn_log", "sqlalchemy", "asyncio", "greenlet", "contextlib")
 #: In the same `info`: the connection's own busy wait in ms (set at connect) and the one it has now (`_busy_for`).
 _BUSY_BASE = "db_busy_base_ms"
 _BUSY_NOW = "db_busy_now_ms"
@@ -1328,21 +1288,10 @@ def is_reader(session: AsyncSession) -> bool:
 # --- open transactions: how long each is held, and no network I/O inside one ------------------------------------
 
 _BEGAN = "db_began"
-#: The same for a reader's transaction: the code that began it (`_place_of_turn`), kept while `read_place_wanted`.
-_READ_PLACE = "db_read_place"
 #: The sessions this task (and the tasks it started) began a transaction in, as weak references.
 _open: ContextVar[tuple[weakref.ref, ...]] = ContextVar("db_open_sessions", default=())
 #: Called with (seconds held, session) when a session's transaction ends: the tests' watch on long transactions.
 watchers: list[Callable[[float, Any], None]] = []
-#: A reader's transaction held longer than this (seconds) has its place said to the `watchers`
-#: (`ending_read_place`), when one of them asked (`read_place_wanted`).
-READ_PLACE_SECONDS = 0.05
-#: Who asked for the places of slow readers (a debug-mode measurement: the stack is walked as each reader's
-#: transaction begins, since one left without a commit is ended by SQLAlchemy in a task with no frame of the app).
-read_place_wanted: set[str] = set()
-#: Set to `module:function:line` of the code that began a slow reader's transaction while `watchers` are being called
-#: (None otherwise, and for a writer or a quick reader): places only, never a statement or a row.
-ending_read_place: str | None = None
 #: Network I/O inside an open transaction raises (`IoInTransaction`) instead of being logged once per place. The app's
 #: test suite turns it on for every test (`tests/conftest.py`), so no new network read inside a transaction can land.
 strict_io = False
@@ -1428,11 +1377,6 @@ def _began(session: SyncSession, transaction: Any, connection: Any) -> None:
     session.info[_BEGAN] = time.monotonic()
     if connection.info.get(_TURN) is not None:
         session.info[_HOLDS] = asyncio.current_task()
-    if read_place_wanted and connection.get_execution_options().get("db_read_only"):
-        try:
-            session.info[_READ_PLACE] = _place_of_turn()
-        except Exception:  # a measurement never stops a read
-            pass
     live = tuple(r for r in _open.get() if (s := r()) is not None and _BEGAN in s.info)
     _open.set((*live, weakref.ref(session)))
 
@@ -1442,17 +1386,12 @@ def _ended(session: SyncSession, transaction: Any) -> None:
     if transaction.parent is not None:
         return
     session.info.pop(_HOLDS, None)
-    began, place = session.info.pop(_BEGAN, None), session.info.pop(_READ_PLACE, None)
+    began = session.info.pop(_BEGAN, None)
     if began is None:
         return
     held = time.monotonic() - began
-    global ending_read_place
-    ending_read_place = place if held >= READ_PLACE_SECONDS else None
-    try:
-        for watch in list(watchers):
-            watch(held, session)
-    finally:
-        ending_read_place = None
+    for watch in list(watchers):
+        watch(held, session)
 
 
 def detached() -> contextvars.Context:
@@ -1611,26 +1550,19 @@ def is_empty(connection: Connection) -> bool:
     return not inspect(connection).get_table_names()
 
 
-def register_models() -> None:
-    """Import every module that puts a table on a metadata: the one list that `create_schema`, `init_schema` and the
-    migration environment (`migrations/env.py`) each called by hand, so a new model module is named once."""
-    from process_engine import models as proc_models  # noqa: F401 - the engine's tables, on its own metadata
-
-    from app.jobsearch import models  # noqa: F401 - registers the tables
-    from app.models import agent, handout, work  # noqa: F401
-    from app.sites import models as site_models  # noqa: F401
-
-
 def create_schema(connection: Connection) -> None:
     """Make every table this app owns from the models, as the schema at head, then the triggers that keep the stored
     order current (`pipeline/queue_triggers.py`: they name tables, so they come after). The engine's tables first: the
     app's refer to them. The process engine's shadow, mode and gate tables are not this app's, so they are not made."""
+    from process_engine import models as proc_models  # noqa: F401 - registers the engine's tables on its metadata
     from process_engine.base import Base as EngineBase
 
     from app.database import Base
+    from app.jobsearch import models  # noqa: F401 - registers the tables
     from app.jobsearch.pipeline import queue_triggers
+    from app.models import agent, handout, work  # noqa: F401
+    from app.sites import models as site_models  # noqa: F401
 
-    register_models()
     for metadata in (EngineBase.metadata, Base.metadata):
         metadata.create_all(connection, tables=[t for t in metadata.sorted_tables if t.name in OWNED_TABLES])
     queue_triggers.make(connection)
@@ -1639,7 +1571,10 @@ def create_schema(connection: Connection) -> None:
 async def init_schema(bind: AsyncEngine | None = None, revision: str = "head") -> None:
     """Bring the database to the current schema (Alembic `upgrade head`). Safe to run on every start: an empty file is
     made by `create_schema` from the models and stamped at head, and only migrations written after that run."""
-    register_models()
+    from app.jobsearch import models  # noqa: F401 - registers the tables
+    from app.models import agent, handout, work  # noqa: F401
+    from app.sites import models as site_models  # noqa: F401
+
     target = bind or engine()
     url = target.url.render_as_string(hide_password=False)
     # Alembic's env runs its own event loop; do that off this one.

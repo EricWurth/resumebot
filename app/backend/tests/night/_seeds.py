@@ -12,10 +12,6 @@ FIXED = 1
 #: Seeds that failed once. Add the failing seed here, with the date and the test's name in a comment: it runs always.
 PINNED: tuple[int, ...] = (
     2,  # 2026-12-07, test_s11_a_pause_in_the_middle_of_a_read_...: its read was over before the pause's fixed instant
-    # 2026-12-15 and 2026-12-16, test_s9_a_block_that_ends_mid_read_...: the block held 4 and 6 requests, not more than
-    # ten (the scenario's premise was a count; it is a request in flight at the block's end now)
-    20261215,
-    20261216,
 )
 ENV = "RESUMEBOT_NIGHT_SEED"
 

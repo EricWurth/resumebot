@@ -58,17 +58,3 @@ async def test_a_dead_browser_that_stays_dead_is_one_failure_not_a_loop():
             pass
     assert len(Never.made) == 2 and all(d.stopped for d in Never.made)
     await shared.close()
-
-
-async def test_a_dead_browser_discarded_under_two_readers_leaves_no_count_behind_and_the_idle_close_is_set():
-    Driver.made = []
-    shared = cf.SharedBrowser(make=Driver, idle=3600)
-    async with contextlib.AsyncExitStack() as holder:
-        first, _ = await holder.enter_async_context(shared.tab("a.example.test"))  # reader A holds a tab
-        first.dead = True  # the window is closed: reader B's tab will not open, B retries on a new browser
-        async with shared.tab("b.example.test") as (second, _):
-            assert second is not first
-        # B has left; A (on the abandoned driver) leaves as the stack closes
-    assert shared.users == 0
-    assert shared._timer is not None  # the idle close is scheduled
-    await shared.close()

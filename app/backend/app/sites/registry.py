@@ -47,8 +47,9 @@ class Problem:
     hosts: tuple[str, ...] = ()
 
 
-#: The host as a stop is kept: one key for the whole app, defined with the added-site overlay (`added.key_of`).
-key_of = added.key_of
+def key_of(host: str | None) -> str:
+    """The host as a stop is kept: lower case, without `www.` or a trailing dot. Empty when there is none."""
+    return (host or "").strip().lower().rstrip(".").removeprefix("www.")
 
 
 def _under(host: str, domain: str) -> bool:

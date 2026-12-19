@@ -245,21 +245,6 @@ Compare raw with raw (did the page change), never with the cleaned text. Spec an
 | `research/line.py` | where a role stands in the analyst's line, and the one way it leaves it (a named cause) |
 | `mail/`, `imports/` | the mailbox reader (a mail moves a role, or makes one the app did not have: `mail/create.py`, PRD path 57) and the tracker and employer-list imports |
 
-Which way imports run (intended; a module imports from a row below it, not from one above):
-
-1. `routes/`, `page.py`, `engine.py`
-2. `missions/`, `owner_actions/`, `pool/`, `work/`
-3. `pipeline/`, `research/`, `employers/`, `browser/`, `writing/`, `resume/`, `mail/`, `imports/`
-4. `gating/`, `fit/`, `postings/`, `adapters/`, `fetch/`, `sites/`, `profile/`
-5. the models, `db.py`, `settings.py`, `timeutil.py`, `trail.py`
-
-A function-local import is the known way round this, and it is a debt, not a pattern. Four cycles between top-level imports
-are known (a scan of 2026-12-13), and about 180 top-level imports run upward (most of them from `browser/`, `research/`,
-`postings/` and `sites/`); both are debts to pay down, not examples. The cycles: `pipeline/quiet.py`, `postings/text.py` and
-`postings/unbuilt.py`; `gating/employer_screen.py`, `postings/site_reads.py`, `sites/job_systems.py` and `sites/read_set.py`;
-`pipeline/deck.py`, `pipeline/favorites.py` and `pipeline/snapshot.py`; and fourteen modules of `figures/` with
-`owner_actions/launch_kpis.py`, `owner_actions/writers_check.py` and `pool/cost_report.py`.
-
 Rules the structure follows:
 
 - A route owns its request and commits; services flush and never commit.

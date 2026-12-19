@@ -23,37 +23,6 @@ def test_a_turn_is_one_line_in_the_file_of_its_utc_day(tmp_path):
     assert lines == ["2030-01-02T03:04:05.678Z wait=0.2500 hold=0.5000", "2030-01-02T03:04:05.678Z wait=1.5000 busy"]
 
 
-def test_a_write_on_a_new_day_keeps_the_newest_fourteen_dated_files(tmp_path):
-    folder = tmp_path / "logs"
-    folder.mkdir()
-    for day in range(1, 21):
-        (folder / f"turn-waits-2029-12-{day:02d}.log").write_text("old\n", encoding="utf-8")
-    (folder / "night.log").write_text("not a turn log\n", encoding="utf-8")
-    log = turn_log.TurnLog(folder, clock=lambda: NOW)
-    log.record(0.1, 0.1)
-    kept = sorted(p.name for p in folder.glob("turn-waits-*.log"))
-    assert len(kept) == 14 and kept[-1] == "turn-waits-2030-01-02.log" and kept[0] == "turn-waits-2029-12-08.log"
-    assert (folder / "night.log").exists(), "only the turn logs are pruned"
-
-
-def test_the_days_file_is_opened_once_and_every_line_reaches_it(tmp_path, monkeypatch):
-    opened: list[str] = []
-    real = open
-
-    def counting(path, *args, **kwargs):
-        opened.append(str(path))
-        return real(path, *args, **kwargs)
-
-    monkeypatch.setattr(turn_log, "open", counting, raising=False)
-    log = turn_log.TurnLog(tmp_path / "logs", clock=lambda: NOW)
-    log.record(0.1, 0.2)
-    log.record(0.3, 0.4)
-    assert len(opened) == 1
-    lines = (tmp_path / "logs" / "turn-waits-2030-01-02.log").read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2, "each line is on disk when it is written, not when the file is closed"
-    log.close()
-
-
 def test_a_failing_write_is_dropped(tmp_path):
     blocked = tmp_path / "logs"
     blocked.write_text("a file, not a folder", encoding="utf-8")

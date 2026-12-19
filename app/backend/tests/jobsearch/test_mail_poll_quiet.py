@@ -37,7 +37,6 @@ pytestmark = pytest.mark.usefixtures("made_up_mail")
 
 CONFIRMATION = ("Thank you for applying", "Globex Careers <no-reply@globexcorp.example>",
                 "We have received your application.")
-UNREACHABLE = "Couldn't reach the inbox's server."
 REFUSED = "The inbox didn't accept that login. Check the username and the app password in Settings > Access."
 
 
@@ -134,7 +133,7 @@ async def test_a_mission_whose_poll_found_nothing_or_failed_is_not_due_again_in_
     monkeypatch.setattr(start_offset, "draw", lambda: 0)
     if fails:
         def refused(login):
-            raise imap.MailReadError(UNREACHABLE)  # a refusal pauses the mission (test_mail_refused_login.py)
+            raise imap.MailReadError(REFUSED)
 
         monkeypatch.setattr(mailbox.__class__, "__call__", lambda self, login: refused(login))
     mission, _ = await _mission()
@@ -315,53 +314,3 @@ async def test_a_process_begun_without_since_or_the_poll_looks_back_the_owners_d
         await mail_sync.action_read(session, None, {"owner": OWNER})
         await session.commit()
     assert mailbox.since == mail_sync.owner_today() - timedelta(days=9)
-
-
-async def _left_row(state: str = "classed"):
-    """A row a read left behind: classed, with no outcome (the read's process stopped before it was acted on)."""
-    import uuid
-    from datetime import date as _date
-
-    async with db.session_factory()() as session:
-        row = MailMessage(owner=OWNER, message_key=str(uuid.uuid4()), sender="Globex", sender_key="globexcorp.example",
-                          subject="Newsletter", day=_date(2026, 11, 4), state=state, kind="other", line="A newsletter.",
-                          decided_by="rules")
-        session.add(row)
-        await session.commit()
-        return row.id
-
-
-async def _state_of(row_id) -> tuple:
-    async with db.session_factory()() as session:
-        row = await session.get(MailMessage, row_id)
-        return row.state, row.outcome
-
-
-async def test_a_classed_row_left_by_a_failed_read_is_acted_on_by_a_poll_that_finds_no_new_mail(
-        js, mailbox, monkeypatch):  # noqa: F811
-    mailbox.messages = []
-    row_id = await _left_row()
-    instance, _, _ = await _poll(monkeypatch)
-    assert instance is not None
-    state, outcome = await _state_of(row_id)
-    assert state == "acted" and outcome is not None
-
-
-async def test_rows_left_by_an_act_step_that_raised_are_acted_on_by_the_next_empty_poll(js, mailbox, monkeypatch):  # noqa: F811
-    mailbox.messages = []
-    row_id = await _left_row()
-    real = mail_sync.act_rows
-    calls: list[int] = []
-
-    async def raises_once(session, owner):
-        calls.append(1)
-        if len(calls) == 1:
-            raise RuntimeError("the act step broke")
-        return await real(session, owner)
-
-    monkeypatch.setattr(mail_sync, "act_rows", raises_once)
-    with pytest.raises(RuntimeError):
-        await _poll(monkeypatch)
-    assert (await _state_of(row_id))[0] == "classed"
-    await _poll(monkeypatch)
-    assert (await _state_of(row_id))[0] == "acted"

@@ -264,16 +264,6 @@ async def test_an_apply_that_leads_to_another_job_board_is_skipped_for_good_with
     await _sessions_were_given_nothing()
 
 
-async def test_an_apply_that_lands_on_the_www_form_of_the_same_board_stays_on_the_board(js, world):
-    await browser_world(extra_sites=False)
-    role_id = await _role(1)
-    world.lands[LISTING] = lands(LISTING.replace("://www.", "://"), BOARD_PAGE)
-    await _try()
-    row = (await items(kind="source"))[0]
-    assert (row.state, row.last_result) == ("done", "easy_apply"), "the same board, not another job board"
-    assert (await _get(Opportunity, role_id)).source_url == LISTING
-
-
 # --- Apply that stays on the board -----------------------------------------------------------------------------------
 
 

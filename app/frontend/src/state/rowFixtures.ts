@@ -1,8 +1,8 @@
-// A board card for a test, made from the one row on file (the backend's `tests/role_row.json`: the file the server's `role_row.Row`
+// A board card for a test, made from the one row on file (`api/role-row.json`: the file the server's `role_row.Row`
 // and the page's `BoardCard` are both checked against). A test says only what it cares about; every key of the row is
 // there, so a card cannot lack one the server sends. Everything is made up.
 
-import onFile from "../../../backend/tests/role_row.json";
+import onFile from "../api/role-row.json";
 import type { BoardCard } from "../api/types/pipeline";
 
 /** What the row on file holds, every key of it: a role with something to say in each. */

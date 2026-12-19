@@ -23,8 +23,8 @@ export interface RoleAdded {
 /** A role's row: what the Pipeline list shows for one role, whole and finished. It is the server's `role_row.Row`: a
  * column's card, a move's and a star's answer, a live change read again, and the top of the role's own page
  * (GET /api/v1/roles/{id}) are all this one shape, and every word on it, `next` included, is the server's: the screen
- * draws it and rewrites nothing. A key added here is added to `role_row.Row` and to the backend's `tests/role_row.json` in the
- * same change (`role-row.test.ts` checks the keys against that file, and the backend checks its own row against it). */
+ * draws it and rewrites nothing. A key added here is added to `role_row.Row` and to `role-row.json` in the same change
+ * (`role-row.test.ts` checks the keys against that file, and the backend checks its own row against it). */
 export interface BoardCard {
   id: string;
   title: string;
@@ -54,11 +54,7 @@ export interface BoardCard {
   pay: string;
   /** The predicted ask (method 4, never lifted to the owner's lowest pay), once the role is researched; else null. */
   ask?: number | null;
-  /** How many of the posting's duty bullets the analysis left unanswered (accuracy plan go, 2026-12-12); 0 when none. */
-  duties_not_graded?: number;
-  /** `posted` is the employer's date or, with none, the job board's (null: not given); `found` is the earliest day the app
-   * first saw a posting of the role or found it. ISO dates. */
-  age: { days: number | null; words: string; from: "posted" | "found" | null; posted?: string | null; found?: string | null };
+  age: { days: number | null; words: string; from: "posted" | "found" | null };
   /** Why a gate stopped it. */
   reason: string | null;
   /** Why an Ended role ended (they_said_no, i_passed, posting_gone, no_reply or unknown), and in words; null while in
@@ -399,8 +395,6 @@ export interface RoleDetail {
   /** Three short lines from the analyst: what the company does, what the role is, and why it is good for the owner.
    * Null until the role has one. */
   summary?: RoleSummary | null;
-  /** Why the role is held until a fact arrives (lower case, said as a sentence after its first letter is raised); null when it is not held. */
-  held?: string | null;
   /** The role is researched, has no summary and none is asked yet: opening it asks for one. */
   summary_askable?: boolean;
   /** The posting's required items against the master (docs/PRD.md 26.1). */

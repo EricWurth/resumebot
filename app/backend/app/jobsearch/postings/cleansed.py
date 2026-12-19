@@ -11,8 +11,9 @@ module does (`tests/jobsearch/test_rank.py`). What a posting's raw rows hold is 
 The current copy of a posting is the cleansed row of its newest raw row with the highest cleaner version, and the
 posting names it (`JobPosting.current_cleansed_id`, kept by the code that writes copies: `raw_copies._point`). A role's
 copy is that of its posting with the most text (a role on two boards has two postings): the one the ranker reads, the
-lifecycle's check that a role has its text and the favorites' rank check (`copy_of`, and `current_among`, the same
-copy as a statement for the roles a caller names: the ranker's read of the roles waiting for a rank, `rank.unranked`).
+lifecycle's check that a role has its text and the favorites' rank check (`copy_of`, `copies_by_role`,
+`current_for_roles`, and `current_among`, the same copy as a statement for the roles a caller names: the ranker's
+read of the roles waiting for a rank, `rank.unranked`).
 
 The gates on the place, the way of working and the pay read another copy of a role with several postings: the one the
 owner's rule picks (2026-11-04, `gate_copy`: the employer's own posting, the newest of them, else the newest posting,
@@ -100,14 +101,13 @@ def _current_of(owner: str, role_id: uuid.UUID):
             .order_by(func.length(_K.text_clean).desc(), _P.current_cleansed_id).limit(1))
 
 
-def _gate_choices(owner: str, *where: ColumnElement, thin: bool, words: int | None = None):
+def _gate_choices(owner: str, *where: ColumnElement, thin: bool):
     """The postings of roles that have a current copy, for the gates' choice among them (`gate_copy.pick`): the posting,
     its copy and what the choice weighs. With `thin` the choice's facts (the posting's links and dates, the text's
     size and the address of the role's Sourced employer posting, `source`) are read only for a role that has several
     postings that have a copy (`postings`): a role with one has its copy and nothing else read, and the text of the
     re-gate's roles is not measured. Without it they are read for every posting asked about (a role, or the
-    few roles of one statement). `words`: also the first that many characters of the copy of each posting that holds no
-    date of its own (`words`, the column), for a caller that looks for a date its text labels."""
+    few roles of one statement)."""
     found = _held(owner, *where).subquery("found")
     posting, role = aliased(JobPosting), aliased(Opportunity)
     several = found.c.postings > 1
@@ -119,21 +119,13 @@ def _gate_choices(owner: str, *where: ColumnElement, thin: bool, words: int | No
                        case((several, size)).label("size"), case((several, source)).label("source")).outerjoin(
             posting, and_(posting.id == found.c.posting_id, several))
     else:
-        extra = []
-        if words is not None:
-            head = aliased(CleansedPosting)
-            extra = [case((posting.posted.is_(None), select(func.substr(head.text_clean, 1, words))
-                                                    .where(head.id == found.c.cleansed_id).scalar_subquery()))
-                     .label("words")]
         query = select(found.c.role_id, found.c.cleansed_id, found.c.postings, found.c.posting_id, *facts,
-                       size.label("size"), source.label("source"), *extra
-                       ).join(posting, posting.id == found.c.posting_id)
+                       size.label("size"), source.label("source")).join(posting, posting.id == found.c.posting_id)
     return query
 
 
 async def current_for_roles(session: AsyncSession, owner: str) -> dict[uuid.UUID, uuid.UUID]:
-    """The id of the current cleansed copy of each role that has one, by role id. No app code calls it: the tests
-    check `current_among`, which the app narrows to the roles it reads, against it."""
+    """The id of the current cleansed copy of each role that has one, by role id."""
     return {role_id: cleansed_id for role_id, cleansed_id in await off_turn.rows_in_slices(session, _current(owner))}
 
 
@@ -184,16 +176,11 @@ async def text_of(session: AsyncSession, owner: str, posting: JobPosting | None)
     return copy.text_clean if copy is not None else None
 
 
-#: The posting `_pointed` asks of, aliased once: an alias built for each call cost most of the statement's build time
-#: (each of the subqueries of one statement has its own scope, so they share the one alias).
-_POINTED = aliased(JobPosting)
-
-
 def _pointed(posting_id, owner, *where: ColumnElement) -> ColumnElement[bool]:
     """Whether the posting `posting_id` (a column of the statement, or a value) has a current copy for which `where`
     holds (the copy is joined through the posting's pointer, never unpacked: a size is read from its header). `owner`
     narrows the posting and the copy to one owner when given (a column or a value)."""
-    posting = _POINTED
+    posting = aliased(JobPosting)
     wanted = [posting.id == posting_id, _K.id == posting.current_cleansed_id, *where]
     if owner is not None:
         wanted += [posting.owner == owner, _K.owner == owner]
@@ -241,6 +228,13 @@ async def copy_of(session: AsyncSession, owner: str, role_id: uuid.UUID) -> Clea
     found = await session.execute(_current_of(owner, role_id))
     row = found.first()
     return (await copies(session, owner, [row.cleansed_id])).get(row.cleansed_id) if row is not None else None
+
+
+async def copies_by_role(session: AsyncSession, owner: str) -> dict[uuid.UUID, CleansedPosting]:
+    """The current cleansed copy of each role that has one, by role id."""
+    current = await current_for_roles(session, owner)
+    held = await copies(session, owner, current.values())
+    return {role_id: held[copy_id] for role_id, copy_id in current.items() if copy_id in held}
 
 
 # --- the copy the place and pay gates read --------------------------------------------------------------------------
@@ -332,30 +326,17 @@ async def gate_copies_of(session: AsyncSession, owner: str, role_ids: Iterable[u
 
 async def gate_copy_ids_for(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID]
                             ) -> dict[uuid.UUID, uuid.UUID]:
-    """`gate_copy_ids_and_words_for`'s copies alone."""
-    return (await gate_copy_ids_and_words_for(session, owner, role_ids))[0]
-
-
-async def gate_copy_ids_and_words_for(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID],
-                                      words: int | None = None
-                                      ) -> tuple[dict[uuid.UUID, uuid.UUID], dict[uuid.UUID, str]]:
     """The id of the copy the place and pay gates read for each of these roles that has one, by role id: what
     `gate_copy_of` chooses for each, in one statement (`_gate_choices`). A role with no copy is not in the answer.
-    With `words`, also, by posting id, the first `words` characters of the copy of each posting that holds no date of
-    its own, read in the same statement. Read again under a lock by a caller that chose from an earlier read: a copy is
-    made new by every cleaning and never changed, so the same id is the same copy."""
+    Read again under a lock by a caller that chose from an earlier read: a copy is made new by every cleaning and never
+    changed, so the same id is the same copy."""
     wanted = list(dict.fromkeys(role_ids))
     if not wanted:
-        return {}, {}
+        return {}
     by_role: dict[uuid.UUID, list] = {}
-    heads: dict[uuid.UUID, str] = {}
-    query = _gate_choices(owner, db.among(_P.opportunity_id, wanted), thin=False, words=words)
-    for row in (await session.execute(query)).all():
+    for row in (await session.execute(_gate_choices(owner, db.among(_P.opportunity_id, wanted), thin=False))).all():
         by_role.setdefault(row.role_id, []).append(row)
-        if words is not None and row.words:
-            heads[row.posting_id] = row.words
-    return ({role_id: copy_id for role_id, rows in by_role.items() if (copy_id := _gate_pick(rows)) is not None},
-            heads)
+    return {role_id: copy_id for role_id, rows in by_role.items() if (copy_id := _gate_pick(rows)) is not None}
 
 
 async def gate_copies_for(session: AsyncSession, owner: str, role_ids: Iterable[uuid.UUID]

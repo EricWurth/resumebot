@@ -7,7 +7,6 @@
 import { Fragment, useEffect, useState } from "react";
 import type { Employer } from "../../api/types/employers";
 import type { CompMethod, Gate, GateSet, Profile, RoleGates } from "../../api/types/profile";
-import { formatCount } from "../../lib/format";
 import { routeFor, serializeRoute } from "../../lib/route";
 import { useSearch, useSearchStore } from "../../state/searchStore";
 import { ListHead, Menu, Pane, PaneHead, Row, Sheet, Switch } from "../focus/parts";
@@ -28,7 +27,7 @@ import { AssumedWayField, CurrencyField, PostingGoneSwitch } from "./HardSetting
 import SearchFrom from "./SearchFrom";
 import type { PartProps } from "./SearchScreen";
 
-const stoppedWords = (n: number | undefined) => (n ? `Stopped ${formatCount(n)}` : "Stopped none");
+const stoppedWords = (n: number | undefined) => (n ? `Stopped ${n.toLocaleString()}` : "Stopped none");
 
 export default function HardPassPart({ open, onOpen, narrow }: PartProps) {
   const store = useSearchStore();

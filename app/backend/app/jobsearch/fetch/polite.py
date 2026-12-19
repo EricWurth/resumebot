@@ -513,11 +513,6 @@ def _ssl_context():
     return httpx.create_ssl_context()
 
 
-#: How long an idle connection is kept, direct or through the tunnel's proxy. Some servers close one at 5 seconds, and
-#: reusing it near that limit fails with "Server disconnected without sending a response", so it is dropped well before.
-KEEP_IDLE_SECONDS = 3.0
-
-
 class GuardedTransport(httpx.AsyncHTTPTransport):
     """httpx's transport, with its connections opened by `GuardedBackend`."""
 
@@ -525,7 +520,7 @@ class GuardedTransport(httpx.AsyncHTTPTransport):
         super().__init__(verify=_ssl_context())
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=_ssl_context(), max_connections=100, max_keepalive_connections=20,
-            keepalive_expiry=KEEP_IDLE_SECONDS, network_backend=GuardedBackend(resolver))
+            keepalive_expiry=5.0, network_backend=GuardedBackend(resolver))
 
 
 # --- robots.txt ------------------------------------------------------------------------------------------------------
@@ -637,8 +632,7 @@ def default_transport() -> httpx.AsyncBaseTransport:
         egress.require_up()
     proxy = egress.proxy_url()
     if proxy:
-        return httpx.AsyncHTTPTransport(proxy=httpx.Proxy(proxy), verify=_ssl_context(), limits=httpx.Limits(
-            max_connections=100, max_keepalive_connections=20, keepalive_expiry=KEEP_IDLE_SECONDS))
+        return httpx.AsyncHTTPTransport(proxy=httpx.Proxy(proxy), verify=_ssl_context())
     return GuardedTransport()
 
 
@@ -1390,14 +1384,10 @@ class Fetcher:
             if reply.status_code not in _REDIRECTS or not where or not redirects:
                 reply.history = history
                 return reply
-            try:
-                target = urljoin(url, where)
-                there = urlsplit(target)
-            except ValueError:  # a malformed address (an unclosed bracket): a redirect that cannot be followed
-                raise NotPublic("a redirect to an address that is not valid") from None
+            target = urljoin(url, where)
             if not public_url(target):
-                raise NotPublic(f"{there.hostname or 'that address'} is not on the public internet")
-            here = urlsplit(url)
+                raise NotPublic(f"{urlsplit(target).hostname or 'that address'} is not on the public internet")
+            here, there = urlsplit(url), urlsplit(target)
             if here.scheme == "https" and there.scheme != "https" and not downgrade:
                 raise Refused(f"{here.hostname} redirected from https to {there.scheme or 'a bare address'}")
             history.append(reply)

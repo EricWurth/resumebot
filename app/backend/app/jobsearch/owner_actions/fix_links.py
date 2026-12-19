@@ -148,26 +148,6 @@ async def _plan(ctx: Ctx, edit: Edit) -> dict:
     return plan
 
 
-def _check_batch(edits: list[Edit], plans: list[dict]) -> None:
-    """The plans were each made against the database as it stands; the batch is applied one edit after another, so
-    refuse what an earlier edit of the same call would break: an edit on an employer an earlier merge removes, or a
-    name an earlier rename already takes. The dry run then says so, and nothing is changed."""
-    gone: set[str] = set()
-    names: dict[str, str] = {}
-    for edit, plan in zip(edits, plans, strict=True):
-        if edit.op == "site":
-            continue
-        if plan["employer_id"] in gone or plan.get("into_id") in gone:
-            raise NotFound(f"{plan['employer']} is merged away by an earlier edit of this call")
-        if edit.op == "rename" and not plan["skipped"]:
-            key = employers.key_of(plan["to"]["name"])
-            if key in names and names[key] != plan["employer_id"]:
-                raise BadArguments(f"{plan['to']['name']} is named by an earlier edit of this call")
-            names[key] = plan["employer_id"]
-        elif edit.op == "merge":
-            gone.add(plan["employer_id"])
-
-
 def _is_id(raw: str | None) -> bool:
     try:
         uuid.UUID(raw or "")
@@ -236,7 +216,6 @@ async def fix_links(ctx: Ctx, args: FixLinksArgs) -> Outcome:
     # The plans only read: on a reader, which takes no turn, and a missing target refuses the call before any write.
     async with off_turn.reading(ctx.session) as reader:
         plans = [await _plan(replace(ctx, session=reader), edit) for edit in args.edits]
-    _check_batch(args.edits, plans)
     if not ctx.dry_run:
         for edit, plan in zip(args.edits, plans, strict=True):
             refresh = await _apply(ctx, edit, plan)

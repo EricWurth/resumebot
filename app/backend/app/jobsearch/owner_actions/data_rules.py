@@ -15,7 +15,7 @@ import json
 import uuid
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -24,7 +24,7 @@ from sqlalchemy import func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch import stages
-from app.jobsearch.fit import freshness, scoring
+from app.jobsearch.fit import freshness
 from app.jobsearch.gating import check as gating
 from app.jobsearch.gating import posting_terms
 from app.jobsearch.models import (
@@ -37,15 +37,14 @@ from app.jobsearch.models import (
     QueueDirty,
 )
 from app.jobsearch.owner_actions.registry import Args, Ctx, Outcome, register
-from app.jobsearch.pipeline import board, deck, placement, stored_order
+from app.jobsearch.pipeline import board, placement
 from app.jobsearch.postings import cleansed
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import store as profile_store
-from app.jobsearch.profile.schema import Profile
 from app.jobsearch.research import analysis
 from app.jobsearch.states import BrowserState
 from app.jobsearch.work import hand_outs
-from app.timeutil import owner_today, utc_now
+from app.timeutil import utc_now
 
 #: How far past its lease or its time box an item in flight may be before it is called stuck: the housekeeping sweep
 #: runs every minute, so a quarter of an hour past is not a sweep waiting for its turn.
@@ -72,9 +71,9 @@ class Seated:
     """A role of Second Impression or Ready to Launch, as the rules read it. `points` is the number the lanes are sorted
     by (`Opportunity.queue_points`). `held`: something keeps the role where it is (a star, a role Go opened, one the
     owner placed or Launch skipped, a read under way, an imported place), so the queue does not count it among the roles
-    it chose. `seat`: it holds a Ready to Launch place of the owner's size (none for a role Go opened). `stop`: the
-    first hard gate it fails, from the gates' own check (None: it passes). `unsettled`: its stored number may be out
-    of date (a line waits in the queue's dirty list, or the number worked out now differs from the stored one)."""
+    it chose. `seat`: it holds a Ready to Launch place of the owner's size. `stop`: the first hard gate it fails, from
+    the gates' own check (None: it passes). `unsettled`: its stored number may be out of date (a line waits in the
+    queue's dirty list)."""
 
     id: uuid.UUID
     status: str
@@ -120,9 +119,8 @@ def _plural(n: int, one: str, many: str) -> str:
 
 def ready_cap(rows: Iterable[Seated], size: int) -> Finding:
     """Ready to Launch holds no more roles the queue chose than the places the owner's size leaves open. The size is
-    not a hard cap: a role the owner starred, placed or Launch skipped takes a place of its own
-    (`deck.rebalance`: `ready_cap = max(size - held seats, 0)`), and those alone may exceed it. A role Launch opened
-    holds no seat (the owner's go on the accuracy plan, 2026-12-12): it stays in Ready in a group of its own."""
+    not a hard cap: a role the owner starred, Go opened, the owner placed or Launch skipped takes a place of its own
+    (`deck.rebalance`: `ready_cap = max(size - held seats, 0)`), and those alone may exceed it."""
     ready = [r for r in rows if r.status == READY]
     seats = sum(r.seat for r in ready)
     chosen = [r for r in ready if not r.held]
@@ -133,7 +131,7 @@ def ready_cap(rows: Iterable[Seated], size: int) -> Finding:
         return _ok("ready_cap", **detail)
     return Finding("ready_cap", False, (
         f"Ready to Launch holds {len(chosen)} roles the queue chose but has {open_places} places open "
-        f"(size {size}, {seats} taken by roles you starred, placed or skipped)."), detail=detail)
+        f"(size {size}, {seats} taken by roles you starred, opened, placed or skipped)."), detail=detail)
 
 
 def ready_gates(rows: Iterable[Seated]) -> Finding:
@@ -266,28 +264,10 @@ class Rows:
     handed: dict[str, int]
 
 
-async def _stale(session: AsyncSession, owner: str, seated: list[Seated], current: Profile, now: datetime
-                 ) -> set[uuid.UUID]:
-    """The roles `second_below_ready` compares whose stored number is not the one worked out now
-    (`stored_order.work_out`, the functions the deck's rebalance scores by): the weakest free roles in Ready and the
-    roles on deck stored above them. A release that changes a rule of the number leaves no dirty line, and the stored
-    numbers stay stale until the start's `settle(everything=True)` rewrites them (found on 3.4.0, 2026-12-12). Reads
-    only."""
-    ready = [r for r in seated if r.status == READY and not r.held and r.linked]
-    if not ready:
-        return set()
-    floor = min(r.points for r in ready)
-    ids = [r.id for r in ready if r.points == floor] + [r.id for r in seated if r.status == SECOND and r.points > floor]
-    worked = await stored_order.work_out(session, owner, ids, owner_today(now), now, scoring.bounds(current),
-                                         deck.queue_rules_of(current.settings))
-    return {i for i, was, fresh in worked if was.points != fresh.points}
-
-
-async def _seated(session: AsyncSession, owner: str, current: Profile, now: datetime
-                  ) -> tuple[list[Seated], set[uuid.UUID]]:
+async def _seated(session: AsyncSession, owner: str) -> tuple[list[Seated], set[uuid.UUID]]:
     """The roles of Second Impression and Ready to Launch as `Seated`, with where each stands for the queue
     (`placement`: the queue's own reading of the holds), the gates' answer for each in Ready, and the roles in Ready the
-    owner placed with no read (returned apart). A role whose stored number may be stale is marked `unsettled`."""
+    owner placed with no read (returned apart)."""
     from app.jobsearch.browser import launch_link
 
     roles = list((await session.scalars(select(Opportunity).where(
@@ -314,12 +294,9 @@ async def _seated(session: AsyncSession, owner: str, current: Profile, now: date
                 stops[r.id] = stop.gate.value
     seated = [Seated(
         id=r.id, status=r.status, points=int(r.queue_points or 0), held=places[r.id].held is not None,
-        seat=places[r.id].seat == READY and places[r.id].held is not placement.Hold.OPENED,
-        linked=r.go_opened_at is not None or launch_link.has_link(r),
+        seat=places[r.id].seat == READY, linked=r.go_opened_at is not None or launch_link.has_link(r),
         graded=places[r.id].graded, competes=places[r.id].competes, stop=stops.get(r.id),
         unsettled=everything or r.id in waiting) for r in roles]
-    stale = await _stale(session, owner, seated, current, now)
-    seated = [replace(r, unsettled=True) if r.id in stale else r for r in seated]
     placed_unread = {r.id for r in ready if places[r.id].held is not None and not places[r.id].read}
     return seated, placed_unread
 
@@ -375,9 +352,8 @@ async def load(session: AsyncSession, owner: str, *, limit: int = HANDED_OVER_DE
                now: datetime | None = None) -> Rows:
     """Read every row the rules need. Reads only: nothing is flushed."""
     now = now or utc_now()
-    current = await profile_store.current(session, owner)
-    size = board.ready_size(current.settings)
-    seated, placed_unread = await _seated(session, owner, current, now)
+    size = board.ready_size((await profile_store.current(session, owner)).settings)
+    seated, placed_unread = await _seated(session, owner)
     return Rows(size, seated, await _lacking_text(session, owner), placed_unread, await _numbers(session, owner),
                 await _resume(session, owner), await _stuck(session, owner, now), await _handed(session, owner, limit))
 

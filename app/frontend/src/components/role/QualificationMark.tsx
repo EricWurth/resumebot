@@ -6,14 +6,13 @@ import GradeCorrection, { GRADES, GRADE_INK, type Correct } from "./GradeCorrect
 export const MARK_SIGN = { P: "✓", T: "~", U: "✗", N: "–" } as const;
 
 /** One posting line with the mark of its graded item at its start, in place of its bullet. The mark opens, in place, the
- * analyst's reason and the master lines behind it; the class of a required item, a preferred item or a duty can be
- * changed there with a reason (`section` names a preferred item's or a duty's list). */
-export function MarkedLine({ text, row, correct, editable, section }: {
+ * analyst's reason and the master lines behind it; a required item's class can be changed there with a reason (the
+ * route corrects required items only). */
+export function MarkedLine({ text, row, correct, editable }: {
   text: string;
   row: RequirementRow;
   correct: Correct;
   editable: boolean;
-  section?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -28,7 +27,7 @@ export function MarkedLine({ text, row, correct, editable, section }: {
       {row.from.length === 0 && row.class !== "U" && measurable && <p className="fi-note">Not linked to a resume line yet.</p>}
       {row.owner_why && <p className="fi-note">Your reason: {row.owner_why}</p>}
       {editable && (editing ? (
-        <GradeCorrection correct={correct} row={row} section={section} onCancel={() => setEditing(false)}
+        <GradeCorrection correct={correct} row={row} onCancel={() => setEditing(false)}
           onDone={() => { setEditing(false); setOpen(false); }} />
       ) : (
         <button type="button" className="fi-link" onClick={() => setEditing(true)}>Change the grade</button>

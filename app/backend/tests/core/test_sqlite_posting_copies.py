@@ -256,9 +256,7 @@ async def test_a_role_has_its_copy_from_one_statement_or_from_each_read_of_it(li
         for slug, role in w.roles.items():
             copy = await cleansed.copy_of(session, OWNER, role.id)
             assert (copy.id if copy else None) == (w.copies[expected[slug]] if slug in expected else None), slug
-        current = await cleansed.current_for_roles(session, OWNER)
-        by_id = await cleansed.copies(session, OWNER, current.values())
-        held = {role_id: by_id[copy_id] for role_id, copy_id in current.items() if copy_id in by_id}
+        held = await cleansed.copies_by_role(session, OWNER)
     assert {role_id: copy.id for role_id, copy in held.items()} == {
         w.roles[slug].id: w.copies[name] for slug, name in expected.items()}
 

@@ -17,8 +17,9 @@
 // Settings, from the `.env` in the data folder (the file the app's settings come from too) and then the environment, which wins:
 //   RESUMEBOT_APP_URL       where the lanes' app is, on this machine: http://127.0.0.1:8430 (stack.py sets the engine's address,
 //                           the page's port plus 100). Another machine is refused.
-//   SCOUT_PORT              the first pool session's port, where the app sends its wake (JOBSEARCH_WAKE_URL: http://127.0.0.1:8651/wake);
-//                           the other four sessions take the next four ports.
+//   SCOUT_PORT              the search lane's port, where the app sends its wake (JOBSEARCH_WAKE_URL: http://127.0.0.1:8651/wake);
+//                           the analysis lanes, the owner's and the writer's take the next four. The app is told it has two
+//                           researchers (JOBSEARCH_ANALYSTS=2, which stack.py sets when it starts the app).
 //   SCOUT_SECRETS_DIR       the folder of agent-token and wake-secret, the same files the app is given (its
 //                           JOBSEARCH_AGENT_TOKEN_FILE and JOBSEARCH_WAKE_SECRET_FILE), and claude-oauth-token, the token
 //                           from `claude setup-token`, stored by `resumebot signin`: how every install signs its lanes in (without

@@ -34,6 +34,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("app/jobsearch/writing/docs_render.py", "text", "p"): (1, "a run of a rendered document"),
     ("app/jobsearch/work/instruction_files.py", "text", "row"): (4, "an instruction file's version"),
     ("app/jobsearch/work/housekeeping.py", "text", "row"): (1, "a raw copy's row (`RawPosting.text`)"),
+    ("app/jobsearch/postings/same_role.py", "text", "row"): (2, "the digest's own `text` column of a statement"),
     ("restricted_runbooks/code/*/capture.py", "text", "row"): (1, "a raw copy's row (`RawPosting.text`)"),
     ("app/jobsearch/postings/raw_copies.py", "text", "row"): (1, "`restored`: a raw row's own `text`"),
 }

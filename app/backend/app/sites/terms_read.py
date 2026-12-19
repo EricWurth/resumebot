@@ -119,7 +119,7 @@ def candidates(start_page: str, start_url: str) -> list[str]:
     """The addresses on a start page that lead to terms or polite-use notes, best first, each once, public https only,
     at most `MAX_PAGES`."""
     found: list[tuple[int, int, str]] = []
-    for place, (href, words, title, _) in enumerate(skills._anchors(start_page, start_url)):
+    for place, (href, words, title) in enumerate(skills._anchors(start_page, start_url)):
         if urlsplit(href).scheme != "https" or not skills.public_url(href):
             continue
         rank = _rank(f"{words} {title}", href)

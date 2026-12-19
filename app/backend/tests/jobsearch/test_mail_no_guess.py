@@ -179,30 +179,3 @@ def test_a_mail_from_a_stranger_still_asks_whatever_the_kind():
     ready = candidate("Sales Manager", stages.READY_TO_LAUNCH)
     found = decide(CONFIRM, ready, mail=seen(address="digest@jobnews.example", text="Globex Corporation is hiring."))
     assert found.role is None and found.unverified and found.candidates == [ready.role]
-
-
-@pytest.mark.parametrize("kind", [mail_kinds.REJECTION, mail_kinds.INTERVIEW])
-def test_a_mail_naming_a_longer_title_than_the_tracked_role_is_not_applied_to_the_shorter_role(kind):
-    """The owner tracks 'Designer'; a mail names 'Senior Designer', a role that is not tracked: nothing is guessed."""
-    short = candidate("Designer", stages.APPLIED)
-    mail = seen(subject="Senior Designer - Update on your application", text="About the Senior Designer role.")
-    found = mail_match.match(mail, [short], kind=kind, employer_said=GLOBEX, title_said="Senior Designer")
-    assert found.role is None
-
-
-def test_a_mail_naming_the_tracked_roles_own_title_still_finds_it():
-    short = candidate("Designer", stages.APPLIED)
-    mail = seen(subject="Designer - Update on your application", text="About the Designer role.")
-    found = mail_match.match(mail, [short], kind=REJECT, employer_said=GLOBEX, title_said="Designer")
-    assert found.role is short.role
-
-
-def test_a_rejection_from_the_employers_own_address_naming_a_longer_title_is_not_applied_to_the_shorter_role():
-    short = candidate("Designer", stages.APPLIED)
-    short = mail_match.Candidate(short.role, short.names, frozenset({"globexcorp.example"}))
-    mail = Seen(sender_key="globexcorp.example", sender_name="Globex Careers",
-                subject="Senior Designer application", day=date(2026, 11, 4),
-                text="We will not move forward with the Senior Designer role.", bulk=False,
-                address="hr@globexcorp.example")
-    found = mail_match.match(mail, [short], kind=REJECT, employer_said=GLOBEX, title_said="Senior Designer")
-    assert found.role is None

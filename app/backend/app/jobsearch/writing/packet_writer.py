@@ -318,17 +318,11 @@ async def _common(session: AsyncSession, owner: str, packet: Packet, role: Oppor
                 + (seats.section("THE OWNER'S NOTES ON THIS ROLE", role.notes) if role is not None and role.notes
                 else "")
                 + (seats.section("THE CHANGE THE OWNER ASKED FOR", packet.feedback) if packet.feedback else "")
-                + (seats.section("THE VERSION THEY ASKED TO CHANGE", _without_footer(earlier))
+                + (seats.section("THE VERSION THEY ASKED TO CHANGE", {"resume": packets.printed(earlier.resume),
+                                                                      "letter": earlier.letter})
                    if earlier is not None else "")
                 + seats.section("THE OWNER'S RULES", _owner_rules(docs, await _target(session, owner, role))))
     return stable, variable
-
-
-def _without_footer(earlier: Packet) -> dict:
-    """The earlier version as the composer is handed it: the footer lines are code's, and may hold the ask of a
-    planted sentence the owner said yes to, which the composer never sees (docs/PRD.md 43.11)."""
-    return {"resume": packets.printed({k: v for k, v in earlier.resume.items() if k != "footer"}),
-            "letter": {k: v for k, v in earlier.letter.items() if k != "footer"}}
 
 
 async def build_plan(session: AsyncSession, owner: str, instance: ProcInstance) -> seats.Built:

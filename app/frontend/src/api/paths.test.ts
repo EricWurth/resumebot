@@ -1,9 +1,9 @@
 // Every call `client.ts` makes goes to a route the backend serves. The backend writes its paths down in
-// `tests/api_paths.json` (its own test, tests/core/test_api_paths.py, fails when the app's routes and that file differ; this
-// test reads that same file), so a screen can no longer ask for a route that was renamed or removed while the
+// `api-paths.json` (its own test, tests/core/test_api_paths.py, fails when the app's routes and that file differ, and when
+// this copy and the backend's differ), so a screen can no longer ask for a route that was renamed or removed while the
 // test servers in the screens' tests go on answering it.
 import clientSource from "./client.ts?raw";
-import servedPaths from "../../../backend/tests/api_paths.json";
+import servedPaths from "./api-paths.json";
 
 const SERVED = servedPaths as Record<string, string[]>;
 const PREFIX = "/api/v1";

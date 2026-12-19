@@ -44,7 +44,7 @@ async def _read(session, employer, *rows):
     counts = {"seen": 0, "new": 0, "reopened": 0}
     names = group_board.Names((await session.scalars(select(Employer))).all())
     await postings.store(session, OWNER, _Listing(list(rows)), source_id=employer.id, ats_name=employer.ats,
-                         company=employer.name, now=NOW, counts=counts,
+                         company=employer.name, now=NOW, counts=counts, sliced=True,
                          group=group_board.held(employer, names))
     await session.commit()
 

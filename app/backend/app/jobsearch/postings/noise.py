@@ -235,20 +235,9 @@ async def sweep(session: AsyncSession, owner: str) -> int:
             paged = {role_id: v for role_id, v in paged.items() if role_id not in kept}
         stopped = {r.domain for r in (await reader.scalars(select(BrowserDomain).where(
             BrowserDomain.owner == owner, BrowserDomain.stopped_at.is_not(None)))).all() if host_stops.in_force(r)}
-        if stopped:  # a host's stop never closes a role: what waits behind one is left (the queue's own rule)
-            unread = {i: v for i, v in unread.items() if not host_stops.held(host_stops.key_for(v[1], v[2]), stopped)}
-            paged = {i: v for i, v in paged.items() if not host_stops.held(host_stops.key_for(*v), stopped)}
-        # `close`'s two refusing guards, asked here on the reader: a role the owner holds, or whose board page is
-        # still to be read, is left, so a pass whose candidates are all refused takes no writer's turn.
-        wanted = {*paged, *no_address, *unread}
-        if wanted:
-            for role in (await reader.scalars(select(Opportunity).where(db.among(Opportunity.id, wanted)))).all():
-                if (role.status != stages.FOLLOWUP_NEEDED or await _owner_holds(reader, role)
-                        or await _board_page_pending(reader, role)):
-                    wanted.discard(role.id)
-        unread = {i: v for i, v in unread.items() if i in wanted}
-        paged = {i: v for i, v in paged.items() if i in wanted}
-        no_address &= wanted
+    if stopped:  # a host's stop never closes a role: what waits behind one is left (the queue's own rule)
+        unread = {i: v for i, v in unread.items() if not host_stops.held(host_stops.key_for(v[1], v[2]), stopped)}
+        paged = {i: v for i, v in paged.items() if not host_stops.held(host_stops.key_for(*v), stopped)}
     todo: dict = {role_id: (why, link, road) for role_id, (why, link, road) in (
         *((i, (PAGE_GONE, link, "page_gone")) for i, (link, _domain) in paged.items()),
         *((i, (NO_ADDRESS, None, "no_address")) for i in no_address),

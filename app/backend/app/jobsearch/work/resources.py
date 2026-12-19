@@ -210,22 +210,6 @@ def read_hold(held: float) -> None:
     add(fn, "rt_held", held)
 
 
-#: The places of slow readers a window may name (`read.window`), as the turn line's places are.
-_read_places: set[str] = set()
-
-
-def read_place(place: str, held: float) -> None:
-    """A reader's transaction held over `db.READ_PLACE_SECONDS` began at `place` (`module:function:line`): its count,
-    the seconds it was held and the longest one, by place. Places and numbers only, never a statement or a row.
-    Debug mode only (`install` asks `db` for the places only then)."""
-    where = f"read:{place.split(' < ')[0]}"
-    if where in _read_places or len(_read_places) < 64:
-        _read_places.add(where)
-        add(where, "n")
-        add(where, "held", held)
-        _top(where, "max", held)
-
-
 def pool_wait(seconds: float, *, timed_out: bool = False) -> None:
     add(SYS, "pool_wait_n")
     add(SYS, "pool_wait_s", seconds)
@@ -251,8 +235,6 @@ def install(program: str) -> None:
         try:
             if db.is_reader(session):
                 read_hold(held)
-                if db.ending_read_place:
-                    read_place(db.ending_read_place, held)
         except Exception:
             return
 
@@ -260,8 +242,6 @@ def install(program: str) -> None:
     _installed.update(program=program, ended=ended, read_ended=read_ended)
     db.turn_ends.append(ended)
     db.watchers.append(read_ended)
-    if _debug():  # the places of slow readers: a debug-mode measurement (it walks the stack at each slow one)
-        db.read_place_wanted.add("resources")
 
 
 def uninstall() -> None:
@@ -272,7 +252,6 @@ def uninstall() -> None:
         if found is not None and found in where:
             where.remove(found)
     _installed.pop("program", None)
-    db.read_place_wanted.discard("resources")
     windows.uninstall()
 
 
@@ -290,7 +269,7 @@ _g: dict[str, list[float]] = {}
 _gat: dict[str, str] = {}
 _state: dict[str, Any] = {"cmd": {}, "last_tree": {}, "last_self": None, "last_machine": None, "stall_at": -1e9,
                           "stall": None, "cores": os.cpu_count() or 1, "page_window": None, "program": None,
-                          "outside_top": None, "optimize": {}, "stall_faults": None}
+                          "outside_top": None}
 #: The names of the process roots, with the pid file each is read from (`<data folder>/run/<file>.pid`).
 #: A pid unseen for this many samples in a row is forgotten.
 PID_MISSES = 3
@@ -389,26 +368,6 @@ def _win_memory(handle: Any, w: Any) -> tuple[int, int, int] | None:
     if not w.psapi.GetProcessMemoryInfo(handle, ctypes.byref(mem), mem.cb):
         return None
     return int(mem.PrivateUsage), int(mem.WorkingSetSize), int(mem.PeakWorkingSetSize)
-
-
-def page_faults() -> int | None:
-    """This process's page faults so far, or None when they cannot be read. On Windows it is the system's count of every
-    fault the process took (`PageFaultCount`; it does not say which were hard), elsewhere the hard ones (`ru_majflt`).
-    A stall's line names the change over the stall (`StallWatchdog`): a loop blocked while the count climbs is waiting
-    for memory the machine took back, not for code."""
-    try:
-        w = _winapi()
-        if w is not None:
-            mem = w.MemEx()
-            mem.cb = ctypes.sizeof(mem)
-            if not w.psapi.GetProcessMemoryInfo(w.k32.GetCurrentProcess(), ctypes.byref(mem), mem.cb):
-                return None
-            return int(mem.PageFaultCount)
-        import resource
-
-        return int(resource.getrusage(resource.RUSAGE_SELF).ru_majflt)
-    except Exception:
-        return None
 
 
 def read_self() -> dict[str, float] | None:
@@ -806,7 +765,6 @@ def note_late(seconds: float, at: float) -> None:
         _state["stall_at"] = at
         # the watchdog's capture (taken while the loop was blocked) names the blocker; this recorder runs after it
         _state["stall"] = (seconds, _state.pop("watch_stack", None) or _loop_stack())
-        _state["stall_faults"] = _state.pop("watch_faults", None)
 
 
 def _loop_stack(thread: int | None = None) -> str:
@@ -836,15 +794,11 @@ class StallWatchdog:
         self.due: float | None = None
         self.reported: float | None = None
         self.stack: str | None = None
-        #: The page faults counted at the last look that found the loop on time, and the change over the stall.
-        self.faults_before: int | None = None
-        self.faults: int | None = None
         self._stop = threading.Event()
         self._runner = threading.Thread(target=self._watch, name="loop-watchdog", daemon=True)
 
     def start(self) -> None:
         self.beat()
-        self.faults_before = page_faults()
         self._runner.start()
 
     def beat(self) -> None:
@@ -858,31 +812,17 @@ class StallWatchdog:
 
     def _watch(self) -> None:
         while not self._stop.wait(self.interval):
-            self.check()
-
-    def check(self) -> None:
-        """One look from outside the loop (every `interval`): while the beat is on time the page-fault count is kept;
-        once it is `threshold` late, the stack and the page faults taken since the last look at a loop on time are
-        logged, once for the stall. Never raises."""
-        try:
-            due = self.due
-            if due is None or self.clock() < due:  # on time: the count a stall is measured from
-                self.faults_before = page_faults()
-                return
-            if due == self.reported or self.clock() - due < self.threshold:
-                return
-            self.reported = due
-            self.stack = _loop_stack(self.thread)
-            _state["watch_stack"] = self.stack
-            now_faults = page_faults()
-            self.faults = (now_faults - self.faults_before
-                           if now_faults is not None and self.faults_before is not None else None)
-            _state["watch_faults"] = self.faults
-            logging.getLogger(__name__).error("event loop stalled over %.1f s; blocked at %s; page faults %s",
-                                              self.clock() - due, self.stack,
-                                              "unknown" if self.faults is None else f"+{self.faults}")
-        except Exception:
-            return
+            try:
+                due = self.due
+                if due is None or due == self.reported or self.clock() - due < self.threshold:
+                    continue
+                self.reported = due
+                self.stack = _loop_stack(self.thread)
+                _state["watch_stack"] = self.stack
+                logging.getLogger(__name__).error("event loop stalled over %.1f s; blocked at %s",
+                                                  self.clock() - due, self.stack)
+            except Exception:
+                continue
 
 
 _dog: StallWatchdog | None = None
@@ -911,11 +851,6 @@ async def pages(data: Path | None) -> None:
         await reader.commit()
     gauge("db_pages", float(count))
     gauge("db_free_pages", float(free))
-    for outcome in ("ok", "failed"):  # the `PRAGMA optimize` that ran beside the ones that did not, since the last hour
-        was = _state["optimize"].get(outcome, 0)
-        now = db.optimize_counts[outcome]
-        _state["optimize"][outcome] = now
-        add(SYS, f"optimize_{outcome}", max(now - was, 0))
 
 
 async def run(program: str, folder: Path | None, *, ticks: int | None = None,
@@ -1104,7 +1039,7 @@ def flush(final: bool = False, *, began: datetime | None = None, ended: datetime
             timespec="minutes").replace("+00:00", "Z"), "local": start.astimezone().isoformat(timespec="minutes"),
             "final": final}
         written = 0
-        scopes = {k[0] for k in gained if not k[0].startswith(("turn:", "read:")) and k[0] != SYS} | set(moved)
+        scopes = {k[0] for k in gained if not k[0].startswith("turn:") and k[0] != SYS} | set(moved)
         for function in sorted(scopes):
             row = moved.get(function, {"w": 0.0, "c": 0.0, "spans": 0, "cats": {}})
             say("fn.window", {"function": function, **head, **_fn_fields(function, gained, peaks, row)})
@@ -1116,10 +1051,6 @@ def flush(final: bool = False, *, began: datetime | None = None, ended: datetime
         turns = _turn_fields(gained, peaks)
         if turns:
             say("turn.window", {**head, **turns})
-            written += 1
-        reads = _read_fields(gained, peaks)
-        if reads:
-            say("read.window", {**head, **reads})
             written += 1
         windows.flush_all()  # debug mode's measuring lines for the same window; each writes only what it saw
         _g.clear()
@@ -1203,10 +1134,7 @@ def _sys_fields(gained: dict, peaks: dict) -> dict[str, object]:
     stall = _state.get("stall")
     if stall:
         out["stall_s_max"], out["stall_at"] = round(stall[0], 2), stall[1]
-        if _state.get("stall_faults") is not None:
-            out["stall_faults"] = _state["stall_faults"]
         _state["stall"] = None
-        _state["stall_faults"] = None
     return out
 
 
@@ -1220,18 +1148,6 @@ def _turn_fields(gained: dict, peaks: dict) -> dict[str, object]:
         scope = f"turn:{place}"
         out[f"p{i}"] = (f"{_short_place(place)}:{int(gained.get((scope, 'n'), 0))}:{round(held, 2)}:"
                         f"{round(gained.get((scope, 'wait'), 0.0), 2)}:{round(gained.get((scope, 'stmt'), 0.0), 2)}:"
-                        f"{round(peaks.get((scope, 'max'), 0.0), 2)}")
-    return out
-
-
-def _read_fields(gained: dict, peaks: dict) -> dict[str, object]:
-    """The slow readers' places, longest total first: `place:count:seconds held:longest` (places and numbers only)."""
-    places = {scope[5:]: gained.get((scope, "held"), 0.0) for (scope, metric) in gained
-              if scope.startswith("read:") and metric == "n"}
-    out: dict[str, object] = {}
-    for i, (place, held) in enumerate(sorted(places.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_PLACES], start=1):
-        scope = f"read:{place}"
-        out[f"r{i}"] = (f"{_short_place(place)}:{int(gained.get((scope, 'n'), 0))}:{round(held, 2)}:"
                         f"{round(peaks.get((scope, 'max'), 0.0), 2)}")
     return out
 
@@ -1410,7 +1326,6 @@ def reset() -> None:
     _c.clear()
     _hosts.clear()
     _places.clear()
-    _read_places.clear()
     _max.clear()
     _g.clear()
     _gat.clear()
@@ -1418,6 +1333,6 @@ def reset() -> None:
     _last_clock.clear()
     _last_flush["at"] = None
     _state.update(cmd={}, last_tree={}, last_self=None, last_machine=None, stall_at=-1e9, stall=None, page_window=None,
-                  outside_top=None, optimize={}, stall_faults=None,
+                  outside_top=None,
                   program=None)
     clock.reset()

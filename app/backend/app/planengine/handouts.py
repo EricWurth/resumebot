@@ -28,7 +28,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.process_steps import step_spec
 from app.agents.security import scrub
 from app.harness import instructions as files
-from app.jobsearch import off_turn
 from app.jobsearch.work import instruction_files, queue
 from app.models.agent import AgentConnection
 from app.models.handout import TaskHandout
@@ -108,30 +107,31 @@ async def changed_since(session: AsyncSession, owner: str, kept: list[dict]) -> 
     return out
 
 
-async def _stale_ids(session: AsyncSession, owner: str, step: str | None) -> list[uuid.UUID]:
-    """The ids of the rows a new one pushes out of the kept ones, chosen on a reader so the writer's turn only
-    deletes them by id. The new row is not yet there, so one fewer than the limit is kept of the rest."""
+async def _prune(session: AsyncSession, owner: str, step: str | None) -> None:
     scopes = [(TaskHandout.owner == owner, KEEP_PER_OWNER)]
     if step:
         scopes.append(((TaskHandout.owner == owner) & (TaskHandout.step == step), KEEP_PER_STEP))
-    ids: set[uuid.UUID] = set()
     for where, keep in scopes:
-        ids.update((await session.scalars(
+        older = (
             select(TaskHandout.id).where(where).order_by(TaskHandout.sent_at.desc(), TaskHandout.id.desc())
-            .offset(max(keep - 1, 0))
-        )).all())
-    return list(ids)
+            .offset(keep)
+        )
+        with queue.exempt("the record of what was handed out is kept for the screen only: no loop reads it"):
+            await session.execute(delete(TaskHandout).where(TaskHandout.id.in_(older)))
 
 
 async def _record(
     session: AsyncSession, owner: str, run_id: uuid.UUID | None, title: str, payload: dict, process: str,
     step: str | None, via: str, connection: AgentConnection | None, now: datetime,
     plan_task_id: uuid.UUID | None = None, spec: dict | None = None,
-    again_id: uuid.UUID | None = None, stale: list[uuid.UUID] | None = None,
 ) -> TaskHandout:
     clean = clean_payload(payload)
     sha = payload_sha(clean)
-    again = await session.get(TaskHandout, again_id) if again_id is not None else None
+    whose = TaskHandout.task_id == run_id if run_id is not None else TaskHandout.plan_task_id == plan_task_id
+    again = await session.scalar(
+        select(TaskHandout).where(whose, TaskHandout.payload_sha == sha)
+        .order_by(TaskHandout.sent_at.desc()).limit(1)
+    )
     if again is not None:
         again.sent_at = now  # the same task, the same words: only the time moves
         await session.flush()
@@ -145,9 +145,7 @@ async def _record(
     )
     session.add(row)
     await session.flush()
-    if stale:
-        with queue.exempt("the record of what was handed out is kept for the screen only: no loop reads it"):
-            await session.execute(delete(TaskHandout).where(TaskHandout.id.in_(stale)))
+    await _prune(session, owner, step)
     return row
 
 
@@ -165,18 +163,10 @@ async def record(
             raise ValueError(f"unknown hand-out path {via!r}")
         if run_id is None and plan_task_id is None:
             raise ValueError("a hand-out is for a search run or a site project's task")
-        sha = payload_sha(clean_payload(payload))
-        whose = TaskHandout.task_id == run_id if run_id is not None else TaskHandout.plan_task_id == plan_task_id
-        async with off_turn.reading(session) as reader:  # no writer's turn for the looks: the turn is for writing
-            again_id = await reader.scalar(
-                select(TaskHandout.id).where(whose, TaskHandout.payload_sha == sha)
-                .order_by(TaskHandout.sent_at.desc()).limit(1)
-            )
-            stale = [] if again_id is not None else await _stale_ids(reader, owner, step)
         async with session.begin_nested():
             return await _record(
                 session, owner, run_id, title, payload, process, step, via, connection, now or datetime.now(UTC),
-                plan_task_id, spec, again_id, stale,
+                plan_task_id, spec,
             )
     except Exception:  # a copy that can't be kept must not stop the hand-out
         log.warning("couldn't keep a copy of the hand-out for %s", run_id or plan_task_id, exc_info=True)

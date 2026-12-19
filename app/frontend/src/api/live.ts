@@ -9,7 +9,7 @@ import type { LiveEvents } from "./types/pipeline";
 export const LIVE_PATH = "/api/v1/live";
 
 /** The messages a stream can ask for by name; `hello` and `resync` always come. */
-export type LiveTopic = Exclude<keyof LiveEvents, "hello" | "resync">;
+export type LiveTopic = "changed" | "role" | "counts" | "packet" | "summary" | "task" | "notification" | "employer" | "profile_version" | "site";
 
 export type LiveHandler = <K extends keyof LiveEvents>(event: K, data: LiveEvents[K]) => void;
 
@@ -20,12 +20,9 @@ export interface LiveConnection {
 /** What opens a stream: the browser's EventSource by default, a fake one in tests. */
 export type EventSourceFactory = (url: string) => EventSource;
 
-// Written as a record so that an event added to `LiveEvents` and left out here does not compile.
-const EVENT_NAMES: Record<keyof LiveEvents, true> = {
-  hello: true, changed: true, role: true, counts: true, packet: true, summary: true, task: true, notification: true,
-  employer: true, profile_version: true, site: true, resync: true,
-};
-const EVENTS = Object.keys(EVENT_NAMES) as (keyof LiveEvents)[];
+const EVENTS: (keyof LiveEvents)[] = [
+  "hello", "changed", "role", "counts", "packet", "summary", "task", "notification", "employer", "profile_version", "site", "resync",
+];
 
 /** The stream's address for these topics (every topic when none are named). */
 export function liveUrl(topics?: readonly LiveTopic[]): string {

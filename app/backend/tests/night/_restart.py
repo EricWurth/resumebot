@@ -136,7 +136,6 @@ RESTART: dict[str, str] = {
     _W + "resources:_max": "resource peaks",
     _W + "resources:_hosts": "resource hosts",
     _W + "resources:_places": "resource places",
-    _W + "resources:_read_places": "the places of slow readers (debug mode only)",
     _W + "resources:_installed": "resource hooks installed",
     _W + "resources:_g": "resource gauges",
     _W + "resources:_gat": "resource gauge times",

@@ -135,15 +135,6 @@ async def test_a_way_of_working_the_posting_labels_fails_the_work_location_gate(
     assert "Work type: On-site" in line.detail and "Location: Riverton, OH" in line.detail
 
 
-async def test_one_town_under_a_label_does_not_stop_a_role_whose_listing_counts_more_places(js):
-    text = ONSITE_ELSEWHERE.replace("Location: Riverton, OH", "Location\nRiverton, OH\n")
-    assert text != ONSITE_ELSEWHERE
-    ids = await world(("Fabrikam", text, {"location": "3 Locations"}), ("Initech", text, {"location": "United States"}))
-    outcome, role = await read(ids["Fabrikam"])
-    assert outcome.state == gate_facts.CLEAR and role.location == "3 Locations"
-    assert (await read(ids["Initech"]))[0].state == gate_facts.STOPPED  # no count: the one town is the place
-
-
 async def test_a_place_that_fails_every_way_of_working_is_a_fail_against_the_owners_place_rules(js):
     """The owner, 2026-10-23: a place abroad with no way of working fails remote (their country only), hybrid and in
     person (their towns only) alike, so no missing fact can rescue it: it is a fail, not an unknown."""
@@ -549,7 +540,7 @@ async def test_a_fact_on_a_quote_of_the_posting_is_kept_and_the_gates_decide_on_
         assert "Read by a short Haiku read" in (await trail_of(ids["Initech"], "gate_facts_stopped"))[0].detail
 
 
-async def test_a_place_read_with_no_stated_way_on_a_posting_not_read_whole_never_fails_a_role(js, haiku_on):
+async def test_a_place_read_with_no_stated_way_of_working_never_fails_a_role(js, haiku_on):
     quote = "This role is based out of our Riverton office."
     ids = await world(("Fabrikam", UNCLEAR.replace("This is an on-site role for the whole team.", quote),
                        {"location": "Not stated"}))

@@ -303,47 +303,40 @@ async def test_a_read_roles_sonnet_fit_is_its_score_and_outranks_a_higher_rank(j
         "the read's 95 beats the rank of 90; the other read role is on deck")
 
 
-async def test_a_role_go_opened_stays_in_ready_but_holds_no_seat_so_the_best_others_fill_all_n(js):
-    """Accuracy plan, 2026-12-12 (the owner's go): a role Launch opened stays in Ready to Launch until it is applied or
-    closes, but no longer holds one of its N seats (this replaces the owner's 2026-11-21 ruling that kept it seated)."""
+async def test_a_role_go_opened_keeps_its_place_in_ready_and_counts_toward_n(js):
     await _world(
         2, _role("opened", stages.READY_TO_LAUNCH, go_opened_at=datetime.now(UTC), **counted()),
         _role("a", stages.SECOND_IMPRESSION, **counted(), **_fit(90)),
-        _role("b", stages.SECOND_IMPRESSION, **counted(), **_fit(80)),
-        _role("c", stages.SECOND_IMPRESSION, **counted(), **_fit(70)), ranks={"opened": 1})
+        _role("b", stages.SECOND_IMPRESSION, **counted(), **_fit(80)), ranks={"opened": 1})
     async with db.session_factory()() as session:
         await _balance(session)
         await session.commit()
     assert await _statuses() == {"opened": stages.READY_TO_LAUNCH, "a": stages.READY_TO_LAUNCH,
-                                 "b": stages.READY_TO_LAUNCH, "c": stages.SECOND_IMPRESSION}, (
-        "the opened role stays, and the two seats go to the best two others")
-    async with db.session_factory()() as session:
-        assert await _balance(session) == 0, "settled"
+                                 "b": stages.SECOND_IMPRESSION}, "the opened role is not pushed out by better ones"
 
 
-async def test_roles_go_opened_hold_no_ready_seat_so_applying_one_changes_nothing_for_the_others(js):
-    """Accuracy plan, 2026-12-12 (replaces PRD 24.20's opened roles filling the seats): N opened roles that are not
-    Applied hold no seat, so the best others fill all N; marking one Applied leaves the others where they are."""
+async def test_roles_go_opened_hold_every_ready_seat_until_one_is_applied_then_the_best_on_deck_moves_up(js):
+    """PRD 24.20: N opened roles that are not Applied fill the N seats, so no unopened role moves up; marking one
+    Applied (the owner's move, the same path the mail sync's confirmation takes) frees one seat for the best on deck."""
     opened = {"go_opened_at": datetime.now(UTC)}
     ids = await _world(
         2, _role("o1", stages.READY_TO_LAUNCH, **opened, **counted()),
         _role("o2", stages.READY_TO_LAUNCH, **opened, **counted()),
         _role("a", stages.SECOND_IMPRESSION, **counted(), **_fit(90)),
-        _role("b", stages.SECOND_IMPRESSION, **counted(), **_fit(80)),
-        _role("c", stages.SECOND_IMPRESSION, **counted(), **_fit(70)), ranks={"o1": 1, "o2": 1})
+        _role("b", stages.SECOND_IMPRESSION, **counted(), **_fit(80)), ranks={"o1": 1, "o2": 1})
     async with db.session_factory()() as session:
         await _balance(session)
         await session.commit()
     assert await _statuses() == {"o1": stages.READY_TO_LAUNCH, "o2": stages.READY_TO_LAUNCH,
-                                 "a": stages.READY_TO_LAUNCH, "b": stages.READY_TO_LAUNCH,
-                                 "c": stages.SECOND_IMPRESSION}, "the opened roles hold no seat: a and b take both"
+                                 "a": stages.SECOND_IMPRESSION, "b": stages.SECOND_IMPRESSION}, (
+        "opened roles fill both seats, so nothing moves up")
     async with db.session_factory()() as session:
         await board.move(session, OWNER, ids["o1"], stages.APPLIED)
         await _balance(session)
         await session.commit()
     assert await _statuses() == {"o1": stages.APPLIED, "o2": stages.READY_TO_LAUNCH,
-                                 "a": stages.READY_TO_LAUNCH, "b": stages.READY_TO_LAUNCH,
-                                 "c": stages.SECOND_IMPRESSION}, "no seat was freed, so nothing moves up"
+                                 "a": stages.READY_TO_LAUNCH, "b": stages.SECOND_IMPRESSION}, (
+        "one seat freed: the best role on deck moves up, the next waits")
 
 
 async def test_a_role_at_an_employer_applied_to_within_the_gap_takes_no_deck_or_ready_place(js):
@@ -584,8 +577,7 @@ def test_the_owners_golden_hours_and_bonus_decide_the_first_hours_boost():
     rules = pipeline.QueueRules(golden_hours=24, golden_bonus=7)
     assert pipeline.points(today, 50, None, False, TODAY, now, rules=rules) == 57
     assert pipeline.points(yesterday, 50, None, False, TODAY, now, rules=rules) == 50, "24 hours old is not under 24"
-    assert pipeline.points(yesterday, 50, None, False, TODAY, now) == 63, (
-        "the default: 72 hours, 20 points at the start, 13 of them a day in (the bonus fades)")
+    assert pipeline.points(yesterday, 50, None, False, TODAY, now) == 70, "the default: 72 hours, 20 points"
     off = pipeline.QueueRules(golden_hours=0)
     assert pipeline.points(today, 50, None, False, TODAY, now, rules=off) == 50, "no hours: no boost"
 
@@ -980,10 +972,10 @@ async def test_the_roles_move_on_by_code_at_any_hour_and_only_model_work_waits_f
 
 
 
-async def test_an_opened_ready_role_holds_no_seat_and_a_stale_deck_role_does_not_swap_in_for_a_fresher_one(js):
-    """Seen live on 1.137.1: Ready held fits 25, 33 and 37, Second Impression held 44 and 38. The low Ready role was
-    opened by Go; since the accuracy plan (2026-12-12) it stays in Ready but holds no seat, so the three seats go to the
-    best others: the 41, the 42 and the 38 (the 44 was posted in 2024, so its score is 44 less the stale penalty)."""
+async def test_opened_ready_roles_and_a_stale_deck_role_explain_why_a_higher_fit_does_not_swap_in(js):
+    """Seen live on 1.137.1: Ready held fits 25, 33 and 37, Second Impression held 44 and 38. The low Ready roles were
+    opened by Go (they keep their place); the 44 was posted in 2024, so its score is 44 less the stale penalty, and the
+    38 does not beat the weakest unopened Ready role (41)."""
     stale = {"posted": date(2024, 10, 11), "found": TODAY}
     await _world(
         3, _role("opened25", stages.READY_TO_LAUNCH, go_opened_at=datetime.now(UTC), **counted(), **_fit(25)),
@@ -996,7 +988,7 @@ async def test_an_opened_ready_role_holds_no_seat_and_a_stale_deck_role_does_not
         await session.commit()
     assert await _statuses() == {
         "opened25": stages.READY_TO_LAUNCH, "ready41": stages.READY_TO_LAUNCH, "ready42": stages.READY_TO_LAUNCH,
-        "old44": stages.SECOND_IMPRESSION, "deck38": stages.READY_TO_LAUNCH}
+        "old44": stages.SECOND_IMPRESSION, "deck38": stages.SECOND_IMPRESSION}
 
 
 # --- the queue holds no transaction while it decides ---------------------------------------------------------------
@@ -1174,9 +1166,8 @@ async def test_an_unread_ready_role_the_owner_placed_or_launch_opened_leaves_and
     async with db.session_factory()() as session:
         await pipeline.run(session, OWNER)
         await session.commit()
-    assert await _statuses() == {"opened": _READY, "hand": _READY, "kept": _READY}, (
-        "back once read: Launch's opened roles hold no seat (accuracy plan, 2026-12-12), so both read roles take the "
-        "two seats, the weak one too, and the opened `kept` stays beside them")
+    assert await _statuses() == {"opened": _READY, "hand": _SECOND, "kept": _READY}, (
+        "back once read, for the one that still ranks")
 
 
 async def test_a_role_asked_for_in_ready_before_its_read_takes_its_place_once_it_is_read_and_holds_it(js):
@@ -1894,107 +1885,3 @@ async def test_a_role_with_no_copy_and_no_raw_copy_takes_no_writer_batch_in_sett
         await lifecycle.settle(session, OWNER, set())
         await session.commit()
     assert batches == [], "no raw copy to make a copy from: no batch, no writer's turn"
-
-
-# --- the first hours' bonus fades (accuracy plan, the owner's go, 2026-12-12) --------------------------------------
-
-
-def test_the_first_hours_bonus_fades_linearly_to_nothing_over_the_golden_hours():
-    now = datetime.now(UTC)
-    bonus = {days: pipeline.first_hours_bonus(_aged("a", days), 70, None, False, TODAY, now) for days in range(5)}
-    assert bonus == {0: 20, 1: 13, 2: 7, 3: 0, 4: 0}, "full at the start, a third less a day, none at 72 hours"
-    shorter = pipeline.QueueRules(golden_hours=48, golden_bonus=20)
-    assert [pipeline.first_hours_bonus(_aged("a", d), 70, None, False, TODAY, now, rules=shorter)
-            for d in range(3)] == [20, 10, 0], "the window is the owner's setting"
-    assert pipeline.first_hours_bonus(_aged("a", 1), 0, None, False, TODAY, now) == 0, "a rank of 0 is still not lifted"
-    assert pipeline.points(_aged("a", 1), 50, None, False, TODAY, now) == 63, "the number holds the faded bonus"
-    assert pipeline.shown(_aged("a", 2), 50, None, False, TODAY, now) == 57
-
-
-# --- the explore quota (accuracy plan Q10) -------------------------------------------------------------------------
-
-
-async def _explore_world(*, started: int, low: int = 12, rank: int = 30) -> None:
-    """A full deck (the bar is 70), `low` sourced unread roles far under it, and `started` analyses begun today."""
-    now = datetime.now(UTC)
-    roles = [_role("top", _READY, **counted(), **_fit(90)), _role("deck", _SECOND, **counted(), **_fit(70))]
-    roles += [_role(f"low{n}", _FIRST, sourced_at=now) for n in range(low)]
-    roles += [_role(f"done{n}", stages.GATED_OUT, analysis_asked_at=now) for n in range(started)]
-    await _world(None, *roles, ranks={f"low{n}": rank for n in range(low)}, second_impression_size=1,
-                 ready_to_launch_size=1)
-
-
-async def _explored() -> set[str]:
-    async with db.session_factory()() as session:
-        by_id = {r.id: r.slug for r in await session.scalars(select(Opportunity))}
-        events = await session.scalars(select(TrailEvent.link_id).where(TrailEvent.event == "explore_read"))
-        return {by_id[i] for i in events}
-
-
-async def test_a_small_share_of_the_days_analysis_starts_goes_to_roles_below_the_read_line_and_each_is_logged(js):
-    await _explore_world(started=40)
-    async with db.session_factory()() as session:
-        await _balance(session)
-        await session.commit()
-    explored = await _explored()
-    assert len(explored) == 2, "5% of 40 starts, never more"
-    assert explored <= {f"low{n}" for n in range(12)} and await _marked() == explored
-    async with db.session_factory()() as session:
-        rows = await session.scalars(select(Opportunity).where(Opportunity.slug.in_(explored)))
-        assert all((r.analysis or {}).get("explore") is True for r in rows), "tagged on the role"
-        assert await _balance(session) == 0, "settled: the same two on the next run, none added, none logged twice"
-        await session.commit()
-    assert await _explored() == explored and await _marked() == explored
-
-
-async def test_explore_draws_only_roles_ranked_25_or_more_and_saves_no_share_up(js):
-    """Old: any rank was drawn. New: a First Impression rank under the floor (`EXPLORE_FLOOR`, 25) is never drawn."""
-    await _explore_world(started=40, rank=24)
-    async with db.session_factory()() as session:
-        await _balance(session)
-        await session.commit()
-    assert await _explored() == set() and await _marked() == set()
-
-
-async def test_explore_draws_a_role_ranked_exactly_at_the_floor(js):
-    await _explore_world(started=40, rank=25)
-    async with db.session_factory()() as session:
-        await _balance(session)
-        await session.commit()
-    assert len(await _explored()) == 2
-
-
-async def test_no_role_below_the_read_line_is_read_to_explore_before_the_day_has_started_analyses(js):
-    await _explore_world(started=0)
-    async with db.session_factory()() as session:
-        await _balance(session)
-        await session.commit()
-    assert await _explored() == set() and await _marked() == set()
-
-
-async def test_a_role_without_posting_to_read_is_never_drawn_to_explore(js):
-    now = datetime.now(UTC)
-    roles = [_role("top", _READY, **counted(), **_fit(90)), _role("deck", _SECOND, **counted(), **_fit(70)),
-             _role("unsourced", _FIRST, sourced_at=None), _role("only", _FIRST, sourced_at=now)]
-    roles += [_role(f"done{n}", stages.GATED_OUT, analysis_asked_at=now) for n in range(60)]
-    await _world(None, *roles, ranks={"unsourced": 30, "only": 30}, second_impression_size=1, ready_to_launch_size=1)
-    async with db.session_factory()() as session:
-        await _balance(session)
-        await session.commit()
-    assert await _explored() == {"only"}
-
-
-async def test_a_ready_role_whose_read_measured_nothing_goes_back_with_words_that_say_so(js):
-    """Old: "it has no Second Impression that graded its posting", although it has one. New: the line says the read
-    found nothing measurable in its duties or requirements (the accuracy plan go, 2026-12-12)."""
-    nothing = counted(required=[{"item": "x", "class": "N", "why": "y"}])
-    await _world(None, _role("empty", _READY, **nothing, **_fit(95)), second_impression_size=3, ready_to_launch_size=1)
-    async with db.session_factory()() as session:
-        await pipeline.run(session, OWNER)
-        await session.commit()
-    assert await _statuses() == {"empty": _SECOND}
-    async with db.session_factory()() as session:
-        sentence = await session.scalar(select(TrailEvent.sentence).where(
-            TrailEvent.event.in_(("off_deck", "back_on_deck", "left_ready_unread"))))
-    assert "nothing measurable in its duties or requirements" in sentence, sentence
-    assert "graded nothing" not in sentence and "graded its posting" not in sentence

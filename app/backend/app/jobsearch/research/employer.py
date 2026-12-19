@@ -59,6 +59,7 @@ from app.jobsearch.employers.core import EmployerError
 from app.jobsearch.fetch import polite, robots_kept
 from app.jobsearch.missions.record import RESEARCH
 from app.jobsearch.models import Employer, Opportunity
+from app.jobsearch.profile import schema
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.schema import Profile
 from app.jobsearch.profile.scoring import Group
@@ -104,8 +105,7 @@ SOURCE_CHARS = analysis.SOURCE_CHARS
 #: `local` itself, from the offices).
 FACT_FIELDS = {"years_since_founded": "founded", "employees": "employees", "size_band": "employees",
                "ownership": "ownership",
-               "ai_native": "ai_native", "industry": "industry and sectors", "own_industry": "industry",
-               "local": "headquarters and offices",
+               "ai_native": "ai_native", "industry": "industry and sectors", "local": "headquarters and offices",
                "work_style": None, "years_since_layoff": None, "layoffs_in_2_years": None}
 NOTHING = "No employer is waiting for research. Stop here."
 
@@ -117,6 +117,11 @@ class ResearchError(DomainError):
 # --- which employers, and in what order (36.1) ----------------------------------------------------------------------
 
 
+#: The statuses a role may hold that make its employer worth researching (the owner, 2026-10-21: no research on roles
+#: that score low): on deck, Ready to Launch, Applied and Active Discussion. Which of them count is the owner's (Agent
+#: Settings, `Settings.research_stages`, all of them until they untick one); an employer with a role in none of those is
+#: not researched.
+WORTH_RESEARCH = schema.RESEARCH_STAGES
 #: Set on the research of an employer queued because a role of it went on deck: it is handed out at any hour, and the
 #: deck's read of that role waits for it a short while (`EMPLOYER_WAIT`).
 FOR_DECK = "for_deck"

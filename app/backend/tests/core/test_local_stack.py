@@ -5,7 +5,6 @@ not in the backend's image (only app/backend is), so these skip there. Everythin
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1230,7 +1229,7 @@ def test_a_stop_waits_at_least_as_long_as_the_lanes_grace_and_two_minutes(stack)
 
 
 def test_a_step_that_fails_names_itself_and_says_it_is_safe_to_repeat(stack, monkeypatch):
-    monkeypatch.setattr(stack.subprocess, "Popen", lambda *a, **k: SimpleNamespace(wait=lambda: 7))
+    monkeypatch.setattr(stack.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=7))
     with pytest.raises(stack.Stop) as failed:
         stack.run_step(["pip", "install"], label="installing the app's packages")
     text = str(failed.value)
@@ -1239,15 +1238,15 @@ def test_a_step_that_fails_names_itself_and_says_it_is_safe_to_repeat(stack, mon
     def cannot(*a, **k):
         raise FileNotFoundError(2, "The system cannot find the file specified")
 
-    monkeypatch.setattr(stack.subprocess, "Popen", cannot)
+    monkeypatch.setattr(stack.subprocess, "run", cannot)
     with pytest.raises(stack.Stop, match="could not start .*safe to repeat"):
         stack.run_step(["nothing"], label="a step")
 
 
 def test_a_step_runs_in_a_clean_environment_unless_given_one(stack, monkeypatch):
     seen = []
-    monkeypatch.setattr(stack.subprocess, "Popen",
-                        lambda command, **kw: seen.append(kw["env"]) or SimpleNamespace(wait=lambda: 0))
+    monkeypatch.setattr(stack.subprocess, "run",
+                        lambda command, **kw: seen.append(kw["env"]) or SimpleNamespace(returncode=0))
     for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PIP_INDEX_URL", "NODE_ENV"):
         monkeypatch.setenv(name, "x")
     monkeypatch.setenv("KEPT", "yes")
@@ -1272,18 +1271,6 @@ def test_node_is_found_by_the_registrys_path_and_its_installers_folders_when_the
     assert Path(stack.find_program("node")).name == "node.exe"
     assert Path(stack.find_program("npm")).name == "npm.cmd", "the folder Node's installer uses"
     assert stack.find_program("nothing-here") is None
-
-
-def test_a_uv_and_a_node_the_install_unpacked_are_found_in_their_programs_folders(stack, monkeypatch, tmp_path):
-    for folder, program in (("uv", "uv.exe"), ("nodejs", "node.exe")):
-        (tmp_path / "Programs" / folder).mkdir(parents=True)
-        (tmp_path / "Programs" / folder / program).write_text("", encoding="utf-8")
-    monkeypatch.setattr(stack, "WINDOWS", True)
-    monkeypatch.setattr(stack.shutil, "which", lambda name, path=None: _which(name, path))
-    monkeypatch.setattr(stack, "registry_paths", lambda: [])
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    assert Path(stack.find_program("uv")).parent.name == "uv"
-    assert Path(stack.find_program("node")).parent.name == "nodejs"
 
 
 def _which(name, path=None):
@@ -1729,7 +1716,7 @@ def test_a_camoufox_fetch_that_fails_falls_back_to_firefox_and_a_good_build_inst
         if "camoufox" in command:
             raise stack.Stop("the fetch failed")
 
-    stack.ensure_camoufox_build(cfg, probe=lambda command: None, run=run, sleep=lambda seconds: None)
+    stack.ensure_camoufox_build(cfg, probe=lambda command: None, run=run)
     assert ran[-1] == ["python", "-m", "playwright", "install", "firefox"]
     assert any("Firefox" in line and "fetch failed" in line for line in said), "the reason is in the one line"
     ran.clear()
@@ -1750,45 +1737,11 @@ def test_the_page_browser_pins_are_the_ones_the_install_docs_name(stack):
     backend = Path(__file__).resolve().parents[2]
     assert '"camoufox==0.5.9"' in (backend / "pyproject.toml").read_text(encoding="utf-8")
     assert "\ncamoufox==0.5.9 " in (backend / "requirements.lock").read_text(encoding="utf-8")
-    # The driver is pinned beside it, and the lock holds the same version (package, driver and build move together).
-    assert '"playwright==1.62.0"' in (backend / "pyproject.toml").read_text(encoding="utf-8")
-    for lock in ("requirements.lock", "requirements-dev.lock"):
-        assert "\nplaywright==1.62.0 " in (backend / lock).read_text(encoding="utf-8")
     install = backend.parents[1] / "docs" / "install.md"
     if install.exists():  # the docs are not in the backend's image
         text = install.read_text(encoding="utf-8")
         assert build in text and "`camoufox` 0.5.9" in text
         assert all(pinned in text for pinned in stack.CAMOUFOX_SHA256_BY_SYSTEM.values())
-
-
-def test_the_settings_file_reads_a_bom_and_a_comment_after_a_value_as_the_four_other_readers_do(stack, tmp_path):
-    """Five readers of the data folder's .env; this is the one they are all held to (the same text is in each one's
-    own test file): a byte order mark, a comment after a quoted value, a comment after a plain one, `export`."""
-    text = "\ufeffA=1\nB=\"v\" # c\nC=v # c\nexport D='x y' #z\nE=\"a # b\"\nF=\"a # b\" # c\n"
-    (tmp_path / ".env").write_bytes(text.encode("utf-8"))
-    assert stack.read_env(tmp_path / ".env") == {"A": "1", "B": "v", "C": "v", "D": "x y", "E": "a # b", "F": "a # b"}
-
-
-def _install_module():
-    spec = importlib.util.spec_from_file_location("install_under_test_for_floor", STACK.with_name("install.py"))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize("version", [(20, 19, 0), (22, 11, 0), (22, 12, 0), (24, 0, 0)])
-def test_the_node_floor_whatever_install_and_the_doctor_accept_the_launcher_accepts_and_the_two_agree(stack, version):
-    """Four places decided the Node floor and no two agreed: the launcher (20.19+, 22.12+, 23+), the install script and
-    the doctor (any 22, so 22.4 passed and the page's build then failed)."""
-    from app import setup_cli
-
-    install = _install_module()
-    installs, doctor, launcher = (install.node_is_new_enough(version), setup_cli.node_is_new_enough(version),
-                                  stack.node_is_new_enough(version))
-    assert installs == doctor, "the install script and the doctor agree"
-    assert launcher or not installs, "nothing the install accepts is refused when the launcher starts"
-    assert installs is (version >= (22, 12, 0))
 
 
 def test_a_child_is_asked_to_finish_once_and_a_second_ask_sends_nothing(stack, monkeypatch, tmp_path):
@@ -1801,84 +1754,6 @@ def test_a_child_is_asked_to_finish_once_and_a_second_ask_sends_nothing(stack, m
     child.ask()
     assert child.finish(5) is True
     assert len(sent) == 1
-
-
-class _StuckProc:
-    """A launcher handle whose tree kill does nothing: it ends only when `kill` is called on it (or never, `immune`)."""
-
-    def __init__(self, immune: bool = False) -> None:
-        self.immune, self.killed, self.pid, self.dead = immune, 0, 4321, False
-
-    def poll(self):
-        return 0 if self.dead else None
-
-    def send_signal(self, _sig):
-        pass
-
-    def wait(self, timeout=None):
-        if self.dead:
-            return 0
-        raise subprocess.TimeoutExpired("x", timeout)
-
-    def kill(self):
-        self.killed += 1
-        self.dead = not self.immune
-
-
-def _stuck_child(stack, tmp_path, proc):
-    child = stack.Child("engine", ["x"], tmp_path, {}, None, tmp_path)
-    child.proc = proc
-    return child
-
-
-def test_a_program_whose_tree_kill_does_nothing_is_ended_by_the_fallback_and_the_failure_is_said(
-        stack, monkeypatch, tmp_path, capsys):
-    """2026-12-13, 14:02 to 14:12: the engine stopped answering, the supervisor 'ended' it six times and it was still
-    there each time (taskkill's answer was thrown away); it was down for ten minutes."""
-    monkeypatch.setattr(stack, "kill_tree", lambda pid: "taskkill exit 1: Access is denied.")
-    proc = _StuckProc()
-    child = _stuck_child(stack, tmp_path, proc)
-    assert child.finish(0) is False
-    assert proc.killed == 1 and not child.alive()
-    assert "Access is denied" in capsys.readouterr().out
-
-
-def test_a_program_that_cannot_be_ended_is_said_to_be_still_there_and_keeps_its_pid_file(
-        stack, monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(stack, "kill_tree", lambda pid: "")
-    child = _stuck_child(stack, tmp_path, _StuckProc(immune=True))
-    child.pidfile.write(4321)
-    assert child.finish(0) is False and child.alive()
-    assert "still there" in capsys.readouterr().out
-    assert child.pidfile.path.exists()
-
-
-def test_two_looks_at_the_same_stuck_program_write_one_snapshot(stack, monkeypatch, tmp_path):
-    cfg = _sqlite_config(stack, tmp_path)
-    monkeypatch.setattr(stack, "kill_tree", lambda pid: "")
-    taken = []
-    real = stack.db_snapshot
-    monkeypatch.setattr(stack, "db_snapshot", lambda *a, **k: taken.append(1) or real(*a, **k))
-    child = _stuck_child(stack, tmp_path, _StuckProc(immune=True))
-    watch = stack.Watch(every=1, fails=1, grace=0)
-    watch.restart(0)
-    assert [stack.watch_child(cfg, child, watch, "http://127.0.0.1:1", t, ask=lambda url: None) for t in (1, 2, 3)] \
-        == [True] * 3
-    assert len(taken) == 1
-
-
-def test_a_program_that_recovered_and_hangs_again_is_a_new_incident_with_its_own_snapshot(stack, monkeypatch, tmp_path):
-    cfg = _sqlite_config(stack, tmp_path)
-    monkeypatch.setattr(stack, "kill_tree", lambda pid: "")
-    taken = []
-    monkeypatch.setattr(stack, "db_snapshot", lambda *a, **k: taken.append(1))
-    child = _stuck_child(stack, tmp_path, _StuckProc(immune=True))
-    watch = stack.Watch(every=1, fails=1, grace=0)
-    watch.restart(0)
-    answers = iter([None, {"status": "ok"}, None])
-    assert [stack.watch_child(cfg, child, watch, "http://127.0.0.1:1", t, ask=lambda url: next(answers))
-            for t in (1, 2, 3)] == [True, False, True]
-    assert len(taken) == 2
 
 
 # --- a slow-starting program is not killed (found in the 2026-12-01 review: db-turn-01, -08, -10, -11) ---------------
@@ -1994,168 +1869,3 @@ def test_the_counter_address_reaches_the_engine_only_when_given_and_never_the_la
     assert stack.INFO_VARIABLE not in cfg.app_environment(False, cfg.egress_url), "an old shell's value never leaks"
     assert cfg.app_environment(False, cfg.egress_url, False, cfg.info_url)[stack.INFO_VARIABLE] == cfg.info_url
     assert stack.INFO_VARIABLE not in cfg.lanes_environment(cfg.egress_url, True)
-
-
-def test_a_camoufox_download_that_fails_is_tried_again_before_the_firefox_fallback(stack, monkeypatch, tmp_path):
-    """A download of 490 MB fails now and then; a second try often works (the 2026-12 install study)."""
-    said, cfg = _setup_on(stack, monkeypatch, "win32", "AMD64")
-    cfg.run = tmp_path / "run"
-    ran: list[list[str]] = []
-    waits: list[float] = []
-    failures = iter([True, True, False])  # two failed fetches, then one that works
-
-    def run(command, **kw):
-        ran.append(command)
-        if "camoufox" in command and next(failures):
-            raise stack.Stop("the fetch failed")
-
-    answers = iter([None, stack.CAMOUFOX_SHA256])
-    stack.ensure_camoufox_build(cfg, probe=lambda command: next(answers), run=run, sleep=waits.append)
-    assert [command[2] for command in ran] == ["camoufox"] * 3, "three fetches, no Firefox"
-    assert waits == [5.0, 15.0]
-    assert sum("trying again" in line for line in said) == 2
-    assert (cfg.run / stack.PAGE_BROWSER_FILE).read_text(encoding="utf-8") == "camoufox\n"
-
-
-def test_setup_records_the_browser_it_ended_on_and_why(stack, monkeypatch, tmp_path):
-    said, cfg = _setup_on(stack, monkeypatch, "win32", "AMD64")
-    cfg.run = tmp_path / "run"
-    marker = cfg.run / stack.PAGE_BROWSER_FILE
-
-    def broken(command, **kw):
-        if "camoufox" in command:
-            raise stack.Stop("the fetch failed")
-
-    stack.ensure_camoufox_build(cfg, probe=lambda command: None, run=broken, sleep=lambda seconds: None)
-    first, reason = marker.read_text(encoding="utf-8").splitlines()
-    assert first == "firefox" and "the Camoufox build could not be fetched after 3 tries" in reason
-    stack.ensure_camoufox_build(cfg, probe=lambda command: stack.CAMOUFOX_SHA256, run=broken)
-    assert marker.read_text(encoding="utf-8") == "camoufox\n"
-
-
-def test_the_browser_file_has_one_name_in_the_launcher_and_the_doctor(stack):
-    from app import setup_cli
-
-    assert stack.PAGE_BROWSER_FILE == setup_cli.PAGE_BROWSER_FILE
-
-
-def _packages_commands(stack, monkeypatch, tmp_path, uv):
-    """The two package commands one `make_environment` runs, with uv found at `uv` (None: not found)."""
-    cfg = _sqlite_config(stack, tmp_path, RESUMEBOT_VENV=str(tmp_path / "venv"))
-    cfg.secrets.mkdir(parents=True)
-    ran = _setup_recorder(stack, monkeypatch, [])
-    monkeypatch.setattr(stack, "venv_state", lambda c: ("ok", "3.51.3"))
-    monkeypatch.setattr(stack, "home_is_real", lambda c: True)
-    monkeypatch.setattr(stack, "ensure_wireproxy", lambda c: None)
-    monkeypatch.setattr(stack, "find_program", lambda name: uv if name == "uv" else None)
-    monkeypatch.setattr(stack, "run_step", lambda command, cwd=None, label="", env=None: ran.append(command))
-    stack.make_environment(cfg, dev=False, page=False)
-    return cfg, ran
-
-
-def test_the_locked_packages_install_with_uv_when_found_and_carry_their_hashes(stack, monkeypatch, tmp_path):
-    cfg, ran = _packages_commands(stack, monkeypatch, tmp_path, "the-uv")
-    locked, command = ran
-    for step in ran:
-        assert step[:3] == ["the-uv", "pip", "install"] and ["--python", str(cfg.python)] == step[3:5]
-        assert "--no-deps" in step and "-m" not in step
-    assert "--require-hashes" in locked and "--only-binary=:all:" in locked
-    assert locked[-2:] == ["-r", str(stack.BACKEND / "requirements.lock")]
-    assert command[-2:] == ["-e", str(stack.BACKEND)]
-
-
-def test_the_locked_packages_install_with_pip_when_uv_is_not_found(stack, monkeypatch, tmp_path):
-    cfg, ran = _packages_commands(stack, monkeypatch, tmp_path, None)
-    locked, command = ran
-    assert locked[:4] == [str(cfg.python), "-m", "pip", "install"] and command[:4] == locked[:4]
-    assert "--require-hashes" in locked and "--only-binary=:all:" in locked and "--no-deps" in locked
-    assert command[-2:] == ["-e", str(stack.BACKEND)]
-
-
-def test_the_page_is_built_beside_the_packages_and_the_browser_comes_after_the_packages(stack, monkeypatch, tmp_path):
-    cfg = _sqlite_config(stack, tmp_path, RESUMEBOT_VENV=str(tmp_path / "venv"))
-    order: list[str] = []
-    cfg.secrets.mkdir(parents=True)
-    _setup_recorder(stack, monkeypatch, [])
-    monkeypatch.setattr(stack, "venv_state", lambda c: ("ok", "3.51.3"))
-    monkeypatch.setattr(stack, "home_is_real", lambda c: True)
-    monkeypatch.setattr(stack, "ensure_wireproxy", lambda c: None)
-    monkeypatch.setattr(stack, "find_program", lambda name: None)
-    monkeypatch.setattr(stack, "run_step", lambda command, cwd=None, label="", env=None: order.append("packages"))
-    monkeypatch.setattr(stack, "build_page", lambda: order.append("page"))
-    monkeypatch.setattr(stack, "ensure_camoufox_build", lambda c: order.append("browser"))
-    stack.make_environment(cfg, dev=False, page=True)
-    assert "page" in order and order[-1] == "browser", order
-
-
-def test_when_one_side_fails_the_other_is_stopped_and_the_first_cause_is_shown(stack):
-    began = time.monotonic()
-
-    def slow():
-        stack.run_step([sys.executable, "-c", "import time; time.sleep(60)"], label="the slow step")
-
-    def broken():
-        while not stack._RUNNING:
-            time.sleep(0.01)
-        raise stack.Stop("the page build broke")
-
-    with pytest.raises(stack.Stop, match="the page build broke"):
-        stack.run_beside(slow, broken)
-    assert time.monotonic() - began < 30 and not stack._RUNNING
-
-
-def test_a_step_stopped_for_the_other_sides_failure_is_not_fetched_again(stack, monkeypatch, tmp_path):
-    said, cfg = _setup_on(stack, monkeypatch, "win32", "AMD64")
-    cfg.run = tmp_path / "run"
-    ran: list[list[str]] = []
-
-    def run(command, **kw):
-        ran.append(command)
-        raise stack.Cancelled("stopped")
-
-    with pytest.raises(stack.Cancelled):
-        stack.ensure_camoufox_build(cfg, probe=lambda command: None, run=run,
-                                    sleep=lambda seconds: pytest.fail("waited"))
-    assert len(ran) == 1
-
-
-def test_a_stop_clears_the_note_that_a_program_keeps_ending(stack, monkeypatch, tmp_path):
-    cfg = _sqlite_config(stack, tmp_path)
-    cfg.run.mkdir(parents=True)
-    (cfg.run / stack.ENDING_FILE).write_text("page", encoding="utf-8")
-    monkeypatch.setattr(stack, "say", lambda text: None)
-    assert stack.stop(cfg, wait=0) == 0
-    assert not (cfg.run / stack.ENDING_FILE).exists()
-
-
-def test_a_start_gives_up_at_once_when_a_program_keeps_ending_and_names_it_and_its_log(stack, monkeypatch, tmp_path):
-    cfg = _sqlite_config(stack, tmp_path)
-    monkeypatch.setattr(stack, "problems", lambda *args: [])
-    monkeypatch.setattr(stack, "health", lambda url: None)
-    monkeypatch.setattr(stack, "say", lambda text: None)
-    monkeypatch.setattr(stack.time, "sleep", lambda seconds: None)
-    (cfg.run).mkdir(parents=True, exist_ok=True)
-    (cfg.run / stack.ENDING_FILE).write_text("engine", encoding="utf-8")  # left by an earlier run
-    asked: list[int] = []
-
-    class Proc:
-        pid, returncode = 1, None
-
-        def poll(self):
-            return None
-
-    def popen(command, **kwargs):
-        return Proc()
-
-    def writes_on_the_third_ask(url):
-        asked.append(1)
-        if len(asked) == 3:
-            (cfg.run / stack.ENDING_FILE).write_text("engine", encoding="utf-8")
-
-    monkeypatch.setattr(stack, "health", writes_on_the_third_ask)
-    monkeypatch.setattr(stack.subprocess, "Popen", popen)
-    with pytest.raises(stack.Stop) as stopped:
-        stack.start(cfg, hold=False, wait=300)
-    said = str(stopped.value)
-    assert "engine keeps ending" in said and str(cfg.logs / "engine.log") in said
-    assert len(asked) < 20, "it did not wait out the 300 seconds"

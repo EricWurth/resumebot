@@ -15,7 +15,7 @@ from app.jobsearch import stages
 from app.jobsearch.fit import freshness, scoring
 from app.jobsearch.measures.pay_place import match_key
 from app.jobsearch.missions import search_run as run
-from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPosting, SearchRun
+from app.jobsearch.models import JobPosting, Opportunity, SearchRun
 from app.jobsearch.profile import schema as p
 from app.jobsearch.profile import scoring as ps
 from app.jobsearch.profile import views as pv
@@ -405,53 +405,3 @@ async def test_a_role_with_no_posting_in_the_index_is_told_by_its_date_alone(js,
     assert {c: (r["answer"], r["evidence"]) for c, r in rows.items()} == {
         "Fabrikam": ("met", "found today"), "Initech": ("not", "found 4 days ago"),
         "Hooli": ("not", "posted 6 days ago")}
-
-
-# --- a date the posting's own text labels as when it was posted -------------------------------------------------------
-
-
-async def _posted_day_with_text(text: str, first_seen: datetime, *, posted: date | None = None):
-    """The posted day of a role whose one posting holds `text` as its current cleansed copy."""
-    async with db.session_factory()() as session:
-        role = Opportunity(description=POSTING_WORDS, owner=OWNER, slug="t", company="Fabrikam", title="Programs Lead",
-                           origin="scout", match_key=match_key("Fabrikam", "Programs Lead"),
-                           status=stages.SECOND_IMPRESSION)
-        session.add(role)
-        await session.flush()
-        posting = _posting("Fabrikam", first_seen, role=role.id)
-        posting.posted = posted
-        raw = RawPosting(owner=OWNER, source_id=uuid.uuid4(), reader="scout", kind="item", ext_id="e",
-                         fetched_at=first_seen, body=b"x", body_sha256="0" * 64, body_bytes=1)
-        session.add_all([posting, raw])
-        await session.flush()
-        copy = CleansedPosting(owner=OWNER, raw_id=raw.id, cleaner_version=1, text_clean=text)
-        session.add(copy)
-        await session.flush()
-        posting.current_cleansed_id = copy.id
-        await session.flush()
-        return await freshness.posted_of(session, role)
-
-
-async def test_a_date_the_text_labels_date_counts_for_the_age_over_the_day_the_app_first_saw_it(js, monkeypatch):
-    pin_clock(monkeypatch, datetime(2026, 12, 11, 15, 0, tzinfo=UTC), "UTC")
-    got = await _posted_day_with_text("Programs Lead\nDate: Nov 25, 2026\nLocation: Remote\nWhat you will do",
-                                      datetime(2026, 11, 30, 15, 0, tzinfo=UTC))
-    assert got.day == date(2026, 11, 25) and got.basis == freshness.POSTED
-    assert got.days(date(2026, 12, 11)) == 16
-
-
-@pytest.mark.parametrize("text", [
-    "Start date: Nov 25, 2026", "Application deadline: Nov 25, 2026", "Closing date: Nov 25, 2026",
-    "Date: Dec 30, 2026", "Programs Lead\nWe will be at the fair. Date of the fair is Nov 25, 2026"],
-    ids=["start", "deadline", "closing", "future", "prose"])
-async def test_a_date_that_is_not_the_posted_date_is_not_taken(js, monkeypatch, text):
-    pin_clock(monkeypatch, datetime(2026, 12, 11, 15, 0, tzinfo=UTC), "UTC")
-    got = await _posted_day_with_text(text, datetime(2026, 11, 30, 15, 0, tzinfo=UTC))
-    assert got.day == date(2026, 11, 30) and got.basis == freshness.SEEN
-
-
-async def test_a_posting_that_has_a_structured_date_keeps_it_over_the_text(js, monkeypatch):
-    pin_clock(monkeypatch, datetime(2026, 12, 11, 15, 0, tzinfo=UTC), "UTC")
-    got = await _posted_day_with_text("Date: Nov 20, 2026", datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
-                                      posted=date(2026, 12, 1))
-    assert got.day == date(2026, 12, 1)

@@ -384,8 +384,6 @@ async def test_a_scheduled_scout_skipped_for_a_running_search_is_not_the_days_ru
     async def _no(*a, **k):
         return False
 
-    now = datetime(2026, 12, 8, 7, 5, tzinfo=UTC)
-    monkeypatch.setattr(missions, "utc_now", lambda: now)  # a run is stamped with it: the next hour is the same day's
     monkeypatch.setattr(scout_kind, "_nothing_to_search", _no)
     async with db.session_factory()() as session:
         await load_profile(session, OWNER)
@@ -398,6 +396,7 @@ async def test_a_scheduled_scout_skipped_for_a_running_search_is_not_the_days_ru
         scout.state = "on"
         session.add(SearchRun(owner=OWNER, status="open", started_by="manual"))
         await session.flush()
+        now = datetime(2026, 12, 8, 7, 5, tzinfo=UTC)
         run = await missions.start(session, OWNER, scout, "schedule", now=now)
         assert run is not None and run.outcome == "skipped" and "already running" in run.summary
         later = utc_now_after(run)

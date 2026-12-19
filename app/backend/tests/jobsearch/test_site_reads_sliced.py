@@ -1,6 +1,6 @@
 """A site read by its skill stores its board in slices, as the built-in boards' read does (docs/PRD.md 28.8; the
 SQLite port, round 4): the recipe's and the employer's writes are committed first and the board is then written a
-slice at a time, so no writer turn holds the whole board. Real
+slice at a time, so no writer turn holds the whole board. The rows written are the same as the whole store's. Real
 index code, a made-up job board behind a mock transport; no network."""
 
 import re
@@ -78,36 +78,40 @@ async def _wipe() -> None:
         await session.commit()
 
 
-async def test_a_sites_board_is_stored_in_slices_and_writes_the_same_rows_inside_a_savepoint_or_out(
-        js, transactions):
+async def test_a_sites_board_is_stored_in_slices_and_writes_the_rows_the_whole_store_writes(
+        js, monkeypatch, transactions):
     await _world()
+    # The whole store, as the code did before: the reference.
+    real = postings.store
 
-    async def stored() -> list[tuple[str, str, str]]:
-        async with db.session_factory()() as session:
-            rows = (await session.scalars(select(JobPosting))).all()
-            return sorted((p.ext_id, p.title, p.location) for p in rows)
+    async def whole(*args, **kwargs):
+        return await real(*args, **{**kwargs, "sliced": False})
 
-    expected = sorted((str(n), f"Programs Role {n}", "Remote") for n in range(COUNT))
+    monkeypatch.setattr(postings, "store", whole)
+    async with db.session_factory()() as session:
+        reference_counts = await _read(session)
+        await session.commit()
+    reference = await _snapshot()
+    assert len(reference["js_postings"]) == COUNT
+    monkeypatch.setattr(postings, "store", real)
 
-    # Inside a savepoint nothing is released: the board's rows are all written.
+    # Inside a savepoint nothing is released: the same rows.
+    await _wipe()
     async with db.session_factory()() as session:
         async with session.begin_nested():
             nested_counts = await _read(session)
         await session.commit()
-    assert await stored() == expected
-    assert nested_counts["new"] == COUNT
-    nested = await _snapshot()
-    assert len(nested["js_postings"]) == COUNT
+    assert await _snapshot() == reference
+    assert nested_counts == reference_counts
 
-    # Outside one the board is written in slices, each its own writer turn, and the rows are the same.
+    # Outside one the board is written in slices, each its own writer turn.
     await _wipe()
     async with db.session_factory()() as session:
         transactions.clear()
         counts = await _read(session)
         await session.commit()
-    assert await stored() == expected
-    assert await _snapshot() == nested
-    assert counts == nested_counts
+    assert await _snapshot() == reference
+    assert counts == reference_counts
     writers = [each for each in transactions.ended if Transactions.writes(each)]
     assert len(writers) >= COUNT // postings.SLICE_SEEN, "the board is saved a slice at a time"
     assert max(len(each) for each in writers) <= 12 * postings.SLICE_SEEN // 8, max(writers, key=len)

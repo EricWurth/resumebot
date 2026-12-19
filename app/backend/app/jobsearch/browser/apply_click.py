@@ -113,10 +113,12 @@ async def _press_in_camoufox(url: str) -> Landing:
         went = await driver.navigate(tab, url)
         # the listing is judged as `code._in_tab` judges any load: a bot check that stays is a refusal, one that cleared
         # by itself is none, and a page that has not drawn is waited for before it is asked for its Apply
-        status = int(went.settled_status or 0)
+        status = int(went.status or 0)
         if went.check == camoufox.STAYS:
             return Landing(False, status=status if status in (429, 999) else 403, check=True,
                            why="the listing showed a bot check")
+        if went.check == camoufox.CLEARED and status in (401, 403, 429):
+            status = 0
         await bc.sleep(bc.SETTLE_SECONDS)
         shown = 0
         for _ in range(int(bc.FILL_SECONDS / bc.FILL_EVERY)):

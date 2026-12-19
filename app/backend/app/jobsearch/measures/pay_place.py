@@ -169,74 +169,17 @@ def in_other_currency(text: str | None, code: str | None = None) -> bool:
     return bool(text and _elsewhere_of(currency_of(code).code).search(text))
 
 
-@cache
-def _trailing_of(code: str) -> re.Pattern[str]:
-    """A range whose currency stands after the figures ("155,000.00 - 210,000.00 USD"), in the chosen currency's own
-    marks only: a range, never one figure, and never one whose first figure already has a mark of its own. With a
-    figure between the two (the second pair of groups), it may be a minimum, a midpoint and a maximum."""
-    dash = r"\s*(?:-|–|—|\bto\b)\s*"
-    return re.compile(r"(?<![\w$.,])" + _NUMBER + rf"(?:{dash}{_NUMBER})?" + dash + _NUMBER
-                      + rf"\s*(?:{currency_of(code).marks})(?![A-Za-z])", re.I)
-
-
 def has_figure(text: str | None, code: str | None = None) -> bool:
-    """Whether a line holds a figure with the chosen currency's mark ("$90,000", "€ 80k"), or a range that ends in it
-    ("90,000 - 120,000 USD")."""
-    cur = currency_of(code).code
-    return bool(text and (_figure_of(cur).search(text) or _trailing_of(cur).search(text)))
-
-
-#: How far from the middle of a range the figure printed between its two ends may stand and still be its midpoint.
-MIDPOINT_NEAR = 0.1
-
-
-def _trailing_figures(m: re.Match[str]) -> list[tuple[int, int, str, str | None]]:
-    """The two figures of a range with the currency after it: the first and the last of three when the one between is
-    near the middle of them (a minimum, a midpoint and a maximum), else the last two (a number before the range is no
-    part of it)."""
-    figures = [(m.start(n), m.end(n) + len(m.group(n + 1) or ""), m.group(n), m.group(n + 1))
-               for n in (1, 3, 5) if m.group(n)]
-    if len(figures) == 2:
-        return figures
-    low, mid, high = (float(digits.replace(",", "")) * (1000 if kilo else 1) for _, _, digits, kilo in figures)
-    if low <= mid <= high and abs(mid - (low + high) / 2) <= (low + high) / 2 * MIDPOINT_NEAR:
-        return [figures[0], figures[2]]
-    return figures[1:]
-
-
-_DASH = re.compile(r"\s*(?:-|–|—|\bto\b)\s*", re.I)
-
-
-def _groups(text: str, code: str = CURRENCY_DEFAULT) -> list[tuple[int, int, list[tuple[int, int, str, str | None]]]]:
-    """Each match of a pay figure or range in a line, in order, as (start, end, its figures): the figures as
-    (start, end, digits, k). A range with the currency after it that a mark before it already covers is one range."""
-    cur = currency_of(code).code
-    out = []
-    for m in _figure_of(cur).finditer(text):
-        figs = [(m.start(), m.end(1) + len(m.group(2) or ""), m.group(1), m.group(2))]
-        if m.group(3):
-            figs.append((m.start(3), m.end(3) + len(m.group(4) or ""), m.group(3), m.group(4)))
-        out.append((m.start(), m.end(), figs))
-    taken = [(a, b) for a, b, _ in out]
-    for m in _trailing_of(cur).finditer(text):
-        if any(a < m.end() and m.start() < b for a, b in taken):
-            continue
-        figs = _trailing_figures(m)
-        out.append((figs[0][0], m.end(), figs))
-    out.sort(key=lambda g: g[0])
-    merged: list[tuple[int, int, list[tuple[int, int, str, str | None]]]] = []
-    for group in out:  # "$130,000 - $150,000": a mark on each figure makes two matches, and one range
-        if merged and len(merged[-1][2]) == 1 and len(group[2]) == 1 and _DASH.fullmatch(text[merged[-1][1]:group[0]]):
-            merged[-1] = (merged[-1][0], group[1], merged[-1][2] + group[2])
-        else:
-            merged.append(group)
-    return merged
+    """Whether a line holds a figure with the chosen currency's mark ("$90,000", "€ 80k")."""
+    return bool(text and _figure_of(currency_of(code).code).search(text))
 
 
 def _figures(text: str, code: str = CURRENCY_DEFAULT):
     """(start, end, digits, k) of each pay figure in a line, in order."""
-    for _, _, figs in _groups(text, code):
-        yield from figs
+    for m in _figure_of(currency_of(code).code).finditer(text):
+        yield m.start(), m.end(1) + len(m.group(2) or ""), m.group(1), m.group(2)
+        if m.group(3):
+            yield m.start(3), m.end(3) + len(m.group(4) or ""), m.group(3), m.group(4)
 
 
 _PART_TIME = re.compile(r"\bfractional\b|\bpart[-_ ]?time\b|\bper[- ]engagement\b", re.I)
@@ -272,31 +215,6 @@ BARE_HOURLY_MIN, BARE_HOURLY_MAX = 10, 200
 BARE_YEARLY_MIN, BARE_YEARLY_MAX = 10_000, 1_000_000
 
 
-def _read_groups(text: str, currency: str = CURRENCY_DEFAULT) -> list[tuple[int, int, list[tuple[float, str]]]]:
-    """The pay figures of a line as `_read` takes them, each pay figure or range of the line apart: (start, end, its
-    figures with their unit). A match with no pay figure in it (a bonus, "5 days") is left out."""
-    hourly, monthly = bool(_HOURLY.search(text)), bool(_MONTHLY.search(text))
-    groups = []
-    for first, last, figures in _groups(text, currency):
-        found: list[tuple[float, str]] = []
-        for start, end, digits, kilo in figures:
-            if _EXTRA_AFTER.match(text[end:end + 30]) or _EXTRA_BEFORE.search(text[max(0, start - 30):start]):
-                continue
-            value = float(digits.replace(",", ""))
-            value = value * 1000 if kilo else value
-            if hourly and value < 1000:
-                found.append((value, "hour"))
-            elif monthly and not hourly and value < MONTHLY_CEILING:
-                found.append((value, "month"))
-            elif not kilo and value < 1000:
-                continue  # "$5" in "5 days" is not a salary
-            else:
-                found.append((value, "year"))
-        if found:
-            groups.append((first, last, found))
-    return groups
-
-
 def _read(text: str, currency: str = CURRENCY_DEFAULT) -> list[tuple[float, str]]:
     """Each pay figure of a line as it was posted, with its unit ("hour", "month" or "year"): the one reading of pay
     text that `parse_comp_text` (a year's range, for the gates and the ask) and `hourly_range` (what a card shows) both
@@ -306,7 +224,21 @@ def _read(text: str, currency: str = CURRENCY_DEFAULT) -> list[tuple[float, str]
     pass) is not read: pay in it stays as it was posted."""
     if in_other_currency(text, currency):
         return []
-    found = [x for _, _, group in _read_groups(text, currency) for x in group]
+    hourly, monthly = bool(_HOURLY.search(text)), bool(_MONTHLY.search(text))
+    found: list[tuple[float, str]] = []
+    for start, end, digits, kilo in _figures(text, currency):
+        if _EXTRA_AFTER.match(text[end:end + 30]) or _EXTRA_BEFORE.search(text[max(0, start - 30):start]):
+            continue
+        value = float(digits.replace(",", ""))
+        value = value * 1000 if kilo else value
+        if hourly and value < 1000:
+            found.append((value, "hour"))
+        elif monthly and not hourly and value < MONTHLY_CEILING:
+            found.append((value, "month"))
+        elif not kilo and value < 1000:
+            continue  # "$5" in "5 days" is not a salary
+        else:
+            found.append((value, "year"))
     if not found and (bare := _BARE_PAY.fullmatch(text)):
         values = [float(g.replace(",", "")) for g in bare.groups() if g]
         if all(BARE_HOURLY_MIN <= v <= BARE_HOURLY_MAX for v in values):
@@ -332,20 +264,6 @@ def parse_comp_text(
     if not years:
         return None, None
     return min(years), max(years)
-
-
-def comp_ranges(text: str | None, currency: str = CURRENCY_DEFAULT) -> list[tuple[int, int, int, int]]:
-    """Each range of a pay line apart, as (low, high, start, end) a year (the same reading as `parse_comp_text`): only
-    when the line holds two or more ranges of two figures ("Zone A $130,000 - $150,000; Zone B $100,000 - $120,000"),
-    else none, and the line is one band as `parse_comp_text` reads it."""
-    if not text or in_other_currency(text, currency):
-        return []
-    ranges = []
-    for start, end, found in _read_groups(text, currency):
-        if len(found) == 2:
-            years = [int(round(v * {"hour": 2080, "month": 12}.get(unit, 1))) for v, unit in found]
-            ranges.append((min(years), max(years), start, end))
-    return ranges if len(ranges) >= 2 else []
 
 
 def says_hourly(text: str | None) -> bool:
@@ -740,68 +658,6 @@ _WAY_WORDS_OF_A_TEXT = re.compile(
     rf"{HYBRID_WORDS.pattern}|{REMOTE_WORDS.pattern}|\btelework\w*|\bwfh\b", re.I)
 
 
-#: What joins two words of one phrase: a space on the same line, or a hyphen with none around it, so a tag ("Hybrid",
-#: "Remote -") is never joined to the next line or field.
-_JOIN = r"(?:[ \t]+|-)"
-#: What joins two members of a list on one line ("cloud, hybrid, and on-premises", "agile/hybrid", "cloud and hybrid").
-_LISTED = r"(?:[ \t]*[,/][ \t]*(?:(?:and|or|and/or)[ \t]+)?|[ \t]+(?:and|or|and/or|&)[ \t]+)"
-_CLOUD = r"(?:(?:public[ \t]+|private[ \t]+)?cloud(?:-native|-based)?|multi-?cloud|aws|azure|gcp|saas)"
-_ON_PREM = r"on[ \t-]?prem\w*"
-_HOSTED = rf"(?:{_CLOUD}|{_ON_PREM}|edge|ot|self-hosted)"
-#: What is hosted: the thing that a list of hosts is said of. Plural for the words a workplace uses too.
-_HOSTED_NOUN = (r"(?:environments|infrastructures?|architectures?|estates?|networks?|networking|connectivity"
-                r"|deployments?|integrations?|platforms|solutions|workloads|identity|technolog(?:y|ies)"
-                r"|operating[ \t]+models?)")
-_METHOD = r"(?:agile|waterfall|scrum|kanban|safe|traditional|predictive|iterative)"
-_METHOD_NOUN = (r"(?:(?:(?:project|program|programme|product|portfolio|software|technology|development)[ \t-]+)*"
-                r"(?:deliver(?:y|ies)|methodolog(?:y|ies)|management|methods|frameworks?|approaches|sdlc|development))")
-#: The words after a phrase that make it speak of the job and not of technology: a job title or a role ("Remote Support
-#: Engineer", "Hybrid technical program manager role"), or work itself ("an agile, hybrid approach to working"), at
-#: most two words on; or the days or the office, in the same sentence ("hybrid delivery, two days in the office").
-_OF_THE_JOB = (
-    r"(?![ \t]+(?:[\w&/+-]+[ \t]+){0,2}(?:engineers?|analysts?|architects?|managers?|specialists?|consultants?"
-    r"|developers?|administrators?|technicians?|representatives?|reps?|agents?|associates?|assistants?|coordinators?"
-    r"|directors?|leads?|leaders?|officers?|advis[eo]rs?|scientists?|nurses?|clerks?|operators?|supervisors?"
-    r"|strategists?|designers?|programmers?|experts?|executives?|interns?|roles?|positions?|jobs?|opportunity|entry"
-    r"|careers?|team|staff|work|working|workplaces?|workforce|workers?|ways|schedules?|policy)\b)"
-    r"(?![^.\n]{0,60}\b(?:days?|in[ \t-](?:the[ \t]+|our[ \t]+)?office)\b)")
-#: "hybrid" or "remote" said of technology or method, which is no way of working (the owner, 2026-12-14: "hybrid cloud",
-#: "agile or hybrid delivery methodologies", "hybrid identity environments", "remote access", "remote monitoring",
-#: "remote desktop", "remote sensing", "remote patient monitoring"). Narrow on purpose: in doubt the posting still
-#: speaks of a way. A word that work is described by too ("hybrid approach", "hybrid system", "hybrid environments",
-#: "hybrid solutions") counts only beside a host or a method, and nothing counts that is said of the job ("this job is
-#: remote support", `_OF_THE_JOB`).
-_TECH_WAY = re.compile(
-    r"(?<!\bis )(?<!\bare )(?<!\bbe )(?:"
-    # one thing: "hybrid cloud", "hybrid network architecture", "hybrid delivery"
-    rf"\bhybrid{_JOIN}(?:{_CLOUD}s?|{_ON_PREM}|identity|infrastructures?|architectur(?:es?|al)|network(?:s|ing)?"
-    r"|connectivity|deployments?|integrations?|search|retrieval|exchange|edge|compute"
-    r"|data[ \t]+(?:architectures?|platforms?|cent(?:er|re)s?)"
-    r"|it[ \t]+(?:environments?|infrastructures?|estates?)|technical[ \t]+delivery"
-    r"|technology[ \t]+(?:solutions?|delivery|environments?|platforms?|estates?)|technologies"
-    r"|deliver(?:y|ies)|methodolog(?:y|ies)|(?:project|program|programme)[ \t-]+management)\b"
-    # "hybrid environments" with a host named right after it
-    rf"|\bhybrid[ \t]+environments\b(?=[^.\n]{{0,40}}\b(?:{_CLOUD}|{_ON_PREM}|data[ \t]+cent(?:er|re)s?)\b)"
-    # in a list of hosts: "cloud and hybrid environments", "hybrid or on-premises environments"
-    rf"|\b(?:{_HOSTED}{_LISTED})+hybrid(?:{_LISTED}{_HOSTED})*[ \t]+(?:(?!work)\w+[ \t]+)?{_HOSTED_NOUN}\b"
-    rf"|\bhybrid(?:{_LISTED}{_HOSTED})+[ \t]+(?:(?!work)\w+[ \t]+)?{_HOSTED_NOUN}\b"
-    rf"|\b(?:{_CLOUD}{_LISTED}{_ON_PREM}|{_ON_PREM}{_LISTED}{_CLOUD}){_LISTED}hybrid\b"
-    # in a list of methods: "agile or hybrid delivery", "agile, waterfall, or hybrid", "hybrid agile/waterfall"
-    rf"|\b(?:{_METHOD}{_LISTED})+hybrid(?:{_LISTED}{_METHOD})*[ \t]+{_METHOD_NOUN}\b"
-    rf"|\bhybrid(?:{_LISTED}{_METHOD})+[ \t]+{_METHOD_NOUN}\b"
-    rf"|\bwaterfall{_LISTED}(?:{_METHOD}{_LISTED})*hybrid\b"
-    rf"|\bhybrid(?:{_LISTED}|[ \t]+)(?:{_METHOD}{_LISTED})*waterfall\b"
-    # remote: the thing that is reached from afar, and the far place itself
-    rf"|\bremote{_JOIN}(?:access|(?:patient{_JOIN})?monitoring|desktops?|sensing|servers?|connectivity"
-    r"|support[ \t]+(?:tools?|tooling|technolog(?:y|ies)|software|sessions?|platforms?)"
-    r"|diagnostics|stroke|code[ \t]+execution|procedure[ \t]+calls?"
-    r"|data[ \t]+(?:collection|acquisition|capture|replication|cent(?:er|re)s?)"
-    r"|sites|areas|communities|villages|clinics)\b"
-    r"|\b(?:manag(?:e|es|ing)|terraform)[ \t]+remote[ \t]+state\b"
-    r"|\bremote[ \t]+(?:and|or)[ \t]+(?:urban|rural)\b"
-    rf"){_OF_THE_JOB}", re.I)
-
-
 def states_a_way(work_mode: str | None, location: str | None) -> bool:
     """Whether a way of working is stated, by the way of working itself (one of `STATED_MODES`, or restricted remote)
     or by the words of the place: it says it is remote, hybrid or on-site, or denies remote ("Remote or Atlanta, GA",
@@ -823,7 +679,7 @@ def text_states_a_way(text: str | None) -> bool:
     as the way of working of this job (`posting_facts.mode_from_text`); the rest still say the posting speaks of one, so
     a posting that has one is never taken to state none (the owner, 2026-11-05). On-site words say nothing of the kind:
     the assumption is already that."""
-    return bool(_WAY_WORDS_OF_A_TEXT.search(_TECH_WAY.sub(" ", _REMOTE_DENIED.sub(" ", text or ""))))
+    return bool(_WAY_WORDS_OF_A_TEXT.search(_REMOTE_DENIED.sub(" ", text or "")))
 
 
 def is_excluded(company: str | None, gates: Gates) -> bool:

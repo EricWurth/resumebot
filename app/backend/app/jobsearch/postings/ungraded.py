@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.jobsearch import stages
 from app.jobsearch.models import Opportunity
 from app.jobsearch.postings import text as posting_text
-from app.jobsearch.research import analysis
+from app.jobsearch.research import analysis, requirement_lines
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ async def send_back_ungraded(session: AsyncSession, owner: str, *, dry_run: bool
     for role in roles:
         role_id = role.id  # a rolled-back savepoint expires the row, and its id is read for the log after that
         held = (await posting_text.held(session, role)).text
-        if await analysis.lines_of(session, role, held):
+        if requirement_lines.split(held):
             continue
         label = stages.LABELS.get(role.status, role.status)
         if not dry_run:

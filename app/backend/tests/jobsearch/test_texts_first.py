@@ -204,33 +204,3 @@ async def test_the_read_of_the_boards_reads_the_owed_texts_beside_them(js, reade
         await load_profile(session, OWNER)
         await actions.read_boards(session, None, {"owner": OWNER, "details_per_night": 7})
     assert asked == [(OWNER, 7)]
-
-
-async def test_a_text_in_flight_when_the_block_ends_is_finished_and_stored_and_nothing_new_starts(js, reader):
-    """The block's end cancelled every worker, so a text fetched but not yet committed was rolled back and read again
-    by the step after the boards (a second request to the site). Old: the in-flight text is lost. New: the item in
-    flight finishes (fetch and commit) and the worker starts nothing new."""
-    await _owed(3)
-    started, release = asyncio.Event(), asyncio.Event()
-    asked: list[str] = []
-
-    async def detail(fetch, board, posting):
-        asked.append(posting["ext_id"])
-        started.set()
-        await release.wait()
-        return {"text": f"The whole posting for {posting['title']}. " * 20}
-
-    reader.detail = detail
-    block = texts_first.alongside(OWNER, -1, polite.make())
-    work = await block.__aenter__()
-    await asyncio.wait_for(started.wait(), 5)  # one text is in flight, not yet saved
-    ending = asyncio.create_task(block.__aexit__(None, None, None))  # the block ends
-    while not work.closing:  # the loop turns until the block's end has begun; no wall-clock wait
-        await asyncio.sleep(0)
-    for _ in range(20):  # and a few turns more: the waiting workers are cancelled and the end waits on the one left
-        await asyncio.sleep(0)
-    assert not ending.done(), "the block waits for the item in flight"
-    release.set()
-    await asyncio.wait_for(ending, 5)
-    assert len(asked) == 1, "nothing new started after the block's end"
-    assert await _still_owed() == 2, "the one text in flight was stored"

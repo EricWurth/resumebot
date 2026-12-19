@@ -41,9 +41,8 @@ async def _stopped(tmp_path, monkeypatch, proc, caplog, **how):
     monkeypatch.setattr(cf, "_kill_tree", killed.append)
     driver = cf.PageDriver(tmp_path / cf.PROFILE_FOLDER)
     driver.launch = lambda: _launch(proc, **how)
+    await driver.start()
     with caplog.at_level(logging.INFO, logger=cf.log.name):
-        await driver.start()
-        caplog.clear()  # the start writes a line of its own; only the close's lines are judged here
         await driver.stop()
     lines = [r.getMessage() for r in caplog.records if r.name == cf.log.name and r.levelno == logging.INFO]
     return killed, lines

@@ -81,7 +81,7 @@ read inside `load`, never at the top (the gates and research import this module)
 import asyncio
 import uuid
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -159,9 +159,6 @@ class Standing:
     #: And that read graded something of the posting (`analysis.graded_read`): the only read a Ready to Launch place
     #: stands on. Never true without `read`.
     graded: bool = False
-    #: And that read holds something stored of the posting (`analysis.stored_read`): the read the owner's hand (a
-    #: star, a move) and Launch's holds stand on, as before F7c; `graded` is the automatic placement's stricter rule.
-    stored: bool = False
 
     @property
     def stays(self) -> bool:
@@ -232,32 +229,26 @@ BARS: dict[Purpose, tuple[_Bar, ...]] = {
 ALL_CAUSES = frozenset({Purpose.DROP})
 
 
-#: What is said of a role whose Second Impression is stored but measured nothing in its duties or requirements
-#: (every item N, or only preferred ones): the automatic placement gives it no Ready place (the accuracy plan, F7c).
-NOTHING_MEASURED = "nothing measurable in its duties or requirements"
-
-
 def starred(role: Opportunity, graded: bool) -> bool:
     """Whether the role holds a Ready to Launch place by its star: a favorite before the application that has a Second
-    Impression that graded the posting (`graded`: `analysis.stored_read`, or `Standing.stored`: the owner's own hand
-    stands on a stored read, as before F7c). One not read yet, or
+    Impression that graded the posting (`graded`: `analysis.graded_read`, or `Standing.graded`). One not read yet, or
     read and graded nothing, holds none: it runs its impressions first."""
     return role.favorited_at is not None and role.status in stages.PRE_APPLY and graded
 
 
-async def _read(session: AsyncSession, owner: str, ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[bool, bool]]:
+async def _read(session: AsyncSession, owner: str, ids: list[uuid.UUID]) -> dict[uuid.UUID, bool]:
     """Which of these roles have a Second Impression (`analysis.reads`), each with whether that read graded something
-    of the posting (`analysis.reads_grades`: measured, and stored at all): asked by id for a few, for the whole owner
-    and intersected for many (the same answer either way), in one statement."""
+    of the posting (`analysis.reads_graded`): asked by id for a few, for the whole owner and intersected for many (the
+    same answer either way), in one statement."""
     from app.jobsearch.research import analysis  # analysis imports the gates, which import this module
 
     if len(ids) <= OWNER_WIDE_AT:
-        return await analysis.reads_grades(session, ids)
+        return await analysis.reads_graded(session, ids)
     wanted = set(ids)
-    every = await session.execute(select(Opportunity.id, analysis.graded_measured(), analysis.graded_something()).where(
+    every = await session.execute(select(Opportunity.id, analysis.graded_something()).where(
         Opportunity.owner == owner, Opportunity.analysis_state == analysis.DONE,
         analysis.deck_read_flag().is_(True)))
-    return {i: (bool(graded), bool(stored)) for i, graded, stored in every.all() if i in wanted}
+    return {i: bool(graded) for i, graded in every.all() if i in wanted}
 
 
 async def _hand_lines(session: AsyncSession, owner: str, role_ids: Sequence[uuid.UUID] | None = None, *,
@@ -463,9 +454,6 @@ class Inputs:
     gapped: set[str]
     rules: "Rules | None"
     said: dict[uuid.UUID, str | None]
-    #: The roles whose Second Impression holds something stored of the posting (`analysis.stored_read`): what the
-    #: owner's own holds stand on, as before F7c (the owner's go on the accuracy plan, 2026-12-12).
-    stored: dict[uuid.UUID, bool] = field(default_factory=dict)
 
 
 async def gather(session: AsyncSession, owner: str, roles: Iterable[Opportunity], purpose: Purpose, *,
@@ -479,17 +467,14 @@ async def gather(session: AsyncSession, owner: str, roles: Iterable[Opportunity]
     roles = list(roles)
     if not roles:
         return Inputs({}, {}, set(), None, {})
-    grades = await _read(session, owner, [r.id for r in roles])
-    read = {i: measured for i, (measured, _) in grades.items()}
-    stored = {i: kept for i, (_, kept) in grades.items()}
+    read = await _read(session, owner, [r.id for r in roles])
     # By id for a few roles, for the whole owner for many: as `_read` does, so no statement carries a list of thousands.
     lines = await _hand_lines(session, owner, [r.id for r in roles] if len(roles) <= OWNER_WIDE_AT else None,
                               undo_is_hand=purpose is not Purpose.GATES)
-    # The holds stand on a stored read; the automatic placement (`Standing.graded`) on one that measured something.
-    holds = {r.id: _held(r, purpose, r.id in read, stored.get(r.id, False), lines, analysis.WAITING) for r in roles}
+    holds = {r.id: _held(r, purpose, r.id in read, read.get(r.id, False), lines, analysis.WAITING) for r in roles}
     barrable = [r for r in roles if (h := holds[r.id]) is None or h.weak]
     gapped, rules, said = await _bar_inputs(session, owner, barrable, read, purpose, today)
-    return Inputs(holds, read, gapped, rules, said, stored)
+    return Inputs(holds, read, gapped, rules, said)
 
 
 def standing(inputs: Inputs, roles: Iterable[Opportunity], purpose: Purpose) -> dict[uuid.UUID, Standing]:
@@ -503,8 +488,7 @@ def standing(inputs: Inputs, roles: Iterable[Opportunity], purpose: Purpose) -> 
         why = off.get(role.id)
         held = None if why is not None else inputs.holds[role.id]  # a bar outranks a weak hold
         out[role.id] = Standing(held, _seat(role, held) if purpose is Purpose.QUEUE else None, why,
-                                role.id in inputs.read, inputs.read.get(role.id, False),
-                                inputs.stored.get(role.id, False))
+                                role.id in inputs.read, inputs.read.get(role.id, False))
     return out
 
 

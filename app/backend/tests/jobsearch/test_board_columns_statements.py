@@ -114,9 +114,7 @@ async def test_the_board_reads_the_asks_with_the_cards_and_says_what_it_said(js)
     # Old: 42. New: 57, the same 15 statements of the one ledger read (docs/PRD.md 24.15b, 24.18).
     # 3.1.3: 61. The profile in force is looked at on a reader while the session is free (performance-plan item 1C):
     # its two looks add two readers' BEGINs, and with the writer's turn not yet begun two later looks go to readers too.
-    # 3.5.5: 60. A page that holds a challenger reads where its roles stand once (the read roles the gap holds share
-    # the unread ones' reading) and the bar with the challengers, one statement fewer (docs/PRD.md 24.15b).
-    assert len(seen) == 60, chr(10).join(q[:110] for q in seen)
+    assert len(seen) == 61, chr(10).join(q[:110] for q in seen)
     heads = [q.split(" FROM ")[0] for q in seen if " FROM js_opportunities" in q]
     ask_only = [h for h in heads if h.startswith("SELECT js_opportunities.id, ") and "CAST(JSON_EXTRACT(" in h
                 and "js_opportunities.company" not in h]

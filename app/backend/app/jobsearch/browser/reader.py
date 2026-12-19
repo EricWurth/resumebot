@@ -1111,15 +1111,13 @@ async def _added_posting(session: AsyncSession, owner: str, posting_id: uuid.UUI
 async def _name_added(session: AsyncSession, owner: str, posting: JobPosting, item: dict, text: str,
                       now: datetime) -> bool:
     """Name a job the owner added by its link from what the session read on its page: the `title` and `company` it sent
-    (both, or nothing is done), the description when it is the whole posting (`text` is empty when the session did
-    not say it was), and the `posted` day when the app's own code read one from a feed. The posting then goes through
-    the code gates again under its name (`sift.sift` with `only`), where the first run, at the add, knew only the link.
-    Returns whether it was named. Services flush."""
+    (both, or nothing is done), and the description when it is the whole posting (`text` is empty when the session did
+    not say it was). The posting then goes through the code gates again under its name (`sift.sift` with `only`), where
+    the first run, at the add, knew only the link. Returns whether it was named. Services flush."""
     from app.jobsearch.browser import add_link  # both read this module's neighbours; imported here, never at the top
     from app.jobsearch.gating import sift  # both read this module's neighbours; imported here, never at the top
 
-    facts = {"title": squash(item.get("title")), "company": squash(item.get("company")), "text": text,
-             "posted": item.get("posted")}
+    facts = {"title": squash(item.get("title")), "company": squash(item.get("company")), "text": text}
     if not await add_link.name_posting(session, posting, facts, now):
         return False
     posting.filtered_at = posting.filtered_by = posting.route = posting.route_why = None

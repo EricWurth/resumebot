@@ -98,7 +98,7 @@ import logging
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import NamedTuple
 
 from sqlalchemy import ColumnElement, and_, case, exists, func, inspect, not_, or_, select
@@ -163,9 +163,6 @@ class Capture:
     page: bytes | None = None
     #: Only for the board's own posting of an Easy Apply (`sourced.accept_source`): it replaces a description.
     replaces: bool = False
-    #: The day a job system's own answer gave, handed by the app's code alone (`handback`: a session never sends it).
-    #: With none, a `page` is asked for its own (`_page_posted`).
-    posted: str | None = None
 
 
 @dataclass(frozen=True)
@@ -421,32 +418,14 @@ async def _capture(session: AsyncSession, role: Opportunity, word: Capture, now:
         return None
     if whole.refusal(kept, "the posting's text") is not None:
         return None
-    posted = word.posted or _page_posted(word.page, now, role.found)
     own = await own_text(session, role)
     if own and not whole.thin(own) and not word.replaces and not is_board_copy(role):  # the board's copy gives way
         if word.page is not None:  # the page is kept beside the text the role already holds
-            rows = await role_postings.of_role(session, role)
-            for posting in rows:
+            for posting in await role_postings.of_role(session, role):
                 await hold.hold(session, posting, hold.page(word.page, "code:page"), now=now)  # the text it has stays
-            if posted is not None:  # a day the role has none of is filled; a day it has stays
-                posted_dates.apply(role, rows, system=posted, read_at=now)
         return HELD
-    await _keep(session, role, kept, read_at=now, posted=posted, fill=True, page=word.page, reader="browser:page")
+    await _keep(session, role, kept, read_at=now, fill=True, page=word.page, reader="browser:page")
     return FETCHED
-
-
-def _page_posted(page: bytes | None, now: datetime, found) -> str | date | None:
-    """The day the page the app was handed says the posting was posted: its embedded job posting's `datePosted`, else
-    the date words of the header lines of the page's text (`adapters.page_text`: the header block is in front of the
-    description). None when it states none: a day is never invented. The JobPosting's description alone is what is
-    stored, so this is the only place the page's own header is read."""
-    if not page:
-        return None
-    html = page.decode("utf-8", "replace")
-    if stated := adapters.page_facts(html).get("posted"):
-        return stated
-    head = "\n".join((adapters.page_text(html) or "").splitlines()[:posted_dates.HEADER_LINES])
-    return posted_dates.day_of(head, now, found)
 
 
 # --- reading it -------------------------------------------------------------------------------------------------------

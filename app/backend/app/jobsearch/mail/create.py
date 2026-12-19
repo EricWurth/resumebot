@@ -81,7 +81,7 @@ async def employer_of(session: AsyncSession, owner: str, row: MailMessage) -> st
 
 async def the_role(session: AsyncSession, owner: str, company: str, title: str) -> uuid.UUID | None:
     """The role the owner already has for this company and title, in any stage, under any name its employer goes by."""
-    return (await same_role.known_roles_for(session, owner, [(company, title, None, ())])).find(company, title)
+    return (await same_role.known_roles(session, owner)).find(company, title)
 
 
 async def make(session: AsyncSession, owner: str, row: MailMessage) -> Opportunity | None:

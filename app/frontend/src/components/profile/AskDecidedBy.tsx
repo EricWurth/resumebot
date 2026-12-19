@@ -9,7 +9,6 @@ const FACT_WORDS: Record<string, string> = {
   ownership: "ownership",
   ai_native: "AI-native",
   industry: "industry",
-  own_industry: "own industry",
   local: "local",
   work_style: "work style",
   years_since_layoff: "layoffs",

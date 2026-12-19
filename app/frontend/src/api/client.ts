@@ -139,9 +139,6 @@ export const api = {
    * nothing to ask. */
   askSummary: (id: string) => post<{ asked: boolean }>(`/roles/${id}/summary`, {}),
 
-  /** Say the owner opened a role's page, so the backend keeps what the matcher said of it then. Shown nowhere. */
-  recordOpen: (id: string) => post<{ kept: boolean }>(`/roles/${id}/open`, {}),
-
   /** One search across every role in any status and the postings that are no role yet; every word must match. */
   search: (q: string, page?: number, size?: number) => get<SearchPage>(`/search${qs({ q: q.trim(), page, size })}`),
 
@@ -189,8 +186,8 @@ export const api = {
 
   /** Correct a required item's class, with why (docs/PRD.md 26.2): the score and the expectation follow, and the role's
    * gates run again. `said` is the line its history gained when that moved the role or changed its stop (39.14). */
-  correctRequirement: (roleId: string, index: number, cls: string, why: string, section?: string) =>
-    post<{ said?: string }>(`/roles/${roleId}/requirements`, { ...(section ? { section } : {}), index, class: cls, why }),
+  correctRequirement: (roleId: string, index: number, cls: string, why: string) =>
+    post<{ said?: string }>(`/roles/${roleId}/requirements`, { index, class: cls, why }),
 
   /** The owner's yes (or his taking it back) on one AI-aimed ask of a role's posting (docs/PRD.md 43.11), named by its
    * words. Answers with the role's yes set. 422 for an ask the role's research does not list for an AI. */

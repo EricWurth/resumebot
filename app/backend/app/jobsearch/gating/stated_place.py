@@ -31,7 +31,6 @@ tag does not lift a way of working the posting's own words state (`check._own_wa
 its copy otherwise differ on the way of working, the copy's stands (docs/PRD.md 39.11). Services flush; the caller
 commits."""
 
-import itertools
 import re
 import uuid
 from collections.abc import Iterable
@@ -44,7 +43,7 @@ from sqlalchemy.orm import defer
 from app import db
 from app.jobsearch import stages
 from app.jobsearch.gating import check as gating
-from app.jobsearch.measures.pay_place import counted_places, names_a_town, says_no_place, says_remote, states_a_way
+from app.jobsearch.measures.pay_place import counted_places, names_a_town, says_no_place, says_remote
 from app.jobsearch.models import JobPosting, Opportunity
 from app.jobsearch.pipeline import placement
 from app.jobsearch.postings import cleansed
@@ -63,114 +62,28 @@ PLACE_CHARS = 120
 
 #: A label line: "Location: Austin, TX", "Job Location", "Work locations:", "Locations". Never "Our Locations" (a
 #: site's footer).
-_LABEL = re.compile(
-    r"^(?P<other>other )?(?:job |work |primary |office )?locations?\s*(?::\s*(?P<place>.*))?$", re.I)
-#: An unmarked line read after an empty label: a short town and its state ("Riverton, CA", "Cerritos,
-#: California"), with the country and the post code a job system adds.
-_TOWN_AND_STATE = re.compile(
-    r"^[A-Z][A-Za-z.'\u2019 -]{1,30}, (?:[A-Z]{2}|[A-Z][a-z]+(?: [A-Z][a-z]+)?)"
-    r"(?:, (?:US|USA|United States)(?:, \d{5})?)?$")
-#: A label for more places than the one the posting's location label gives ("Additional locations:"): with one, a lone
-#: town on the next line is not all the places the posting names.
-_MORE_PLACES = re.compile(r"^(?:additional|more|multiple|alternate|alternative) locations?\b", re.I | re.M)
-#: A short line right after a run of towns that names one more place or way ("Riverton", "Remote", "Toronto, ON,
-#: Canada"): a few words that open with a capital, with no colon and no full stop at the end. The words of a job page's
-#: headings ("Benefits", "Employment Type", "Job Description", "Hybrid") make it none, unless a comma is in it.
-_ONE_MORE = re.compile(r"^(?:[-*\u2022]\s*)?[A-Z][^:!?]{0,58}(?:[^:.!?]|D\.C\.)$")
-ONE_MORE_WORDS = 6
-_HEADING = re.compile(
-    r"\b(?:about|apply|benefits?|categor(?:y|ies)|class|company|compensation|contract|date|department|descriptions?"
-    r"|details|division|duration|duties|employer|employment|full[- ]time|function|grade|hours|hybrid|information|jobs?"
-    r"|level|office|on-?site|organi[sz]ation|overview|part[- ]time|pay|permanent|position|posted|posting|qualifications"
-    r"|regular|requirements|requisition|responsibilities|role|salary|schedule|shift|status|summary|team|temporary"
-    r"|title|travel|type|we|what|who|why|work|working|you|your)\b", re.I)
-#: A sentence about the job: its verb, in small letters, stands before any comma or bracket ("This is a remote position,
-#: ...", "Candidates must live within ..."), or it is a remote that is open to some candidates. A town with a word of a
-#: sentence in it ("Live Oak, TX", "Work At Home-Ohio") or a note after it ("Oakfield, OH (must live near)") is a place.
-_SENTENCE = re.compile(
-    r"^[^,;(]*\b(?:is|are|was|will|would|[Mm]ust|may|can|should|requires?|follows)\b"
-    r"|^\W*(?i:(?:100\s*%|fully|completely)?\s*remote\b[^;(]*\bopen to (?:\w+ )?(?:candidates|applicants)\b)")
-#: An "Other locations" value that says the work can be done anywhere in a country: only when the work location gate
-#: already reads those words as a way of working (`states_a_way`). It names no town, so alone it is no place: the gate
-#: would fail a hybrid or on-site role on it as on an unlisted town.
-_ANYWHERE = re.compile(r"^\s*anywhere\b", re.I)
+_LABEL = re.compile(r"^(?:job |work |primary |office )?locations?\s*(?::\s*(?P<place>.*))?$", re.I)
 
 
-def is_sentence(place: str | None) -> bool:
-    """Whether a written place opens as a sentence about the job and is no place ("This is a remote position, but
-    candidate must be willing to work ..."). A list of places ("; "-joined) opens with a place, so it is none."""
-    return bool(_SENTENCE.match(place or ""))
-
-
-def _town_lines(lines: list[str]) -> list[str]:
-    """The towns on the unmarked lines after an empty location label (`lines`: what follows it): the run of lines that
-    are each only a short town and its state, or none when the run is not all the places: a line of it names no town
-    ("Remote, US"), or it stops at a line that may be one more ("Riverton" alone, `_ONE_MORE`). A blank line after the
-    run ends it, except in a list that is written with blank lines."""
-    rows = [(at, line) for at, line in enumerate(lines) if line]
-    run = list(itertools.takewhile(lambda row: _TOWN_AND_STATE.match(row[1]), rows))
-    if not run or not all(names_a_town(line) for _, line in run):
-        return []
-    at, after = next(iter(rows[len(run):]), (0, ""))
-    ended = not after or (lines[0] != "" and at > run[-1][0] + 1)
-    if not ended and _ONE_MORE.match(after) and len(after.split()) <= ONE_MORE_WORDS \
-            and ("," in after or not _HEADING.search(after)):
-        return []
-    return [line for _, line in run]
-
-
-def _labelled(text: str | None, held: str | None, marked: bool = False) -> str | None:
-    """What a posting's own label lines say of the place: `stated`, and an "Anywhere in <country>" with no town beside
-    it too. `marked`: see `stated`."""
+def stated(text: str | None) -> str | None:
+    """The places a posting's text states on its own label lines, each once, joined with "; ", or None: the value of a
+    "Location: <place>" line, and the list items ("- <place>") right under a "Locations" heading. Only a place that
+    names a town is taken (`gates.names_a_town`); a country, "Remote" or "Multiple" alone says no town."""
     lines = [line.strip() for line in (text or "").splitlines()]
     found: list[str] = []
     for at, line in enumerate(lines):
         label = _LABEL.match(line)
         if not label:
             continue
-        other = bool(label.group("other"))
-        value = label.group("place")
-        if other and marked:
+        if label.group("place"):
+            found.append(label.group("place"))
             continue
-        if not value:
-            nxt = next((x for x in lines[at + 1:] if x), "")
-            if lines[at + 1:at + 2] == [nxt] and nxt.startswith("- "):
-                if not other:
-                    for item in lines[at + 1:]:
-                        if not item.startswith("- "):
-                            break
-                        found.append(item[2:])
-                continue
-            if other:
-                value = nxt
-            elif marked:
-                continue
-            elif _TOWN_AND_STATE.match(nxt) and not _MORE_PLACES.search(text or ""):
-                towns = _town_lines(lines[at + 1:])
-                if len(set(towns)) >= (counted_places(held) or 1):
-                    found.extend(towns)
-                continue
-        if value and other and not (_ANYWHERE.match(value) and states_a_way(None, value)):
-            continue
-        if value:
-            found.append(value)
+        for item in lines[at + 1:]:
+            if not item.startswith("- "):
+                break
+            found.append(item[2:])
     places = (" ".join(p.split()) for p in found)
-    return "; ".join(dict.fromkeys(
-        p for p in places if p and len(p) <= PLACE_CHARS and names_a_town(p) and not is_sentence(p))) or None
-
-
-def stated(text: str | None, held: str | None = None, *, marked: bool = False) -> str | None:
-    """The places a posting's text states on its own label lines, each once, joined with "; ", or None: the value of a
-    "Location: <place>" line, the list items ("- <place>") right under a "Locations" heading, or, under an empty label
-    with no list, the unmarked lines that are each only a short town and its state (`_town_lines`), but never fewer of
-    them than the count of places the role holds (`held`, "3 Locations"). An "Other locations" value is taken only when
-    it says the work can be done anywhere ("Anywhere in <country>"), and only beside a town: alone it is no place. Only
-    a place that names a town is taken (`gates.names_a_town`); a country, "Remote" or "Multiple" alone says no town; a
-    sentence is never one. `marked`: only the values and list items a label marks, which overrule an analyst who says
-    the posting gives no place (`analysis.submit`); the unmarked lines and "Anywhere in <country>" do not: the gate may
-    stay undecided on them, and a role held "stated" would then be out of the deck with nothing more to come."""
-    place = _labelled(text, held, marked)
-    return place if place and not all(_ANYWHERE.match(entry) for entry in place.split(";")) else None
+    return "; ".join(dict.fromkeys(p for p in places if p and len(p) <= PLACE_CHARS and names_a_town(p))) or None
 
 
 def _towns(place: str | None) -> set[str]:
@@ -197,15 +110,14 @@ def fills(held: str | None, work_mode: str | None, place: str | None) -> bool:
 def would_store(held: str | None, work_mode: str | None, place: str | None) -> bool:
     """Whether `analysis.submit` puts the analyst's `place` on a role holding `held`: the role's place says nothing (a
     count such as "2 Locations", "Multiple Locations", none) and the analyst's does, whatever the way of working, or
-    `fills`. A place the analyst writes as a sentence ("Remote, open to candidates in ...") is one: only code's own
-    reading of a label refuses a sentence (`is_sentence`)."""
+    `fills`."""
     return bool(place) and ((says_no_place(held) and not says_no_place(place)) or fills(held, work_mode, place))
 
 
 def fill(role: Opportunity, text: str | None) -> str | None:
     """Put the place the posting's text states (`stated`) on a role whose place names no town (`fills`). Returns the
     place put, or None when nothing changed."""
-    place = stated(text, role.location)
+    place = stated(text)
     if not fills(role.location, role.move_type, place):
         return None
     role.location = place
@@ -428,33 +340,6 @@ def _mode_after(held: str | None, work_mode: str | None) -> str | None:
     return held
 
 
-#: A town in none of the owner's places, for asking what the gate would say once the analyst names the role's town.
-ANY_TOWN = "Anytown, XX"
-
-
-def _would_hold(subject: gating.Subject, mode: str | None, place: str | None, text: str | None) -> str | None:
-    """The place the role would take from the analyst's `place`, else from what the text's own labels state; None when
-    neither goes on it."""
-    if would_store(subject.location, mode, place):
-        return place
-    labelled = stated(text, subject.location)
-    return labelled if fills(subject.location, mode, labelled) else None
-
-
-def _ways(role: Opportunity, rules: gating.Rules, held: str | None, text: str | None, copy) -> str:
-    """The ways of working the analyst may answer with. `not_stated` is offered only where a town then decides the gate
-    by itself, judged as on site for want of a stated way (`gating.way_assumed`); elsewhere (the posting uses a word of
-    remote or hybrid work, or was not read whole) it leaves the gate undecided and the findings would be sent back for
-    the answer they were told to give. `held`: the place the role would hold. With none, the place to come is what the
-    labels of `text` say ("Anywhere in <country>", which no assumption decides), else any town: the task and the refusal
-    ask the same."""
-    if undecided(role, rules, held if names_a_town(held) else _labelled(text, held) or ANY_TOWN, copy=copy):
-        return ("`work_mode` (remote, hybrid or onsite, as the posting or the employer's page states it; `not_stated` "
-                "does not decide this role, since the app cannot judge it as on site)")
-    return ("`work_mode` (remote, hybrid or onsite; `not_stated` when the posting names the place and not how the job "
-            "is worked)")
-
-
 def problem(role: Opportunity, rules: gating.Rules, place: str | None, work_mode: str | None, text: str | None,
             not_stated: bool, copy=None) -> str | None:
     """Why the analyst's findings are refused for the place, or None: the work location gate would still be undecided
@@ -464,14 +349,15 @@ def problem(role: Opportunity, rules: gating.Rules, place: str | None, work_mode
         return None
     subject = _subject(role, rules, copy)
     mode = _mode_after(subject.work_mode, work_mode)
-    where = _would_hold(subject, mode, place, text)
+    labelled = stated(text)
+    where = place if would_store(subject.location, mode, place) else (
+        labelled if fills(subject.location, mode, labelled) else None)
     if not undecided(role, rules, where, mode, copy):
         return None
     held = " · ".join(x for x in (subject.location, mode) if x) or "no place"
     return (f"the work location gate can't be decided on what this role holds ({held}): send `location` as the "
-            "posting states where the work is (the city and state, or each place it lists) and "
-            f"{_ways(role, rules, where or subject.location, text, copy)}, or `place_not_stated: true` when neither "
-            "the posting nor the employer's page says where the work is")
+            "posting states where the work is (the city and state, or each place it lists) and `work_mode`, or "
+            "`place_not_stated: true` when neither the posting nor the employer's page says where the work is")
 
 
 def ask_first(role: Opportunity, rules: gating.Rules, text: str | None, copy=None) -> str | None:
@@ -481,14 +367,11 @@ def ask_first(role: Opportunity, rules: gating.Rules, text: str | None, copy=Non
     role's place is decided, or the posting's own labels state it."""
     if problem(role, rules, None, None, text, False, copy) is None:
         return None
-    subject = _subject(role, rules, copy)
-    where = _would_hold(subject, subject.work_mode, None, text)
     held = " · ".join(x for x in (role.location, (role.move_type or "").strip()) if x and x.lower() != "unknown")
     return (f"This role's place is undecided ({held or 'no place held'}). Your first submission must carry "
             "`location` (where the posting states the work is: the city and state, or each place it lists) and "
-            f"{_ways(role, rules, where or subject.location, text, copy)}, or `place_not_stated: true` when "
-            "neither the posting nor the employer's page says where the work is. A submission without one is sent back "
-            "whole.")
+            "`work_mode` (remote, hybrid or onsite), or `place_not_stated: true` when neither the posting nor the "
+            "employer's page says where the work is. A submission without one is sent back whole.")
 
 
 async def recheck(session: AsyncSession, owner: str, role: Opportunity, *, cause: str) -> str:

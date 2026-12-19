@@ -89,7 +89,7 @@ def owners_item(row: Any) -> bool:
     owner, 2026-11-23: "A job i add should wait unless its urgent. if it is i'll just tell you", PRD 52.9). Everything
     else is the backlog, work the app queued by itself (a role's sourcing or reading from a sweep, the chase or a
     nightly pass, a site's scan, a
-    recording's repair): taken only in the ticked hours of the Read in your browser grid (`Taker.decided`,
+    recording's repair): taken only in the ticked hours of the Read in your browser grid (`_owners_only`,
     `night.in_ticked`; the owner, 2026-11-04, which reverses the 2026-10-22 rule that a `SOURCE` or `READ` goes at any
     hour). A map or a recording is never taken at any hour, the owner's or not: the mapping and recording of a site
     the owner added (or asked a recording of) is queued at priority 0, which puts it first and outside the nightly
@@ -139,7 +139,7 @@ def board_page_read(row: Any) -> bool:
     board's domain, the app's own code loading one posting's page. Taken in the ticked hours of the boards' grid
     (`BOARD_MISSION`: a time in an unticked hour waits for the next ticked one), until that board's queue is empty
     (the owner, 2026-11-19: the page reads run until the queue is empty), and no other domain's backlog is: a code
-    worker still does not source and end roles all day (`Taker.decided`)."""
+    worker still does not source and end roles all day (`_owners_only`)."""
     return row.kind == LISTING and row.domain in _read_time_domains()
 
 
@@ -354,12 +354,19 @@ def _unheld(scope: Collection[str]):
     return or_(BrowserItem.last_note.is_(None), BrowserItem.last_note != pace.held_note(scope))
 
 
+async def _owner_running(session: AsyncSession, owner: str, worker: str, now: datetime) -> bool:
+    """Whether the owner started this kind of worker lately (Run now, Wake up, Go): what they start runs on any day."""
+    from app.jobsearch.pool import core as pool  # the pool reads the queue; imported here, never at the top
+
+    return bool(await pool.owner_running(session, owner, worker, now))
+
+
 async def _ticked(session: AsyncSession, owner: str, settings: Any, mission: str,
                   now: datetime | None) -> bool:
     """Whether the schedule may hand out `mission`'s scheduled items now: a ticked hour of its grid and search activity
     not paused (docs/PRD.md 25.10: "Pause search activity" stops everything the schedule starts, the browser's queue
     included; what the owner started goes on). The owner's own items never ask it."""
-    from app.jobsearch.work import schedule_gate  # the work module reads the queue; imported here, never at the top
+    from app.jobsearch.work import schedule_gate  # as `_owners_only`
 
     return night.in_ticked(settings, mission, now) and not await schedule_gate.paused(session, owner)
 
@@ -373,12 +380,66 @@ async def _ticked_all(session: AsyncSession, owner: str, settings: Any, missions
     return tuple(running and night.in_ticked(settings, m, now) for m in missions)
 
 
-async def _scheduled_open_since(session: AsyncSession, owner: str, worker: str, settings: Any,
-                                now: datetime) -> datetime | None:
+async def _owners_only(session: AsyncSession, owner: str, worker: str, now: datetime) -> bool:
+    """Whether workers of this kind take only the owner's items now (`owners_item`): outside the ticked hours of the
+    Read in your browser grid (`night.in_ticked`), unless the owner started this kind lately (Run now, Wake up, Go:
+    `pool.owner_running`).
+    Otherwise a session handed out for one of the owner's items would take the app's own, and the code-first worker
+    would source and end roles all day, and a morning's chase would be handed out at midday and keep the browser
+    open."""
+    from app.jobsearch.pool import core as pool  # the pool reads the queue; imported here, never at the top
+
+    if await pool.owner_running(session, owner, worker, now):
+        return False
+    return not await _ticked(session, owner, (await profile_store.current(session, owner)).settings, MISSION, now)
+
+
+async def _maps_open(session: AsyncSession, owner: str, worker: str, now: datetime) -> bool:
+    """Whether the maps the app queued itself may be handed out now: inside a ticked hour of the Read in your browser
+    grid (`night.in_ticked`) and with room in the daily budget (`budget.hold`: the owner, 2026-11-22, the maps are part
+    of it), or the owner started this kind lately (`pool.owner_running`)."""
+    from app.jobsearch.pool import budget  # the pool reads the queue; imported here, never at the top
+    from app.jobsearch.pool import core as pool
+
+    if await pool.owner_running(session, owner, worker, now):
+        return True
+    if not await _ticked(session, owner, (await profile_store.current(session, owner)).settings, MISSION, now):
+        return False
+    return await budget.hold(session, owner, now) is None
+
+
+async def _window_open(session: AsyncSession, owner: str, worker: str, now: datetime) -> bool:
+    """Whether the owner's maps and recordings (priority 0) may be handed out now: inside a ticked hour of the Read in
+    your browser grid, whatever the room in the daily budget (they sit outside it), or the owner started this kind
+    lately."""
+    from app.jobsearch.pool import core as pool  # as `_maps_open`
+
+    if await pool.owner_running(session, owner, worker, now):
+        return True
+    return await _ticked(session, owner, (await profile_store.current(session, owner)).settings, MISSION, now)
+
+
+async def _boards_open(session: AsyncSession, owner: str, worker: str, now: datetime) -> bool:
+    """Whether a board's page reads at set times (`board_page_read`) may be handed out now: inside a ticked hour of the
+    Read the employers' boards grid, or the owner started this kind lately."""
+    if await _owner_running(session, owner, worker, now):
+        return True
+    return await _ticked(session, owner, (await profile_store.current(session, owner)).settings, BOARD_MISSION, now)
+
+
+async def _follow_open(session: AsyncSession, owner: str, worker: str, now: datetime) -> bool:
+    """Whether the code-only slice (`follows_up`) may be handed out now: inside a ticked hour of the Follow up grid, or
+    the owner started this kind lately."""
+    if await _owner_running(session, owner, worker, now):
+        return True
+    return await _ticked(session, owner, (await profile_store.current(session, owner)).settings, FOLLOW_MISSION, now)
+
+
+async def _scheduled_open_since(session: AsyncSession, owner: str, worker: str, now: datetime) -> datetime | None:
     """When the scheduled items (the backlog: a scan, a role's sourcing or reading the app queued by itself, a
     recording's repair; never a map, which goes only in a ticked hour) of this kind of worker became takeable: the
     start of the ticked block now, or when the owner started the kind, whichever is earlier. None when nothing marks it
-    (every hour is ticked, or the items are not takeable now: `Taker.decided`). A scan that has been ready
+    (every hour is ticked, or the items are not takeable now: `_owners_only`). A scan that has been ready
     since the afternoon has waited for a worker only since then."""
     from app.jobsearch.pool import core as pool  # the pool reads the queue; imported here, never at the top
 
@@ -386,6 +447,7 @@ async def _scheduled_open_since(session: AsyncSession, owner: str, worker: str, 
     if await pool.owner_running(session, owner, worker, now) and (
             asked := aware(await pool.owner_started_at(session, owner, worker))) is not None:
         opened.append(asked)
+    settings = (await profile_store.current(session, owner)).settings
     if (began := night.block_began(settings, MISSION, now)) is not None:
         opened.append(began)
     return min(opened, default=None)
@@ -409,15 +471,12 @@ WINDOW_BATCH = 100
 @dataclass
 class Looked:
     """What `challengers` read about the open-seat window's roles, for the card's ledger (`deck.ledger_of_stored`) to
-    use as it is: the roles, where each stands (`placement.load`) and which are already read, and the bar, so the page
-    asks the database for none of them twice."""
+    use as it is: the roles, where each stands (`placement.load`) and which are already read, so the page asks the
+    database for none of them twice."""
 
     roles: dict[uuid.UUID, Opportunity] = field(default_factory=dict)
     standing: dict[uuid.UUID, Any] = field(default_factory=dict)
     read: set[uuid.UUID] = field(default_factory=set)
-    #: The bar the statement was made under: the seats asked for, the roles on deck with a number and the weakest
-    #: number among them (None: the statement found no challenger, so nothing was read of the bar).
-    bar: tuple[int, int, int | None] | None = None
 
 
 async def challengers(session: AsyncSession, owner: str, size: int,
@@ -444,7 +503,7 @@ async def challengers(session: AsyncSession, owner: str, size: int,
     held = select(func.count()).where(deck_roles).scalar_subquery()
     weakest = select(func.min(Opportunity.queue_points)).where(deck_roles).scalar_subquery()
     full = held >= size
-    base = select(Opportunity.id, Opportunity.queue_points, full, size - held, held, weakest).where(
+    base = select(Opportunity.id, Opportunity.queue_points, full, size - held).where(
         Opportunity.owner == owner, Opportunity.status == stages.FIRST_IMPRESSION, Opportunity.queue_points > 0,
         posting_text.role_holds_posting_text_sql())  # no text of the posting, no number, no challenge (24.24)
     out: dict[uuid.UUID, int] = {}
@@ -454,8 +513,6 @@ async def challengers(session: AsyncSession, owner: str, size: int,
         base.where(or_(not_(full), Opportunity.queue_points > weakest))
         .order_by(Opportunity.queue_points.desc(), Opportunity.id)
         .limit(case((full, 1_000_000), else_=WINDOW_BATCH)))).all()
-    if rows and looked is not None:
-        looked.bar = (size, int(rows[0][4]), rows[0][5])
     if rows and rows[0][2]:
         out = {r.id: r.queue_points for r in rows}
     elif rows:
@@ -544,9 +601,6 @@ def _order(row: Any, night_key: str = "", points: int | None = None, matched: in
             made.timestamp())
 
 
-#: The kinds of item that are leads already held: a role's source, its read and its listing (docs/PRD.md 28.5k).
-LEADS = (SOURCE, READ, LISTING)
-
 #: The columns of a waiting item that `ask` reads to order it and judge whether it can be handed out (`_order`,
 #: `_free_at`, `owners_item`, `held_for_feed`, `_code_waits` and `host_stops.item_key`), and `target`, which the
 #: callers and the tests name it by. `ask` returns these and nothing else, as plain rows and not as `BrowserItem`s:
@@ -627,7 +681,7 @@ class Taker:
                     taker = replace(taker, follow_open=not taker.owners_only or await _ticked(
                         session, self.owner, settings, FOLLOW_MISSION, now))
             return taker
-        from app.jobsearch.pool import core as pool  # the pool reads the queue; imported here, never at the top
+        from app.jobsearch.pool import core as pool  # as `_owners_only`
 
         if await pool.owner_running(session, self.owner, self.worker, now):  # one read settles both questions
             return replace(self, owners_only=False, maps_open=True, window_open=True, boards_open=True,
@@ -645,22 +699,18 @@ class Taker:
 # --- the questions ------------------------------------------------------------------------------------------------
 
 
-async def ask(session: AsyncSession, taker: Taker, now: datetime, *,
-              report: bool = True, scoped: bool | None = None) -> list[tuple[Any, datetime]]:
+async def ask(session: AsyncSession, taker: Taker, now: datetime) -> list[tuple[Any, datetime]]:
     """The waiting items of the taker's kinds on a domain no worker is on, in the order they are handed out, each with
     when it could be leased (only those within `WAIT_UP_TO`). A code-first taker gets only the items the app's code has
     still to try first; else, while the code-first worker runs, only those it has tried (or never tries). An item
     claimed for a session that has not started on it (`hand_outs.py`, path 47) is held for that session, and so is its
     domain: nobody else is given either, except the session whose claim it is (`taker.claimed`). While a followed
     board's search is being read (`feed_reading`) the backlog's items on it are left out (`held_for_feed`). Each
-    item is a row of `READY_COLUMNS`. `scoped` says the taker was offered the owner's items alone on purpose (None:
-    when its `owners_only` is True as given); a taker settled for an hour that only the owner's items are taken in
-    is not scoped, and its note is true for that hour."""
+    item is a row of `READY_COLUMNS`."""
     # A taker asked for the owner's items alone (`Taker.owners`) sees a narrower queue than the full ask of its kind:
     # its note would replace the full ask's (`groups.set_ready` keeps one per kind of taker) and tell the turns
     # waiting for a lease that a group is not ready.
-    if scoped is None:
-        scoped = taker.owners_only is True
+    scoped = taker.owners_only is True
     taker = await taker.decided(session, now)
     code, mine, maps_open = taker.code_first, bool(taker.owners_only), bool(taker.maps_open)
     window_open, boards_open, follow_open = bool(taker.window_open), bool(taker.boards_open), bool(taker.follow_open)
@@ -683,7 +733,7 @@ async def ask(session: AsyncSession, taker: Taker, now: datetime, *,
     rows = (await session.execute(query)).all()
     # What the filters above left out `_judge` would drop whatever the domains say, so only the survivors' domains and
     # host-stop keys are read (the code-first and owner's reads of the idle poll cost every domain's rows).
-    return await _judge(session, taker, rows, now, only_these=code or mine, report=report and not scoped)
+    return await _judge(session, taker, rows, now, only_these=code or mine, report=not scoped)
 
 
 async def handable(session: AsyncSession, owner: str, worker: str, now: datetime | None, *,
@@ -697,7 +747,7 @@ async def handable(session: AsyncSession, owner: str, worker: str, now: datetime
     taker = Taker.owners(owner, worker, claimed=own) if scope == "owners" else Taker.session(owner, worker, claimed=own)
     taker = await taker.decided(session, now)
     at_now = now or utc_now()
-    return {row.id for row, at in await ask(session, taker, at_now, scoped=scope == "owners") if at <= at_now}
+    return {row.id for row, at in await ask(session, taker, at_now) if at <= at_now}
 
 
 async def recheck(session: AsyncSession, taker: Taker, rows: Iterable[Any], now: datetime, *,
@@ -890,16 +940,9 @@ async def _judge(session: AsyncSession, taker: Taker, rows: Iterable[Any], now: 
         if n % YIELD_EVERY == 0:
             await asyncio.sleep(0)
     if report:
-        # Only an item something will take is ready: the code worker never takes a paused mission's items.
-        on = await missions_on(session, owner) if code else (True, True)
-        # Only reads of roles the app already holds go before a new board (28.5k): not a site's new listings, a map
-        # or a recording.
-        def counts(row: Any) -> bool:
-            return row.kind in LEADS and governed(row, on)
-
-        ready = Counter(group(row.domain) for row, _ in out if counts(row))
+        ready = Counter(group(row.domain) for row, _ in out)
         for row in kept_held:
-            if free_at(row) - now <= WAIT_UP_TO and counts(row):
+            if free_at(row) - now <= WAIT_UP_TO:
                 ready[group(row.domain)] += 1
         groups.set_ready(f"{taker.worker}:{'code' if code else 'session'}", dict(ready))
     return out
@@ -916,7 +959,7 @@ class Backlog:
 async def backlog(session: AsyncSession, owner: str, worker: str, now: datetime) -> Backlog:
     """How many waiting items of this kind of worker a session could be handed now, and since when the oldest could
     have been: ready, not held by the install's scope, and, outside the ticked hours of the Read in your browser grid,
-    one the owner waits on or asked for, or a map in a ticked hour (`Taker.decided`). The rest, the backlog
+    one the owner waits on or asked for, or a map in a ticked hour (`_owners_only`, `_maps_open`). The rest, the backlog
     (a scan, a role's sourcing or reading the app queued by itself), is handed out only in a ticked hour or when the
     owner started the kind, so work waiting for the next ticked hour is not work that waits for a worker, and a scan
     ready since the afternoon has waited for one only since the block began (`_scheduled_open_since`). Otherwise
@@ -929,12 +972,13 @@ async def backlog(session: AsyncSession, owner: str, worker: str, now: datetime)
     not what could be leased this moment."""
     if await availability.standing(session, owner, availability.Question.POOL):
         return Backlog(0, None)
-    settings = (await profile_store.current(session, owner)).settings
     base = [BrowserItem.owner == owner, BrowserItem.state == WAITING, BrowserItem.kind.in_(list(WORK[worker])),
             BrowserItem.next_at <= now, _unheld(await pace.scope_of(session, owner)),
             BrowserItem.code_only.is_(False)]
-    if registry.own_browser_hosts() and not night.in_ticked(settings, MISSION, now):
+    if registry.own_browser_hosts() and not night.in_ticked(
+            (await profile_store.current(session, owner)).settings, MISSION, now):
         base.append(not_(board_posting_reads()))  # held for the ticked hours, not for a worker
+    settings = (await profile_store.current(session, owner)).settings
     if (closed := board_unusable()) is not None and (hosts := registry.own_browser_hosts()):
         # items only the board's own browser can read, while it is unusable, wait for the owner's sign-in, not a worker
         kinds = [k for k in (SOURCE, READ, LISTING) if not closed.public_path(k, settings)]
@@ -946,14 +990,15 @@ async def backlog(session: AsyncSession, owner: str, worker: str, now: datetime)
         base.append(BrowserItem.domain.not_in(until_the_night))
         if waiting := await host_stops.waiting_ids(session, owner, until_the_night):  # matched on the item's own key
             base.append(BrowserItem.id.not_in(waiting))
-    taker = await Taker.session(owner, worker).decided(session, now)  # the hour's state, settled once
-    maps_open, window_open, boards_open = bool(taker.maps_open), bool(taker.window_open), bool(taker.boards_open)
+    maps_open = await _maps_open(session, owner, worker, now)
+    window_open = maps_open or await _window_open(session, owner, worker, now)
+    boards_open = await _boards_open(session, owner, worker, now)
     owners = taken_any_hours(maps_open, window_open, boards_open)
     if not maps_open:
         base.append(not_(maps_held(window_open)))  # a map waiting for the grid's hours waits for that, not for a worker
     buckets: list[tuple[ColumnElement[bool], datetime | None]] = [(owners, None)]
-    if not taker.owners_only:
-        buckets.append((not_(owners), await _scheduled_open_since(session, owner, worker, settings, now)))
+    if not await _owners_only(session, owner, worker, now):
+        buckets.append((not_(owners), await _scheduled_open_since(session, owner, worker, now)))
     lifted = await availability.counts_from(session, owner, now=now)
     count, since = 0, []
     for condition, opened in buckets:

@@ -109,11 +109,3 @@ async def test_a_listing_that_reads_is_unchanged(js, monkeypatch):
 
     item = await _tries(monkeypatch, read, 1)
     assert item.tries == 1 and item.last_note == "nothing to show"
-
-
-def test_a_page_call_that_got_no_answer_is_the_pages_fault_and_counts_a_try():
-    from app.jobsearch.browser.recipes import tab_backend
-
-    for said in ("the page did not answer Runtime.evaluate within 10 seconds",
-                 "the page browser did not answer Back within 10 seconds"):
-        assert browser_code._page_fault(tab_backend.StepTimeout(said))

@@ -298,12 +298,6 @@ def rows_of(links: str, row: str | None, location: str | None, company: str | No
                    "if (out.length >= 2000) break; } return JSON.stringify(out);")
 
 
-def page_look() -> str:
-    """Where the tab is, what it is called and its first 200 characters of text (a page that drew nothing has none)."""
-    return _script("look", [], "return JSON.stringify({url: location.href, title: document.title || '', "
-                   "text: ((document.body && document.body.innerText) || '').trim().slice(0, 200)});")
-
-
 def text_of(selector: str) -> str:
     return _script("text", [selector], "const el = document.querySelector(A[0]); "
                    "return JSON.stringify({text: el ? (el.innerText || '').trim() : ''});")

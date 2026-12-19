@@ -174,8 +174,7 @@ def apply_of(node: hs.Node | None, page_url: str, base: str) -> str | None:
 
 def rows_of(root: hs.Node, page_url: str, recipe: skills.HtmlRecipe) -> list[dict]:
     """The rows `recipe` reads on one page, kept by `page_recipe._kept`: {href, title, location, posted, company,
-    job_id}, when the recipe's `apply` finds an employer's address in the card, `apply`, and, when the title is a part
-    of the link's first line or stands elsewhere in the link (`html_select.link_title`), `title_cut`."""
+    job_id} and, when the recipe's `apply` finds an employer's address in the card, `apply`."""
     out: list[dict] = []
     for a in hs.select(root, recipe.links):
         href = urljoin(page_url, a.get("href") or "") if a.get("href") else ""
@@ -183,13 +182,9 @@ def rows_of(root: hs.Node, page_url: str, recipe: skills.HtmlRecipe) -> list[dic
             continue
         row = hs.closest(a, recipe.row) if recipe.row else None
         place = _said(_within(row, recipe.location))
-        line = _first_line(a)
-        title = (hs.link_title(a, href) or line)[:300]
-        kept = page_recipe._kept({"href": href, "title": title, "location": place}, recipe.url)
+        kept = page_recipe._kept({"href": href, "title": _first_line(a), "location": place}, recipe.url)
         if kept is None:
             continue
-        if title != line:
-            kept["title_cut"] = True
         kept["posted"] = _loose_date(_said(_within(row, recipe.date)))
         kept["company"] = _said(_within(row, recipe.company))
         kept["job_id"] = ident_of(_card_part(row, recipe.job_id)) if recipe.job_id else None
@@ -348,8 +343,7 @@ async def run(fetch: Fetcher, recipe: skills.HtmlRecipe, **limits) -> Listing:
     `polite.Refused` (robots.txt)."""
     got = await walk(fetch, recipe, **limits)
     postings: list[dict] = [
-        company_of(_posting(raw={k: v for k, v in row.items() if k != "title_cut"}, title_cut="title_cut" in row,
-                            ext_id=row.get("job_id") or page_recipe.ext_id_of(row["href"]),
+        company_of(_posting(raw=row, ext_id=row.get("job_id") or page_recipe.ext_id_of(row["href"]),
                             title=row["title"], location=row["location"], posted=row["posted"], url=row["href"],
                             apply_url=row.get("apply") or row["href"]), row.get("company"))
         for row in got.found.values()]

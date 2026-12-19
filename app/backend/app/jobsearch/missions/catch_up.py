@@ -469,7 +469,7 @@ async def action_hand_out(session, instance, data, *, now: datetime | None = Non
             continue
         if role.analysis_state != analysis.WAITING:
             if role.analysis_state == analysis.FAILED:  # a fresh try: its refusals start again
-                line.clear_refusals(role)
+                role.analysis = {k: v for k, v in (role.analysis or {}).items() if k != "refused"}
             try:
                 async with session.begin_nested():
                     await analysis.start(session, owner, role)
@@ -694,18 +694,16 @@ async def _advance_one(session: AsyncSession, entry: MissionRun, heavy: bool, no
             break
 
 
-async def advance(session: AsyncSession, owner: str, *, heavy: bool = True, now: datetime | None = None,
-                  answers: dict | None = None) -> list[tuple[str, str]]:
+async def advance(session: AsyncSession, owner: str, *, heavy: bool = True,
+                  now: datetime | None = None) -> list[tuple[str, str]]:
     """Carry every running catch-up on as far as it can go now. `heavy` is the schedule pass: it also lets the network
     work of finding job systems run (a few employers a pass); without it (the runner asking for work) only the cheap
     hand-over goes on, so one role follows another at once, and a run the pass is busy with is left for the pass.
     Each run goes on in a savepoint of its own: one that fails (a record merged away under it) is logged and left as it
     was, still waiting, so the next pass takes it up again; it undoes nothing the other runs or the rest of the pass
-    did. `answers` is what the caller already read ahead (`read_ahead`); without it the read is made here. Returns who
-    to wake, once the work is committed."""
+    did. Returns who to wake, once the work is committed."""
     knocks: list[tuple[str, str]] = []
-    if answers is None:
-        answers = await read_ahead(session, owner, now)
+    answers = await read_ahead(session, owner, now)
     for entry in await running(session, owner, fresh=True):
         entry_id = entry.id  # a rolled-back savepoint expires the run
         try:
@@ -727,46 +725,6 @@ async def advance(session: AsyncSession, owner: str, *, heavy: bool = True, now:
     await session.flush()
     if heavy and db.can_release(session):  # a caller in a savepoint runs it itself once the savepoint is over
         knocks += await look_for_boards(session, owner)
-    return knocks
-
-
-async def pass_part(session: AsyncSession, owner: str, now: datetime) -> list[tuple[str, str]]:
-    """The catch-up's part of the schedule pass (`missions.schedule_pass`): after a tracker import it runs beside the
-    missions: the next role goes to the analyst, a hold on Claude (peak hours, its usage limit) ends, and a few
-    employers' job systems are looked for. While the continuous look is alive (`keep_looking`) it owns the network
-    step: the pass only carries the cheap part on and leaves the look for job systems to it. The Research employers
-    look loop lives here too: this is where the pass starts it (`start_looking`), when employers wait for a look. Each
-    part is tried on its own and a failure is logged. Returns who to wake."""
-    knocks: list[tuple[str, str]] = []
-    on_its_own = looping(owner)
-    try:
-        answers = await read_ahead(session, owner, now)  # the hand-outs' postings, before the savepoint
-        async with session.begin_nested():
-            with polite.read_ahead(answers):
-                knocks += await advance(session, owner, heavy=not on_its_own, now=now, answers=answers)
-    except Exception:
-        log.exception("the catch-up after an import failed in the schedule pass")
-    await db.release_if_free(session)
-    if not on_its_own:
-        # Its job system look-ups read other sites: run once the savepoint is over, with no transaction open while
-        # reading.
-        try:
-            knocks += await look_for_boards(session, owner)
-        except Exception:
-            log.exception("the catch-up's look for job systems failed in the schedule pass")
-        await db.release_if_free(session)
-        # More employers wait and the Research employers hours run: a background task goes on with them, round after
-        # round with no sleep between (the pass does not wait for it). The asking is on a reader.
-        try:
-            async with db.read_session_factory()() as reader:
-                profile = await profile_store.current(reader, owner)
-                go_on = await schedule_gate.running(reader, owner, profile.settings, "research_employers", now) and (
-                    await boards_wanted(reader, owner) or await looks_wanted(reader, owner))
-            if go_on:
-                start_looking(owner)
-        except Exception:
-            log.exception("couldn't start the catch-up's continuous look for job systems")
-        await db.release_if_free(session)
     return knocks
 
 
@@ -876,13 +834,12 @@ async def _free_look_round(owner: str) -> bool:
     and committed. True when the loop goes on: some were looked at and the page browser and the line are still there."""
     from app.jobsearch.research import employer as employer_research  # it imports the employers' package
 
-    async with db.read_session_factory()() as reader:  # asking takes no writer's turn
-        settings = (await profile_store.current(reader, owner)).settings
-        if not await schedule_gate.running(reader, owner, settings, "research_employers"):
-            return False
-        if not await looks_wanted(reader, owner):
-            return False
     async with db.session_factory()() as session:
+        settings = (await profile_store.current(session, owner)).settings
+        if not await schedule_gate.running(session, owner, settings, "research_employers"):
+            return False
+        if not await looks_wanted(session, owner):
+            return False
         looks = await resolve.look(session, owner, limit=BOARDS_A_PASS, go_on=research_hours_go_on(owner))
         await session.commit()
     if looks.get("looked"):
@@ -961,12 +918,9 @@ async def read_ahead(session: AsyncSession, owner: str, now: datetime | None = N
     site. Empty, with the session left as it is, when there are none or the session cannot be released here."""
     if not db.can_release(session):
         return {}
-    runs = await running(session, owner)
-    if not runs:  # nothing is running: nothing to read ahead, and the hosts are not asked about
-        return {}
     boards = await employer_posting.job_board_hosts(session, owner)
     picked: list[str] = []
-    for entry in runs:
+    for entry in await running(session, owner):
         st = state_of(entry)
         facts = await _facts(session, [*st["inflight"], *st["queue"]])
         still = [i for i in st["inflight"] if i in facts and facts[i][2] == analysis.WAITING]

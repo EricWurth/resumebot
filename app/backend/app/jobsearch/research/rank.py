@@ -31,8 +31,6 @@ new rank in the old one's row, so the role has a rank all the while.
 
 Services flush; the route or command commits."""
 
-import hashlib
-import json
 import logging
 import uuid
 from collections.abc import Sequence
@@ -51,7 +49,6 @@ from app.jobsearch.postings import text as posting_text
 from app.jobsearch.profile import gates as profile_gates
 from app.jobsearch.profile import schema
 from app.jobsearch.profile import store as profile_store
-from app.jobsearch.research import requirement_lines
 from app.jobsearch.resume import cleansed_master
 from app.jobsearch.stages import PRE_READY
 from app.jobsearch.states import ParseKind, ParseState
@@ -77,14 +74,6 @@ PROFILE_KIND = "rank_profile"
 WHY_CHARS, WHY_LINES = 300, 2
 #: What the line of why that names a gate starts with: a posting that clearly hits a gate scores 0 and says so.
 GATE_MARK = "Gate:"
-#: The line a posting carries when the requirement cut finds no line in it: the ranker's answer for it also gives the
-#: first words of each section it sees (`check`, `requirement_lines.cut_at`).
-SECTIONS_WANTED = ("Sections wanted: no heading or bullet sets this posting's requirements apart, so also send "
-                   "`sections` for it")
-#: The parts a ranker may name a section by, and the fewest words a section's start holds (a shorter one is not found
-#: reliably in a text).
-SECTION_PARTS = ("required", "preferred", "duties")
-START_WORDS = 3
 
 def scale(bands) -> str:
     """The ranking scale in words, from the owner's bands (`Settings.ranking_bands`, Agent Settings): each band from its
@@ -101,15 +90,28 @@ def scale(bands) -> str:
 
 
 def how(bands) -> str:
-    """What a ranker is told with a batch (`jobs.parse_next`): the owner's scale and nothing else. The rules are the
-    instruction file's (`app/instructions/jobsearch.parser.rank.instructions.md`) and the profile's own gate text: one
-    source each, no copy here (the owner's go on the accuracy plan, 2026-12-12)."""
-    return f"Scale: {scale(bands)}."
+    """What a ranker is told with a batch (`jobs.parse_next`): the scale is the owner's (`scale`)."""
+    return HOW.replace("{{ranking_scale}}", scale(bands))
 
 
 async def how_for(session: AsyncSession, owner: str) -> str:
     """`how` under the owner's bands as they stand now."""
     return how((await profile_store.current(session, owner)).settings.ranking_bands)
+
+
+HOW = (
+    "The text is a candidate profile and then job postings, numbered from 1. Score each posting from 0 to 100 for how "
+    "well it fits the profile, judging only from the posting's own text and the profile; you are given no outcomes and "
+    "no history. Scale: {{ranking_scale}}. Use the whole range: most postings in a "
+    "typical pile score below 40. A posting that clearly hits a gate of the profile scores 0 and the first of its two "
+    f"lines of why starts with \"{GATE_MARK}\" and names the gate; when it is not clear that it hits a gate, it passes "
+    "the gate and is scored on fit alone. Score each posting on its own, whatever the others are. Send them with "
+    "jobs.parse_report: {id, fields} where fields is {ranks: [...]}, one object for each posting, {n, fit, why}: n the "
+    "posting's number, fit a whole number from 0 to 100, why a list of two short lines (what the posting is, then what "
+    "decides the score). A posting with a \"Pay note\" line has the middle of its posted pay under the candidate's pay "
+    "floor though its top reaches it: that is no gate and never scores 0, but weigh it as a real drawback and score it "
+    "lower than the same posting without the note. Then call jobs.parse_next again."
+)
 
 
 class RankError(ValueError):
@@ -204,15 +206,6 @@ async def _newest_profile(session: AsyncSession, owner: str) -> ProfileVersion |
         ProfileVersion.owner == owner, ProfileVersion.kind == PROFILE_KIND).order_by(ProfileVersion.version.desc()))
 
 
-async def _source(session: AsyncSession, owner: str) -> str:
-    """What the short profile is made from, apart from its fixed wording: the versions of the owner's criteria and
-    gates and the claims drawn from the master. A change of the profile's wording alone leaves it as it was, so no
-    role is ranked again for it (`unranked`); an edit of the owner's profile or master changes it."""
-    made = [await profile_store.newest_version(session, owner, kind) for kind in ("criteria", "gates")]
-    claims = await cleansed_master.short_profile_text(session, owner)
-    return hashlib.sha256(json.dumps([made, claims]).encode()).hexdigest()
-
-
 async def _profile_now(session: AsyncSession, owner: str) -> tuple[str, ProfileVersion | None]:
     """The short profile as the owner's saved profile makes it now, and the newest version saved of it (None when there
     is none): reads only. Raises `RankError` when the owner has saved no target role and no gate."""
@@ -240,14 +233,10 @@ async def ensure_profile(session: AsyncSession, owner: str) -> ProfileVersion:
 async def _saved(session: AsyncSession, owner: str, text: str, newest: ProfileVersion | None) -> ProfileVersion:
     """The version of the short profile that holds `text`: `newest` when it does, else the next one, saved now."""
     if newest is not None and newest.data.get("text") == text:
-        if "source" not in newest.data:  # saved before sources were kept: it takes the one it was made from, once
-            newest.data = {**newest.data, "source": await _source(session, owner)}
-            await session.flush()
         return newest
     made = {kind: await profile_store.newest_version(session, owner, kind) for kind in ("criteria", "gates")}
     row = ProfileVersion(owner=owner, kind=PROFILE_KIND, version=(newest.version if newest else 0) + 1,
-                         data={"text": text, "made_from": made, "source": await _source(session, owner)},
-                         saved_by="app", why="made from the saved profile")
+                         data={"text": text, "made_from": made}, saved_by="app", why="made from the saved profile")
     session.add(row)
     await session.flush()
     return row
@@ -268,8 +257,6 @@ def block(n: int, c: CleansedPosting, floor: int = 0) -> str:
         lines.append(f"Pay: ${c.pay_min or c.pay_max:,} to ${c.pay_max or c.pay_min:,} a year")
     if band := mostly_below_floor(c.pay_min, c.pay_max, floor):
         lines.append(f"Pay note: the middle of ${band[0]:,} to ${band[1]:,} is under the candidate's ${floor:,} floor")
-    if not requirement_lines.split(c.text_clean):
-        lines.append(SECTIONS_WANTED)
     return "\n".join(lines) + "\n" + c.text_clean
 
 
@@ -313,27 +300,12 @@ async def _open_roles(session: AsyncSession, owner: str, now: datetime | None = 
     return out
 
 
-async def _same_source(session: AsyncSession, owner: str, version: int, source: str | None) -> list[int]:
-    """The versions of the short profile a rank counts under as this `version`: this one, and any earlier one made from
-    the same source (`_source`), whose text differs only in wording. `source` is this version's, or None to take it from
-    the saved row; a version saved before sources were kept has none and stands alone."""
-    rows = (await session.scalars(select(ProfileVersion).where(
-        ProfileVersion.owner == owner, ProfileVersion.kind == PROFILE_KIND))).all()
-    if source is None:
-        source = next((r.data.get("source") for r in rows if r.version == version), None)
-    return sorted({version, *(r.version for r in rows if source and r.data.get("source") == source)})
-
-
-async def unranked(session: AsyncSession, owner: str, version: int, source: str | None = None,
-                   ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+async def unranked(session: AsyncSession, owner: str, version: int) -> list[tuple[uuid.UUID, uuid.UUID]]:
     """The roles with a current cleansed copy and no rank for it at this profile version, the newest posting first (its
     posted date, else the day the app found it, then when the role was made), with the copy: `(role id, cleansed
     id)`. Roles an open job already holds are left out, and so is a role whose posting text the app does not hold (the
     owner, 2026-11-30, docs/PRD.md 24.24: a copy made of a listing row's blurb or a search snippet is not a text to
     rank, and a rank of it would not count: `deck.ranks`).
-
-    A rank made under an earlier version of the profile that holds the same source stands (`_same_source`): a change of
-    the profile's wording alone ranks no role again.
 
     The database does the narrowing: one statement gives the roles in play that have a copy and hold no rank for
     and the rest is decided over it here."""
@@ -345,8 +317,7 @@ async def unranked(session: AsyncSession, owner: str, version: int, source: str 
     # A rank made on a cut text is no rank: the role is ranked again, on the whole text.
     ranked = exists().where(
         RoleRank.owner == owner, RoleRank.role_id == current.c.role_id, RoleRank.cleansed_id == current.c.cleansed_id,
-        RoleRank.profile_version.in_(await _same_source(session, owner, version, source)),
-        RoleRank.text_cut.is_(False))
+        RoleRank.profile_version == version, RoleRank.text_cut.is_(False))
     rows = await off_turn.rows_in_slices(session, select(
         current.c.role_id, current.c.cleansed_id, Opportunity.posted, Opportunity.found, Opportunity.created_at,
     ).join(Opportunity, Opportunity.id == current.c.role_id).where(
@@ -370,7 +341,7 @@ async def queue(session: AsyncSession, owner: str, n: int | None = None, *, dry_
     `jobs` stops after that many (the pool makes one at a time). `dry_run` only counts. Returns
     `{version, roles, jobs}`; raises `RankError` when there is no profile to rank against."""
     profile = await ensure_profile(session, owner)
-    made = await _decide(session, owner, profile.version, profile.data["text"], n, jobs, profile.data.get("source"))
+    made = await _decide(session, owner, profile.version, profile.data["text"], n, jobs)
     if not dry_run:
         for decided in made:
             session.add(_job(owner, decided.batch()))
@@ -408,12 +379,12 @@ class _Decided:
 
 
 async def _decide(session: AsyncSession, owner: str, version: int, profile_text: str, n: int | None,
-                  jobs: int | None, source: str | None = None) -> list[_Decided]:
+                  jobs: int | None) -> list[_Decided]:
     """The batches `queue` makes jobs of, against this version and text of the short profile: reads only. A role whose
     posting is too big for a batch alone is in none, and the log says so."""
     gates = (await profile_store.current(session, owner)).gates
     floor = (gates.compensation.amount or 0) if gates.checks_pay() else 0
-    todo = (await unranked(session, owner, version, source))[:n]
+    todo = (await unranked(session, owner, version))[:n]
     if jobs is not None:  # a batch holds at most RANK_BATCH roles: only the first `jobs` batches' roles need sizing
         todo = todo[:jobs * RANK_BATCH]
     found = await cleansed.copies(session, owner, [c for _, c in todo])
@@ -437,7 +408,7 @@ async def plan(session: AsyncSession, owner: str) -> Batch | None:
     reader's session can ask: the short profile is not saved here (`add` saves it with the job). None when no role
     needs a rank; raises `RankError` when there is no profile to rank against."""
     text, newest = await _profile_now(session, owner)
-    made = await _decide(session, owner, _version_of(text, newest), text, None, 1, await _source(session, owner))
+    made = await _decide(session, owner, _version_of(text, newest), text, None, 1)
     return made[0].batch() if made else None
 
 
@@ -539,28 +510,6 @@ def _lines(value: object, where: str, problems: list[str]) -> str | None:
     return "\n".join(x.strip() for x in lines)
 
 
-class _Answer(tuple):
-    """One posting's rank as `(fit, why)`, with the sections the ranker named in `starts`: `((part, words), ...)`."""
-
-    starts: tuple[tuple[str, str], ...]
-
-    def __new__(cls, fit: int, why: str, starts: Sequence[tuple[str, str]] = ()):
-        made = super().__new__(cls, (fit, why))
-        made.starts = tuple(starts)
-        return made
-
-
-def _starts(value: object) -> list[tuple[str, str]]:
-    """The sections a ranker named, `[{part, starts}]`, as `(part, first words)`: an entry that is malformed, names no
-    part of `SECTION_PARTS` or holds under `START_WORDS` words is left out (sections are an extra, never a problem)."""
-    out: list[tuple[str, str]] = []
-    for item in value if isinstance(value, list) else []:
-        part, words = (item.get("part"), item.get("starts")) if isinstance(item, dict) else (None, None)
-        if part in SECTION_PARTS and isinstance(words, str) and len(words.split()) >= START_WORDS:
-            out.append((part, words.strip()))
-    return out
-
-
 def check(raw: object, count: int) -> tuple[dict[int, tuple[int, str]], list[str]]:
     """The ranks a session sent for a job of `count` postings: `({n: (fit, why)}, problems)`. A malformed entry is a
     problem and is left out; a posting the session left out is not (it is ranked by the next job), and one it sent
@@ -584,14 +533,8 @@ def check(raw: object, count: int) -> tuple[dict[int, tuple[int, str]], list[str
             continue
         why = _lines(item.get("why"), where, problems)
         if why is not None and n not in ok:
-            ok[n] = _Answer(int(round(fit)), why, _starts(item.get("sections")))
+            ok[n] = (int(round(fit)), why)
     return ok, problems
-
-
-def not_ranked_because(copy: CleansedPosting) -> str | None:
-    """Why a copy is no text to rank: it is short, under `cleansed.MIN_TEXT` (the no-score-without-text rule's own
-    floor, empty included); None when it is text. The role stays as it is and waits for its text."""
-    return "its text is short" if len(copy.text_clean or "") < cleansed.MIN_TEXT else None
 
 
 async def keep(session: AsyncSession, owner: str, job: ParseJob, ranks: dict[int, tuple[int, str]]) -> int:
@@ -605,26 +548,12 @@ async def keep(session: AsyncSession, owner: str, job: ParseJob, ranks: dict[int
     copies = await cleansed.copies(session, owner, [uuid.UUID(i["cleansed_id"]) for i in items.values()])
     kept = 0
     touched: set[uuid.UUID] = set()
-    cut: dict[str, list[dict]] = {}
-    starts = {uuid.UUID(items[n]["role_id"]): getattr(answer, "starts", ()) for n, answer in ranks.items()}
     # In the order of the keys, never of the postings: two reports over the same roles that each took their own order
     # waited on one another's unique key until the server killed one as a deadlock.
     keyed = sorted((uuid.UUID(items[n]["role_id"]), uuid.UUID(items[n]["cleansed_id"]), fit, why)
                    for n, (fit, why) in ranks.items())
     for role_id, copy_id, fit, why in keyed:
-        if role_id in roles and copy_id in copies and (reason := not_ranked_because(copies[copy_id])):
-            log.info("rank: role %s is not ranked: %s", role_id, reason)
-        elif role_id in roles and copy_id in copies:
-            # Starts already stored for this copy stand: the analyst's numbered lines are cut at them, and a new rank
-            # naming others would move the numbers between the hand-out and the submit.
-            if starts.get(role_id) and not copies[copy_id].sections and not requirement_lines.split(
-                    copies[copy_id].text_clean):
-                lines = requirement_lines.cut_at(copies[copy_id].text_clean, list(starts[role_id]))
-                if lines:
-                    cut[str(role_id)] = requirement_lines.as_items(lines)
-                    # kept with the copy, for the analyst's line split (`analysis.lines_of`), which the job's
-                    # fields do not reach once the job is done
-                    copies[copy_id].sections = [[part, words] for part, words in starts[role_id]]
+        if role_id in roles and copy_id in copies:
             made = insert(RoleRank).values(
                 id=uuid.uuid4(), owner=owner, role_id=role_id, cleansed_id=copy_id, profile_version=version, fit=fit,
                 why=why, text_cut=False, created_at=datetime.now(UTC))
@@ -636,8 +565,6 @@ async def keep(session: AsyncSession, owner: str, job: ParseJob, ranks: dict[int
                 where=RoleRank.text_cut.is_(True)))
             kept += 1
             touched.add(role_id)
-    if cut:  # the sections the ranker named, located verbatim: kept on the job for the line-by-line read
-        job.fields = {**(job.fields or {}), "sections": {**(job.fields or {}).get("sections", {}), **cut}}
     # A rank for a role is read by the deck (`rank.unranked`, `deck.ranks`): the role is looked at, the deck with it.
     todo_queue.post_roles(session, owner, touched, cause="core:rank.keep")
     await session.flush()

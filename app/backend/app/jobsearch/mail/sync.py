@@ -49,7 +49,7 @@ from process_engine.engine import Engine
 from process_engine.errors import ActionError
 from process_engine.models import COMPLETED, RUNNING, WAITING, ProcInstance
 from process_engine.registry import actions as registry
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
@@ -435,7 +435,7 @@ async def _said(session: AsyncSession, row: MailMessage, outcome: str,
         return "added", named
     if row.kind == mail_kinds.INTERVIEW and outcome in (mail_act.MOVED, mail_act.TOLD, mail_act.CREATED) and (
             role is not None):
-        _, said = mail_act.when_of(row)
+        _, said = mail_act._when(row)  # pyright: ignore[reportPrivateUsage]
         when = f": {said}" if said else ""
         return "needs_you", f"Interview request from {role.company}{when} ({role.title})"
     if row.kind == mail_kinds.OFFER and role is not None:
@@ -620,57 +620,6 @@ def _note_clean(owner: str, polled: Poll) -> None:
         log.warning("mail poll partial: %s polls in a row did not read all the mailbox", streak)
 
 
-async def _left_over(owner: str) -> bool:
-    """Whether rows of an earlier read are still to be carried out: a read whose step raised leaves its rows read, or
-    classed with no outcome, and rows waiting for the mail reader when no read is open to take its answers. A poll that
-    finds no new mail still starts the process for them (their mail is never read again: its keys are handled)."""
-    async with db.read_session_factory()() as reader:
-        carried = await reader.scalar(select(MailMessage.id).where(
-            MailMessage.owner == owner,
-            or_(MailMessage.state == "read",
-                and_(MailMessage.state == "classed", MailMessage.outcome.is_(None)))).limit(1))
-        if carried is not None:
-            return True
-        waiting = await reader.scalar(select(MailMessage.id).where(
-            MailMessage.owner == owner, MailMessage.state == "waiting").limit(1))
-        if waiting is None:
-            return False
-        open_one = await reader.scalar(select(ProcInstance.id).where(
-            ProcInstance.process_key == process.READ_MAIL, ProcInstance.subject == _subject(owner),
-            ProcInstance.status.in_((RUNNING, WAITING))).limit(1))
-        return open_one is None
-
-
-async def _login_refused(owner: str) -> None:
-    """The provider refused the login: the mission pauses and the owner is told once (docs/PRD.md 14.8). A database that
-    is busy is logged and left: the next refused poll tries again."""
-    from app.jobsearch.missions.kinds import read_mail  # the kind imports this module
-
-    try:
-        async with db.session_factory()() as session:
-            await read_mail.login_refused(session, owner)
-            await session.commit()
-    except Exception as exc:
-        log.warning("the refused login was not written (%s): the next poll says it again", type(exc).__name__)
-
-
-async def _login_works(owner: str) -> None:
-    """A poll signed in: a refusal still standing (its notice, or the app's own pause for it) is cleared as a working
-    check clears it. Asked on a reader first, so a normal run takes no writer's turn; a busy database is logged and left
-    for the next poll."""
-    from app.jobsearch.missions.kinds import read_mail  # the kind imports this module
-
-    try:
-        async with db.read_session_factory()() as reader:
-            if not await read_mail.refusal_stands(reader, owner):
-                return
-        async with db.session_factory()() as session:
-            await read_mail.login_works(session, owner)
-            await session.commit()
-    except Exception as exc:
-        log.warning("the working login was not written (%s): the next poll says it again", type(exc).__name__)
-
-
 async def drive(owner: str, since: date, entry_id: uuid.UUID | None = None) -> uuid.UUID | None:
     """One poll of the mailbox, and the process that handles what it brought. The mailbox is looked at first, in memory,
     with no transaction held (`poll`). Nothing new that is worth reading, or a mailbox that cannot be read, writes only
@@ -680,24 +629,21 @@ async def drive(owner: str, since: date, entry_id: uuid.UUID | None = None) -> u
     polled = await poll(owner, since)
     if polled.failure is not None:
         log.warning("mail poll failed: %s", polled.kind)  # the kind alone: never the server's words or an address
-        if polled.kind == LOGIN_REFUSED:
-            await _login_refused(owner)
         if owner in _failing:  # a later failure of a streak: its line is logged, and the run only ends,
             await _end_quiet(entry_id, "failed", STILL_FAILING)  # as failed: a dead login must not look healthy
         elif await _end_quiet(entry_id, "failed", f"The mail couldn't be read: {polled.failure}"[:500]):
             _failing.add(owner)
         return None
-    await _login_works(owner)
     _note_clean(owner, polled)
     retry = {"retry_from": since.isoformat()} if polled.partial else None
-    if not polled.found and not await _left_over(owner):
+    if not polled.found:
         await _end_quiet(entry_id, "done", PARTIAL_NOTE if polled.partial else NO_NEW_MAIL, retry)
         return None
+    assert polled.who is not None
     engine = process.stepped_engine()
     async with db.session_factory()() as session:
         await end_unfinished(session, owner, "a later read of the mail began")
         for seen in polled.found:
-            assert polled.who is not None
             session.add(_row(owner, seen, polled.who))
         instance = await engine.start(
             session, process.READ_MAIL,

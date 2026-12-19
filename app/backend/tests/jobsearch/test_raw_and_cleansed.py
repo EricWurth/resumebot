@@ -132,7 +132,7 @@ async def test_a_detail_answer_is_kept_as_the_bytes_the_site_sent_and_joins_the_
         await _acme(session)
         await postings.refresh(session, OWNER, _fetcher({"jobs": [listed]}), now=NIGHT)
         posting = (await session.scalars(select(JobPosting))).one()
-        assert (await postings.fill_details_told(session, _fetcher({"jobs": []}, detail), [posting], NIGHT)).filled == 1
+        assert await postings.fill_details(session, _fetcher({"jobs": []}, detail), [posting], NIGHT) == 1
         (answer,) = await _raw(session, "detail")
         sent = json.dumps(detail, ensure_ascii=False, separators=(",", ":")).encode()  # as httpx wrote the reply
         assert (answer.body, answer.body_sha256, answer.body_bytes) == (
@@ -178,7 +178,7 @@ async def test_a_detail_answer_that_came_with_no_reply_keeps_its_text_as_a_raw_c
                                      reader="recipe:request", text=snippet, kind=raw_copies.ITEM, now=NIGHT)
         assert len((await cleansed.copy_of(session, OWNER, role.id)).text_clean) < cleansed.MIN_TEXT
         fetch = Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(route)), per_host_seconds=0)
-        assert (await postings.fill_details_told(session, fetch, [posting], NIGHT)).filled == 1
+        assert await postings.fill_details(session, fetch, [posting], NIGHT) == 1
         assert await raw_copies.raw_text(session, posting) == OWN_WHOLE, "the raw rows' text"
         assert (await cleansed.copy_of(session, OWNER, role.id)).text_clean == OWN_WHOLE
         newest = (await _raw(session, "detail"))[-1]

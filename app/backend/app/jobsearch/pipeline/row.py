@@ -122,8 +122,7 @@ _QUEUED = (stages.FIRST_IMPRESSION, stages.SECOND_IMPRESSION, stages.READY_TO_LA
 #: (`board.unconfirmed`) until its gates are confirmed.
 RECHECKING_WORDS = "Being re-checked: it is offered again once its gates are confirmed"
 #: What a role says when its Second Impression graded nothing of the posting: no place in Ready to Launch stands on it.
-UNGRADED_WORDS = ("Read, but the read found nothing measurable in its duties or requirements: it has no place in "
-                  "Ready to Launch until a read does")
+UNGRADED_WORDS = "Read, but it graded nothing of the posting: it has no place in Ready to Launch until a read does"
 #: A US place as "City, ST" inside a longer location line.
 _PLACE = re.compile(r"\b([A-Z][A-Za-z.'\- ]{1,40}, [A-Z]{2})\b")
 _MODES = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "In person", "unknown": "Not stated"}
@@ -148,8 +147,7 @@ CARD_COLUMNS = (
 
 #: How old a role is: its days, in words, and whether counted from the employer's posting date ("posted") or from the
 #: day the app saw or found it ("found"). The days are the ones the gates count (`freshness.posted_basis`).
-Age = TypedDict("Age", {"days": int | None, "words": str, "from": Literal["posted", "found"] | None,
-                        "posted": str | None, "found": str | None})
+Age = TypedDict("Age", {"days": int | None, "words": str, "from": Literal["posted", "found"] | None})
 
 
 class Work(TypedDict):
@@ -206,9 +204,6 @@ class Row(TypedDict):
     pay: str
     #: The predicted ask, once the role is researched.
     ask: int | None
-    #: How many of the posting's duty bullets the analysis left unanswered (the owner, accuracy plan go, 2026-12-12); 0
-    #: when all were answered, for a role researched before duties were numbered, and for a role with no research.
-    duties_not_graded: int
     age: Age
     ended_reason: str | None
     ended_words: str | None
@@ -308,9 +303,8 @@ async def columns(session: AsyncSession, owner: str, key: str | None = None, *, 
                                          reason)
             plans.append((lane, count, ids))
         every = list(dict.fromkeys(i for _, _, ids in plans for i in ids))
-        cards, asks, ungraded = await _cards_and_asks(session, every)
-        facts = await _page_facts(session, owner, owner_facts, [cards[i] for i in every if i in cards], asks=asks,
-                                  ungraded=ungraded)
+        cards, asks = await _cards_and_asks(session, every)
+        facts = await _page_facts(session, owner, owner_facts, [cards[i] for i in every if i in cards], asks=asks)
         await db.release_if_free(session)  # the reads are done: the cards are made with no transaction open
         for lane, count, ids in plans:
             column: Column = {"key": lane, "label": board.STAGE_LABELS[lane], "count": count,
@@ -378,8 +372,6 @@ class _Facts:
     posted: dict[uuid.UUID, freshness.PostedDay] = field(default_factory=dict)
     packets: dict[uuid.UUID, NewestPacket] = field(default_factory=dict)
     asks: dict[uuid.UUID, int] = field(default_factory=dict)
-    #: The duties each researched role's analysis left unanswered, for the roles that have some (`_duties_not_graded`).
-    ungraded: dict[uuid.UUID, int] = field(default_factory=dict)
     #: The owner's job board hosts (`follow.job_board_hosts`), read by the first lane that has cards and kept on the
     #: owner's facts for the lanes after it.
     boards: frozenset[str] | None = None
@@ -402,11 +394,9 @@ async def _owner_facts(session: AsyncSession, owner: str) -> _Facts:
 
 
 async def _page_facts(session: AsyncSession, owner: str, facts: _Facts, rows: list[Opportunity], *,
-                      asks: dict[uuid.UUID, int] | None = None,
-                      ungraded: dict[uuid.UUID, int] | None = None) -> _Facts:
-    """`facts` with what the rows being shown need. `asks` and `ungraded` are the rows' predicted asks and counts of
-    duties not graded when the caller read them along with the rows (`_cards_and_asks`); without them they are read
-    here."""
+                      asks: dict[uuid.UUID, int] | None = None) -> _Facts:
+    """`facts` with what the rows being shown need. `asks` is the rows' predicted asks when the caller read them along
+    with the rows (`_cards_and_asks`); without it they are read here."""
     ids = [r.id for r in rows]
     if rows and facts.boards is None:
         facts.boards = await employer_posting.job_board_hosts(session, owner)
@@ -419,8 +409,7 @@ async def _page_facts(session: AsyncSession, owner: str, facts: _Facts, rows: li
         companies=await company_name.shown_for(session, rows),
         reads=set(grades), graded={i for i, graded in grades.items() if graded},
         packets=await _newest_packets(session, ids),
-        asks=await _asks(session, ids) if asks is None else asks,
-        ungraded=await _duties_not_graded(session, ids) if ungraded is None else ungraded)
+        asks=await _asks(session, ids) if asks is None else asks)
 
 
 async def _newest_packets(session: AsyncSession, ids: list[uuid.UUID]) -> dict[uuid.UUID, NewestPacket]:
@@ -453,16 +442,6 @@ async def _asks(session: AsyncSession, ids: list[uuid.UUID]) -> dict[uuid.UUID, 
     return {i: a for i, a in found if a is not None}
 
 
-async def _duties_not_graded(session: AsyncSession, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
-    """The count of duties the analysis left unanswered for each of these roles where it is above zero, read without
-    loading the research itself."""
-    if not ids:
-        return {}
-    count = Opportunity.analysis["duties_not_graded"].as_integer()
-    found = await session.execute(select(Opportunity.id, count).where(Opportunity.id.in_(ids)))
-    return {i: n for i, n in found if n}
-
-
 # --- the lanes ------------------------------------------------------------------------------------------------------
 
 
@@ -488,19 +467,15 @@ async def _cards(session: AsyncSession, ids: Collection[uuid.UUID]) -> dict[uuid
 
 
 async def _cards_and_asks(session: AsyncSession, ids: Collection[uuid.UUID]) -> tuple[
-        dict[uuid.UUID, Opportunity], dict[uuid.UUID, int], dict[uuid.UUID, int]]:
-    """`_cards`, and in the same statement each role's predicted ask and its count of duties not graded (one integer
-    each of its research, which is not loaded itself) for the roles that have one: what `_asks` and
-    `_duties_not_graded` read with a statement of their own."""
+        dict[uuid.UUID, Opportunity], dict[uuid.UUID, int]]:
+    """`_cards`, and in the same statement each role's predicted ask (the one integer of its research, which is not
+    loaded itself) for the roles that have one: what `_asks` reads with a statement of its own."""
     if not ids:
-        return {}, {}, {}
+        return {}, {}
     ask = Opportunity.analysis["ask"]["ask"].as_integer().label("ask")
-    ungraded = Opportunity.analysis["duties_not_graded"].as_integer().label("ungraded")
     found = (await session.execute(
-        select(Opportunity, ask, ungraded).where(db.among(Opportunity.id, ids))
-        .options(load_only(*CARD_COLUMNS)))).all()
-    return ({r.id: r for r, _, _ in found}, {r.id: a for r, a, _ in found if a is not None},
-            {r.id: n for r, _, n in found if n})
+        select(Opportunity, ask).where(db.among(Opportunity.id, ids)).options(load_only(*CARD_COLUMNS)))).all()
+    return {r.id: r for r, _ in found}, {r.id: a for r, a in found if a is not None}
 
 
 def _posting_day() -> ColumnElement:
@@ -541,7 +516,7 @@ def _added_column(count: int, rows: list[JobPosting], on: date, currency: str) -
 
 
 async def _added_links(session: AsyncSession, owner: str, size: int, on: date, target_role: str | None) -> Column:
-    """The Added links column on its own (the board's call reads it with the lanes: `columns`). Only tests call it."""
+    """The Added links column on its own (the board's call reads it with the lanes: `columns`)."""
     count, rows = await _added_rows(session, owner, size, target_role)
     return _added_column(count, rows, on, await _currency(session, owner) if rows else CURRENCY_DEFAULT)
 
@@ -567,8 +542,7 @@ async def _challenges(session: AsyncSession, owner: str, facts: _Facts,
     # all ask (each a read of every Applied move, 0.5 to 1.1 s on the live data).
     with go_checks.gap_shared():
         held = await pipeline.ledger_of_stored(session, owner, numbers, looked)
-        # a read held by the gap says so too, from the same reading of where the roles stand
-        held |= await pipeline.gap_held_reads(session, owner, numbers, held, looked)
+        held |= await pipeline.gap_held_reads(session, owner, numbers, held)  # a read held by the gap says so too
         return await _with_times(session, owner, facts, rows, held)
 
 
@@ -615,7 +589,7 @@ def _shape(role: Opportunity, facts: _Facts) -> Row:
         "new": pipeline.in_first_hours(hours, facts.rules), "first_hours_bonus": _first_hours_points(role, facts),
         "favorite": role.favorited_at is not None, "favorited_at": iso_or_none(role.favorited_at),
         "work": _work(role.move_type, role.location), "pay": _pay_words(role.comp, role.title, facts.currency),
-        "ask": facts.asks.get(role.id), "duties_not_graded": facts.ungraded.get(role.id, 0),
+        "ask": facts.asks.get(role.id),
         "age": _age(role, facts.on, day),
         "ended_reason": role.ended_reason if role.status in stages.ENDED else None, "ended_words": ended.words(role),
         "reason": role.screened_out_reason if role.status == stages.GATED_OUT else None,
@@ -667,9 +641,7 @@ def _shape_posting(p: JobPosting, on: date, currency: str = CURRENCY_DEFAULT) ->
         "next": None, "packet": None,
         "opened_at": None, "new": False, "first_hours_bonus": 0, "favorite": False, "favorited_at": None,
         "work": _work(p.work_mode, p.location), "pay": _pay_words(comp, p.title, currency), "ask": None,
-        "duties_not_graded": 0,
-        "age": {"days": days, "words": _age_words(days), "from": _age_from(day),
-                "posted": _posted_on(day), "found": _found_on(day)},
+        "age": {"days": days, "words": _age_words(days), "from": _age_from(day)},
         "ended_reason": None, "ended_words": None, "reason": None, "url": p.url or p.apply_url,
         "apply_url": p.apply_url, "origin": "posting", "employer_id": None,
     }
@@ -834,18 +806,6 @@ def _age_from(day: freshness.PostedDay) -> Literal["posted", "found"] | None:
     return None if day.day is None else "posted" if day.basis == freshness.POSTED else "found"
 
 
-def _posted_on(day: freshness.PostedDay) -> str | None:
-    """The posted date a card shows (2026-12-12, the owner): the employer's or, with none, the job board's, as an ISO
-    date; None when no posted date is known."""
-    given = day.posted_on
-    return given.isoformat() if given else None
-
-
-def _found_on(day: freshness.PostedDay) -> str | None:
-    """The found date a card shows: the earliest day the app first saw a posting of the role or found it."""
-    return day.first.isoformat() if day.first else None
-
-
 def _age(role: Opportunity, on: date, posted: freshness.PostedDay | None = None) -> Age:
     """The Age column (the owner, 2026-10-15; 2026-11-04): the days since the role was posted, the days the gates count
     (`freshness.posted_basis`, `posted`; without it, the one the role's own columns give): the employer's date when one
@@ -854,6 +814,5 @@ def _age(role: Opportunity, on: date, posted: freshness.PostedDay | None = None)
     day = posted or freshness.posted_basis(role.posted, role.found, ())
     days = day.days(on)
     if days is None:
-        return {"days": None, "words": "Unknown", "from": None, "posted": None, "found": _found_on(day)}
-    return {"days": days, "words": _age_words(days), "from": _age_from(day),
-            "posted": _posted_on(day), "found": _found_on(day)}
+        return {"days": None, "words": "Unknown", "from": None}
+    return {"days": days, "words": _age_words(days), "from": _age_from(day)}

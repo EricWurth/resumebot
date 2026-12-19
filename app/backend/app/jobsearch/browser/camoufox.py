@@ -107,10 +107,6 @@ WHEEL_PAUSE = (0.03, 0.12)
 TYPE_DELAY_MS = (45, 130)
 BLANK = "about:blank"
 CLEARED, STAYS = "cleared", "stays"
-#: The statuses that are a refusal when a bot check did not clear by itself; one that cleared is none.
-REFUSING = (401, 403, 429)
-#: What the recipe backends drop from a challenge's own first document once the wall cleared: the refusals and the 202.
-CLEARED_DROPS = (*REFUSING, 202)
 
 
 def gap_seconds() -> float:
@@ -119,15 +115,6 @@ def gap_seconds() -> float:
     from app.jobsearch.browser import pace  # late: pace reaches the database layer, which must not load with this file
 
     return pace.gap().total_seconds()
-
-
-def _is_main_document(tab: Any, seen: Any) -> bool:
-    """A page's own document answer: a `document` that is not an embedded frame's (Playwright gives frame navigations
-    the same resource type). A response that names no frame counts as the page's."""
-    if str(seen.request.resource_type) != "document":
-        return False
-    frame, main = getattr(seen, "frame", None), getattr(tab, "main_frame", None)
-    return frame is None or main is None or frame is main
 
 
 def _host_of(tab: Any) -> str:
@@ -145,12 +132,10 @@ _locks: dict[str, asyncio.Lock] = {}
 
 def _same_site(a: str, b: str) -> bool:
     """Whether two hosts are of one site: the same host, or the same last two labels (a first-party answer)."""
-    from app.jobsearch.fetch import polite  # here: polite is not needed to import this module
-
     a, b = a.lower().strip("."), b.lower().strip(".")
     if not a or not b or b == "unknown":
         return False
-    return a == b or polite.platform_of(a) == polite.platform_of(b)
+    return a == b or a.split(".")[-2:] == b.split(".")[-2:]
 
 
 def profile_dir() -> Path | None:
@@ -501,10 +486,6 @@ def firefox_launcher(profile: Path) -> Any:
 
 OPEN_TAB_MS = 10_000
 STOP_SECONDS = 2.0
-#: The most seconds closing a tab (or emptying the only window) gets. A tab that will not close is let go: the read
-#: leaves the browser, so the hourly restart is not held back by it, and `sweep` closes the stray later.
-TAB_CLOSE_SECONDS = 10.0
-SCROLL_STEP_SECONDS = 10.0  # one wheel turn or one script of a scroll; a hang is a failed scroll
 
 
 class RowBlocked(Exception):
@@ -574,9 +555,9 @@ async def put_back(context: Any, page: Any, anchor: Any = None) -> None:
         await asyncio.wait_for(page.evaluate("window.stop()"), STOP_SECONDS)
     pages = list(getattr(context, "pages", None) or [])
     if anchor is None and page in pages and not [p for p in pages if p is not page]:
-        await asyncio.wait_for(page.goto(BLANK), TAB_CLOSE_SECONDS)
+        await page.goto(BLANK)
     else:
-        await asyncio.wait_for(page.close(), TAB_CLOSE_SECONDS)
+        await page.close()
 
 
 def tree_bytes(rows: list[tuple[int, int, int, str]], marker: str) -> int | None:
@@ -666,12 +647,6 @@ class Navigated:
     answers: list[Answer] = field(default_factory=list)
     check: str | None = None
     consent: bool = False
-
-    @property
-    def settled_status(self) -> int:
-        """The status once a bot check that cleared by itself is no refusal: 0 for a refusing status over a check
-        that cleared (CLAUDE.md, 2026-11-20), else the status as it was."""
-        return 0 if self.check == CLEARED and self.status in REFUSING else self.status
 
 
 #: What each tab is doing against the browser right now (a name given where the call is made), so a crash can say which
@@ -1224,7 +1199,7 @@ class PageDriver:
         failed is the site's answer, so it stays the plain failure it was.
         A crashed or closed tab and the tunnel's own errors are none of it."""
         message = f"a page of the page browser would not load: {str(exc) or 'timed out'}"
-        refused = any(_is_main_document(tab, seen) and int(seen.status or 0) in SITE_ANSWERS
+        refused = any(str(seen.request.resource_type) == "document" and int(seen.status or 0) in SITE_ANSWERS
                       for seen in list(self._seen.get(tab, [])))
         no_load = (isinstance(exc, TimeoutError) and not _says_tab_died(exc)) or (
             browser_pace.unloadable_text(str(exc)) and not _says_tab_died(exc))
@@ -1259,7 +1234,7 @@ class PageDriver:
         await self.loaded(tab)
         status = 0
         for seen in list(self._seen.get(tab, [])):  # the document's own answer: the last one that is no redirect
-            if _is_main_document(tab, seen) and not 300 <= int(seen.status or 0) < 400:
+            if str(seen.request.resource_type) == "document" and not 300 <= int(seen.status or 0) < 400:
                 status = int(seen.status or 0)
         return await self._look(tab, status)
 
@@ -1274,7 +1249,7 @@ class PageDriver:
         try:
             document = None
             for seen in list(self._seen.get(tab, [])):
-                if _is_main_document(tab, seen):
+                if str(seen.request.resource_type) == "document":
                     document = seen
             if document is None:
                 return None
@@ -1331,14 +1306,13 @@ class PageDriver:
         rng = rng or random.Random()
         try:
             with running(tab, "scroll"):
-                height = await asyncio.wait_for(tab.evaluate("window.innerHeight"), SCROLL_STEP_SECONDS)
-                left = float(height or 0) * fraction
+                left = float(await tab.evaluate("window.innerHeight") or 0) * fraction
             while left > 0:
                 turn = min(left, float(rng.randint(*WHEEL_PIXELS)))
-                await asyncio.wait_for(tab.mouse.wheel(0, turn), SCROLL_STEP_SECONDS)
+                await tab.mouse.wheel(0, turn)
                 left -= turn
                 await bc.sleep(rng.uniform(*WHEEL_PAUSE))
-            return bool(await asyncio.wait_for(tab.evaluate(_AT_BOTTOM), SCROLL_STEP_SECONDS) is True)
+            return bool(await tab.evaluate(_AT_BOTTOM) is True)
         except Exception as exc:
             raise bc.BrowserUnavailable(f"the page could not be scrolled: {exc}") from exc
 
@@ -1710,12 +1684,6 @@ class SharedBrowser:
         async with self._guard:
             if self.driver is driver:
                 self.driver = None
-                self.users = 0  # its readers are gone with it: their `_leave` returns early (as `_restart` does)
-                for name in ("_timer", "_sampler", "_watcher"):
-                    task = getattr(self, name)
-                    if task is not None and task is not asyncio.current_task():
-                        task.cancel()
-                    setattr(self, name, None)
         try:
             await driver.stop()
         except Exception as exc:  # a browser that is already gone may not close cleanly

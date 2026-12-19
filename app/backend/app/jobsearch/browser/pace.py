@@ -283,11 +283,8 @@ async def mark_held(session: AsyncSession, owner: str) -> int:
 
     async with off_turn.reading(session) as looking:  # a pass that changes nothing takes no writer's turn
         scope = await scope_of(looking, owner)
-        wanted = [BrowserItem.owner == owner, BrowserItem.state == WAITING]
-        if not scope:  # nothing is held back: only an item that still holds the note is let go
-            wanted.append(BrowserItem.last_note.startswith(HELD_PREFIX, autoescape=True))
         rows = (await looking.execute(select(BrowserItem.id, BrowserItem.domain, BrowserItem.last_note).where(
-            *wanted))).all()
+            BrowserItem.owner == owner, BrowserItem.state == WAITING))).all()
     held = 0
     notes: dict[uuid.UUID, str | None] = {}
     for item_id, domain, note in rows:

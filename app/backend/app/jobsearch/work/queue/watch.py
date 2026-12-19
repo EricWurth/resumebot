@@ -291,7 +291,7 @@ def _open_with_no_role(posting: Any) -> bool:
 
 def _open_with_role(posting: Any) -> bool:
     """A posting of a role that the board still lists and the app still reads (`is_open`): the postings
-    `index.read_role_details` takes the text of, for a role in play. The text itself is not read here: a board's read
+    `index.fill_role_details` takes the text of, for a role in play. The text itself is not read here: a board's read
     loads the postings it knows with it deferred, and a look that finds nothing owed is harmless."""
     return posting.opportunity_id is not None and posting.is_open
 
@@ -445,7 +445,7 @@ _watch(
             Post(t.POOL_OWED, when=_either(_entered_from_outside("status", stages.PRE_READY),
                                            _researched_from_outside("status"))),
             # A role back in play (a gate that no longer stops it, a move of the owner's, the limit giving it back)
-            # may have text owed by its postings, which `read_role_details` takes only for roles before Ready to Launch.
+            # may have text owed by its postings, which `fill_role_details` takes only for roles before Ready to Launch.
             Post(t.ROLE_DETAILS, when=_entered_from_outside("status", stages.PRE_READY)),
         )),
         # What the gate-facts fingerprint reads (`gate_facts.fingerprint`) and what the stage rules read of a role.
@@ -512,16 +512,11 @@ _watch(
         Rule(("filtered_at",), (Post(t.POSTING_SIFT),), when=lambda o, c: o.filtered_at is None),
         Rule(("route", "filtered_by", "opportunity_id", "owner_override"), (Post(t.POSTING_ROLES),)),
         # A posting that became a role's (the filter's "already a role", `make_roles`, the scout's dedupe, a merge's
-        # fold) may hold the text that role lacks: `read_role_details` joins the posting to its role.
+        # fold) may hold the text that role lacks: `fill_role_details` joins the posting to its role.
         Rule(("opportunity_id",), (Post(t.ROLE_DETAILS),), when=lambda o, c: _open_with_role(o)),
         # and may give that role a current copy to rank (`cleansed._CURRENT` joins the copies to the role by the link
         # alone): the filter's link, `make_roles`, the scout's dedupe and a merge's fold.
         Rule(("opportunity_id",), (POOL,), when=_linked_to_a_role),
-        # A posting that joined a role, or changed in what the gates read of it (its date, place, way of working, pay),
-        # may change a Gated out role's stop: the role is judged again (`regate.recheck`, by the turn's handler).
-        Rule(("opportunity_id",), (Post(t.ROLE_SETTLE, _role_of_posting),)),
-        Rule(("posted", "location", "work_mode", "comp", "comp_min", "comp_max", "listed_updated_at"),
-             (Post(t.ROLE_SETTLE, _role_of_posting),)),
         Rule(("detail_at", "text_let_go_at", "text_stale_at"), (
             Post(t.ROLE_SETTLE, _role_of_posting), Post(t.ROLE_DETAILS), Post(t.BROWSER_RECONCILE, _role_of_posting))),
         # What the browser reads of a posting: a role's own read text is no browser read (`to_read_in_full`), a
@@ -542,10 +537,10 @@ _watch(
     ),
     deleted=(Post(t.BROWSER_RECONCILE, _everything),),
     ignore=frozenset({
-        "id", "owner", "employer_id", "ats", "ext_id", "match_key", "title", "department", "first_seen", "seen_day",
-        "last_seen", "links",
+        "id", "owner", "employer_id", "ats", "ext_id", "match_key", "title", "location", "work_mode",
+        "comp", "comp_min", "comp_max", "posted", "department", "first_seen", "seen_day", "last_seen", "links",
         # the copy a posting points at is written with the copy, whose writer posts (`raw_copies._copy_made`)
-        "current_cleansed_id",
+        "current_cleansed_id", "listed_updated_at",
         # what the filter and the title check write as they judge a posting
         "fit_prob", "route_why", "target_role", "judged_by", "judged_by_version", "judged_at", "stop_gate",
         "stop_gate_id", "stop_hard_pass", "nearest_role",

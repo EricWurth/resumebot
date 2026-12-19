@@ -35,9 +35,6 @@ const GRIDS: { key: string; name: string; means: string; off?: true }[] = [
   { key: "open_apply_tabs", name: "Open my apply tabs", off: true, means: "Your apply tabs open, and the check before them runs, once in each ticked hour. With nothing ticked they are off." },
 ];
 
-/** The missions that have a grid on this tab, in the order of the grids (the screens that link to the tab read it from here). */
-export const GRID_KEYS: string[] = GRIDS.map((g) => g.key);
-
 export default function SchedulePart() {
   const store = useSearchStore();
   const refreshKey = useRefreshKey();
@@ -50,10 +47,7 @@ export default function SchedulePart() {
   }, [store, refreshKey]);
   const now = useNow();
 
-  const peak = useAction(async (values: Record<string, NumberValue>, why: string) => {
-    await store.savePeak(values, why);
-    return true;
-  }, { fallback: "Couldn't change it." });
+  const peak = useAction(async (values: Record<string, NumberValue>, why: string) => store.savePeak(values, why), { fallback: "Couldn't change it." });
   const pause = useAction(async () => store.pauseSearch(), { fallback: "Couldn't pause it." });
   const resume = useAction(async () => store.resumeSearch(), { fallback: "Couldn't resume it." });
 

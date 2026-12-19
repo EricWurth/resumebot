@@ -259,7 +259,7 @@ async def test_a_description_that_cannot_be_read_is_marked_tried_and_left_out_of
         rows = await _rows(session)
         for row in rows.values():
             row.filtered_at = NIGHT
-        assert (await postings.fill_details_told(session, _fetch(), list(rows.values()))).filled == 1
+        assert await postings.fill_details(session, _fetch(), list(rows.values())) == 1
         assert rows["1"].detail_at is not None, "tried, and marked as tried"
         assert not await raw_copies.raw_text(session, rows["1"])
         waiting = await actions.read_descriptions(session, None, {"owner": OWNER, "details_per_night": 5})
@@ -298,7 +298,7 @@ async def test_details_fill_the_text_a_list_left_out(js, fake):
         await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
         row = (await _rows(session))["1"]
         assert not await raw_copies.raw_text(session, row)
-        assert (await postings.fill_details_told(session, _fetch(), [row])).filled == 1
+        assert await postings.fill_details(session, _fetch(), [row]) == 1
         assert await raw_copies.raw_text(session, row) == "The whole description."
         assert str(row.posted) == "2026-09-30" and row.detail_at
 
@@ -403,7 +403,7 @@ async def test_descriptions_are_read_as_many_at_once_as_boards_are(js, fake):
         await _acme(session)
         await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
         rows = list((await _rows(session)).values())
-        assert (await postings.fill_details_told(session, _fetch(), rows)).filled == count
+        assert await postings.fill_details(session, _fetch(), rows) == count
     assert postings.READ_AT_ONCE > 4 and most == postings.READ_AT_ONCE
 
 

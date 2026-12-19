@@ -22,11 +22,11 @@ NEWEST = "re.findall"
 
 
 def command(marker: str) -> str:
-    """The Python code of the one `"$PY" -c "..."` line in the skill that holds `marker` (the macOS route, in sh)."""
+    """The Python code of the one `& "$PY" -c "..."` line in the skill that holds `marker`."""
     lines = [line for line in SKILL.read_text(encoding="utf-8").splitlines()
-             if line.startswith('"$PY" -c "') and marker in line]
+             if line.startswith('& "$PY" -c "') and marker in line]
     assert len(lines) == 1, f"{marker!r} is in {len(lines)} commands"
-    found = re.fullmatch(r'"\$PY" -c "(.*?)"((?: "\$\w+")*)', lines[0])
+    found = re.fullmatch(r'& "\$PY" -c "(.*?)"((?: "\$\w+")*)', lines[0])
     assert found, lines[0]
     return found.group(1)
 
@@ -68,15 +68,14 @@ def test_a_repository_with_no_release_tag_makes_the_release_command_fail_so_noth
 # --- the skill itself -------------------------------------------------------------------------------------------------
 
 
-def test_the_skill_never_stops_at_an_existing_install_and_keeps_powershell_commands_apart_from_sh_ones():
+def test_the_skill_never_stops_at_an_existing_install_and_writes_every_command_for_powershell_5_and_sh():
     text = SKILL.read_text(encoding="utf-8")
     assert text.count("already installed") == 1 and 'Never stop at "already installed"' in text
     assert "install.py" in text, "the skill runs the install script"
     fenced = [line for block in re.findall(r"```\w*\n(.*?)```", text, re.S) for line in block.splitlines()]
     assert not [line for line in fenced if "&&" in line or "||" in line]
-    called = [line for line in fenced if line.startswith('& "')]
-    assert not called, "the only commands left are one PowerShell line and sh lines: `&` would background an sh one"
-    assert "bootstrap.ps1" in text, "the Windows route is the one command"
+    quoted = [line for line in fenced if line.startswith('"$') and " -c " in line]
+    assert not quoted, "a quoted program is called with &"
     code = command(NEWEST)
     assert '"' not in code and "\\" not in code.replace("\\s", ""), NEWEST
 

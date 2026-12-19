@@ -156,15 +156,13 @@ async def test_a_card_carries_the_fit_of_a_read_role_and_the_rank_of_the_others_
     # again for docs/PRD.md 24.11: the card shows the score alone, the bonus only places the role in the order. Edited
     # for 24.15 (2026-11-06): the card shows the number the list is sorted by again, the bonus of these new roles in
     # it: 40 is 60, 90 is 110, 70 is 90, 55 is 75. (The first build kept it to 100 and showed 100 for the 110; the
-    # owner's "the list is sorted by exactly the number the card shows" takes the cap off the card.) Edited 2026-12-12
-    # (the owner, "yes to the date proposal"; docs/PRD.md 24.15d): the bonus needs a posted date, so these roles are
-    # posted today; before, a role with no date was lifted too.
+    # owner's "the list is sorted by exactly the number the card shows" takes the cap off the card.)
     worked = {"answers": [], "asks": [], "possible": 5, "decided": 5, "percent": 40, "total": 2, "math": 2}
     await _add(
-        make("read_ready", rank=90, status="ready_to_launch", fit=2, fit_breakdown=worked, posted_days=0, **counted()),
-        make("old_ready", rank=90, status="ready_to_launch", fit=2, fit_breakdown=worked, posted_days=0),  # no 2nd Imp.
-        make("read_deck", rank=90, fit=2, fit_breakdown=worked, posted_days=0, **counted()),
-        make("ranked_deck", rank=70, posted_days=0), make("first", rank=55, status="first_impression", posted_days=0),
+        make("read_ready", rank=90, status="ready_to_launch", fit=2, fit_breakdown=worked, **counted()),
+        make("old_ready", rank=90, status="ready_to_launch", fit=2, fit_breakdown=worked),  # no Second Impression
+        make("read_deck", rank=90, fit=2, fit_breakdown=worked, **counted()),
+        make("ranked_deck", rank=70), make("first", rank=55, status="first_impression"),
         make("unranked", status="first_impression"))
     ready = {t: await _card(client, "ready_to_launch", t) for t in ("Role read_ready", "Role old_ready")}
     assert ready["Role read_ready"]["score"] == 60, "the Ready lane shows the Second Impression's 40 and the bonus"

@@ -218,7 +218,7 @@ async def counts_from(session: AsyncSession, owner: str, *, now: datetime | None
     owner avoids and the usage limit's last end, ahead or behind. While either held, no session could start, so that is
     not time work sat stuck: the sweep waits the owner's `silent_run_minutes` from the moment it lifted."""
     settings = (await profile_store.current(session, owner)).settings
-    conn = await roster.connection_by_slug(session, owner, roster.SCOUT, writing=False)
+    conn = await roster.connection_by_slug(session, owner, roster.SCOUT)
     ends = [e for e in (hours.last_peak_end(settings, now), _limit_end(conn, owner)) if e is not None]
     return max(ends) if ends else None
 
@@ -237,7 +237,7 @@ class _Reads:
 
     async def conn(self) -> roster.AgentConnection | None:
         if not self._read:
-            self._conn = await roster.connection_by_slug(self.session, self.owner, roster.SCOUT, writing=False)
+            self._conn = await roster.connection_by_slug(self.session, self.owner, roster.SCOUT)
             self._read = True
         return self._conn
 

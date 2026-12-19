@@ -1,7 +1,7 @@
 import { screen } from "@testing-library/react";
 import { api } from "../../api/client";
 import type { ProfileMeasures } from "../../api/types/measures";
-import { render, settle } from "../../test-utils";
+import { render } from "../../test-utils";
 import RescoreLine from "./RescoreLine";
 
 type Re = NonNullable<ProfileMeasures["rescore"]>;
@@ -46,7 +46,7 @@ describe("RescoreLine", () => {
   it("shows nothing when there is no pass, no roles, or the read fails", async () => {
     for (const a of [null, pass({ roles: 0 }), new Error("down")]) {
       const { container, unmount } = show(a);
-      await settle();
+      await new Promise((r) => setTimeout(r, 0));
       expect(container.querySelector(".fi-ss-measure")).toBeNull();
       unmount();
       vi.restoreAllMocks();

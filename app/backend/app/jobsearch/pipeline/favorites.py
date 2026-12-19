@@ -12,10 +12,9 @@ takes a place at the top (the owner, 2026-10-28):
    run as for every role (`pipeline.gate` at Cleansed Data, the settle step after the research): a favorite a hard
    pass stops goes to Gated out with its reason.
 2. **A place in Ready to Launch, once it is read.** A favorite that has a Second Impression that graded its posting
-   (`analysis.stored_read`, the read as it counted before F7c; one that graded nothing is asked for its
-   research again and waits) is put in Ready to Launch (`to_ready`) after its gates are checked again, and holds its
-   place while it is starred (`placement.starred`): the best-of queue (`pipeline.rebalance`) counts it toward the
-   owner's daily number and never
+   (`analysis.graded_read`; one that graded nothing is asked for its research again and waits) is put
+   in Ready to Launch (`to_ready`) after its gates are checked again, and holds its place while it is starred
+   (`placement.starred`): the best-of queue (`pipeline.rebalance`) counts it toward the owner's daily number and never
    gives its place away, and the stage rule (`lifecycle.stage_of`) leaves it there, as it does a role the owner moved by
    hand or one Launch opened (`placement` holds all of them). A favorite not read yet holds no place. It holds the place
    until it is applied, closed (a gate stops it at any stage, with its reason, as for every role) or unstarred;
@@ -29,9 +28,8 @@ A role that is applied to, in talks or closed can be starred too; it keeps its s
 asked for it. Every step is a line in the role's history. Services flush; the route commits.
 
 **A move to Ready to Launch asked before the read** (the owner, 2026-11-03, docs/PRD.md 24.13): no role sits in Ready
-to Launch without a Second Impression that graded its posting (`analysis.stored_read`: F7c's stricter
-`graded_read` is the automatic placement's alone), so when the owner moves such a role there by hand the move is not
-made yet (`board.move`). The role is asked what it lacks, as a star is (`ask_reads`,
+to Launch without a Second Impression that graded its posting (`analysis.graded_read`), so when the owner moves such a
+role there by hand the move is not made yet (`board.move`). The role is asked what it lacks, as a star is (`ask_reads`,
 `advance`: `Opportunity.ready_asked_at` is the mark), and once it has a read that graded something the owner's move is
 made (`place_asked`) and it holds its place as any role the owner placed does. The owner moving it anywhere else
 withdraws the ask."""
@@ -50,7 +48,7 @@ from app.jobsearch.browser import launch_link
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.gating import stated_place
 from app.jobsearch.models import Opportunity, Packet, ParseJob, RoleRank, read_first
-from app.jobsearch.pipeline import placement, snapshot
+from app.jobsearch.pipeline import placement
 from app.jobsearch.postings import cleansed
 from app.jobsearch.postings import sourced as sourcing
 from app.jobsearch.research import analysis, line, rank, staleness
@@ -81,7 +79,7 @@ async def ask_packet(session: AsyncSession, owner: str, role: Opportunity) -> Pa
     """Ask a read favorite's packet, unless it has one (written, being written or held) or is past the application.
     A packet the writer cannot be asked for (no master resume, an unnamed employer, a gate the last check now fails)
     is a line in the role's history, never an error: the role keeps its place and its reason. Returns the packet."""
-    if not placement.starred(role, analysis.stored_read(role)) or await _has_live_packet(session, role.id):
+    if not placement.starred(role, analysis.graded_read(role)) or await _has_live_packet(session, role.id):
         return None
     try:
         return await packets.start(session, owner, role.id, by=BY_FAVORITE)
@@ -137,7 +135,6 @@ async def place_asked(session: AsyncSession, owner: str, role: Opportunity) -> b
         role.ready_asked_at = None
         await _no_link(session, owner, role)
         return False
-    await snapshot.for_move(session, owner, role)  # the owner's own move: the matcher's numbers go with it
     was, role.status = role.status, stages.READY_TO_LAUNCH
     role.ready_asked_at = None
     await trail.record(session, owner, event=placement.MOVED_EVENT, actor="person",
@@ -249,7 +246,7 @@ async def fast_track(session: AsyncSession, owner: str, role: Opportunity) -> di
     if await staleness.analysis_reasons(session, role):  # read under inputs that have changed: read again first
         done["research"] = await analysis.ask(session, owner, role.id)
         return done
-    if not analysis.stored_read(role):  # read, and graded nothing of the posting: no place in Ready to Launch on that
+    if not analysis.graded_read(role):  # read, and graded nothing of the posting: no place in Ready to Launch on that
         return await ask_reads(session, owner, role, done)
     if role.status in stages.PRE_READY:
         checked = await stated_place.recheck(session, owner, role, cause="You starred it")
@@ -307,7 +304,7 @@ async def action_favorite_packet(session, instance, data):
     if role is None:
         return {"asked": False}
     packet = await ask_packet(session, role.owner, role)
-    if placement.starred(role, analysis.stored_read(role)):  # read now, and not stopped by the packet's last gate check
+    if placement.starred(role, analysis.graded_read(role)):  # read now, and not stopped by the packet's last gate check
         await to_ready(session, role.owner, role)
     return {"asked": packet is not None}
 

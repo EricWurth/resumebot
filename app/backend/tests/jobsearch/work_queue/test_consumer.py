@@ -557,32 +557,3 @@ async def test_a_start_posts_each_topic_once_and_makes_the_ticks_when_none_is_th
 def test_the_pause_of_the_posting_steps_is_the_pause_of_the_loop_they_were_steps_of():
     assert handlers.TURN_GAP == timedelta(seconds=30)
     assert {h.gap for t, h in handlers.HANDLERS.items() if t in consume.TOPIC_OF.values()} == {handlers.TURN_GAP}
-
-
-async def test_a_handler_that_fails_while_its_failure_cannot_be_recorded_still_waits_out_its_backoff(js, monkeypatch):
-    """The stored backoff is absent exactly when the database is busy: the dispatcher keeps its own."""
-
-    async def breaks(run):
-        raise RuntimeError("the page broke")
-
-    async def busy(*_a, **_k):
-        raise RuntimeError("database is busy")
-
-    spy = Spy(breaks)
-    await post(FIRST)
-    clock = Clock()
-    d = dispatcher(table((FIRST, spy)), clock)
-    monkeypatch.setattr(service, "fail", busy)
-    assert await d.pass_once() == 1
-    assert await d.pass_once() == 0, "not started again inside its 5 seconds"
-    clock.offset = timedelta(seconds=10)
-    assert await d.pass_once() == 1
-    assert await d.pass_once() == 0, "the second failure waits 30 seconds"
-    spy.work = None
-    clock.offset = timedelta(minutes=2)
-    assert await d.pass_once() == 1
-    assert await posted_now() == [] and d.retry_at == {}, "success clears the retry time"
-
-
-def test_every_handler_topic_is_a_consumed_topic_and_the_other_way_round():
-    assert set(handlers.HANDLERS) == set(consume.consumed_topics())

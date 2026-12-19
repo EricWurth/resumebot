@@ -209,7 +209,7 @@ def _ask(role: Opportunity, profile: Profile) -> bool:
 
 
 def _score(role: Opportunity, rules: gating.Rules, span, version: int | None, seen: Mapping,
-           days: Mapping, prior: float) -> bool:
+           days: Mapping) -> bool:
     """The step "score". Works the score out from the answers kept on the role and what the ask, the employer and the
     posting give (`prioritize.work_out`), for a role that is researched (scored even with no answers and no fit) or that
     `prioritize.scoreable` says is scored. Score data that cannot be read leaves the score as it was and says so in the
@@ -219,8 +219,7 @@ def _score(role: Opportunity, rules: gating.Rules, span, version: int | None, se
     was = scoring.percent_of(role, span)
     try:
         worked = prioritize.work_out(role, rules.profile, employer=prioritize.employer_of(role, rules.index.by_id),
-                                     version=version, seen=seen.get(role.id), posted=days.get(role.id),
-                                     duty_prior=prior)
+                                     version=version, seen=seen.get(role.id), posted=days.get(role.id))
     except Exception:  # one role's odd data never stops the others, as in `prioritize.rescore`
         log.exception("the score of role %s cannot be worked out, so it stays as it was", role.id)
         return False
@@ -238,10 +237,9 @@ async def _score_and_gate(session: AsyncSession, owner: str, rows: list[Opportun
     seen = await freshness.first_seen_by_role(session, owner, [r.id for r in rows])
     days = await freshness.posted_by_role(session, owner, rows)
     stands = await placement.load(session, owner, rows, placement.Purpose.GATES)  # once for the batch
-    prior = await prioritize.duty_prior(session, owner)  # the install's own, remembered: one read at most (PRD 24.15c)
     moved, gated = 0, {}
     for role in rows:
-        moved += _score(role, rules, span, version, seen, days, prior)
+        moved += _score(role, rules, span, version, seen, days)
         if keep_gated_out and role.status == stages.GATED_OUT:
             continue
         if said := await regate.one_role(session, owner, role, cause=cause, rules=rules,

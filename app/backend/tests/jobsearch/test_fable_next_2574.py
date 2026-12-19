@@ -62,7 +62,7 @@ async def test_a_pace_report_that_is_ready_now_is_not_offered_as_a_wait():
     ready = SimpleNamespace(next_at=now, domain="board.example.test")
     ahead = SimpleNamespace(next_at=now, domain="other.example.test")
 
-    async def ask(session, taker, at, report=True):
+    async def ask(session, taker, at):
         return [(ready, now - timedelta(seconds=5)), (ahead, now + timedelta(seconds=10))]
 
     async def busy(session, taker, at):

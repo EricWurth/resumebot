@@ -404,7 +404,7 @@ async def test_after_the_browser_sees_a_closed_posting_again_the_old_passes_find
 @row("a role's posting opens again")
 async def test_after_a_board_lists_a_role_s_closed_posting_again_the_old_passes_find_nothing_untold(js):
     """The posting of a role in play comes back open with only a snippet of text: the old turn read it on its next
-    pass (`index.read_role_details`), so a `role.details` to-do is owed."""
+    pass (`index.fill_role_details`), so a `role.details` to-do is owed."""
     role = make_role(description=None)
     closed = datetime.now(UTC) - timedelta(days=2)
     posting = make_posting(ext_id="1", ats="employer", opportunity_id=role.id, closed_at=closed,
@@ -520,7 +520,7 @@ async def test_after_a_rank_is_saved_the_queue_leaves_the_data_where_the_old_pas
     role = make_role(status=stages.FIRST_IMPRESSION)
     raw = RawPosting(id=uuid.uuid4(), owner=OWNER, source_id=uuid.uuid4(), reader="legacy", kind="legacy", ext_id="e1",
                      fetched_at=datetime.now(UTC), body=b"x", body_sha256="a" * 64, body_bytes=1, no_raw=True)
-    copy = CleansedPosting(id=uuid.uuid4(), owner=OWNER, raw_id=raw.id, cleaner_version=1, text_clean="x" * 400)
+    copy = CleansedPosting(id=uuid.uuid4(), owner=OWNER, raw_id=raw.id, cleaner_version=1)
     job = ParseJob(owner=OWNER, kind="rank", fields={"items": [{"n": 1, "role_id": str(role.id),
                                                                   "cleansed_id": str(copy.id)}],
                                                       "profile_version": 1})
@@ -924,7 +924,7 @@ async def test_after_the_scouts_report_is_stored_the_queue_leaves_the_data_where
 @row("the scout's report is stored")
 async def test_after_the_scouts_report_sets_a_posting_aside_as_a_known_role_s_the_old_passes_find_nothing_untold(js):
     """`dedupe` links the postings a reader was handed to the role the owner already has, by a direct statement: the
-    role's text is owed from them (`index.read_role_details`)."""
+    role's text is owed from them (`index.fill_role_details`)."""
     title = "Director, Programs"
     key = match_key("Northwind Bank", title)
     async with db.session_factory()() as session:

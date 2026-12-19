@@ -15,7 +15,6 @@ hold no text. Nothing here recurses over the page, so a hostile page cannot over
 
 import re
 from html.parser import HTMLParser
-from urllib.parse import unquote, urlsplit
 
 #: The longest selector (as in `skills.SELECTOR_MAX`), the deepest nesting kept, the most HTML read and elements kept.
 SELECTOR_MAX = 200
@@ -60,10 +59,9 @@ class Node:
             yield node
             stack.extend(c for c in reversed(node.children) if isinstance(c, Node))
 
-    def text(self, apart: str = "") -> str:
+    def text(self) -> str:
         """The words under this element as a visitor reads them: block elements and `br` start a line, runs of spaces
-        are one, blank lines are dropped; script, style and the like hold none. `apart` stands between the words of two
-        elements, which a page may print with nothing between them."""
+        are one, blank lines are dropped; script, style and the like hold none."""
         parts: list[str] = []
         stack: list[Node | str] = [self]
         while stack:
@@ -78,13 +76,11 @@ class Node:
             stack.extend(reversed(item.children))
             if item.tag in BLOCKS:
                 parts.append("\n")
-        lines = (" ".join(line.split()) for line in apart.join(parts).split("\n"))
+        lines = (" ".join(line.split()) for line in "".join(parts).split("\n"))
         return "\n".join(line for line in lines if line)
 
 
-class Builder(HTMLParser):
-    """The tree (`root`) of what it is fed: a whole page (`parse`), or the tags another parser hands on."""
-
+class _Builder(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.root = Node("#root", {}, None)
@@ -125,101 +121,13 @@ class Builder(HTMLParser):
 
 def parse(html: str) -> Node:
     """The page as a tree. Never raises: a page that is no HTML at all is an empty tree."""
-    builder = Builder()
+    builder = _Builder()
     try:
         builder.feed(str(html or "")[:HTML_MAX])
         builder.close()
     except Exception:  # a page's own mistakes are not ours
         pass
     return builder.root
-
-
-# --- the title of a posting's link --------------------------------------------------------------------------------
-
-_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
-#: Parts of a posting's address that are the site's own words, never the posting's title.
-_PATH_WORDS = frozenset({"job", "jobs", "career", "careers", "position", "positions", "opening", "openings", "apply",
-                         "detail", "details", "view", "posting", "requisition"})
-#: Words that name a job. An address's part with none may as well be a place or a team ("new-york", "human-resources"),
-#: so it is not taken for a title; a title with none keeps the link's whole words. Left out: words that name teams and
-#: places as often ("sales", "partner", "tech", "head").
-_JOB_WORDS = frozenset((
-    "accountant administrator adviser advisor advocate agent aide analyst apprentice architect artist assembler "
-    "assistant associate attendant attorney audiologist auditor barista bartender bookkeeper broker buyer caregiver "
-    "carpenter cashier chaplain chef chemist chief cleaner clerk clinician cna coach coder consultant controller "
-    "coordinator counsel counselor crna curator custodian dentist designer developer dietitian director dispatcher "
-    "driver editor educator electrician engineer estimator examiner executive fellow foreman generalist geologist "
-    "handler helper housekeeper hygienist inspector installer instructor intern interpreter investigator janitor "
-    "laborer lawyer lead leader librarian lpn lvn machinist manager mechanic merchandiser nurse nutritionist officer "
-    "operator optometrist organizer painter paralegal paramedic pathologist pharmacist phlebotomist photographer "
-    "physician planner plumber practitioner president principal producer professor programmer psychiatrist "
-    "psychologist receptionist recruiter registrar representative researcher rn scheduler scientist secretary "
-    "sonographer specialist strategist superintendent supervisor surgeon surveyor teacher technician technologist "
-    "teller therapist trainer translator treasurer tutor underwriter veterinarian vp welder worker writer"
-).split())
-
-
-def _title_words(text: str) -> list[str]:
-    """The words of a title or of an address's part, lower-case; one that holds a digit (an id, a count) is none."""
-    found = re.findall(r"[^\W_]+", re.sub(r"['\u2019]", "", text).lower())
-    return [w for w in found if not any(c.isdigit() for c in w)]
-
-
-def _says(text: str, title: list[str]) -> bool:
-    """Whether a text holds the words of a title, whole and in a row."""
-    words = _title_words(text)
-    return any(words[i:i + len(title)] == title for i in range(len(words) - len(title) + 1))
-
-
-def _address_title(href: str) -> list[str]:
-    """The words the last part of a posting's address that has any says: its title, on the sites that write it there."""
-    for part in reversed(urlsplit(href).path.split("/")):
-        words = _title_words(unquote(part))
-        if words and not set(words) <= _PATH_WORDS:
-            return words
-    return []
-
-
-def names_job(text: str) -> bool:
-    """Whether a text holds a word that names a job ("Programs Director", not "New York" or "Human Resources")."""
-    return not _JOB_WORDS.isdisjoint(_title_words(text))
-
-
-def link_title(a: Node, href: str) -> str | None:
-    """The title in a posting's link, when a part of the link is surely it (docs/PRD.md 49.2): a link that is the
-    whole row holds the place, the work type and the date too. None when no part is, and the link's whole words stay:
-    its first part may be a label, a place or a date.
-
-    The title the address says is believed only when it names a job: the address may say a place or a team instead. It
-    is taken where the link, or the heading inside it, opens with it and names no other job after it, and where a part
-    is exactly it and the heading does not say it (an employer or a team above the title). A heading inside the link is
-    the title otherwise, the first that says the address's title before any other; but one that names no job is no
-    title when the rest of the link names a job, or holds what the address says and the heading does not."""
-    said = _address_title(href)
-    title = said if names_job(" ".join(said)) else []
-    headings = [n for n in a.elements() if n.tag in _HEADINGS and n.text()]
-    scope = next((h for h in headings if title and _says(h.text(), title)), headings[0] if headings else a)
-    if headings:
-        elsewhere = bool(said) and not _says(scope.text(), said) and _says(a.text(" "), said)
-        if title and elsewhere and (exact := [p for p in _parts(a) if _title_words(p) == title]):
-            return min(exact, key=len)
-        if not names_job(scope.text()) and (elsewhere or names_job(a.text(" "))):
-            return None
-    words = _title_words(scope.text(" "))
-    if title and words[:len(title)] == title and not names_job(" ".join(words[len(title):])):
-        if opening := [p for p in _parts(scope) if _title_words(p)[:len(title)] == title]:
-            return min(opening, key=len)
-    return scope.text().split("\n")[0] if headings else None
-
-
-def _parts(scope: Node) -> list[str]:
-    """The texts an element is made of: each line of it and of every element in it, and the words it opens with before
-    any element."""
-    parts = [line for n in (scope, *scope.elements()) for line in n.text().split("\n")]
-    first = next((c for c in scope.children if not isinstance(c, str) or c.strip()), None)
-    if isinstance(first, str):
-        parts.append(" ".join(first.split()))
-    return parts
 
 
 # --- selectors ----------------------------------------------------------------------------------------------------
@@ -358,50 +266,36 @@ def _is(node: Node, c: _Compound) -> bool:
     return all(_attr_ok(node, *a) for a in c.attrs)
 
 
-def _matches(
-    node: Node, chain: list[tuple[str, _Compound]], at: int, dead: set[tuple[int, int, int]] | None = None
-) -> bool:
-    """Whether `node` is the element the compound `chain[at]` names and the compounds before it hold above it. `dead`
-    remembers the (chain, element, position) triples that failed, so a descendant combinator never retries one."""
-    if dead is None:
-        dead = set()
-    key = (id(chain), id(node), at)
-    if key in dead:
-        return False
+def _matches(node: Node, chain: list[tuple[str, _Compound]], at: int) -> bool:
+    """Whether `node` is the element the compound `chain[at]` names and the compounds before it hold above it."""
     if not _is(node, chain[at][1]):
-        dead.add(key)
         return False
     if at == 0:
         return True
     comb = chain[at][0]
     above = node.parent
     if comb == ">":
-        if above is not None and above.tag != "#root" and _matches(above, chain, at - 1, dead):
+        return above is not None and above.tag != "#root" and _matches(above, chain, at - 1)
+    while above is not None and above.tag != "#root":
+        if _matches(above, chain, at - 1):
             return True
-    else:
-        while above is not None and above.tag != "#root":
-            if _matches(above, chain, at - 1, dead):
-                return True
-            above = above.parent
-    dead.add(key)
+        above = above.parent
     return False
 
 
 def matches(node: Node, selector: str) -> bool:
-    return any(_matches(node, chain, len(chain) - 1, set()) for chain in compile_selector(selector))
+    return any(_matches(node, chain, len(chain) - 1) for chain in compile_selector(selector))
 
 
 def select(root: Node, selector: str) -> list[Node]:
     """Every element below `root` the selector names, in document order."""
     chains = compile_selector(selector)
-    dead: set[tuple[int, int, int]] = set()
-    return [n for n in root.elements() if any(_matches(n, chain, len(chain) - 1, dead) for chain in chains)]
+    return [n for n in root.elements() if any(_matches(n, chain, len(chain) - 1) for chain in chains)]
 
 
 def select_one(root: Node, selector: str) -> Node | None:
     chains = compile_selector(selector)
-    dead: set[tuple[int, int, int]] = set()
-    return next((n for n in root.elements() if any(_matches(n, chain, len(chain) - 1, dead) for chain in chains)), None)
+    return next((n for n in root.elements() if any(_matches(n, chain, len(chain) - 1) for chain in chains)), None)
 
 
 def closest(node: Node, selector: str) -> Node | None:

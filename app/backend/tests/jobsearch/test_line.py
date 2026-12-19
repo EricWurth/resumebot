@@ -301,13 +301,3 @@ async def test_a_posting_that_is_gone_leaves_done_research_done(js, cancelled):
         assert await quiet.end_gone(session, role, GONE, "404 Not Found")
         assert role.analysis_state == line.DONE
     assert cancelled == []
-
-
-@pytest.mark.parametrize("cause", [line.GATE_FAILED, line.SEND_BACK_TEXT])
-async def test_a_cause_that_clears_the_refusals_clears_the_one_duty_ask_with_them(cancelled, cause):
-    """Old: `duty_asked` stayed, so the next try's one ask for unanswered duties was skipped. New: it goes with the
-    refusal count (the accuracy plan go, 2026-12-12)."""
-    role = _role(Standing.FREE)
-    role.analysis = {**role.analysis, "duty_asked": True}
-    assert await _leave(role, cause)
-    assert "refused" not in role.analysis and "duty_asked" not in role.analysis

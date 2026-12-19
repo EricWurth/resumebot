@@ -263,10 +263,10 @@ def test_the_scale_reads_as_it_always_did_and_follows_the_owners_bands():
     old = ("90 to 100 squarely one of the target roles at a level the candidate wants; 70 to 89 strong; "
            "50 to 69 plausible with a stretch; 30 to 49 weak; 0 to 29 not a fit")
     assert rank.scale(default) == old
-    assert rank.how(default) == f"Scale: {old}."
+    assert f"Scale: {old}. Use the whole range" in rank.how(default)
     own = profile.Settings(ranking_bands=[{"least": 0, "meaning": "no"}, {"least": 60, "meaning": "yes"}]).ranking_bands
     assert rank.scale(own) == "60 to 100 yes; 0 to 59 no"
-    assert rank.how(own) == "Scale: 60 to 100 yes; 0 to 59 no."
+    assert "Scale: 60 to 100 yes; 0 to 59 no. Use the whole range" in rank.how(own)
     assert not files.placeholders(rank.how(own))
 
 
@@ -276,7 +276,7 @@ async def test_a_ranker_is_told_the_scale_as_the_owner_has_it_now(js):
         assert "90 to 100 squarely" in await rank.how_for(session, OWNER)
     await save_settings(OWNER, ranking_bands=[{"least": 0, "meaning": "anything"}])
     async with db.session_factory()() as session:
-        assert "Scale: 0 to 100 anything." in await rank.how_for(session, OWNER)
+        assert "Scale: 0 to 100 anything. Use" in await rank.how_for(session, OWNER)
 
 
 def test_the_rank_instruction_file_names_the_scale_as_a_placeholder_the_app_fills_in():

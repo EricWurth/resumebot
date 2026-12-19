@@ -23,6 +23,10 @@
   text-transform: none;
 }
 .fi-ss-group .fi-switch { margin-block: calc(-1 * var(--fi-s3)); }
+.fi-ss-section { list-style: none; }
+.fi-ss-section.is-off .fi-ss-sub { opacity: 0.55; }
+.fi-ss-sub { list-style: none; margin: 0; padding: 0; }
+.fi-ss-add { list-style: none; display: flex; flex-wrap: wrap; gap: var(--fi-s2) var(--fi-s6); padding: var(--fi-s3) var(--fi-s5) var(--fi-s5); font-size: var(--fi-size-m); }
 .fi-ss-foot { list-style: none; padding-inline: var(--fi-s5); }
 .fi-ss-none { list-style: none; padding: var(--fi-s4) var(--fi-s5); color: var(--fi-soft); font-size: var(--fi-size-m); }
 .fi-ss-line {
@@ -41,6 +45,7 @@
 .fi-ss .fi-row-meta > * + *::before { content: "·"; margin-inline: var(--fi-s4); color: var(--fi-faint); }
 .fi-ss .fi-row-title { overflow-wrap: anywhere; }
 .fi-ss-points.is-plus { background: var(--fi-teal-wash); color: var(--fi-teal-text); }
+.fi-fit.fi-ss-yours { background: var(--fi-sun-wash); color: var(--fi-sun-text); }
 .fi-ss-scope { justify-self: start; max-inline-size: 100%; }
 
 /* --- the pane's head: Saved, Undo, a reason ------------------------------------------------------------------------ */
@@ -119,8 +124,9 @@
 .fi-ss-tick { display: inline-flex; gap: var(--fi-s5); align-items: center; min-block-size: var(--fi-target); color: var(--fi-ink); font-weight: var(--fi-weight-semi); cursor: pointer; }
 .fi-ss-tick input { inline-size: 20px; block-size: 20px; margin: 0; accent-color: var(--fi-blue); flex: none; }
 .fi-link.is-danger { color: var(--fi-red-text); }
-.fi-ss-foot .fi-link, .fi-ss-decider .fi-link, .fi-ss-tiers-wrap .fi-link { display: inline-flex; align-items: center; min-block-size: var(--fi-target); }
+.fi-ss-foot .fi-link, .fi-ss-adds .fi-link, .fi-ss-decider .fi-link, .fi-ss-tiers-wrap .fi-link { display: inline-flex; align-items: center; min-block-size: var(--fi-target); }
 .fi-ss-foot { display: flex; flex-wrap: wrap; gap: 0 var(--fi-s8); align-items: center; }
+.fi-ss-adds { display: flex; flex-wrap: wrap; gap: 0 var(--fi-s8); }
 
 /* A number inside a sentence, and the points beside an ask: whole figures, no spin arrows (the arrow keys still step). */
 .fi-ss-num { inline-size: 5.5rem; text-align: center; font-weight: var(--fi-weight-bold); }
@@ -144,6 +150,7 @@
 /* --- an ask on Prioritization, who decides it, the app grading the requirements ----------------------------------- */
 
 .fi-ss-ask { display: grid; gap: var(--fi-s6); }
+.fi-ss-ask-line { display: flex; gap: var(--fi-s5); align-items: start; }
 .fi-ss-verify { display: grid; gap: var(--fi-s3); }
 .fi-ss-verify-label { color: var(--fi-soft); font-size: var(--fi-size-s); font-weight: var(--fi-weight-semi); }
 .fi-ss-decider { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--fi-s4); margin: 0; color: var(--fi-soft); font-size: var(--fi-size-m); }
@@ -211,6 +218,26 @@
 
 /* --- the suggestion band: what an agent left to use or put off --------------------------------------------------- */
 
+.fi-ss-sug-band { display: grid; gap: var(--fi-s10); }
+.fi-ss-sug-block { display: grid; gap: var(--fi-s5); }
+.fi-ss-sug-head { margin: 0; font-size: var(--fi-size-l); font-weight: var(--fi-weight-heavy); letter-spacing: var(--fi-tracking-tight); line-height: var(--fi-leading-tight); }
+.fi-ss-sug-head:focus { outline: none; }
+.fi-ss-sug-head:focus-visible { outline: 3px solid var(--fi-focus); outline-offset: 2px; }
+.fi-ss-sug-lead { margin: 0; max-inline-size: 70ch; color: var(--fi-soft); }
+.fi-ss-sug-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--fi-s6); }
+.fi-ss-sug-card { display: grid; gap: var(--fi-s5); padding: var(--fi-s7) var(--fi-s8); border-radius: var(--fi-r-xl); background: var(--fi-surface); box-shadow: var(--fi-ring); }
+.fi-ss-sug-kind { margin: 0; color: var(--fi-ink); font-weight: var(--fi-weight-bold); }
+.fi-ss-sug-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--fi-s4) var(--fi-s6); align-items: start; }
+.fi-ss-sug-body:has(> .fi-ss-sug-points) { grid-template-columns: auto minmax(0, 1fr); }
+.fi-ss-sug-asks { display: grid; gap: var(--fi-s4); list-style: none; margin: 0; padding: 0; }
+.fi-ss-sug-ask { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--fi-s6); align-items: baseline; }
+.fi-ss-sug-body:has(> .fi-ss-sug-points) .fi-ss-sug-ask { grid-template-columns: minmax(0, 1fr); }
+.fi-ss-sug-says { min-inline-size: 0; overflow-wrap: anywhere; color: var(--fi-text); }
+.fi-ss-sug-points { margin: 0; min-inline-size: 2.6em; padding: 0 var(--fi-s4); border-radius: var(--fi-r-m); background: var(--fi-chip); color: var(--fi-soft); text-align: center; font-size: var(--fi-size-m); font-weight: var(--fi-weight-heavy); line-height: 1.7; white-space: nowrap; }
+.fi-ss-sug-points[data-sign="plus"] { background: var(--fi-teal-wash); color: var(--fi-teal-text); }
+.fi-ss-sug-points[data-sign="minus"] { background: var(--fi-red-wash); color: var(--fi-red-text); }
+.fi-ss-sug-why, .fi-ss-sug-moves { margin: 0; max-inline-size: 70ch; color: var(--fi-soft); }
+.fi-ss-sug-actions { display: flex; flex-wrap: wrap; gap: var(--fi-s4); }
 
 /* --- the measurable dials (docs/PRD.md path 46): one row each, its choice, its band or pick list and its points ------ */
 
@@ -229,10 +256,15 @@
   .fi-ss-saved { justify-items: start; max-inline-size: none; }
   .fi-ss-typed { text-align: start; }
   .fi-ss-role { flex-wrap: wrap; }
+  .fi-ss-ask-line { flex-direction: column; }
   .fi-ss-row { grid-template-columns: minmax(0, 1fr); }
   .fi-ss-set-head.is-points { grid-template-columns: minmax(0, 1fr); }
   .fi-ss-means-part.is-assumes { flex-wrap: wrap; }
   .fi-ss-means-part.is-assumes .fi-input { flex-basis: 100%; }
+  .fi-ss-sug-card { padding: var(--fi-s7); }
+  .fi-ss-sug-body:has(> .fi-ss-sug-points) { grid-template-columns: minmax(0, 1fr); }
+  .fi-ss-sug-actions { flex-direction: column; align-items: stretch; }
+  .fi-ss-sug-actions .fi-btn { justify-content: center; }
   .fi-ss-set-remove { margin-inline-start: 0; }
   /* The tiers table narrows its numbers and its gaps so each row's words and box stay on one line. */
   .fi-ss-tiers .fi-ss-num { inline-size: 3.75rem; padding-inline: var(--fi-s3); }

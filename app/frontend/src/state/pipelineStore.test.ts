@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import type { LiveHandler } from "../api/live";
 import type { LiveState } from "./live";
-import type { Board, BoardCard, LaneCounts, LiveEvents, RoleDetail } from "../api/types/pipeline";
+import type { Board, BoardCard, LaneCounts, RoleDetail } from "../api/types/pipeline";
 import { createPipelineStore, FAVORITES, type PipelineApi } from "./pipelineStore";
 import { makeCard } from "./rowFixtures";
 
@@ -193,27 +193,6 @@ describe("the pipeline store", () => {
     expect(api.role, "a card on the page costs one row, not the role's whole page").not.toHaveBeenCalled();
     expect(store.getState().lanes[FAVORITES].cards.map((c) => c.id)).toEqual(["a"]);
     expect(store.getState().lanes[FAVORITES].cards[0].favorited_at).toBe("2026-10-23T10:00:00Z");
-  });
-
-  it("tells the backend the owner opened a role's page, once for each open, so the matcher's numbers are kept", async () => {
-    const recordOpen = vi.fn(async () => ({ kept: true }));
-    const { store } = await started({ recordOpen: recordOpen as unknown as PipelineApi["recordOpen"] });
-    store.openRole("a");
-    await vi.waitFor(() => expect(recordOpen).toHaveBeenCalledWith("a"));
-    expect(recordOpen).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps no open for a role the app showed on its own, and one open a page session for a role the owner chose", async () => {
-    const recordOpen = vi.fn(async () => ({ kept: true }));
-    const { store } = await started({ recordOpen: recordOpen as unknown as PipelineApi["recordOpen"] });
-    store.openRole("a", false); // the first row, shown without the owner choosing it
-    await new Promise((r) => setTimeout(r, 0));
-    expect(recordOpen, "an auto-shown role is no open").not.toHaveBeenCalled();
-    store.openRole("b");
-    store.openRole("b");
-    store.openRole("a"); // chosen now
-    await vi.waitFor(() => expect(recordOpen).toHaveBeenCalledWith("a"));
-    expect(recordOpen.mock.calls.map((c) => (c as unknown[])[0])).toEqual(["b", "a"]);
   });
 
   it("reads the whole page of a role that is open when its stage changes, and the card takes the row at its top", async () => {
@@ -652,65 +631,6 @@ describe("the pipeline store's groups, when the screen lets one go", () => {
       label: "Applied", closed_reason: null, reason: null, favorite: false, changed: [],
     });
     expect(ids(store, "ranked")).toEqual(["u1"]);
-  });
-});
-
-describe("the pipeline store keeps only the open role's detail", () => {
-  const said = (id: string, changed: LiveEvents["role"]["changed"] = ["status"]): LiveEvents["role"] => ({
-    id, title: `Role ${id}`, company: `Co ${id}`, from: "second_impression", to: "second_impression", lane_to: "second_impression",
-    label: "Second Impression", closed_reason: null, reason: null, favorite: false, changed,
-  });
-  const page = (id: string, status = "second_impression") => ({ role: card(id, status) }) as unknown as RoleDetail;
-
-  it("opening another role and a live message for the first reads its row, not its page", async () => {
-    const role = vi.fn(async (id: string) => page(id));
-    const roleRow = vi.fn(async (id: string) => card(id, "second_impression"));
-    const { store, push } = await started({
-      role: role as unknown as PipelineApi["role"], roleRow: roleRow as unknown as PipelineApi["roleRow"],
-    });
-    store.openRole("a");
-    await vi.waitFor(() => expect(store.getState().details.a?.status).toBe("ready"));
-    store.openRole("b");
-    await vi.waitFor(() => expect(store.getState().details.b?.status).toBe("ready"));
-    role.mockClear();
-    push("role", said("a"));
-    await vi.waitFor(() => expect(roleRow).toHaveBeenCalledWith("a"));
-    expect(role, "a is no longer open: its page is not read").not.toHaveBeenCalledWith("a");
-    expect(store.getState().details.a, "its held page is dropped").toBeUndefined();
-  });
-
-  it("three role messages inside the wait make one page read", async () => {
-    vi.useFakeTimers();
-    try {
-      const role = vi.fn(async (id: string) => page(id));
-      const s = setup({ role: role as unknown as PipelineApi["role"] }, 1000);
-      s.store.start();
-      await vi.advanceTimersByTimeAsync(0);
-      s.store.openRole("a");
-      await vi.advanceTimersByTimeAsync(0);
-      role.mockClear();
-      s.push("role", said("a"));
-      s.push("role", said("a"));
-      s.push("role", said("a"));
-      await vi.advanceTimersByTimeAsync(1100);
-      expect(role).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("an older page answer does not overwrite a newer one", async () => {
-    const first = deferred<RoleDetail>();
-    const second = deferred<RoleDetail>();
-    const role = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    const { store } = await started({ role: role as unknown as PipelineApi["role"] });
-    const older = store.reloadRole("a");
-    const newer = store.reloadRole("a");
-    second.resolve(page("a", "applied"));
-    await newer;
-    first.resolve(page("a", "second_impression"));
-    await older;
-    expect(store.getState().details.a?.data?.role.status).toBe("applied");
   });
 });
 

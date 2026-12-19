@@ -26,7 +26,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch import facts
-from app.jobsearch.profile.schema import NETWORK_MISSIONS, Settings
+from app.jobsearch.profile.schema import Settings
 from app.jobsearch.work import hours
 from app.timeutil import utc_now
 
@@ -35,7 +35,7 @@ PAUSED = "schedule:paused"
 
 #: The missions that search: the scout, the reads of boards, the browser's queue and Follow up (its code-only part).
 #: What the owner adds (a site, a job's text) and the maps and a site's learning wait for a ticked hour of these.
-SEARCHING: tuple[str, ...] = NETWORK_MISSIONS
+SEARCHING: tuple[str, ...] = ("read_boards", "scout_boards", "read_browser", "followup")
 
 #: The grid that governs each rung of the pool's order (`work_order`), by the rung's key: the missions it is the work
 #: of. A rung left out (the owner's own: Launch, the parser, a check of his roles, Find Gaps, the packets he asked for)

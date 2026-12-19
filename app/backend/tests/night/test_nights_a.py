@@ -183,12 +183,7 @@ def cut_mid_read(seed: int):
 def test_s9_a_block_that_ends_mid_read_finishes_its_item_starts_nothing_new_and_goes_on_in_the_next_block(seed):
     trace = cut_mid_read(seed)
     first = [r for r in trace.rows if HOUR <= r.t < 2 * HOUR and r.scope == A]
-    # The premise is a description in flight when the block ends. It used to be read as "more than ten requests in the
-    # block", which the day-one pace does not give on every seed: a board never read before is planned at about four
-    # requests (`plan.group counted=3`), so a long draw of the gap (seeds 20261215, 20261216, 12: 4 to 6 requests)
-    # leaves few requests in the hour, though one is still in flight at its end on all 28 seeds tried.
-    flying = [r for r in first if (r.board or "").startswith("/jobs/") and r.t + r.dur > 2 * HOUR]
-    assert flying, "the scenario's first block holds a read that is still asking for descriptions at its end"
+    assert len(first) > 10, "the scenario's first block holds a read that is still asking for descriptions at its end"
     late = [r for r in trace.rows if 2 * HOUR <= r.t < 5 * HOUR]
     assert not late, "nothing new starts after the block's end: " + "; ".join(r.line() for r in late)
     later = [r for r in trace.rows if 5 * HOUR <= r.t < 6 * HOUR and r.scope == A]

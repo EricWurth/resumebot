@@ -176,8 +176,8 @@ async def posting_recipe_for(session: AsyncSession, owner: str, link: str | None
 
 
 async def page_recipe_for(session: AsyncSession, owner: str, link: str | None) -> SiteRecipe | None:
-    """The live page or HTML recipe of the site this posting address is on (the careers host the link is on), or None.
-    Its text element reads the posting's page by code (`page_recipe.read_posting` in the page
+    """The live page or HTML recipe of the site this posting address is on (the same site: the last two labels of the
+    host match), or None. Its text element reads the posting's page by code (`page_recipe.read_posting` in the page
     browser, `html_recipe.read_text` by plain fetch)."""
     host = br.host_of(link)
     if not host:
@@ -185,10 +185,14 @@ async def page_recipe_for(session: AsyncSession, owner: str, link: str | None) -
 
     from app.jobsearch.browser.recipes import page_run  # here: it is imported by the recipes that import this module
 
+    def site_of(h: str) -> str:
+        return ".".join(h.split(".")[-2:])
+
     rows = [r for r in (await session.scalars(select(SiteRecipe).where(
         SiteRecipe.owner == owner, SiteRecipe.site_id.is_not(None), SiteRecipe.retired_at.is_(None),
         SiteRecipe.state == "live").order_by(SiteRecipe.created_at.desc()))).all()
-        if (r.recipe or {}).get("kind") in ("page", "html") and (r.recipe or {}).get("text")]
+        if (r.recipe or {}).get("kind") in ("page", "html") and (r.recipe or {}).get("text")
+        and site_of(br.host_of(r.recipe.get("url")) or "") == site_of(host)]
     # the newest recipe that covers the link: one whose careers host the link is not on is skipped for one that is
     return next((r for r in rows if page_run.on_careers_host(str(link), str(r.recipe.get("url") or ""))), None)
 

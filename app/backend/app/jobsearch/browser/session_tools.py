@@ -507,36 +507,6 @@ async def _page_read(session: AsyncSession | None, owner: str, sid: str) -> None
         browser_handback.note_tab_opened(str(row.id))
 
 
-async def _mark_unloaded(session: AsyncSession | None, owner: str, sid: str) -> None:
-    """The session's own load of its item's page could not finish: what it hands back for the item counts like a site
-    that is down (`handback.note_page_unloaded`), as for the app's own digest."""
-    if session is None:
-        return
-    try:
-        row = await browser_leases._held_item(session, owner, sid)
-        await db.release_if_free(session)
-    except Exception:
-        return
-    if row is not None:
-        browser_handback.note_page_unloaded(str(row.id))
-
-
-async def _link_leaves_to_stopped_host(session: AsyncSession, owner: str, held: Held,
-                                       info: dict | None) -> Refused | None:
-    """A click or a pick on a link to another host loads that host's page: it passes the same stop check as
-    `open_page` (a host in a pause, rest or stop for good is not loaded, whatever led to it)."""
-    href = (info or {}).get("href") or ""
-    host = br.host_of(href) if href else None
-    if not host or host.lower() == held.host.lower():
-        return None
-    why = await host_stops.refresh(session, owner, href)
-    if session is not None:  # a test may pass none, as with open_page
-        await db.release_if_free(session)
-    if why:
-        return Refused(f"that link leads to a site that is stopped or resting now ({why})", "pick another")
-    return None
-
-
 async def _have(sid: str) -> Held:
     held = _held.get(sid)
     if held is None:
@@ -615,10 +585,6 @@ async def open_page(session: AsyncSession, owner: str, url: str) -> dict:
                     went = await held.driver.navigate(held.tab, address)
             except groups.TurnTimeUp:
                 return lease_held_reply(await _kind_held(session, sid, owner))
-            except bc.PageUnloadable as exc:
-                # a load that never finished is a site that is down: a not_found handed back for it spends no try
-                await _mark_unloaded(session, owner, sid)
-                return _refused(f"the page did not load ({str(exc)[:80]})", "try once more, or hand the item back")
             except Exception as exc:
                 return _refused(f"the page did not load ({str(exc)[:80]})", "try once more, or hand the item back")
             out = await _landed(held, went.check)
@@ -694,8 +660,6 @@ async def click(session: AsyncSession, owner: str, n: int) -> dict:
         info = await _lookup(held, n)
         if why := click_refusal(info):
             return _refused(why.reason, why.how_to_fix)
-        if why := await _link_leaves_to_stopped_host(session, owner, held, info):
-            return _refused(why.reason, why.how_to_fix)
         await held.driver.evaluate(held.tab, _SELF.replace("%N%", str(int(n))))
         if not await held.driver.click(held.tab, f'[data-rb-n="{int(n)}"]'):
             return _refused("that element is gone from the page", "take a new snapshot")
@@ -735,8 +699,6 @@ async def pick(session: AsyncSession, owner: str, n: int) -> dict:
         held = await _have(sid)
         info = await _lookup(held, n)
         if why := suggestion_refusal(info, held):
-            return _refused(why.reason, why.how_to_fix)
-        if why := await _link_leaves_to_stopped_host(session, owner, held, info):
             return _refused(why.reason, why.how_to_fix)
         if not await held.driver.click(held.tab, f'[data-rb-n="{int(n)}"]'):
             return _refused("that suggestion is gone from the page", "take a new snapshot")
