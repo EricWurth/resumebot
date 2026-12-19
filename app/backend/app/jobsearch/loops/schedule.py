@@ -26,7 +26,7 @@ from app.jobsearch.pool import cost_report
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import dispatcher, queue, schedule_gate, wake
 from app.jobsearch.work import hours as night
-from app.jobsearch.work.queue import consume, coverage, topics
+from app.jobsearch.work.queue import consume, coverage, steps, topics
 from app.settings import settings
 from app.sites import agent_calls, wake_ops
 from app.timeutil import utc_now
@@ -258,7 +258,8 @@ async def run_turn(owner: str, excluded: frozenset[str] = frozenset()) -> dict[s
     steps changed, by name, summed. Raises what the steps raise."""
     moved: Counter[str] = Counter()
     window = coverage.begin(owner, "gate_facts")
-    read = coverage.counted(await read_gate_facts(owner))
+    with steps.step("gate_facts"):
+        read = coverage.counted(await read_gate_facts(owner))
     await coverage.judge(owner, "gate_facts", queue.ROLE_SETTLE, window, read)
     moved["gate_facts"] = read
     # Each step commits before the next begins (`pipeline.run_in_steps`), and the descriptions are read with no
@@ -284,6 +285,7 @@ async def queued_turn(owner: str) -> TurnReport:
 
 
 @db.background_work  # the background limits, wherever a turn is run from (`db.background`)
+# Tests only: the engine's turns go through `run_turn`.
 async def pipeline_pass(owner: str | None = None) -> bool:
     """The whole turn of the pipeline, on its own and in its own transactions: the roles move on through the statuses
     (`pipeline.run`), the descriptions the roles in play lack are read by code (`pool.queue_details`, a bounded batch),
@@ -305,6 +307,18 @@ async def pipeline_pass(owner: str | None = None) -> bool:
     return True
 
 
+async def note_night_pass(owner: str, data) -> bool:
+    """The newest finished day's cost report, once (`cost_report.note_night`); True when it was built."""
+    async with db.read_session_factory()() as reader:  # the look takes no writer's turn
+        if await cost_report.night_due(reader, owner, data) is None:
+            return False
+    async with db.session_factory()() as session:  # looks again under the turn: the final report may be in by now
+        built = await cost_report.note_night(session, owner, data)
+        if built:
+            await session.commit()
+        return bool(built)
+
+
 @db.background_work
 async def schedule_loop() -> None:
     while True:
@@ -324,9 +338,7 @@ async def schedule_loop() -> None:
         except Exception:
             log.warning("what the night left undone was not taken", exc_info=True)
         try:  # once the off-hours window has ended: the night's Claude cost, kept for the Agents page (cost_report.py)
-            async with db.session_factory()() as session:
-                if await cost_report.note_night(session, settings.owner, app_settings.data_dir()):
-                    await session.commit()
+            await note_night_pass(settings.owner, app_settings.data_dir())
         except Exception:
             log.warning("the night's cost was not worked out", exc_info=True)
         await asyncio.sleep(SCHEDULE_CHECK_SECONDS)

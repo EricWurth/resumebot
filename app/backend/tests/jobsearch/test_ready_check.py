@@ -4,7 +4,8 @@ came in (the deck, a star, a hand move), its posting is checked at once and at a
 held. The result is on the role, a posting that is gone takes it out of Ready to Launch with its reason, and a page code
 cannot read is the browser's, at priority 0. Everything here is made up."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import select
@@ -19,10 +20,11 @@ from app.jobsearch.pipeline import board, quiet
 from app.jobsearch.pipeline import deck as pipeline
 from app.jobsearch.pipeline import row as role_row
 from app.jobsearch.profile import schema as profile_schema
+from app.timeutil import owner_today
 from tests.builders import counted
-from tests.jobsearch.test_go_checks import _add, _roles, _trail, fixture_internet, role
+from tests.jobsearch.test_go_checks import TODAY, _add, _roles, _trail, fixture_internet, role
 from tests.jobsearch.test_go_posting_match import POSTING, SOURCE, TITLE
-from tests.support import OWNER, load_profile, save_settings
+from tests.support import OWNER, load_profile, pin_clock, save_settings
 
 SITE = "https://careers.example.test"
 READY, SECOND = stages.READY_TO_LAUNCH, stages.SECOND_IMPRESSION
@@ -241,8 +243,12 @@ def test_go_takes_none_of_the_entry_checks_as_its_own_since_they_never_read_the_
 
 
 async def test_the_row_of_a_role_found_open_says_nothing_of_the_check(js, monkeypatch):
+    # The owner's evening: 11:30 pm in New York is already the next day in UTC, the owner's zone here, so a role made
+    # with the machine's own date is a day old to the app. The clock is pinned there, so the test fails at any hour a
+    # role made with the wrong day would.
+    pin_clock(monkeypatch, datetime.combine(TODAY, time(23, 30), tzinfo=ZoneInfo("America/New_York")))
     monkeypatch.setattr(polite, "make", fixture_internet())
-    await _add(role("live", **at("live")))
+    await _add(role("live", posted=owner_today(), found=owner_today(), **at("live")))
     await _check()
     async with db.session_factory()() as session:
         found = (await session.scalars(select(Opportunity))).one()

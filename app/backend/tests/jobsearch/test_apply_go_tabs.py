@@ -274,7 +274,9 @@ async def test_the_run_is_kept_in_the_database_and_a_lost_run_reads_as_stopped_w
 # --- 5. an opened role keeps its place until it is Applied; then the deck moves up ----------------------------------
 
 
-async def test_an_opened_role_keeps_its_place_until_it_is_applied_and_then_the_deck_moves_up(js, monkeypatch):
+async def test_an_opened_role_stays_in_ready_but_holds_no_seat_so_the_deck_moves_up_at_once(js, monkeypatch):
+    # Old: the opened role held the one place of the day until it was Applied. New (the accuracy plan, the owner's go,
+    # 2026-12-12): it stays in Ready to Launch but holds no seat, so the best on deck takes the place at once.
     opened: list[str] = []
     monkeypatch.setattr(apply_go, "go_launch", fake_open_links(opened))
     # Both have a Second Impression (research made by the findings), so their fit is their score: a 100%, c 40%.
@@ -288,15 +290,15 @@ async def test_an_opened_role_keeps_its_place_until_it_is_applied_and_then_the_d
     assert [o["title"] for o in done["opened"]] == ["Product Lead a"] and opened == [_link("a")]
     roles = await _roles()
     assert roles["a"].status == stages.READY_TO_LAUNCH and roles["a"].go_opened_at is not None
-    assert roles["c"].status == stages.SECOND_IMPRESSION, "the opened role still holds the one place of the day"
-    assert roles["d"].status == stages.FIRST_IMPRESSION, "so nothing backfills"
+    assert roles["c"].status == stages.READY_TO_LAUNCH, "the opened role holds no seat: the on-deck role takes it"
+    assert roles["d"].status == stages.FIRST_IMPRESSION, "nothing backfills an unread role"
     async with db.session_factory()() as session:  # the owner marks it Applied
         await board.move(session, OWNER, roles["a"].id, stages.APPLIED)
         await pipeline.run(session, OWNER)
         await session.commit()
     roles = await _roles()
     assert roles["a"].status == stages.APPLIED
-    assert roles["c"].status == stages.READY_TO_LAUNCH, "the researched on-deck role moves up into the place"
+    assert roles["c"].status == stages.READY_TO_LAUNCH, "the researched role keeps the place it took"
     # Replaced behaviour (the best-of queue): Second Impression holds only read roles, so d is not backfilled onto it;
     # it stays in First Impression, marked to be read, and goes to Second Impression once Sonnet has read it.
     assert roles["d"].status == stages.FIRST_IMPRESSION, "an unread role stays in First Impression"
@@ -501,7 +503,8 @@ async def test_a_packet_waiting_its_turn_behind_a_busy_writer_is_not_stalled(js,
     """Launch said "stalled" for a packet that only waited behind another one being written (here a packet a mission
     asked for: Launch itself builds one packet at a time)."""
     monkeypatch.setattr(apply_go, "go_launch", fake_open_links([]))
-    monkeypatch.setattr(apply_go, "STALL_SECONDS", 0.3)
+    clock = [1000.0]  # Go's no-progress clock is the test's: frozen until the writer is busy, then past the stall wait
+    monkeypatch.setattr(apply_go, "time", type("Clock", (), {"monotonic": staticmethod(lambda: clock[0])}))
     await _world(role("a", fit=9), role("z", fit=5, status=stages.SECOND_IMPRESSION, **counted()))
     await _one_place()  # a holds the day's one place: z waits in Second Impression, its packet being written
     async with db.session_factory()() as session:
@@ -514,6 +517,7 @@ async def test_a_packet_waiting_its_turn_behind_a_busy_writer_is_not_stalled(js,
         await _hold()  # one writer session holds one of the two seats; the other packet waits its turn
         for _ in range(40):
             await asyncio.sleep(0.025)
+            clock[0] += apply_go.STALL_SECONDS  # every look is a whole stall wait later: only a busy writer spares it
             assert apply_go.progress(OWNER)["stalled"] is None, "the writer is busy, not stalled"
         await _set_packets("a", "ready")
         await asyncio.wait_for(task, 30)
@@ -808,3 +812,20 @@ async def test_the_reason_comes_from_the_checks_findings_when_the_packet_failed_
         ["Pulled forward: Product Lead a at Firm a."],
         [{"check": "Dates", "ok": False, "blocking": True, "detail": "x", "problems": ["a date is missing"]}])
     assert why.startswith("The packet could not be built: Dates: a date is missing.")
+
+
+async def test_roles_launch_opened_before_do_not_count_against_the_batch_target(js, monkeypatch):
+    """A role Launch opened leaves the Ready seats (the owner's go on the accuracy plan, 2026-12-12), so the batch of
+    new roles is the full size beside it, not the size less the opened ones."""
+    opened: list[str] = []
+    monkeypatch.setattr(apply_go, "go_launch", fake_open_links(opened))
+    await _world(role("a", fit=9, go_opened_at=datetime.now(UTC) - timedelta(days=1)), role("b", fit=8),
+                 role("c", fit=7), role("d", fit=6))
+    async with db.session_factory()() as session:
+        await mission_numbers.save(session, OWNER, {"second_impression_size": 1, "ready_to_launch_size": 2}, by="owner")
+        await session.commit()
+    for slug in "abcd":
+        await _packet(slug, "ready")
+    await _go()
+    assert {_link("b"), _link("c")} <= set(opened), "two roles never opened are taken beside the opened one"
+    assert _link("d") not in opened

@@ -57,6 +57,7 @@ WALL_CLOCK_ALLOWED: dict[str, str] = {
         "the Windows listener's accept loop re-arms itself after a socket error (real sockets, a real few seconds); no "
         "night test reaches it"),
     "mailmine/message.py:date.today": "a year bound on a parsed date, a plausibility limit that a night never moves",
+    "jobsearch/work/queue/steps.py:captured": "the wall time of a handler's steps for a debug line; it decides nothing",
     "setup_cli.py:captured": "install code, never run in a night (its `_clock` and `_wall` are replaced by its tests)",
 }
 

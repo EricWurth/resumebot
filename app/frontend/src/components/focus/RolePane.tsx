@@ -1,43 +1,29 @@
-import type { BoardCard, EndedReason, InterviewInput, PostingAsk, RoleDetail, RoleSummary, ScoredAsk } from "../../api/types/pipeline";
+import { useMemo } from "react";
+import type { BoardCard, InterviewInput, PostingAsk, RoleDetail, RoleSummary, ScoredAsk } from "../../api/types/pipeline";
 import { dateTimeInWords } from "../../lib/dates";
+import { useAction } from "../../lib/useAction";
 import { formatCount, formatDollars } from "../../lib/format";
 import { safeHref } from "../../lib/links";
 import { routeFor, serializeRoute } from "../../lib/route";
-import { CLOSED, laneOf, type DetailState } from "../../state/pipelineStore";
+import { CLOSED, laneOf, usePipeline, usePipelineStore } from "../../state/pipelineStore";
 import CloseMenu from "./CloseMenu";
 import { AnswerIcon, BackIcon, LaunchIcon, type Mark } from "./icons";
-import { buildingProgress, countsFirstHours, splitCheck } from "./model";
+import { buildingProgress, closedStatusFor, countsFirstHours, dutiesNotGraded, splitCheck } from "./model";
 import InterviewsPart from "./InterviewsPart";
 import { MarkedPosting } from "./MarkedPosting";
 import PacketBar from "./PacketBar";
 import PacketPart from "./PacketPart";
+import { RoleDates } from "./RoleDates";
 import StageControl from "./StageControl";
 import Star from "./Star";
 
 interface Props {
-  card: BoardCard | null;
-  detail: DetailState | undefined;
-  endedReasons: EndedReason[];
-  busy: boolean;
+  /** The role open (the pane reads its card, detail and actions from the pipeline store itself). */
+  roleId: string | null;
   backLabel: string;
   onBack: () => void;
-  onStar: () => void;
-  onMove: (to: string) => void;
-  onClose: (reason: string) => void;
-  onMoveBack: () => void;
-  /** The owner's yes (true) or his taking it back (false) on an AI-aimed ask of the posting (docs/PRD.md 43.11). */
-  onPostingAskYes: (ask: string, yes: boolean) => Promise<void>;
-  onAskPacket: (feedback: string) => void;
-  onSavePacketFiles: (packetId: string) => void;
-  /** The role's interviews (docs/PRD.md 15.2): each throws a refusal, in words, for the form or button that asked. */
-  onAddInterview: (body: InterviewInput) => Promise<void>;
-  onEditInterview: (id: string, body: InterviewInput) => Promise<void>;
-  onRemoveInterview: (id: string) => Promise<void>;
-  onPrepareInterview: (id: string) => Promise<void>;
-  /** Reads the role again, while an interview's report is being made. */
-  onRefresh: () => void;
-  /** Changes a required item's grade with a reason (docs/PRD.md 20.8); the role is read again after. */
-  onCorrect: (index: number, cls: string, why: string) => Promise<{ said?: string }>;
+  /** Runs a change of this role after the address names it: star, move and close keep that order through this. */
+  act: (id: string, run: () => void) => void;
 }
 
 /** An ask's mark, by what it did to the fit (as the score card reads it): a gain, a penalty, a miss, or not known. */
@@ -65,6 +51,7 @@ function Facts({ role, detail }: { role: BoardCard; detail: RoleDetail | null })
         <dd>{fit == null ? "Not scored" : `${fit}%`}</dd>
         {countsFirstHours(role) && <dd className="fi-facts-sub">Its first hours count in this number</dd>}
         {asks.length > 0 && <dd className="fi-facts-sub">{met} of {asks.length} asks earned points</dd>}
+        {!!role.duties_not_graded && <dd className="fi-facts-sub">{dutiesNotGraded(role.duties_not_graded)}</dd>}
       </div>
       <div>
         <dt>Pay</dt>
@@ -127,6 +114,24 @@ function placedWords(ask: string, where: PostingAsk["where"], packets: RoleDetai
   return `Not added: ${placed.reason ?? "no place for it in your documents"}.`;
 }
 
+/** One ask aimed at AI tools: ignored unless the owner includes it. A yes that could not be stored says so, and the row
+ * keeps saying what is still true. */
+function AiAsk({ ask: a, included, packets, busy, onYes }: { ask: PostingAsk; included: boolean; packets: RoleDetail["packets"]; busy: boolean; onYes: (ask: string, yes: boolean) => Promise<void> }) {
+  const change = useAction(onYes, { fallback: "Couldn't store your answer." });
+  const stale = !included && placedIn(a.ask, packets)?.document;
+  return (
+    <li>
+      Asks AI tools for &ldquo;{a.ask}&rdquo;: {included ? "included at your word" : "ignored"}.{" "}
+      {included && <span>{placedWords(a.ask, a.where, packets)} </span>}
+      {stale && <span>Still in the current packet until it is built again. </span>}
+      <button type="button" className="fi-btn" disabled={busy || change.busy} onClick={() => void change.run(a.ask, !included)}>
+        {included ? "Leave it out" : "Include it"}
+      </button>
+      {change.error && <span role="alert"> {change.error}</span>}
+    </li>
+  );
+}
+
 /** The sentences planted in the posting, one quiet line each (docs/PRD.md 43.11): an attention check, with where its
  * standard line went; and an ask aimed at AI tools, ignored unless the owner includes it. Nothing when there are none. */
 function PostingAsks({ asks, keys, yes, packets, busy, onYes }: { asks: PostingAsk[]; keys: string[]; yes: string[]; packets: RoleDetail["packets"]; busy: boolean; onYes: (ask: string, yes: boolean) => Promise<void> }) {
@@ -143,17 +148,7 @@ function PostingAsks({ asks, keys, yes, packets, busy, onYes }: { asks: PostingA
             );
           }
           const included = yes.includes(keys[i] ?? askKey(a.ask));
-          const stale = !included && placedIn(a.ask, packets)?.document;
-          return (
-            <li key={i}>
-              Asks AI tools for &ldquo;{a.ask}&rdquo;: {included ? "included at your word" : "ignored"}.{" "}
-              {included && <span>{placedWords(a.ask, a.where, packets)} </span>}
-              {stale && <span>Still in the current packet until it is built again. </span>}
-              <button type="button" className="fi-btn" disabled={busy} onClick={() => void onYes(a.ask, !included)}>
-                {included ? "Leave it out" : "Include it"}
-              </button>
-            </li>
-          );
+          return <AiAsk key={i} ask={a} included={included} packets={packets} busy={busy} onYes={onYes} />;
         })}
       </ul>
     </section>
@@ -162,7 +157,39 @@ function PostingAsks({ asks, keys, yes, packets, busy, onYes }: { asks: PostingA
 
 /** The role, open beside the list: who and where, its stage, its pay and ask, why it fits, its hard passes, the posting
  * and its history. On a phone it is a page of its own, with the way back to the list. */
-export default function RolePane({ card, detail, endedReasons, busy, backLabel, onBack, onStar, onMove, onClose, onMoveBack, onPostingAskYes, onAskPacket, onSavePacketFiles, onAddInterview, onEditInterview, onRemoveInterview, onPrepareInterview, onRefresh, onCorrect }: Props) {
+export default function RolePane({ roleId, backLabel, onBack, act }: Props) {
+  const store = usePipelineStore();
+  // The selectors name no role: the store's hook keeps its answer while the state stands, so one that closed over roleId
+  // would go on answering with the role shown before. The role is looked up here, at each draw.
+  const lanes = usePipeline((s) => s.lanes);
+  const details = usePipeline((s) => s.details);
+  const busyRoles = usePipeline((s) => s.busy);
+  const endedReasons = usePipeline((s) => s.endedReasons);
+  const card = useMemo<BoardCard | null>(() => {
+    if (!roleId) return null;
+    for (const l of Object.values(lanes)) {
+      const c = l.cards.find((x) => x.id === roleId);
+      if (c) return c;
+    }
+    return null;
+  }, [roleId, lanes]);
+  const detail = roleId ? details[roleId] : undefined;
+  const busy = !!(roleId && busyRoles[roleId]);
+  const onStar = () => roleId && act(roleId, () => void store.toggleFavorite(roleId));
+  const onMove = (to: string) => roleId && act(roleId, () => void store.move(roleId, to));
+  const onClose = (reason: string) => roleId && act(roleId, () => void store.move(roleId, closedStatusFor(reason), reason));
+  const onMoveBack = () => roleId && void store.moveBack(roleId);
+  const onCorrect = (index: number, cls: string, why: string, section?: string) => section
+    ? store.correctRequirement(roleId!, index, cls, why, section)
+    : store.correctRequirement(roleId!, index, cls, why);
+  const onPostingAskYes = (ask: string, yes: boolean) => store.setPostingAskYes(roleId!, ask, yes);
+  const onAskPacket = (feedback: string) => roleId && void store.askPacket(roleId, feedback);
+  const onSavePacketFiles = (packetId: string) => roleId && void store.savePacketFiles(roleId, packetId);
+  const onAddInterview = (body: InterviewInput) => store.addInterview(roleId!, body);
+  const onEditInterview = (id: string, body: InterviewInput) => store.editInterview(roleId!, id, body);
+  const onRemoveInterview = (id: string) => store.removeInterview(roleId!, id);
+  const onPrepareInterview = (id: string) => store.prepareInterview(roleId!, id);
+  const onRefresh = () => roleId && void store.reloadRole(roleId);
   const data = detail?.data ?? null;
   const role: BoardCard | null = data?.role ?? card;
   if (!role) {
@@ -183,8 +210,7 @@ export default function RolePane({ card, detail, endedReasons, busy, backLabel, 
   const asks = (data?.scoring.asks ?? []).filter((a) => a.state !== "unscored");
   const met = asks.filter((a) => (a.earned ?? 0) > 0).length;
   const gates = data?.gates ?? [];
-  // `held` is not in the shared type (outside this lane's files): the role page's answer carries it.
-  const held = (data as { held?: string | null } | null | undefined)?.held ?? null;
+  const held = data?.held ?? null;
   const passed = gates.filter((g) => g.result === "pass").length;
   // This role's own way in: the employer's application when it is known, else the posting. (Launch in Browser, on the
   // list, opens every Ready to Launch role; this opens only this one.)
@@ -211,6 +237,7 @@ export default function RolePane({ card, detail, endedReasons, busy, backLabel, 
               {employerHref ? <a href={employerHref}>{role.company}</a> : <span>{role.company}</span>}
               {role.work?.words && role.work.words !== "Not stated" && <span>{role.work.words}</span>}
               {role.age?.words && <span>{role.age.from === "posted" ? "Posted" : "Found"} {role.age.words.toLowerCase()}{/^\d/.test(role.age.words) ? " ago" : ""}</span>}
+              <RoleDates age={role.age} />
               {posting && (
                 <a href={posting} target="_blank" rel="noreferrer">
                   Original posting

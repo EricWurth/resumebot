@@ -6,7 +6,7 @@ import { useId, useState } from "react";
 import type { Gate, GateCompensation, GateLocation, GateSet, PayAgainst, RoleGates } from "../../api/types/profile";
 import { newId } from "../../lib/ids";
 import { linesIn } from "../profile/gateScopes";
-import { CLASS_NAMES, EMPLOYER_FACTS, FACT_OPS, factName, factValues } from "../profile/profileSpec";
+import { CLASS_NAMES, EMPLOYER_FACTS, factName, factValues, opsFor } from "../profile/profileSpec";
 import { rolesFor } from "../profile/scope";
 import { WAYS, WayRow } from "../profile/WayRow";
 import { dialComplete, dialGate, dialOfGate, dialOfTermsGate, mustDials, type DialSpec } from "./dials";
@@ -429,7 +429,7 @@ export function NewRowForm({
       {kind === "employer_fact" && field.startsWith("fact:") && (
         <div className="fi-ss-fact">
           <select aria-label="Must be" className="fi-input" value={op} onChange={(e) => setOp(e.target.value)}>
-            {FACT_OPS.map(([v, l]) => (
+            {opsFor(field.slice(5)).map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
               </option>

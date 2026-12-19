@@ -23,9 +23,9 @@ export default defineConfig({
     },
   },
   build: {
-    // The app is served locally, so the biggest chunk (573 kB) is no problem; the default 500 kB warning in the
-    // setup build only reads like a failure to someone installing it.
-    chunkSizeWarningLimit: 600,
+    // The app is served locally, so a big chunk is no problem; the default 500 kB warning in the setup build only reads
+    // like a failure to someone installing it. The limit stays clear of the biggest chunk.
+    chunkSizeWarningLimit: 1500,
   },
   test: {
     environment: "jsdom",

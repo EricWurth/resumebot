@@ -4,6 +4,7 @@ health line, the stall (see `browser/items.py`)."""
 import asyncio
 import logging
 import re
+import time
 import uuid
 from collections import Counter
 from collections.abc import Collection
@@ -15,7 +16,7 @@ from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as lite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import db
+from app import db, night_log
 from app.inbox import service as inbox
 from app.jobsearch import as_read, off_turn, stages
 from app.jobsearch.browser import go_checks, takeable
@@ -274,6 +275,8 @@ PLAN_ITEM_COLUMNS = (
     case((BrowserItem.kind == SCAN, BrowserItem.done_at)).label("done_at"),
     *(case((BrowserItem.state == WAITING, getattr(BrowserItem, f))).label(f) for f in FIELDS))
 PLAN_FETCH = YIELD_EVERY * 2
+#: The states of an item that is open: the plan reads these for every item, and the closed ones only by key.
+OPEN = (WAITING, STUCK, LEASED)
 #: How many items one statement of a refresh adds.
 CHUNK = 500
 
@@ -297,6 +300,8 @@ class _Plan:
     #: The roles that hold `chase.AGING_NOTE` now, read with the plan on a reader: the scan of every role's note is not
     #: made under the writer's turn. `_note_aging`'s updates still test each note as it is when they write.
     holding_aging: set[uuid.UUID] = field(default_factory=set)
+    #: This process's CPU seconds by phase of the plan, for the debug line of `refresh`.
+    cpu: dict[str, float] = field(default_factory=dict)
 
 
 async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | None:
@@ -314,6 +319,8 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
             BrowserDomain.owner == owner, BrowserDomain.stopped_at.is_not(None)))).all() if host_stops.in_force(r, now)}
         sites = await br.browser_sites(reader, owner)  # none left: every open item of a site's is dropped below
     plan = _Plan()
+    began = time.process_time()
+    spent = plan.cpu
     wanted = await _wanted(session, owner, sites, now=now, aging=plan.aging)
     plan.holding_aging = set((await session.scalars(select(Opportunity.id).where(
         Opportunity.owner == owner, Opportunity.browser_note == chase.AGING_NOTE))).all())
@@ -325,11 +332,28 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
     blocked = dict((await session.execute(select(BrowserItem.id, BrowserItem.last_note).where(
         BrowserItem.owner == owner, BrowserItem.state == STUCK,
         BrowserItem.last_result == browser_pace.BLOCKED))).all())
+    spent["wanted"] = time.process_time() - began
+    began = time.process_time()
+    # The open items (waiting, stuck, leased): a few. The closed ones (done or dropped) are tens of thousands and a plan
+    # needs one only for a piece of work that has no open item, looked up by its key below.
     items = await session.stream(
-        select(*PLAN_ITEM_COLUMNS).where(BrowserItem.owner == owner).execution_options(yield_per=PLAN_FETCH))
+        select(*PLAN_ITEM_COLUMNS).where(BrowserItem.owner == owner, BrowserItem.state.in_(OPEN))
+        .execution_options(yield_per=PLAN_FETCH))
     async for part in items.partitions(PLAN_FETCH):  # a few hundred rows at a time, the loop given back between
         rows.update({(r.kind, r.target): r for r in part})
         await asyncio.sleep(0)
+    open_keys = set(rows)
+    for kind in {k for k, _ in wanted}:
+        targets = [t for k, t in wanted if k == kind and (k, t) not in open_keys]
+        for chunk in _chunks(targets):
+            closed = await session.stream(select(*PLAN_ITEM_COLUMNS).where(
+                BrowserItem.owner == owner, BrowserItem.kind == kind, BrowserItem.target.in_(chunk),
+                BrowserItem.state.in_((DONE, DROPPED))).execution_options(yield_per=PLAN_FETCH))
+            async for part in closed.partitions(PLAN_FETCH):
+                rows.update({(r.kind, r.target): r for r in part})
+            await asyncio.sleep(0)
+    spent["items"] = time.process_time() - began
+    began = time.process_time()
     for n, ((kind, target), spec) in enumerate(wanted.items(), 1):
         if n % YIELD_EVERY == 0:
             await asyncio.sleep(0)
@@ -375,11 +399,12 @@ async def _plan(session: AsyncSession, owner: str, now: datetime) -> _Plan | Non
             plan.reopens[row.id] = {**{f: spec[f] for f in FIELDS}, "state": WAITING, "tries": 0, "next_at": now,
                                     "done_at": None, "code_at": None, "last_result": None, "last_note": None,
                                     "created_at": now}
-    for n, (key, row) in enumerate(rows.items(), 1):
+    for n, (key, row) in enumerate(((k, rows[k]) for k in open_keys), 1):
         if key not in wanted and row.state in (WAITING, STUCK):
             plan.drops.append(row.id)
         if n % (YIELD_EVERY * 4) == 0:
             await asyncio.sleep(0)
+    spent["compare"] = time.process_time() - began
     return plan
 
 
@@ -495,9 +520,17 @@ async def refresh(session: AsyncSession, owner: str, now: datetime | None = None
     if plan is None:
         return 0
     await db.release_if_free(session)
+    began = time.process_time()
     await _apply(session, owner, plan, now)
+    plan.cpu["apply"] = time.process_time() - began
     await db.release_if_free(session)  # the sweep is its own short transaction, the apply's writes already committed
+    began = time.process_time()
     await noise.sweep(session, owner)  # roles waiting with no way forward for the code are closed as noise
+    plan.cpu["noise"] = time.process_time() - began
+    # Debug mode only: where the pass spent this process's CPU, by phase (the performance round's measuring lines).
+    night_log.emit_debug(
+        "browser", "reconcile.cpu", **{f"{phase}_ms": int(secs * 1000) for phase, secs in plan.cpu.items()},
+        adds=len(plan.adds), fills=len(plan.fills), reopens=len(plan.reopens), drops=len(plan.drops))
     return len(plan.adds) + len(plan.fills) + len(plan.reopens) + len(plan.drops)
 
 
@@ -515,7 +548,8 @@ async def free(session: AsyncSession, owner: str, worker: str, now: datetime | N
     own = frozenset(m if isinstance(m, uuid.UUID) else uuid.UUID(str(m)) for m in mine)
     taker = (Taker.owners(owner, worker, claimed=own) if scope == "owners"
              else Taker.session(owner, worker, claimed=own, owners_only=False))
-    ready = await takeable.ask(session, taker, now)
+    # the walk looks at everything a session might take some day; only `handable` reports, for the hour
+    ready = await takeable.ask(session, taker, now, report=False)
     first: dict[str, uuid.UUID] = {}
     for row, _ in ready:
         first.setdefault(row.domain, row.id)

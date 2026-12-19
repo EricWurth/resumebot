@@ -1,5 +1,5 @@
-<!-- Used by: the job-search app's parser, the terms mode of the posting parser (the `resumebot-scout` runner, app/scout/scout.mjs, a Sonnet session of the `parser` kind), added after the posting parser's instructions in its system prompt.
-     Loaded: by the runner at the start of each parser session; the job is made when the owner adds a site (backend/app/sites/terms_read.py). The same rules ride with each job as its `how` (jobs/parse.py `take_next`), so a session is told them whether or not this file is loaded.
+<!-- Used by: the job-search app's parser, the terms mode of the posting parser (the `resumebot-scout` runner, app/scout/scout.mjs, a Sonnet session of the `parser` kind).
+     Loaded: by no session (the scout's parser mode lists the other parser files and not this one). The job is made when the owner adds a site (backend/app/sites/terms_read.py), and the rules ride with each job as its `how`, from `terms_read.how_text`, which is their home.
      Placeholders: none. Context keys: none. -->
 # When the text is a site's terms page, for what it asks of a reader
 

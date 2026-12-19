@@ -57,6 +57,15 @@ def test_each_way_a_page_says_when_a_posting_was_posted_gives_its_day(text, expe
     assert pd.day_of(text, READ) == expected
 
 
+def test_a_line_that_starts_with_a_bare_date_label_gives_the_posted_day():
+    """Found in the 2026-12-11 Ready to Launch review: a posting whose text said "Date: Nov 25, 2026" was aged from the
+    day the app found it; a bare "Date:" at a line's start is the posting's own date."""
+    assert pd.day_of("Digital Consultant\nDate: Oct 7, 2026\nLocation: Remote", READ) == date(2026, 10, 7)
+    assert pd.day_of("Start date: Oct 20, 2026", READ) is None, "a start date is not a posted day"
+    assert pd.day_of("Closing date: Oct 30, 2026", READ) is None, "a closing date is not a posted day"
+    assert pd.day_of("We update this page. Date: Oct 7, 2026", READ) is None, "only at a line's start"
+
+
 def test_thirty_plus_days_ago_is_a_vague_day_and_the_pages_chrome_names_none():
     got = pd.find("Posted 30+ days ago", READ)
     assert got == pd.Posted(date(2026, 9, 15), vague=True)

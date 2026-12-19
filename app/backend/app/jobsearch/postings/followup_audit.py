@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, undefer
 
-from app.jobsearch import stages
+from app.jobsearch import address, stages
 from app.jobsearch.browser import pace as browser_pace
 from app.jobsearch.browser import reader as br
 from app.jobsearch.browser import takeable
@@ -40,7 +40,8 @@ SHOWN = 5
 def _keys(role: Any) -> set[str]:
     """The posting addresses a role holds, each as `reader.canonical` keys it (its apply, source, own and board links):
     the same posting however its address is dressed (tracking, a trailing slash, `www.`). A bare site address (no
-    path, no query) names no posting and gives no key (deep review 2, item 54: roles sharing a root are no twins)."""
+    path, no query) and a board root or careers home page with a path name no posting and give no key (deep review 2,
+    item 54; the 3.2.1 hunt, B8: roles sharing a root are no twins)."""
     found: set[str] = set()
     for link in (role.apply_url, role.source_url, role.url, role.board_url):
         if not (link or "").strip():
@@ -49,7 +50,7 @@ def _keys(role: Any) -> set[str]:
             key = br.canonical(link)[0]
         except br.BrowserError:  # not a web address: it names no posting
             continue
-        if "/" in key or "?" in key:  # a site's root names the site, not a posting
+        if address.is_single_posting(link):  # a site's or board's root names no one posting
             found.add(key)
     return found
 

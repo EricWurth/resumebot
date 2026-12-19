@@ -26,9 +26,8 @@ from tests.support import OWNER, PROFILE, load_profile
 pytestmark = pytest.mark.usefixtures("the_clock_says_noon")
 
 #: The row on file: every key with a value of the type it has, which the page's `BoardCard` is checked against
-#: (`frontend/src/api/types/pipeline.ts`, `role-row.test.ts`). The frontend keeps a copy of the same file.
+#: (`frontend/src/api/types/pipeline.ts`, `role-row.test.ts`); the frontend's test reads this same file.
 FIXTURE = db.BACKEND_DIR / "tests" / "role_row.json"
-FRONTEND_COPY = db.BACKEND_DIR.parent / "frontend" / "src" / "api" / "role-row.json"
 
 
 def _role(slug, status=stages.READY_TO_LAUNCH, **extra):
@@ -339,13 +338,15 @@ async def test_a_row_gives_standard_answers_for_work_pay_and_age(js, monkeypatch
         rows = {slug: await role_row.row(session, OWNER, r.id) for slug, r in roles.items()}
     assert rows["remote"]["work"] == {"mode": "remote", "place": "Lakeside, IL", "words": "Remote"}
     assert rows["remote"]["pay"] == "$250K–$315K"
-    assert rows["remote"]["age"] == {"days": 5, "words": "5 days", "from": "posted"}
+    assert rows["remote"]["age"] == {"days": 5, "words": "5 days", "from": "posted",
+                                     "posted": "2026-10-02", "found": "2026-10-25"}
     assert rows["hybrid"]["work"]["words"] == "Hybrid · Riverton, ST"
-    assert rows["hybrid"]["age"] == {"days": None, "words": "Unknown", "from": None}
+    assert rows["hybrid"]["age"] == {"days": None, "words": "Unknown", "from": None, "posted": None, "found": None}
     assert rows["onsite"]["work"]["words"] == "In person · Elmwood, ST"
     assert rows["unsaid"]["work"] == {"mode": "unknown", "place": None, "words": "Not stated"}
     assert rows["unsaid"]["pay"] == "Not posted"
-    assert rows["unsaid"]["age"] == {"days": 0, "words": "Today", "from": "found"}
+    assert rows["unsaid"]["age"] == {"days": 0, "words": "Today", "from": "found", "posted": None,
+                                     "found": "2026-10-07"}
     assert rows["from_the_place"]["work"]["mode"] == "hybrid", "the work-mode word failing, the location line says it"
 
 
@@ -373,7 +374,7 @@ async def _sample_rows() -> list[role_row.Row]:
         oakfield = await make_employer(session, "Oakfield Works", headquarters="Oakfield, ST")
         full = _role("full", fit=3, posted=owner_today(), favorited_at=now, go_opened_at=now, comp="$90,000 - $120,000",
                      move_type="hybrid", location="Riverton, ST", employer_id=oakfield.id, url="https://x.test/jobs/1",
-                     apply_url="https://x.test/jobs/1/apply", analysis={"ask": {"ask": 100000}})
+                     apply_url="https://x.test/jobs/1/apply", analysis={"ask": {"ask": 100000}, "duties_not_graded": 2})
         over = _role("over", stages.REJECTED, ended_reason=stages.THEY_SAID_NO)
         stopped = _role("stopped", stages.GATED_OUT, screened_out_reason="pay under the floor")
         session.add_all([full, over, stopped])
@@ -408,13 +409,6 @@ async def test_the_row_has_the_frozen_shape(js):
         await session.flush()
         (added,) = (await role_row.columns(session, OWNER, "added_links"))[0]["cards"]
     assert added.keys() == fixture.keys(), "an added link's row has the same keys as a role's"
-
-
-def test_the_frontends_copy_of_the_row_is_the_same_file_where_both_are_in_the_checkout():
-    if not FRONTEND_COPY.exists():
-        pytest.skip("the backend's test image holds only the backend; a checkout holds both")
-    assert FRONTEND_COPY.read_text(encoding="utf-8") == FIXTURE.read_text(encoding="utf-8"), (
-        "write the same file to app/backend/tests/role_row.json and app/frontend/src/api/role-row.json")
 
 
 # --- the lanes ------------------------------------------------------------------------------------------------------

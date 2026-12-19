@@ -80,6 +80,11 @@ class Candidate:
     #: The sender domains of the mails that made this role (`mail/create.py`; its origin is a mail): a later mail from
     #: the same sender is about it, though its employer is the sender's client (a placing firm's mail; 2026-12-07).
     mail_senders: frozenset[str] = frozenset()
+    #: The role's title, folded once (`go_mail.fold`), so a message is not matched by folding it again for each message.
+    title_folded: str = field(init=False, default="")
+
+    def __post_init__(self) -> None:
+        self.title_folded = go_mail.fold(self.role.title)
 
 
 @dataclass
@@ -139,6 +144,7 @@ async def candidates_of(session: AsyncSession, owner: str) -> list[Candidate]:
     # What an employer's own mail comes from and the names it goes by are the same for each of its roles: worked out
     # once for each employer, not once for each role (the parsing of every address is the cost).
     per_employer: dict[uuid.UUID, tuple[list[str], frozenset[str]]] = {}
+    named: dict[tuple[str | None, uuid.UUID | None], go_mail.Names] = {}  # once for each
     for count, role in enumerate(roles):
         if count % off_turn.SLICE == off_turn.SLICE - 1:
             await asyncio.sleep(0)  # the loop is given back: this is pure computing, with no await of its own
@@ -151,7 +157,10 @@ async def candidates_of(session: AsyncSession, owner: str) -> list[Candidate]:
                 per_employer[role.employer_id] = (
                     [str(a) for a in (employer.aliases or [])], own_domains(employer, sites.get(role.employer_id, ())))
             aliases, domains = per_employer[role.employer_id]
-        out.append(Candidate(role, go_mail.employer_names(own, aliases), domains, applied_before=role.id in applied,
+        key = (role.company, role.employer_id)
+        if key not in named:
+            named[key] = go_mail.employer_names(own, aliases)
+        out.append(Candidate(role, named[key], domains, applied_before=role.id in applied,
                              in_play=role.status in IN_PLAY,
                              mail_senders=frozenset(made_by.get(role.id, ())) if role.origin == ORIGIN_EMAIL
                              else frozenset()))
@@ -204,17 +213,20 @@ def can_take(kind: str | None, candidate: Candidate) -> bool:
     return True
 
 
-def _shares_a_word(said: str, title: str) -> bool:
-    """Whether two job titles share a word that says something of the role."""
-    words = {w for w in go_mail._fold(said).split() if w not in go_mail._TITLE_FILLER}  # pyright: ignore[reportPrivateUsage]
-    return any(w in words for w in go_mail._fold(title).split())  # pyright: ignore[reportPrivateUsage]
+def _meaningful_words(title_folded: str) -> set[str]:
+    return {w for w in title_folded.split() if w not in go_mail.TITLE_FILLER}
 
 
-def _holds_every_word(title_said: str, role_title: str) -> bool:
+def _shares_a_word(said_words: set[str], title_folded: str) -> bool:
+    """Whether the title read (its meaningful words) and a role's folded title share a word that says something of the
+    role."""
+    return any(w in said_words for w in title_folded.split())
+
+
+def _holds_every_word(said_words: set[str], title_folded: str) -> bool:
     """Whether every word of the title read that says something of the role (at least one) is a word of the role's
     title: the role 'Example Dept Planner' holds the title 'Planner' read from a mail."""
-    words = {w for w in go_mail._fold(title_said).split() if w not in go_mail._TITLE_FILLER}  # pyright: ignore[reportPrivateUsage]
-    return bool(words) and words <= set(go_mail._fold(role_title).split())  # pyright: ignore[reportPrivateUsage]
+    return bool(said_words) and said_words <= set(title_folded.split())
 
 
 def match(seen: Seen, candidates: list[Candidate], kind: str | None = None, *, employer_said: str | None = None,
@@ -229,13 +241,26 @@ def match(seen: Seen, candidates: list[Candidate], kind: str | None = None, *, e
     mail it carries. A mail that names a whole title which no role named shares any word of raises no decision."""
     system = mail_kinds.from_a_system(seen) and bool((employer_said or "").strip())
     bare = replace(seen, sender_name="", sender_key="") if system else seen
+    # The message is folded once for all the roles it is tried against, not once for each.
+    hay = go_mail.fold(f"{bare.subject} {bare.sender_name} {bare.text}")
+    said_folded = go_mail.fold(title_said)
+    said_title = said_folded.strip()
+    named_in = hay.replace(f" {said_title} ", " ") if said_title else hay
+    said_words = _meaningful_words(said_folded)
     named_by = []
     for c in candidates:
         from_them = from_the_employer(seen, c)
-        said = go_mail.match(bare, c.names, c.role.title, employer_said=None if from_them else employer_said,
-                             title_said=title_said)
+        said = go_mail.match_folded(hay, named_in, bare.sender_key, c.names, c.title_folded,
+                                    employer_said=None if from_them else employer_said)
         if said is not None:
             named_by.append((c, said))
+    if title_said and said_title:
+        # The mail names a longer title than the role's ("Senior Designer" for the tracked "Designer"): that is another
+        # job, which is not guessed onto the shorter one, though its words are all in the mail. A placing firm's mail
+        # is the one exception (its longer title for the role it made, pinned in test_mail_order_guard).
+        named_by = [(c, said) for c, said in named_by if not (
+            said == go_mail.SURE and _held(c.role.title, title_said)
+            and (mail_kinds.from_a_system(seen) or from_the_employer(seen, c)))]
     if kind in APPLICATION_KINDS and (not mail_kinds.from_a_system(seen) or mail_kinds.may_name_a_role(seen)):
         # About the owner's application and naming a whole title: that role, whoever sent it, in whatever stage.
         # When several equal titles hold (a live role and an old closed posting of the same name), the role in play is
@@ -251,19 +276,19 @@ def match(seen: Seen, candidates: list[Candidate], kind: str | None = None, *, e
             and (not mail_kinds.from_a_system(seen) or mail_kinds.may_name_a_role(seen))):
         # The mail names the employer and a title that exactly one role in play holds word for word and more (a
         # department prefix the owner gave it): that role, whoever sent it. Several: nothing is guessed.
-        holding = [c.role for c, _ in named_by if _holds_every_word(title_said, c.role.title)]
+        holding = [c.role for c, _ in named_by if _holds_every_word(said_words, c.title_folded)]
         if len(holding) == 1:
             return Match(role=holding[0])
     if (kind in (mail_kinds.INTERVIEW, mail_kinds.OFFER) and not mail_kinds.from_a_system(seen)
             and "@" not in seen.sender_key and not any(said == go_mail.SURE for _, said in named_by)
-            and not (title_said and go_mail._fold(title_said).strip())):  # pyright: ignore[reportPrivateUsage]
+            and not (title_said and said_title)):
         # A mail from the sender whose earlier mail made a role is about that role, though the employer it names is the
         # sender's client (a placing firm's mail; 2026-12-07), when it names no title. Several: nothing is guessed.
         made = [c.role for c in candidates if c.in_play and seen.sender_key.lower() in c.mail_senders]
         if len(made) == 1:
             return Match(role=made[0])
-    if title_said and go_mail._fold(title_said).strip():  # pyright: ignore[reportPrivateUsage]
-        if not any(_shares_a_word(title_said, c.role.title) for c, _ in named_by):
+    if title_said and said_title:
+        if not any(_shares_a_word(said_words, c.title_folded) for c, _ in named_by):
             return Match()
     if not named_by:
         return Match()
@@ -291,5 +316,5 @@ def match(seen: Seen, candidates: list[Candidate], kind: str | None = None, *, e
 
 def _held(short: str, long: str) -> bool:
     """Whether the short title is inside the longer one (and is not the same)."""
-    a, b = go_mail._fold(short).strip(), go_mail._fold(long).strip()  # pyright: ignore[reportPrivateUsage]
+    a, b = go_mail.fold(short).strip(), go_mail.fold(long).strip()
     return a != b and f" {a} " in f" {b} "

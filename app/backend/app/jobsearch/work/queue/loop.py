@@ -38,11 +38,13 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from app import db, night_log
 from app.jobsearch.work import clock as time_clock
 from app.jobsearch.work import functions, heartbeat, queue
 from app.jobsearch.work.queue import consume, handlers, service, topics
+from app.jobsearch.work.queue.steps import RUN, RunTrace
 from app.settings import settings
 from app.timeutil import utc_now
 
@@ -57,23 +59,63 @@ LANES = {"db": 2, "net": 1, "runner": 1, "ask": 2}
 #: The name the settle of the stored order runs under in `Dispatcher.in_flight`. It is no topic and has no to-do: the
 #: lines the triggers write (`QueueDirty`) are its record.
 ORDER = "stored-order"
+#: The topics whose `handler.run` line lists their steps (`RunTrace.fields`): the two the keyed-turn design waits on.
+STEPPED = frozenset({topics.ROLE_SETTLE, topics.ROLE_DETAILS})
 
 
-def say_run(group: service.Group, outcome: handlers.Outcome | None, meter: time_clock.Meter) -> None:
+def _turn_ended(waited: float, held: float | None) -> None:
+    run = RUN.get()
+    if run is not None:
+        run.turn(db.ending_place, waited, held)
+
+
+def _read_ended(held: float, session: Any) -> None:
+    run = RUN.get()
+    if run is not None:
+        try:
+            if db.is_reader(session):
+                run.read(db.ending_read_place, held)
+        except Exception:
+            return
+
+
+def trace_runs() -> None:
+    """Begin tracing the database work of each handler run (debug mode only; idempotent): the hooks on `db` that add
+    each transaction to the run it happened in, and the places of slow readers."""
+    if _turn_ended not in db.turn_ends:
+        db.turn_ends.append(_turn_ended)
+    if _read_ended not in db.watchers:
+        db.watchers.append(_read_ended)
+    db.read_place_wanted.add("queue")
+
+
+def stop_tracing() -> None:
+    if _turn_ended in db.turn_ends:
+        db.turn_ends.remove(_turn_ended)
+    if _read_ended in db.watchers:
+        db.watchers.remove(_read_ended)
+    db.read_place_wanted.discard("queue")
+
+
+def say_run(group: service.Group, outcome: handlers.Outcome | None, meter: time_clock.Meter,
+            trace: RunTrace | None = None) -> None:
     """One `handler.run` line for a handler run that began (debug mode only; the night log): its topic, wall seconds,
     CPU seconds of the loop's thread, the to-dos by cause, how many keys and whether it read the whole owner (`*`), and
     whether it changed anything (`ok=no` for a run that failed). The CPU is the thread's own between the run's start
-    and end, so it includes any other task the loop ran meanwhile, and none of the SQLite worker threads' time. Counts
-    and names only: never a key's text. Never raises."""
+    and end, so it includes any other task the loop ran meanwhile, and none of the SQLite worker threads' time. With a
+    `trace` (`RunTrace`): the handlers in flight beside it, the writer's turns it held and waited for, the readers, and
+    for `role.settle` and `role.details` each step's name and wall time (`steps.step`). Counts and names only: never
+    a key's text. Never raises."""
     if meter.began is None:
         return  # the lane was never entered (cancelled while waiting for it)
     changed = outcome.changed if outcome is not None else 0
+    more = trace.fields(meter.wall, steps=group.topic in STEPPED) if trace is not None else {}
     night_log.emit_debug(
         "queue", "handler.run", topic=group.topic, wall_s=meter.wall, cpu_s=meter.cpu, todos=len(group.ids),
         causes=",".join(f"{c}:{n}" for c, n in group.cause_counts) or ",".join(sorted(group.causes)) or "none",
         keys=len(group.keys), star="yes" if "*" in group.keys else "no", changed=changed,
         anything_changed=changed > 0, cheap=bool(outcome and outcome.cheap), more=bool(outcome and outcome.more),
-        ok=outcome is not None)
+        ok=outcome is not None, **more)
 
 
 @dataclass
@@ -104,7 +146,13 @@ class Dispatcher:
         self.tally = handlers.Tally()
         #: Failures in a row for each topic, for the night log's episodes (`heartbeat.handler_failed`).
         self.failing: dict[str, int] = {}
+        #: When a failed flight may start again, kept here as well as in the to-dos' `not_before`: the failure is
+        #: recorded only when the database lets it, and it is least likely to just when it is busy.
+        self.retry_at: dict[str, datetime] = {}
         self.lanes = {lane: asyncio.Semaphore(n) for lane, n in LANES.items()}
+        #: The trace of each run in flight, by flight (debug mode only), so a run that starts or ends tells the others
+        #: how many were in flight beside them.
+        self.traces: dict[str, RunTrace] = {}
 
     # --- one look -------------------------------------------------------------------------------------------------
 
@@ -136,6 +184,10 @@ class Dispatcher:
             handler = wanted[group.topic]
             if group.flight in self.in_flight:
                 continue  # its run ends with a wake, and the to-dos stay until then
+            retry = self.retry_at.get(group.flight)
+            if retry is not None and retry > now:
+                wait = min(wait, retry - now)
+                continue
             ended = self.finished.get(group.topic)
             if (self.gaps and ended is not None and ended + handler.gap > now
                     and topics.ASK not in group.causes):  # someone waits for an asked-for look: no pause
@@ -221,33 +273,57 @@ class Dispatcher:
         paused = True  # a run starts its topic's pause, unless it found nothing owed and read next to nothing
         outcome: handlers.Outcome | None = None
         meter = time_clock.Meter()
+        trace = self._trace_run(group)
         try:
             async with self.lanes[handler.lane]:
                 started = self.clock()
                 meter.start()
+                self._count_others()
                 function = functions.of_topic(group.topic)  # the run default of the night's resource ledger
                 with functions.doing(function), time_clock.span(function):
                     with service.suppressing(*handler.takes):  # its own writes are not another look at what it looks at
                         outcome = await handler.run(handlers.Run(self.owner, group, started, self.tally, self.swept()))
             meter.stop()
+            RUN.set(None)  # the run is over: the dispatcher's own turns after it (`_finish`) are not the run's
             paused = not outcome.cheap
             await self._finish(group, handler, outcome, started)
             heartbeat.handler_recovered(group.topic, self.failing.pop(group.topic, 0))  # after _finish: it may fail
+            self.retry_at.pop(group.flight, None)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            RUN.set(None)
             log.warning("work-queue: the handler of %s failed; its to-dos stay and back off", group.topic,
                         exc_info=True)
             self.failing[group.topic] = self.failing.get(group.topic, 0) + 1
             heartbeat.handler_failed(group.topic, self.failing[group.topic], type(exc).__name__)
+            self.retry_at[group.flight] = self.clock() + service.backoff(
+                max(group.attempts, self.failing[group.topic] - 1))
             await self._fail(group, exc)
         finally:
             meter.stop()
-            say_run(group, outcome, meter)
+            self._count_others()
+            say_run(group, outcome, meter, trace)
+            self.traces.pop(group.flight, None)
             if paused:
                 self.finished[group.topic] = self.clock()
             self.in_flight.pop(group.flight, None)
             self.event.set()
+
+    def _trace_run(self, group: service.Group) -> RunTrace | None:
+        """In debug mode, a trace for this run: set in this task's context, so the run's transactions land in it."""
+        if not night_log.debug_on():
+            return None
+        trace_runs()
+        trace = self.traces[group.flight] = RunTrace()
+        RUN.set(trace)
+        return trace
+
+    def _count_others(self) -> None:
+        """Each traced run in flight has seen as many other handlers in flight beside it as there are now (at most)."""
+        beside = len(self.in_flight) - 1
+        for trace in self.traces.values():
+            trace.others = max(trace.others, beside)
 
     async def _finish(self, group: service.Group, handler: handlers.Handler, outcome: handlers.Outcome,
                       started: datetime) -> None:

@@ -110,3 +110,29 @@ async def test_an_alive_word_does_not_take_back_a_project_another_session_now_ho
     async with db.session_factory()() as session:
         mine = await hand_outs.held_taken(session, OWNER, hand_outs.SITE, datetime.now(UTC), except_session="sid-b")
     assert mine == set(), "the lapsed claim stays lapsed while another live session holds the project"
+
+
+async def test_a_late_alive_word_does_not_revive_the_hold_of_a_session_that_ended(js):
+    project = await _project_with_todo_items()
+    await _claim_and_take(project, "runner-a", "sid-a")
+    async with db.session_factory()() as session:
+        assert await hand_outs.end_taken(session, OWNER, hand_outs.SITE, "sid-a", NOW + timedelta(minutes=1))
+        await session.commit()
+    async with db.session_factory()() as session:  # a word resent after the end, from the same session
+        await hand_outs.renew_taken(session, OWNER, hand_outs.SITE, "sid-a", NOW + timedelta(minutes=2))
+        await session.commit()
+    async with db.session_factory()() as session:
+        held = await hand_outs.held_taken(session, OWNER, hand_outs.SITE, NOW + timedelta(minutes=3))
+    assert held == set(), "the project the session let go stays free"
+    assert await _free(NOW + timedelta(minutes=3)) == [project]
+
+
+async def test_a_second_end_for_one_session_frees_nothing_and_is_no_missed_post(js):
+    project = await _project_with_todo_items()
+    await _claim_and_take(project, "runner-a", "sid-a")
+    async with db.session_factory()() as session:
+        assert await hand_outs.end_taken(session, OWNER, hand_outs.SITE, "sid-a", NOW + timedelta(minutes=1))
+        await session.commit()
+    async with db.session_factory()() as session:  # the end heard again: nothing is held, and the write is answered
+        assert not await hand_outs.end_taken(session, OWNER, hand_outs.SITE, "sid-a", NOW + timedelta(minutes=2))
+        await session.commit()

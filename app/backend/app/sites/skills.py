@@ -12,7 +12,8 @@ one of five kinds (a JSON dict with a `kind`; anything else is refused with the 
               `recipe_ops.py`), an optional `detail` request for each posting's description, and `limits` and
               `provenance`. Still data: nothing a model wrote is ever run.
 - `list_page` plain HTML list pages: the links whose address matches `link_pattern` are the postings, the link's text
-              is the title, and `next_pattern` finds the next page.
+              (or the part of it that is surely the title, `html_select.link_title`) is the title, and `next_pattern`
+              finds the next page.
 - `page`      steps and selectors recorded once in the page browser (`jobsearch/browser/recipes/page_run.py`), run
 each night by
               code with no model: the owner's target terms typed in the site's search box, the result
@@ -1712,35 +1713,43 @@ async def read_posting(fetch: Fetcher, r: PostingRecipe, link: str) -> DetailRea
 
 
 class _Anchors(HTMLParser):
-    """The links of a page: (address, the words inside, the title attribute)."""
+    """The links of a page: (address, the words inside, the title attribute, what is inside as a tree)."""
 
     def __init__(self, base: str) -> None:
         super().__init__(convert_charrefs=True)
         self.base = base
-        self.found: list[tuple[str, str, str]] = []
+        self.found: list[tuple[str, str, str, html_select.Node]] = []
         self._open: tuple[str, str] | None = None
         self._words: list[str] = []
+        self._inside = html_select.Builder()
 
     def handle_starttag(self, tag, attrs):
         if tag != "a":
+            if self._open:
+                self._inside.handle_starttag(tag, attrs)
             return
         self.handle_endtag("a")
         attrs = dict(attrs)
         href = _link(attrs.get("href"), self.base)
         if href:
             self._open, self._words = (href, (attrs.get("title") or "").strip()), []
+            self._inside = html_select.Builder()
 
     def handle_data(self, data):
         if self._open:
             self._words.append(data)
+            self._inside.handle_data(data)
 
     def handle_endtag(self, tag):
         if tag == "a" and self._open:
-            self.found.append((self._open[0], " ".join(" ".join(self._words).split()), self._open[1]))
+            self.found.append((self._open[0], " ".join(" ".join(self._words).split()), self._open[1],
+                               self._inside.root))
             self._open = None
+        elif self._open:
+            self._inside.handle_endtag(tag)
 
 
-def _anchors(page: str, base: str) -> list[tuple[str, str, str]]:
+def _anchors(page: str, base: str) -> list[tuple[str, str, str, html_select.Node]]:
     parser = _Anchors(base)
     parser.feed(page[:HTML_MAX])
     parser.close()
@@ -1760,6 +1769,7 @@ async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enou
     next_re = compile_pattern(r.next_pattern, "next_pattern") if r.next_pattern else None
     budget = _Budget()
     found: dict[str, dict] = {}
+    cut: set[str] = set()  # the postings whose title is a part of their link's words
     visited: set[str] = set()
     page_url: str | None = r.url
     stopped: str | None = None
@@ -1771,19 +1781,22 @@ async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enou
             raise SkillError(f"{urlparse(page_url).hostname} answered {reply.status_code}", reply.status_code)
         anchors = _anchors(reply.text, page_url)
         before, matched = len(found), 0
-        for href, words, title_attr in anchors:
+        for href, words, title_attr, inside in anchors:
             if not budget.search(link_re, href):
                 continue
             matched += 1
             key = href.split("#", 1)[0]
             title = (words if r.title_from == "link_text" else title_attr)[:300] or None
-            if key in found:
-                found[key]["title"] = found[key]["title"] or title
+            if key in found and found[key]["title"]:
                 continue
+            part = html_select.link_title(inside, href) if title and r.title_from == "link_text" else None
+            if part and len(part) < len(words):
+                cut.add(key)
+                title = part[:300]
             found[key] = {"title": title, "url": key}
         following = None
         if next_re:
-            for href, words, _ in anchors:
+            for href, words, *_ in anchors:
                 if href not in visited and _same_host(href, r.url) and public_url(href) \
                         and (budget.search(next_re, href) or budget.search(next_re, words)):
                     following = href
@@ -1806,8 +1819,9 @@ async def _run_list_page(fetch: Fetcher, r: ListPageRecipe, keep_bad: bool, enou
             break
         page_url = following
     postings: list[dict] = [
-        _posting(raw=row, ext_id=row["url"], title=row["title"], url=row["url"], apply_url=row["url"])
-        for row in found.values()]
+        _posting(raw=row, title_cut=key in cut, ext_id=row["url"], title=row["title"], url=row["url"],
+                 apply_url=row["url"])
+        for key, row in found.items()]
     dropped = sum(1 for p in postings if not p["title"])
     if not keep_bad:
         postings = [p for p in postings if p["title"]]

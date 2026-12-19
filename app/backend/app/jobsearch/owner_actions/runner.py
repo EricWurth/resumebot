@@ -231,13 +231,6 @@ async def begin(owner: str, job_id: uuid.UUID) -> dict[str, Any]:
     job's task and answers `{"started": true}`. It answers `{"started": false}` for a row that is not there, is the
     owner's no more, or is not `pending` (another look took it): a second call starts nothing. It holds no turn while
     the job runs."""
-    from app.jobsearch.owner_actions import (  # noqa: F401  (registers every action)
-        onboarding,
-        reads,
-        resume_help,
-        writes,
-    )
-
     async with db.session_factory()() as session:
         await session.connection()  # begins the transaction: the writer's turn, where the check and the claim are made
         row = await session.get(ActionRun, job_id)

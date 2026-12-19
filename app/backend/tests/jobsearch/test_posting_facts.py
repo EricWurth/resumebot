@@ -4,6 +4,8 @@ lines, each with the line it rests on. Every name, number and sentence is made u
 
 import json
 
+import pytest
+
 from app.jobsearch.gating import posting_facts as pf
 
 HEADER = """Programs Lead
@@ -90,3 +92,89 @@ def test_a_haiku_read_is_given_the_header_and_the_condition_lines_and_never_the_
     assert "Location: Oakfield, ST" in lines and "Travel is up to 25% of the year." in lines
     assert "Paragraph 59" not in lines and len(lines) < len(text) // 2
     assert len(pf.lines_for(text, limit=60)) <= 60
+
+
+def test_a_line_that_talks_of_annual_pay_is_handed_to_the_read_wherever_it_stands_in_the_posting():
+    """Old: `has_pay_words` counted a line with a figure and "annually", so the pay was asked for, but `lines_for` left
+    it out (it holds no condition word), so a town on that line was never shown to the read. New: every line that
+    `has_pay_words` counts is handed."""
+    pay = "United States, Ohio, Riverton - 100,000.00 - 150,000.00 USD annually"
+    text = "Programs Lead\n" + "".join(f"Duty number {n} of the job.\n" for n in range(40)) + pay + "\n"
+    assert pf.has_pay_words(text)
+    assert pay in pf.lines_for(text).splitlines()
+
+
+# --- places, pay and travel read from more of the ways postings write them (audit 354: classes 16, 19, 21, 35) -------
+
+
+def test_a_sentence_that_says_this_role_may_be_worked_hybrid_or_remote_gives_remote():
+    for said in ["This role may be hybrid or remote.",
+                 "This position can be worked hybrid or remote depending on you."]:
+        assert pf.mode_from_text(f"Programs Lead\nAbout the job\n{said}").value == "remote"
+    # The pinned labels stay no fact; a sentence about the company, or about another way, is none either.
+    for silent in ["Work type: Remote or hybrid", "We are a hybrid or remote workplace.",
+                   "This role may be hybrid or on-site."]:
+        assert pf.mode_from_text(f"Programs Lead\nAbout the job\n{silent}") is None
+
+
+def test_a_range_with_the_currency_after_the_figures_is_read_in_the_owners_currency_only():
+    found, bands = pf.pay_from_text("The range is 155,000.00 - 210,000.00 USD annually")
+    assert found.value == "$155,000-$210,000" and [b[:2] for b in bands] == [(155000, 210000)]
+    assert pf.pay_from_text("The base pay is 90,000 to 120,000 USD a year.")[0].value == "$90,000-$120,000"
+    assert pf.pay_from_text("The range is 155,000 - 210,000 CAD annually")[0] is None  # not the owner's currency
+    assert pf.pay_from_text("The salary is 155,000 USD annually")[0] is None  # ranges only
+    both = pf.pay_from_text("The salary range is $155,000 - $210,000 USD annually")[1]
+    assert [b[:2] for b in both] == [(155000, 210000)]  # a mark on both sides is one range, not two
+
+
+@pytest.mark.parametrize(("line", "want"), [
+    ("Salary: 102,000.00 - 136,000.00 - 170,000.00 USD Annual", (102000, 170000)),
+    ("Salary: $102,000 - $136,000 - $170,000 Annual", (102000, 170000)),
+    ("Salary for job 1234 - 100,000 - 120,000 USD Annual", (100000, 120000)),  # no midpoint: the number is no pay
+])
+def test_a_minimum_a_midpoint_and_a_maximum_are_read_from_the_minimum_to_the_maximum(line, want):
+    assert [b[:2] for b in pf.pay_from_text(line)[1]] == [want]
+
+
+def test_each_range_of_a_line_is_its_own_band_and_the_one_naming_the_roles_place_is_the_roles():
+    text = ("Location: Oakfield, OH\n"
+            "Pay: Riverton, CA $130,000 - $150,000; Oakfield, OH $100,000 - $120,000 per year.")
+    found, bands = pf.pay_from_text(text)
+    assert [b[:2] for b in bands] == [(130000, 150000), (100000, 120000)]
+    assert pf.generous(bands) == (130000, 150000)  # the gate's most generous rule is unchanged
+    assert found.value == "$130,000-$150,000"  # with no place given, today's choice: the first
+    assert pf.extract(text).pay.value == "$100,000-$120,000"  # the posting's own place picks its band
+    assert pf.extract(text).pay.quote in text
+    # A line with one range is read as before, whatever its figures.
+    assert pf.pay_from_text("Pay range: $90,000 - $115,000 (median $100,000)")[1][0][:2] == (90000, 115000)
+
+
+@pytest.mark.parametrize("line", [
+    "Pay: $130,000 - $150,000 (Riverton, CA); $100,000 - $120,000 (Oakfield, OH) per year",
+    "Pay: $100,000 - $120,000 (Oakfield, OH); $130,000 - $150,000 (Riverton, CA) per year",
+    "Salary: $130,000 - $150,000 (Riverton), $100,000 - $120,000 (Oakfield), or $90,000 - $95,000 (Lakeside)",
+    "Pay: $130,000 - $150,000 in Riverton, $100,000 - $120,000 in Oakfield",
+    "Pay: $100,000 - $120,000 in Oakfield and $130,000 - $150,000 in Riverton",
+    "The pay is $100,000 - $120,000 a year. In Riverton, $130,000 - $150,000 a year",
+    "Pay: for Oakfield, $100,000 - $120,000, and for Riverton, $130,000 - $150,000",
+    "Oakfield, OH: $100,000 - $120,000 for Lead Riverton, CA: $130,000 - $150,000 for Lead",
+    # the same range for two towns: the second is not lost
+    "Oakfield: $100,000 - $120,000; Lakeside: $130,000 - $150,000; Riverton: $130,000 - $150,000",
+])
+def test_a_place_goes_with_the_range_it_stands_beside_before_it_or_after_it(line):
+    found, bands = pf.pay_from_text(line, place="Riverton, CA")
+    assert found is not None and found.value == "$130,000-$150,000"
+    assert "Riverton" in found.quote and found.quote in line
+    assert len(bands) >= 2
+
+
+def test_a_place_that_could_be_either_ranges_leaves_the_first():
+    line = "Pay: $100,000 - $120,000 Riverton $130,000 - $150,000"
+    assert pf.pay_from_text(line, place="Riverton, CA")[0].value == "$100,000-$120,000"
+
+
+def test_a_structured_pay_longer_than_a_pay_line_is_refused_and_the_text_is_read_instead(monkeypatch):
+    monkeypatch.setattr(pf, "structured", lambda text: {"comp": "As the person hired you will be paid " * 8
+                                                        + "$100,000 - $120,000 a year"})
+    found = pf.extract("Programs Lead\nPay range: $90,000 - $115,000 per year\n")
+    assert found.pay.value == "$90,000-$115,000" and found.pay.by == pf.CODE

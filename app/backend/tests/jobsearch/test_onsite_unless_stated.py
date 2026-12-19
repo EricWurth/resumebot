@@ -469,6 +469,100 @@ async def test_a_role_stopped_for_another_gate_before_its_way_was_asked_is_asked
     assert outcome.state == gate_facts.WAITS and role.gate_facts["state"] == gate_facts.PENDING
 
 
+#: A posting whose only word of hybrid work is about technology: an older read of it was marked as speaking of a way.
+TECHNOLOGY = SILENT + "Experience with agile and hybrid cloud delivery methodologies.\n"
+
+
+async def test_a_role_marked_under_the_older_reading_of_the_words_is_looked_at_once_more(js):
+    """Old: a role read while "hybrid cloud" counted as a way of working kept the mark that its posting states one, and
+    nothing read it again, so it was never judged as on site. New: a mark made under an older reading of the words is
+    due once, and the step then marks it under the present one."""
+    await _world("role", "Riverton, OH", gate=None, text=TECHNOLOGY)
+    await _earlier_read(way=False)
+    await _world("said", "Riverton, OH", gate=None, text=HYBRID_POLICY)
+    await _earlier_read("said", way=False)
+    async with db.session_factory()() as session:
+        assert len(await gate_facts.stale(session, OWNER, limit=10)) == 2
+    outcome, role = await _read()
+    assert outcome.state == gate_facts.STOPPED and ASSUMED_WAY_WORDS in role.screened_out_reason
+    outcome, said = await _read("said")
+    assert outcome.state == gate_facts.CLEAR and said.status == SECOND and said.gate_facts["way"] is False
+    async with db.session_factory()() as session:
+        assert await gate_facts.stale(session, OWNER, limit=10) == [], "and neither is looked at again"
+
+
+async def test_a_role_marked_under_the_older_reading_is_asked_the_way_before_it_is_judged(js, monkeypatch):
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
+    await _world("role", "Riverton, OH", gate=None, text=TECHNOLOGY)
+    await _earlier_read(way=False)
+    outcome, role = await _read()
+    assert outcome.state == gate_facts.WAITS and role.gate_facts["haiku"]["asks"] == ["work_mode"]
+    async with db.session_factory()() as session:
+        assert await gate_facts.stale(session, OWNER, limit=10) == []
+        gate_facts.hand_out(await gate_facts.waiting(session, OWNER), "titles-1")
+        await session.flush()
+        taken = await gate_facts.take_answers(session, OWNER, [{"id": str(role.id)[:8], "kind": "facts", "facts": {}}])
+        await session.commit()
+    assert taken["stopped"] == 1
+
+
+@pytest.mark.parametrize(("text", "result"), [
+    (TECHNOLOGY, gating.FAIL), (HYBRID_POLICY, gating.UNKNOWN)])
+async def test_a_researched_role_is_judged_on_what_its_copy_says_now_whatever_its_old_mark(js, text, result):
+    """Old: a researched role, which the step never reads again, kept the mark of an older reading for good. New: the
+    analyst was its reader, so the gate goes by what its whole copy says of a way today."""
+    await _world("role", "Riverton, OH", gate={"state": gate_facts.SETTLED, "way": False}, text=text,
+                 analysis_state="done")
+    assert (await _line()).result == result
+
+
+@pytest.mark.parametrize("status", [SECOND, stages.READY_TO_LAUNCH])
+@pytest.mark.parametrize("mark", [{"way": False}, {}], ids=["an older mark", "no mark"])
+async def test_a_researched_role_stopped_as_on_site_stays_stopped_at_every_re_gate(js, status, mark):
+    """Old: a role in Gated out counted as one whose way was never looked for, so the next re-gate released it and the
+    one after stopped it again. New: the analyst read it, in whatever stage it stands now."""
+    await _world("role", "Riverton, OH", gate={"state": gate_facts.SETTLED, **mark}, text=TECHNOLOGY, status=status,
+                 analysis_state="done", analysed_at=NOW)
+    for _ in range(3):
+        async with db.session_factory()() as session:
+            await regate.run(session, OWNER, cause="The owner asked")
+            await session.commit()
+        async with db.session_factory()() as session:
+            role = (await session.scalars(select(Opportunity))).one()
+            assert role.status == stages.GATED_OUT and ASSUMED_WAY_WORDS in role.screened_out_reason
+
+
+async def test_a_role_due_for_its_way_and_for_another_answer_is_asked_both(js, monkeypatch):
+    """Old: the ask for the way replaced the ask a newly set dial had just made, whose mark was kept, so that one was
+    never asked. New: the role is asked both."""
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
+    monkeypatch.setattr(gate_facts, "bd_wanted", lambda rules, role: True)
+    monkeypatch.setattr(gate_facts, "_bd_asked", lambda role, rules, found, text: True)
+    await _world("role", "Riverton, OH", gate=None, text=TECHNOLOGY)
+    await _earlier_read(way=False)
+    outcome, role = await _read()
+    assert outcome.state == gate_facts.WAITS
+    assert role.gate_facts["haiku"]["asks"] == [gate_facts.ASK_MODE, gate_facts.ASK_BD]
+
+
+async def test_an_answer_about_something_else_does_not_stand_for_the_way(js, monkeypatch):
+    """Old: a role waiting for an answer about its pay alone, asked before its words were read as technology, was
+    stopped as on site when that answer came. New: it is asked the way first."""
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
+    await _world("role", "Riverton, OH", gate=None, text=TECHNOLOGY)
+    await _earlier_read(state=gate_facts.PENDING, haiku={"asks": [gate_facts.ASK_PAY], "handed": 0})
+    async with db.session_factory()() as session:
+        (waiting,) = await gate_facts.waiting(session, OWNER)
+        gate_facts.hand_out([waiting], "titles-1")
+        await session.flush()
+        answer = {"id": str(waiting.id)[:8], "kind": "facts", "facts": {}}
+        taken = await gate_facts.take_answers(session, OWNER, [answer])
+        await session.commit()
+    assert taken["taken"] == 1 and taken["stopped"] == 0
+    outcome, role = await _read()
+    assert outcome.state == gate_facts.WAITS and role.gate_facts["haiku"]["asks"] == [gate_facts.ASK_MODE]
+
+
 async def test_the_re_gate_keeps_a_role_the_assumption_stopped_where_it_is(js):
     """Old and new: the stop is judged on the same subject wherever it is asked, so the re-gate states it again and does
     not release the role (a role whose stored state said nothing would pass: the way is unknown)."""
@@ -512,14 +606,14 @@ async def test_a_role_that_passes_as_hybrid_or_in_person_and_fails_as_in_person_
     the owner's hybrid places (passing for want of a way) went from pass to fail with no ask. New: it is asked when the
     assumed verdict differs from the stated one; a town that passes either way is not."""
     monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
-    await _world("hybrid", "Oakfield, OH", gate=None)
+    await _world("oak", "Oakfield, OH", gate=None)
     await _world("fair", "Fairview, OH", gate=None)
-    outcome, hybrid = await _read("hybrid")
-    assert outcome.state == gate_facts.WAITS and hybrid.gate_facts["haiku"]["asks"] == ["work_mode"]
+    outcome, oak = await _read("oak")
+    assert outcome.state == gate_facts.WAITS and oak.gate_facts["haiku"]["asks"] == ["work_mode"]
     outcome, fair = await _read("fair")
     assert outcome.state == gate_facts.CLEAR and fair.gate_facts["haiku"]["asks"] == []
     async with db.session_factory()() as session:
-        role = (await session.scalars(select(Opportunity).where(Opportunity.slug == "hybrid"))).one()
+        role = (await session.scalars(select(Opportunity).where(Opportunity.slug == "oak"))).one()
         rules = await gating.rules(session, OWNER)
         gate_copy = await cleansed.gate_copy_of(session, OWNER, role.id)
         assert stated_place.asks_the_way(role, rules, gate_copy)
@@ -564,3 +658,144 @@ async def test_a_place_that_fails_every_way_says_so_and_not_the_assumption(js):
     line = await _line()
     assert line.result == gating.FAIL and "fails whether remote, hybrid or in person" in line.fact
     assert ASSUMED_WAY_WORDS not in line.fact
+
+
+# --- a place the short read finds is put on the role when the read is done ------------------------------------------
+
+PLACE_LINE = "Our office is in Riverton, OH."
+
+
+async def _answer_place(slug: str = "role", place: str = "Riverton, OH", quote: str = PLACE_LINE) -> dict:
+    """Read the role, hand it to a Haiku session and take its answer: the place `place`, quoted from `quote`."""
+    async with db.session_factory()() as session:
+        role = (await session.scalars(select(Opportunity).where(Opportunity.slug == slug))).one()
+        await gate_facts.process(session, role)
+        waiting = await gate_facts.waiting(session, OWNER)
+        gate_facts.hand_out(waiting, "titles-1")
+        await session.flush()
+        taken = await gate_facts.take_answers(session, OWNER, [{
+            "id": str(role.id)[:8], "kind": "facts", "facts": {"location": {"value": place, "quote": quote}}}])
+        await session.commit()
+        return taken
+
+
+async def test_a_place_the_short_read_finds_in_a_whole_posting_that_states_no_way_is_put_and_judged_on_site(
+        js, monkeypatch):
+    """The owner, 2026-11-05 (docs/PRD.md 30.2, 46.7): a whole posting that says no remote or hybrid is judged on site.
+    Old: the place the read quoted was left off the role for want of a way beside it, so the role passed the place gate
+    as an unknown and went on to an analysis that found the same town and stopped it. New: the read was the last
+    reader and the copy says no way, so the place is put and the role is stopped before the analysis."""
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
+    await _world("role", "Not stated", gate=None, text=SILENT + PLACE_LINE + "\n")
+    taken = await _answer_place()
+    assert taken["taken"] == 1 and taken["stopped"] == 1 and taken["problems"] == []
+    async with db.session_factory()() as session:
+        role = (await session.scalars(select(Opportunity))).one()
+        assert role.status == stages.GATED_OUT and role.location == "Riverton, OH" and role.move_type is None
+        assert role.screened_out_gate_id == "location" and ASSUMED_WAY_WORDS in role.screened_out_reason
+
+
+@pytest.mark.parametrize(("text", "partial", "location", "mode"), [
+    (SILENT + "Some staff work hybrid. " + PLACE_LINE + "\n", False, "Not stated", None),  # a way is stated
+    (SILENT + PLACE_LINE + "\n", True, "Not stated", None),  # a partial copy says nothing of what it does not state
+    (SILENT + PLACE_LINE + "\n", False, "Fairview, OH", None),  # a town the role holds is never replaced
+    (SILENT + PLACE_LINE + "\n", False, "Not stated", "remote")])  # a remote role is never put in a town
+async def test_the_place_is_left_off_when_the_copy_speaks_of_a_way_is_partial_or_the_role_holds_a_town_or_is_remote(
+        js, monkeypatch, text, partial, location, mode):
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
+    await _world("role", location, gate=None, text=text, partial=partial, mode=mode)
+    # Waiting for a read asked for the place, set here and not by the step: it asks no place of a role that holds a town
+    # or is remote, so its answer would never be taken and the case would pass whatever the rule.
+    await _earlier_read(state=gate_facts.PENDING, haiku={"asks": ["place", "work_mode"], "handed": 0})
+    taken = await _answer_place()
+    assert taken["taken"] == 1 and taken["problems"] == []
+    async with db.session_factory()() as session:
+        role = (await session.scalars(select(Opportunity))).one()
+        assert role.gate_facts["facts"]["location"]["value"] == "Riverton, OH", "the read's place was taken and kept"
+        assert role.location == location and role.move_type == mode and role.screened_out_gate_id != "location"
+
+
+@pytest.mark.parametrize(("place", "state", "status"), [
+    ("Riverton, OH", gate_facts.STOPPED, stages.GATED_OUT),  # in none of the owner's places
+    ("Fairview, OH", gate_facts.CLEAR, SECOND)])  # an in-person place: the role stays, so `stale` still looks at it
+async def test_a_place_code_reads_with_no_way_in_a_whole_silent_posting_is_put_when_no_short_read_is_to_come(
+        js, place, state, status):
+    """Old: with the short read off, a labelled town with no way beside it was left off the role, which passed the place
+    gate as an unknown. New: no reader is to come and the whole copy says no way, so the step puts the town and judges
+    it on site; the fingerprint is the one of the role with its town, so it is not read again."""
+    await _world("role", "Not stated", gate=None, text=SILENT + f"Location: {place}\n")
+    outcome, role = await _read()
+    assert outcome.state == state and "location" in outcome.changes
+    assert role.location == place and role.move_type is None and role.status == status
+    if state == gate_facts.STOPPED:
+        assert role.screened_out_gate_id == "location" and ASSUMED_WAY_WORDS in role.screened_out_reason
+    async with db.session_factory()() as session:
+        text = (await gate_facts._judged_texts(session, OWNER, [role]))[role.id]
+    assert role.gate_facts["fp"] == gate_facts.fingerprint(role, text)
+    assert await _stale() == []
+
+
+# --- the catch-up for the roles already read -----------------------------------------------------------------------
+
+#: The place a short read found and stored, as the step stores it (`take_answers`).
+READ_PLACE = {"location": {"value": "Riverton, OH", "quote": PLACE_LINE, "by": "haiku"}}
+ASKED = {"asks": ["place", "work_mode"], "handed": 1, "answered": NOW.isoformat()}
+#: A pay line the short read was not handed before: late in a long posting, with no word of where or how.
+LATE_PAY = "United States, Ohio, Riverton - 100,000.00 - 150,000.00 USD annually"
+LONG_TEXT = SILENT + "".join(f"Duty number {n} of the job.\n" for n in range(40)) + LATE_PAY + "\n"
+
+
+async def _stale() -> list:
+    async with db.session_factory()() as session:
+        return await gate_facts.stale(session, OWNER, limit=50)
+
+
+async def test_a_role_read_under_the_older_reader_with_a_place_the_read_found_is_stopped_with_no_analysis(js):
+    """Old: the stored place was left off the role and the step never looked at the role again, so the analyst found
+    the same town and stopped it. New: the reader is newer, so the role is read again once, the place is put under the
+    rule of `fill`, and the role is stopped before the analysis."""
+    await _world("role", "Not stated", gate=None, text=SILENT + PLACE_LINE + "\n")
+    await _earlier_read(reader=2, way=True, facts=READ_PLACE, haiku=ASKED)
+    assert await _stale(), "a role read under the reader before this one is read once more"
+    outcome, role = await _read()
+    assert outcome.state == gate_facts.STOPPED and role.status == stages.GATED_OUT
+    assert role.location == "Riverton, OH" and ASSUMED_WAY_WORDS in role.screened_out_reason
+    assert role.gate_facts["reader"] == gate_facts.READER
+    assert await _stale() == []
+
+
+@pytest.mark.parametrize(("slug", "edit"), [
+    ("researched", {"analysis_state": "done"}),  # its research is done: the analyst read it
+    ("ready", {"status": stages.READY_TO_LAUNCH, "analysis_state": "done"}),
+    ("applied", {"status": stages.APPLIED})])
+async def test_the_catch_up_never_touches_a_researched_a_ready_or_an_applied_role(js, slug, edit):
+    await _world(slug, "Not stated", gate=None, text=SILENT + PLACE_LINE + "\n", **edit)
+    await _earlier_read(slug, reader=2, way=True, facts=READ_PLACE, haiku=ASKED)
+    assert await _stale() == []
+    async with db.session_factory()() as session:
+        role = (await session.scalars(select(Opportunity).where(Opportunity.slug == slug))).one()
+        await gate_facts.process(session, role)  # even when asked for it, the place is not put
+        await session.commit()
+        await session.refresh(role)
+        assert role.location == "Not stated" and role.status == edit.get("status", SECOND)
+
+
+async def test_a_role_asked_for_the_place_that_got_none_is_asked_once_more_when_the_read_is_handed_more_lines(
+        js, monkeypatch):
+    """Old: the pay line late in the posting was no part of the lines handed, so a role whose town stood on it was asked
+    and got none. New: the lines now hold it, so the role is asked for the place and the way once more (the read, not
+    an analysis, is what it waits for); a role whose handed lines are the same is not."""
+    monkeypatch.setattr(gate_facts, "small_model_reads", lambda settings: True)
+    await _world("role", "Not stated", gate=None, text=LONG_TEXT)
+    await _world("same", "Not stated", gate=None, text=SILENT + "".join(f"Duty number {n} of the job.\n"
+                                                                         for n in range(40)))
+    await _earlier_read(reader=2, way=True, haiku=ASKED)
+    await _earlier_read("same", reader=2, way=True, haiku=ASKED)
+    outcome, role = await _read()
+    assert outcome.state == gate_facts.WAITS and role.status == SECOND
+    assert role.gate_facts["state"] == gate_facts.PENDING and role.gate_facts["reader"] == gate_facts.READER
+    assert role.gate_facts["haiku"] == {"asks": ["place", "work_mode"], "handed": 0}
+    assert "way" not in role.gate_facts, "not looked for until the answer comes"
+    outcome, same = await _read("same")
+    assert outcome.state == gate_facts.CLEAR and same.gate_facts["state"] == gate_facts.SETTLED
+    assert same.gate_facts["haiku"] == ASKED

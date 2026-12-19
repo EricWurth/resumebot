@@ -50,6 +50,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -507,7 +508,7 @@ class World:
         registry_bin = self.base / "ProgramFiles" / "tools"
         for name, where in placed.items():
             if where != "missing":
-                said = "v22.4.0" if name == "node" else f"rehearsal {name}"
+                said = "v22.12.0" if name == "node" else f"rehearsal {name}"
                 shim(registry_bin if where == "registry" else bin_dir, name, f"@echo off\r\necho {said}\r\n",
                      f"#!/bin/sh\necho {said}\n")
         if "registry" in placed.values():
@@ -580,7 +581,26 @@ class Host(inst.Host):
     def sleep(self, seconds: float) -> None:
         pass
 
+    def keep_awake(self) -> None:
+        pass  # the scratch run does not change this PC's sleep state
+
+    def stand_in(self, url: str) -> str:
+        """The address the install means when the data folder does not name one yet: the usual one, which is the
+        owner's own. The scratch PC's usual address is this world's own pair of ports."""
+        if (self.world.data / ".env").exists() and "RESUMEBOT_APP_URL" in (self.world.data / ".env").read_text(
+                encoding="utf-8", errors="replace"):
+            return url
+        default = urllib.parse.urlsplit(inst.DEFAULT_APP_URL).port or 0
+        shift = {default: self.world.page, default + ENGINE_OFFSET: self.world.page + ENGINE_OFFSET}
+        found = re.fullmatch(r"(.*:)(\d+)", url)
+        return f"{found.group(1)}{shift[int(found.group(2))]}" if found and int(found.group(2)) in shift else url
+
+    def port_free(self, port: int) -> bool:
+        guard_port(self.stand_in(f"http://127.0.0.1:{port}"))
+        return True  # nothing else of the scratch PC holds its ports; the foreign stand-in answers /health instead
+
     def health(self, url: str) -> dict | None:
+        url = self.stand_in(url)
         guard_port(url)
         if not (self.world.stub.up or self.world.foreign):  # nothing listens: Windows takes 2 s to say so
             return None
@@ -598,7 +618,7 @@ class Host(inst.Host):
             world.outputs.append(done.out)
             return done
         if name == "node":
-            return inst.Result(0, "v22.4.0\n")
+            return inst.Result(0, "v22.12.0\n")
         if name == "uv":
             return inst.Result(0, f"{sys.executable}\n" if "find" in argv else "")
         if len(argv) > 1 and argv[1].endswith("stack.py"):
@@ -667,7 +687,7 @@ class Host(inst.Host):
         return self.in_process(words)
 
     def in_process(self, words: list[str]):
-        cli = setup_cli()  # the commands themselves, not main_cli (which also loads the Postgres copier's packages)
+        cli = setup_cli()  # the commands themselves, not main_cli
         command = {"init": cli.init, "connect": cli.connect, "shortcut": cli.shortcut, "signin": cli.signin,
                    "doctor": cli.doctor, "status": cli.status}[words[0]]
         os.environ["PATH"] = self.path

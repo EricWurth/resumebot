@@ -4,7 +4,6 @@ photographs the running instance and removes a worktree. It needs Python and, fo
 container, so it runs the same on Windows, macOS and Linux.
 
     py -3 app/scripts/dev.py check [--backend] [--frontend] [--runner] [--shell] [--scripts] [--shipped-only] [PATH...]
-    py -3 app/scripts/dev.py check --copier
     py -3 app/scripts/dev.py rehearse [--slow] [--list] [--keep] [SCENARIO...]
     py -3 app/scripts/dev.py shots [--out DIR] ROUTE...
     py -3 app/scripts/dev.py lock [--upgrade]
@@ -20,11 +19,9 @@ The backend's tests are two trees, one pytest call: tests/ (they ship) and restr
 and are linted with the rest). `--shipped-only` leaves the second out; it exists to run the exported tree, which has no
 such folder.
 
-The backend test modules that do need a Postgres server, the copier's (tests/migrate/test_copy_from_postgres.py and
-test_drop_noise.py), are left out of `check` and run only as `check --copier`, against the server DATABASE_URL names;
-this script never starts or stops a Postgres. They leave with the copier. The rest of the backend's tests need no
-database server and no DATABASE_URL: each worker makes one SQLite file from the models once, and each test works on its
-own copy of it (app/backend/tests/support.py, the `js` fixture). Nothing here ever touches the running instance's
+The backend's tests need no database server and no DATABASE_URL: each worker makes one SQLite file from the models
+once, and each test works on its own
+copy of it (app/backend/tests/support.py, the `js` fixture). Nothing here ever touches the running instance's
 database, and nothing `check` starts is told where an install's data folder is (`forget_data_folder`).
 
 The Python environment is built once for each requirements-dev.lock (pip, hashes required) and kept in a per-user
@@ -60,7 +57,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -88,8 +85,7 @@ class Tree:
 HERE = Path(__file__).resolve().parent
 THIS = Tree(HERE.parents[1])
 
-#: The Python the app and its lock are made for. The lock is resolved for 3.12, and asyncpg has no wheel for a newer
-#: one yet.
+#: The Python the app and its lock are made for. The lock is resolved for 3.12.
 PYTHON = (3, 12)
 #: Tools that are not part of the app: uv resolves the lock, ShellCheck lints the shell scripts. Pinned (a new release
 #: is never a surprise) and installed by pip into an environment of their own, only when a command needs them.
@@ -205,6 +201,30 @@ def run(
         return child.returncode
     except FileNotFoundError as exc:
         raise Stop(f"cannot run {argv[0]}: {exc.strerror or exc}") from exc
+
+
+#: Set by the command line only: the whole check lowers its own priority, a test calling `main` does not.
+LOW_PRIORITY = False
+
+
+def lower_priority() -> None:
+    """Put this process at the lowest priority the system has. Every stage, test worker and tool the check starts
+    afterwards inherits it, so the check yields to the live app, whose programs run at below-normal (a class above
+    idle). Windows: the idle class. Elsewhere: the highest nice value. A system that refuses leaves the priority as it
+    was."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x40)  # IDLE_PRIORITY_CLASS
+        else:
+            os.nice(19)
+    except (OSError, AttributeError):
+        pass
 
 
 def output(cmd: Sequence[object]) -> str:
@@ -833,20 +853,31 @@ def worker_count(cores: int | None = None) -> int:
     return max(1, min(MAX_TEST_WORKERS, cores if cores is not None else (os.cpu_count() or 1)))
 
 
+#: The structural guard tests (paths under app/backend): the ones that fail when code breaks a rule of the architecture
+#: (the page program takes no write lock and starts no engine loop, a quiet pass takes no turn, a network door is not
+#: held inside a transaction, no console signal, no write to the user's environment, the night's own guards). A lane
+#: that touches shared code runs these beside its own tests, with `dev.py check <path> ...`.
+GUARD_TESTS: tuple[str, ...] = (
+    "tests/split/test_page_reads_take_no_write_lock.py",
+    "tests/split/test_page_has_no_engine.py",
+    "tests/jobsearch/test_idle_passes_take_no_turn.py",
+    "tests/core/test_network_doors_in_transaction.py",
+    "tests/core/test_no_console_signal_guard.py",
+    "tests/core/test_no_fixture_writes_the_users_environment.py",
+    "tests/core/test_accept_guard.py",
+    "tests/core/test_http_guard.py",
+    "tests/night/test_guards.py",
+)
+
+
 def pytest_command(python: Path, extra: Sequence[str], *, workers: bool) -> list[str]:
     """pytest as the check runs it (quiet, no cache folder, `worker_count()` workers dealt their tests as
-    `TEST_DISTRIBUTION` says, and the 15 slowest listed for the app's suite)."""
+    `TEST_DISTRIBUTION` says, and every test over 5 seconds listed, the 40 slowest at most, for the app's suite)."""
     # A test still running after 120 seconds is a hang: pytest prints every thread's stack (it ends nothing).
     command = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "faulthandler_timeout=120"]
     if workers:
-        command += ["-n", str(worker_count()), "--dist", TEST_DISTRIBUTION, "--durations=15"]
+        command += ["-n", str(worker_count()), "--dist", TEST_DISTRIBUTION, "--durations=40", "--durations-min=5"]
     return command + list(extra)
-
-
-#: The copier's tests, which need a Postgres server (they make a database on the one DATABASE_URL names). `check`
-#: leaves them out by name, so the gate needs no server; `check --copier` is their named run. They leave with
-#: the copier.
-COPIER_TESTS = ("tests/migrate/test_copy_from_postgres.py", "tests/migrate/test_drop_noise.py")
 
 
 def check_backend(gate: Gate, tree: Tree, plan: Plan) -> None:
@@ -880,13 +911,11 @@ def check_backend(gate: Gate, tree: Tree, plan: Plan) -> None:
     if plan.app_tests:
         rest.append(("backend: ruff", "ruff", ruff))
         rest.append(("backend: basedpyright", "basedpyright", basedpyright))
-        # The copier's tests need a Postgres server this gate no longer starts: `dev.py check --copier` runs them.
-        left_out = [f"--ignore={path}" for path in COPIER_TESTS]
         # Both trees go to one pytest call (one set of workers, one list of the slowest); with no restricted tests
         # (the exported tree, or --shipped-only) pytest's own default, `tests`, stands.
         trees = ["tests", RESTRICTED_TESTS] if restricted and not plan.py_paths else []
         rest.append(
-            ("backend: pytest", "pytest", tests(tree.backend, [*left_out, *plan.py_paths, *trees], workers=True))
+            ("backend: pytest", "pytest", tests(tree.backend, [*plan.py_paths, *trees], workers=True))
         )
     if plan.engine_tests:
         rest.append(("backend: the process engine's own tests", "engine", tests(tree.engine, [], workers=False)))
@@ -1039,28 +1068,6 @@ def rehearse(tree: Tree, words: Sequence[str]) -> int:
         [app_python(tree), tree.scripts / "local" / "rehearse.py", *words],
         cwd=tree.root, env=dict(os.environ, PYTHONUTF8="1"),
     )
-
-
-def check_copier(tree: Tree, environ: Mapping[str, str] | None = None) -> int:
-    """The copier's tests, on the Postgres server DATABASE_URL names. Without one they cannot run, so this says so in
-    plain words and fails; it never starts or stops a Postgres."""
-    url = (environ if environ is not None else os.environ).get("DATABASE_URL", "")
-    if not url.split(":", 1)[0].lower().startswith("postgres"):
-        raise Stop(
-            "check --copier needs DATABASE_URL to name a running Postgres server (postgresql://...); "
-            "this script does not start one"
-        )
-    gate = Gate()
-    py = once(lambda: app_python(tree))
-
-    def go() -> int:
-        command = pytest_command(py(), [*COPIER_TESTS], workers=False)
-        return run(command, cwd=tree.backend, env=backend_env(tree, [tree.scripts]))
-
-    gate.step("copier: the Postgres-to-SQLite copy tests", go)
-    print()
-    print(gate.summary(), flush=True)
-    return 1 if gate.failed else 0
 
 
 #: The variable that names an install's data folder (`DATA_DIR_VARIABLE` in app/backend/app/settings.py; the lanes'
@@ -1254,11 +1261,6 @@ def parser() -> argparse.ArgumentParser:
              "(it has no such folder)",
     )
     one.add_argument(
-        "--copier", action="store_true",
-        help="the copier's tests only; they need DATABASE_URL to name a running Postgres server "
-             "(not part of a plain check)",
-    )
-    one.add_argument(
         "paths", nargs="*",
         help="tests/... for pytest, src/... for vitest, packages/process-engine, packages/process-view",
     )
@@ -1292,12 +1294,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         if args.command == "check":
+            if LOW_PRIORITY:
+                lower_priority()
             forget_data_folder()
-            if args.copier:
-                sides = ("backend", "frontend", "runner", "shell", "scripts")
-                if args.paths or any(getattr(args, side) for side in sides):
-                    raise Stop("--copier runs the copier's tests alone; drop the other options and paths")
-                return check_copier(THIS)
             sides = [side for side in ("backend", "frontend", "runner", "shell", "scripts") if getattr(args, side)]
             return check(THIS, sides, args.paths, args.shipped_only)
         if args.command == "rehearse":
@@ -1321,4 +1320,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    LOW_PRIORITY = True
     sys.exit(main())

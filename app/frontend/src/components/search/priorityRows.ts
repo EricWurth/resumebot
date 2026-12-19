@@ -3,8 +3,10 @@
 // stored document as rows, says each in a sentence, and builds the asks and rows the Add a row forms save. Nothing here saves.
 
 import type { Ask, Group, Profile, ProfileSettings, RequirementsGrade } from "../../api/types/profile";
+import { formatCount } from "../../lib/format";
 import { newId } from "../../lib/ids";
 import { ticked } from "../profile/gateTicks";
+import { payWay } from "../profile/payWay";
 import { CLASS_WORDS, EMPLOYER_FACTS, GRADE_START, SET_WORDS, factName } from "../profile/profileSpec";
 import { ALL_TAB, tabOf } from "../profile/scope";
 import { sideOn } from "../profile/scoringTicks";
@@ -43,9 +45,9 @@ export function ageSentence(a: Pick<Ask, "days" | "above">): string {
   return down(a) ? `The posting was posted within the last ${days} ${days === 1 ? "day" : "days"}.` : `The posting is older than ${days} days.`;
 }
 
-/** A pay line in words: the likely ask over or under an amount. */
-export const paySentence = (a: Pick<Ask, "amount" | "above">): string =>
-  `The likely ask is ${down(a) ? "under" : "over"} ${Number(a.amount ?? 0).toLocaleString()} a year.`;
+/** A pay line in words: the likely ask over, under, at least or at most an amount. */
+export const paySentence = (a: Pick<Ask, "amount" | "above" | "op">): string =>
+  `The likely ask is ${payWay(a)} ${formatCount(Number(a.amount ?? 0))} a year.`;
 
 export function kindOfAsk(a: Ask): PriorityKind {
   if (a.derived === "responsibilities") return "responsibilities";

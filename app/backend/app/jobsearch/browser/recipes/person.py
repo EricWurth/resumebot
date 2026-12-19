@@ -29,6 +29,7 @@ gone, as it is anywhere (`polite.posting_gone`).
 
 Services flush; nothing here holds a transaction (the index is asked, in sessions of its own, before a tab opens)."""
 
+import asyncio
 import logging
 import random
 import time
@@ -37,22 +38,29 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from app import night_log
+from app import settings as app_settings
 from app.jobsearch.browser import camoufox, top_of_page
 from app.jobsearch.browser import code as bc
 from app.jobsearch.browser.recipes import interact as recipe_interact
-from app.jobsearch.browser.recipes import page_run
+from app.jobsearch.browser.recipes import page_run, tab_backend
 from app.jobsearch.fetch import bot_checks, host_stops, polite
 from app.jobsearch.fetch.polite import Fetcher, Refused
 from app.jobsearch.gating import title_screen
 from app.jobsearch.gating.place_screen import PlaceScreen
 from app.jobsearch.postings import board_log
+from app.jobsearch.postings import dates as posted_dates
 from app.sites import skills
+from app.timeutil import utc_now
 
 log = logging.getLogger(__name__)
 
 #: The most searches and the most new postings opened a board a night ("about 4" and "about 5": a person's visit). The
 #: pauses, in seconds, drawn for each: after typing and before Enter, to look at the results before choosing one, on a
 #: posting's page (scrolling included), after Back, and between two searches.
+#: How many more waits of `page_run.FIND_SECONDS` a search box that has not drawn is given before the page is called
+#: unloaded or changed (12-12: a page browser under load drew the box late on 37 of 51 boards). Inside the time box.
+BOX_LATE_WAITS = 3
 SEARCHES_MOST = 4
 NEW_MOST = 5
 TYPED_PAUSE = (0.6, 1.8)
@@ -60,6 +68,13 @@ LOOK_PAUSE = (3.0, 8.0)
 ON_PAGE = (20.0, 40.0)
 BACK_PAUSE = (2.0, 5.0)
 BETWEEN_SEARCHES = (4.0, 10.0)
+#: The most seconds one call to the browser (typing a search, Enter, a click, the settle after a load, Back, the look at
+#: a page's top) gets, and the most seconds a whole visit gets. A call or a visit past its bound ends the visit as a
+#: site that did not answer: the rows it has are kept, its tab is closed and its lease given back, and it counts as no
+#: refusal, no rest and no try (2026-12-16: one visit's calls after `board.page_date` never returned, and it held its
+#: job system's lease for 3 h 34 min). Properties of the program, not settings.
+STEP_SECONDS = 120.0
+VISIT_SECONDS = 1800.0
 
 @dataclass
 class Visit:
@@ -79,6 +94,8 @@ class Visit:
     #: The refusal that ended the visit after rows were listed (2.58.1): the rows and texts so far come back with it and
     #: the caller counts the refusal as it counts any (the stop itself is recorded already, `_refuse`).
     refusal: Refused | None = None
+    #: The job system's group, for the one debug line each opened page writes (`_dated`).
+    group: str = ""
 
 
 async def _refuse(fetch: Fetcher, t: page_run.Tab, url: str, status: int, via: str | None = None) -> Exception:
@@ -110,6 +127,16 @@ def _own_place(row: dict) -> str | None:
     return row.get("location")
 
 
+async def _bounded[T](step: Awaitable[T], what: str) -> T:
+    """Await one call to the browser for no longer than `STEP_SECONDS`; `tab_backend.StepTimeout` when it did not answer
+    (the call is cancelled). Its own exceptions go on."""
+    try:
+        return await asyncio.wait_for(step, STEP_SECONDS)
+    except TimeoutError:
+        raise tab_backend.StepTimeout(
+            f"the page browser did not answer {what} within {STEP_SECONDS:g} seconds") from None
+
+
 async def _pause(span: tuple[float, float], rng: random.Random) -> None:
     await bc.sleep(rng.uniform(*span))
 
@@ -120,6 +147,25 @@ async def _rows(t: page_run.Tab, recipe: skills.PageRecipe) -> list[dict]:
     return [row for row in kept if row is not None]
 
 
+async def await_box(t: page_run.Tab, recipe: skills.PageRecipe) -> None:
+    """The site's search box is on the page: waited for, then once more for a longer bounded time (a page that draws
+    late is not a changed shape). Still absent: a page that drew no text at all is a page that could not be loaded, like
+    a site that is down (the owner, 2026-12-08), so `page_run.NotBegun`: no try spent, nothing closed, read on a later
+    day; a page that drew other content is a changed shape, `skills.SkillError`."""
+    assert recipe.search is not None
+    for _ in range(1 + BOX_LATE_WAITS):
+        if await t.wait_for(recipe.search):
+            return
+    seen = await t.value(page_run.page_look())
+    seen = seen if isinstance(seen, dict) else {}
+    if app_settings.settings.debug:
+        log.info("person read: the search box is missing at %s (title %r): %r", seen.get("url"), seen.get("title"),
+                 str(seen.get("text") or "")[:200])
+    if not str(seen.get("text") or "").strip():
+        raise page_run.NotBegun("the board's page drew nothing, so it could not be loaded")
+    raise skills.SkillError("the search box on the board's page is not there any more")
+
+
 async def _search(fetch: Fetcher, t: page_run.Tab, recipe: skills.PageRecipe, term: str, host: str,
                   rng: random.Random, count: str | None, visit: Visit) -> list[dict]:
     """One search as a person makes it: the words typed in the site's own box, Enter, the results waited for and looked
@@ -127,16 +173,15 @@ async def _search(fetch: Fetcher, t: page_run.Tab, recipe: skills.PageRecipe, te
     backend: Any = t.backend
     driver, page = backend.driver, backend.page
     assert recipe.search is not None
-    if not await t.wait_for(recipe.search):
-        raise skills.SkillError("the search box on the board's page is not there any more")
+    await await_box(t, recipe)
     if await page_run.shows_password(t):  # the page turned into a sign-in page since the recording: nothing is typed
         raise skills.SkillError("the page shows a password field: a sign-in page, nothing is typed")
-    if not await driver.type_text(page, recipe.search, term, rng):
+    if not await _bounded(driver.type_text(page, recipe.search, term, rng), "the typing of a search"):
         raise skills.SkillError("the search box could not be typed in")
     await _pause(TYPED_PAUSE, rng)
     t.stop(host)  # what was asked so far is behind us: only the search's own answers count
-    await page.keyboard.press("Enter")
-    check, _banner = await driver.settle(page)
+    await _bounded(page.keyboard.press("Enter"), "Enter")
+    check, _banner = await _bounded(driver.settle(page), "the settle after a search")
     await _looked(fetch, t, recipe.url, host, check)
     visit.searches += 1
     if not await t.wait_for(recipe.links):
@@ -159,13 +204,13 @@ left)."""
     assert recipe.text is not None
     t.stop(host)
     try:  # the row's own link, found by its address and clicked for real; nothing is written into the page
-        if not await driver.click_row(page, recipe.links, row["href"]):
+        if not await _bounded(driver.click_row(page, recipe.links, row["href"]), "the click on a row"):
             return True  # the row is not on the page any more: another is taken
     except camoufox.RowBlocked as blocked:  # a pop-up kept the click off it: given up for tonight, read another night
         log.info("person read: the row is given up for tonight, a click on it stayed blocked (%s)", blocked)
         return True
     visit.opened += 1
-    check, _banner = await driver.settle(page)
+    check, _banner = await _bounded(driver.settle(page), "the settle after a click")
     if check == camoufox.STAYS:
         raise await _refuse(fetch, t, row["href"], page_run.CHALLENGE_STATUSES[0], via=bot_checks.RECIPE)
     if (status := t.stop(host)) is not None:
@@ -176,8 +221,10 @@ left)."""
         raise await _refuse(fetch, t, row["href"], status)
     started = time.monotonic()
     if await t.wait_for(recipe.text):
-        if visit.place_screen is not None and (out := await top_of_page.read(
-                driver, page, visit.place_screen, camoufox.running)):
+        # the page's own data, asked once
+        top = await _bounded(top_of_page.look(driver, page, camoufox.running), "the look at the page's top")
+        _dated(row, top, visit)
+        if visit.place_screen is not None and (out := top_of_page.place_out(top, visit.place_screen)):
             # the place at the top of the page is a clear mismatch with the owner's rule: the read ends there, nothing
             # scrolled, and the place the page names goes on the row for the intake gate (2.58.1)
             row["location"] = out.get("location") or row.get("location")
@@ -188,15 +235,34 @@ left)."""
         text = (got.get("text") if isinstance(got, dict) else "") or ""
         if len(text) >= page_run.TEXT_MIN:
             row["text"] = text
+            if not row.get("posted") and (said := posted_dates.day_of(text, utc_now())):  # "posted on 11/20/2026"
+                row["posted"] = said.isoformat()
         if (status := t.stop(host)) is not None:
             raise await _refuse(fetch, t, row["href"], status)
     return await _back(fetch, t, recipe, host, rng)
 
 
+def _dated(row: dict, top: top_of_page.Top | None, visit: Visit) -> None:
+    """The day the opened page says the posting was posted, on the row: the `datePosted` of the job posting it embeds,
+    else the date words of the first lines of its text (a relative day counts from the read). Nothing is put on the row
+    when the page says none: a day is never invented. One debug line says what the page held, so a job system whose
+    pages hold no date shows it."""
+    posted = top.posted if top is not None else None
+    words = None
+    if top is not None and not posted:
+        words = posted_dates.day_of("\n".join(top.head.splitlines()[:posted_dates.HEADER_LINES]), utc_now())
+    if posted or words:
+        row["posted"] = posted or words.isoformat()  # type: ignore[union-attr]
+    if night_log.debug_on():
+        board_log.write(logging.INFO, "board.page_date", group=visit.group,
+                        block=board_log.num(int(bool(top and top.block))), date_posted=board_log.num(int(bool(posted))),
+                        head_words=board_log.num(int(bool(words))))
+
+
 async def _back(fetch: Fetcher, t: page_run.Tab, recipe: skills.PageRecipe, host: str, rng: random.Random) -> bool:
     """The browser's own Back, as a person leaves a posting; whether the results are on the page again."""
     backend: Any = t.backend
-    await backend.page.go_back(wait_until="load")
+    await _bounded(backend.page.go_back(wait_until="load"), "Back")
     await _pause(BACK_PAUSE, rng)
     await _looked(fetch, t, recipe.url, host)
     return await t.wait_for(recipe.links)
@@ -215,13 +281,31 @@ gives     a row the id the index knows it by. Raises `Refused` for a refusal (ro
     rng = rng or random.Random()
     host = urlsplit(recipe.url).hostname or ""
     words = [w for w in (recipe_interact.clean_keyword(x) for x in terms) if w][:SEARCHES_MOST]
-    visit = Visit(place_screen=place_screen)
+    visit = Visit(place_screen=place_screen, group=group)
     if not recipe.search or not recipe.text or not words:
         return visit
+    limit = asyncio.timeout(None)  # started once the tab is open: the wait for the browser's turn is no visit time
+    cut = ""
     try:
-        return await _read(recipe, words, host, fetch=fetch, title_words=title_words, known_text=known_text,
-                           ext_id_of=ext_id_of, count=count, rng=rng, visit=visit, place_screen=place_screen,
-                           place_of_row=place_of_row, employer8=employer8, group=group)
+        try:
+            async with limit:
+                return await _read(recipe, words, host, fetch=fetch, title_words=title_words, known_text=known_text,
+                                   ext_id_of=ext_id_of, count=count, rng=rng, visit=visit, place_screen=place_screen,
+                                   place_of_row=place_of_row, employer8=employer8, group=group, limit=limit)
+        except tab_backend.StepTimeout as exc:
+            cut = str(exc)
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            cut = f"the visit did not finish within {VISIT_SECONDS:g} seconds"
+        # A call that never answered, or a visit that ran past its time (2026-12-16): the tab is closed and the lease
+        # given back (the unwinding did both), and it is no refusal, rest or try. With rows listed they are stored and
+        # the visit says why it ended; with none it was not begun, as a page that cannot be loaded is.
+        log.warning("person read: %s; the visit ends with %d row(s) listed", cut, len(visit.rows))
+        if not visit.rows:
+            raise page_run.NotBegun(cut)
+        visit.off = visit.off or cut[:200]
+        return visit
     except Refused as exc:
         if not visit.rows:
             raise
@@ -258,10 +342,13 @@ async def _read(recipe: skills.PageRecipe, words: list[str], host: str, *, fetch
                 ext_id_of: Callable[[dict], str | None], count: str | None, rng: random.Random,
                 visit: Visit, place_screen: PlaceScreen | None = None,
                 place_of_row: Callable[[dict], str | None] | None = None, employer8: str = "",
-                group: str = "") -> Visit:
-    """The visit's work (`read`), with the visit it fills given."""
+                group: str = "", limit: asyncio.Timeout | None = None) -> Visit:
+    """The visit's work (`read`), with the visit it fills given. `limit` is the visit's clock: it starts when the tab
+    is open (the browser's turn and the host's tab are waits for another's visit, not this one's time)."""
     async with page_run._turn_at_the_browser(fetch) as turn:
         async with page_run.tab(url=recipe.url) as t:
+            if limit is not None:
+                limit.reschedule(asyncio.get_running_loop().time() + VISIT_SECONDS)
             t.statuses = recipe_interact.BLOCKED_STATUSES
             if (status := await t.go(recipe.url)) is not None:  # a refusal or a bot check on the board's own page
                 raise await _refuse(fetch, t, recipe.url, status)

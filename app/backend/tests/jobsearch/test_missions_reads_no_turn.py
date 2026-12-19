@@ -106,3 +106,39 @@ async def test_a_read_in_a_writers_session_leaves_it_nothing_to_flush(js, monkey
         assert detail["runs"][0]["outcome"] == "failed"
         assert not session.dirty and not session.new, "the read left a change for the next flush"
         assert (await session.get(MissionRun, run_id)).outcome == "running", "the read changed the run's row"
+
+
+async def test_a_stale_board_read_is_shown_failed_without_writing_or_logging_a_close(client, monkeypatch, caplog):
+    """Found in the 2026-12 hunt (B16): a read marked running past its night with no task (the engine stopped) went
+    through `settle` on the reader, which logged a false `mission.end` and tried to cancel its process there."""
+    import logging
+
+    from process_engine.models import ProcInstance
+
+    from app import night_log
+    from app.jobsearch import process
+
+    pin_clock(monkeypatch, NOW)
+    caplog.set_level(logging.INFO)
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER)
+        await missions.ensure(session, OWNER)
+        mission = await missions.get(session, OWNER, missions.READ)
+        run = MissionRun(owner=OWNER, mission_id=mission.id, started_by="schedule", outcome="running",
+                         summary="Reading.", started={"reading": True}, started_at=NOW - timedelta(days=2))
+        session.add(run)
+        session.add(ProcInstance(process_key=process.READ_BOARDS, file_hash="h", status="waiting",
+                                 subject=f"jobsearch-read:{OWNER}", data={"owner": OWNER}))
+        await session.commit()
+        run_id = run.id
+    night_log.forget_said()
+    caplog.clear()
+    listed = await client.get("/api/v1/missions")
+    assert listed.status_code == 200
+    last = next(m for m in listed.json()["missions"] if m["key"] == missions.READ)["last_run"]
+    assert (last["id"], last["outcome"]) == (str(run_id), "failed")
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR or r.exc_info], "a traceback was logged"
+    assert not [r for r in caplog.records if "mission.end" in r.getMessage()], "a read said a close"
+    async with db.read_session_factory()() as session:
+        assert (await session.scalar(select(ProcInstance.status).where(ProcInstance.process_key == process.READ_BOARDS))
+                == "waiting")

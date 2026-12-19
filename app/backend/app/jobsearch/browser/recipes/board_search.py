@@ -103,8 +103,11 @@ async def read(recipe: skills.PageRecipe, home: str, terms: list[str], *, title:
             t.statuses = recipe_interact.BLOCKED_STATUSES
             if (status := await t.go(home)) is not None:  # a refusal or a bot check on the careers home itself
                 raise await person._refuse(fetch, t, home, status)
-            if not await t.wait_for(recipe.search):
-                raise skills.SkillError("the search box on the board's page is not there any more")
+            try:
+                await person.await_box(t, recipe)
+            except page_run.NotBegun as why:  # the page drew nothing: it says nothing of the posting, read again later
+                log.info("board search: no word on the posting (%s)", why)
+                return None
             if await t.value(_typable(recipe.search)) is not True:
                 # the search control takes no text (no text box): the site's own search is run with nothing typed
                 try:

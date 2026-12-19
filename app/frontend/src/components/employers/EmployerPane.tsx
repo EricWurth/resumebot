@@ -6,9 +6,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Employer } from "../../api/types/employers";
 import { dateInWords, dateTimeInWords, isBefore, shortDateInWords } from "../../lib/dates";
+import { formatCount } from "../../lib/format";
 import { safeHref } from "../../lib/links";
 import { roleAddress } from "../../lib/route";
-import { stageFor } from "../../lib/stages";
+import { CLOSED_STATUSES, stageFor } from "../../lib/stages";
 import { useEmployers, useEmployersStore } from "../../state/employersStore";
 import GrowingText from "../primitives/GrowingText";
 import { ChevronIcon } from "../focus/icons";
@@ -18,7 +19,6 @@ import { changesOf, draftOf, FIELDS, OWNERSHIP_WORDS, shownValue, WORK_STYLE_WOR
 
 /** The facts the strip shows; the facts sheet shows the rest. */
 const IN_STRIP = new Set<keyof Employer>(["name", "headquarters", "employees", "industry", "local"]);
-const CLOSED = new Set(["gated_out", "rejected", "gone_quiet", "withdrew"]);
 
 const WATCH_WORDS: Record<string, string> = {
   waiting: "Starts tonight", learning: "Learning to read it", working: "Reading it nightly", needs_you: "Needs you",
@@ -250,7 +250,7 @@ function stripOf(e: Employer): Fact[] {
   };
   return [
     fact("Headquarters", "headquarters", e.headquarters ?? "–"),
-    fact("People", "employees", e.employees != null ? e.employees.toLocaleString() : "–"),
+    fact("People", "employees", e.employees != null ? formatCount(e.employees) : "–"),
     fact("Industry", "industry", e.industry ?? "–"),
     system,
     fact("Local office", "local", yesNo(e.local)),
@@ -347,7 +347,7 @@ export default function EmployerPane({ employer: e, onMoved }: { employer: Emplo
           <ul className="fi-emp-lines">
             {roles.map((r) => {
               const stage = stageFor(r.status);
-              const cls = r.status === "ready_to_launch" ? " is-yours" : CLOSED.has(r.status) ? " is-closed" : "";
+              const cls = r.status === "ready_to_launch" ? " is-yours" : CLOSED_STATUSES.has(r.status) ? " is-closed" : "";
               return (
                 <li key={r.id} className="fi-emp-role">
                   <div>

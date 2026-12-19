@@ -166,10 +166,12 @@ def forget_skips() -> None:
         return
 
 
-def end(entry: MissionRun, outcome: str, summary: str, stop: str | None = None, at: datetime | None = None) -> None:
+def end(entry: MissionRun, outcome: str, summary: str, stop: str | None = None, at: datetime | None = None,
+        quiet: bool = False) -> None:
     """Close a run. `at` is when its work really finished: the schedule pass only looks every few minutes, so a run is
     often noticed to be over long after it was. Never before the run began or after now. The night log says so once the
-    transaction commits (`mission.end`: no summary text, only the outcome, the stop and how long it ran)."""
+    transaction commits (`mission.end`: no summary text, only the outcome, the stop and how long it ran). `quiet` says
+    nothing: a read of the missions closes its copy of a run that way (`Kind.reads_as`)."""
     now = utc_now()
     when, began = aware(at) or now, aware(entry.started_at)
     entry.outcome, entry.ended_at = outcome, min(max(when, began) if began is not None else when, now)
@@ -186,6 +188,8 @@ def end(entry: MissionRun, outcome: str, summary: str, stop: str | None = None, 
         say_fields("missions", "mission.end", fields)
 
     sync = object_session(entry)
+    if quiet:
+        return
     if sync is None:
         said()
     else:

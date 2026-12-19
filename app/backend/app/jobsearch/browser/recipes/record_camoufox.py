@@ -15,7 +15,7 @@ from app.jobsearch.browser import code as bc
 #: Playwright's resource types where DevTools' differ from the capitalised word.
 _KINDS = {"xhr": "XHR", "fetch": "Fetch", "eventsource": "EventSource", "websocket": "WebSocket"}
 WALL_STATUS = 403
-CLEARED_DROPS = (401, 403, 429, 202)
+CLEARED_DROPS = cf.CLEARED_DROPS
 
 
 def kind_of(resource_type: str) -> str:

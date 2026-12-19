@@ -9,6 +9,11 @@ fields:
       why:
         - "What the posting is, in under 20 words"
         - "What decides the score, in under 20 words"
+      sections:  # only for a posting with a "Sections wanted" line
+        - part: required
+          starts: "The first words of the section, copied exactly"
+        - part: duties
+          starts: "The first words of the duties, copied exactly"
     - n: 2
       fit: 0
       why:

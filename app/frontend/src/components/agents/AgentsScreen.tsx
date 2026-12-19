@@ -302,7 +302,7 @@ export default function AgentsScreen() {
     );
   }
 
-  if (error) return frame(<ErrorBanner>{error}</ErrorBanner>);
+  if (error && !agents) return frame(<ErrorBanner>{error}</ErrorBanner>);
   if (!agents) return frame(<Loading>Loading agents&hellip;</Loading>);
 
   const open = detail && detail.connection_id === selected ? detail : null;

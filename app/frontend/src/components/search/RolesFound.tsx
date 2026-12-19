@@ -2,12 +2,11 @@ import { useEffect, useState } from "react";
 import type { SiteRole, SiteRolesPage } from "../../api/types/where";
 import { shortDateInWords } from "../../lib/dates";
 import { roleAddress } from "../../lib/route";
-import { stageFor } from "../../lib/stages";
+import { CLOSED_STATUSES, stageFor } from "../../lib/stages";
 
 /** How many roles a page of them holds, and how many more each Show more adds. */
 export const ROLES_PAGE = 20;
 
-const CLOSED = new Set(["gated_out", "rejected", "gone_quiet", "withdrew"]);
 
 /** The roles a place brought in that reached Found, newest first, a page at a time: each its title (a link to it in the
  * Pipeline), its stage, its fit and the day it was found. */
@@ -50,7 +49,7 @@ export default function RolesFound({ load, total }: { load: (offset: number, lim
       <ul className="fi-ss-lines">
         {items.map((r) => {
           const stage = stageFor(r.status);
-          const cls = r.status === "ready_to_launch" ? " is-yours" : CLOSED.has(r.status) ? " is-closed" : "";
+          const cls = r.status === "ready_to_launch" ? " is-yours" : CLOSED_STATUSES.has(r.status) ? " is-closed" : "";
           const bits = [r.company, r.fit_pct != null ? `Fit ${r.fit_pct}%` : null, r.found_at ? `Found ${shortDateInWords(r.found_at)}` : null].filter(Boolean);
           return (
             <li key={r.id} className="fi-ss-role">

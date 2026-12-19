@@ -59,22 +59,28 @@ def part_of(text: str | None, part: str) -> str | None:
     """The text of a part of the posting, or None when the posting has none (or no text at all)."""
     from app.jobsearch.research import posting_parts  # it reads `posting_facts`, which reads this module's caller
 
-    return posting_parts.cut(text).get(part) if (text or "").strip() else None
+    if not (text or "").strip():
+        return None
+    return posting_parts.whole(text) if part == posting_parts.DESCRIPTION else posting_parts.cut(text).get(part)
 
 
 def hits(text: str | None, gate) -> list[Hit]:
     """The sentences of the gate's part that hold a term of its list, in the posting's order, each with its first
     term. Empty when the part is missing or no term is in it."""
+    return _hits_in(part_of(text, gate.part), gate)
+
+
+def _hits_in(found: str | None, gate) -> list[Hit]:
+    """`hits` on a part already cut."""
     from app.jobsearch.gating import posting_facts  # imported here: `check` imports this module
 
-    found = part_of(text, gate.part)
     if not found or not gate.terms:
         return []
     listed = ",".join(gate.terms)
     out: list[Hit] = []
     for sentence in posting_facts._sentences(found):
         if words := dials.title_hits(sentence, listed):
-            out.append(Hit(" ".join(sentence.split())[:SENTENCE_CHARS], words[0]))
+            out.append(Hit(" ".join(sentence.split()), words[0]))
     return list(dict.fromkeys(out))
 
 
@@ -85,9 +91,19 @@ def lines_for_read(found: list[Hit]) -> str:
     return "\n".join(hit.sentence for hit in found)
 
 
+def quote_window(sentence: str, term: str) -> str:
+    """The sentence as a stop quotes it: whole when it is short, else cut to SENTENCE_CHARS around the term, so the
+    quote always holds the term it names. (The read is given the whole sentence: `lines_for_read`.)"""
+    if len(sentence) <= SENTENCE_CHARS:
+        return sentence
+    at = max(sentence.lower().find(term.lower()), 0)
+    start = max(0, min(at - SENTENCE_CHARS // 4, len(sentence) - SENTENCE_CHARS))
+    return sentence[start:start + SENTENCE_CHARS]
+
+
 def stop_words(gate, sentence: str, term: str) -> str:
     """The sentence a stop is given: the part, the term and the sentence it was found in."""
-    return f'The {name_of(gate.part)} has "{term}": "{sentence}"'
+    return f'The {name_of(gate.part)} has "{term}": "{quote_window(sentence, term)}"'
 
 
 def judge(gate, text: str | None, stored: dict | None) -> Verdict:
@@ -97,21 +113,23 @@ def judge(gate, text: str | None, stored: dict | None) -> Verdict:
         return Verdict("unknown", "")
     if not (text or "").strip():
         return Verdict("unknown", "no text of the posting is held yet")
-    if part_of(text, gate.part) is None:
+    part = part_of(text, gate.part)
+    if part is None:
         return Verdict("pass", f"the posting has no {name_of(gate.part)} part, so this gate passes it")
-    found = hits(text, gate)
+    found = _hits_in(part, gate)
     if not found:
         return Verdict("pass", f"none of the terms is in the {name_of(gate.part)}")
     first = found[0]
     if not gate.claude_check:
         said = stop_words(gate, first.sentence, first.term)
-        return Verdict("fail", f'"{first.term}" in: "{first.sentence}"', said)
+        return Verdict("fail", f'"{first.term}" in: "{quote_window(first.sentence, first.term)}"', said)
     answer = (stored or {}).get(key(gate))
     answer = answer if isinstance(answer, dict) else {}
     value = answer.get("value")
     if value == YES:
-        quote = (answer.get("quote") or first.sentence)[:SENTENCE_CHARS]
+        quote = answer.get("quote") or first.sentence
         term = next((t for t in dials.title_hits(quote, ",".join(gate.terms))), first.term)
+        quote = quote_window(quote, term)
         return Verdict("fail", f'a Claude read found "{term}" in: "{quote}"', stop_words(gate, quote, term))
     if value == NO:
         return Verdict("pass", f'a Claude read of the {len(found)} matching sentence(s) found they do not say it')

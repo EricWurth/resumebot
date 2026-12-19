@@ -27,13 +27,13 @@ from app.agents.roster import open_run
 from app.agents.security import cap_length
 from app.errors import DomainError
 from app.inbox import events
-from app.jobsearch import off_turn, process
+from app.jobsearch import process
 from app.jobsearch.fetch import fault
 from app.jobsearch.fit import scoring
 from app.jobsearch.gating import sentence_gates
 from app.jobsearch.measures.pay_place import WORK_MODES, as_date
 from app.jobsearch.models import SearchRun
-from app.jobsearch.postings import same_role, whole
+from app.jobsearch.postings import whole
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.scoring import ANSWERS, GIVEN_ANSWERS
 from app.jobsearch.states import StartedBy
@@ -75,7 +75,7 @@ async def start_round(
     step."""
     if await open_run(session, owner) is not None:
         raise SearchRunning("a search is already running")
-    scout = await roster.connection_by_slug(session, owner, roster.SCOUT)
+    scout = await roster.connection_by_slug(session, owner, roster.SCOUT, writing=False)
     if scout is not None and scout.paused:
         raise RunError("the scout is paused: resume it on Agent Settings to search")
     profile = await profile_store.current(session, owner)
@@ -279,7 +279,7 @@ async def stage_report(
     if not done:
         return {**told, "done": False}
     # Save what was staged before the round is finished, where the transaction is this call's own to end: the turn the
-    # staging took is let go, so `finish_round`'s warm-up reads on a reader. A failed finish kept the staging anyway.
+    # staging took is let go before the finish. A failed finish kept the staging anyway.
     await db.release_if_free(session)
     return {**told, "done": True, **await finish_round(session, run)}
 
@@ -323,16 +323,9 @@ async def finish_round(session: AsyncSession, run: SearchRun) -> dict:
     # can't load it again on the way out.
     run_id, instance_id, count, owner = run.id, run.instance_id, len(run.reported), run.owner
     dropped = int((run.counts or {}).get("dropped") or 0)  # roles past "Most roles one search run keeps"
-    # The report steps ask for the owner's roles index, and making it is seconds of the loop: warm the shared cache
-    # here in a reader's session (no writer turn) so the engine's call finds it kept. Only warms; nothing is used.
-    try:
-        async with off_turn.reading(session) as reader:
-            await same_role.known_roles(reader, owner)
-    except Exception:  # a warm-up that fails changes nothing: the steps ask for the index themselves
-        log.warning("couldn't warm the roles index before search %s was finished", run_id, exc_info=True)
-    # The warm-up may have read with the writer's turn free, and another writer (the finish time's `wind_down`,
-    # `close_unfinished`) may have finished this search meanwhile: look at the run again, which takes the turn the
-    # write needs anyway. A search that is no longer open is neither completed nor failed again; what is stored is told.
+    # Another writer (the finish time's `wind_down`, `close_unfinished`) may have finished this search since the caller
+    # read it, with the writer's turn free: look at the run again, which takes the turn the write needs anyway. A search
+    # that is no longer open is neither completed nor failed again; what is stored is told.
     await session.refresh(run)
     if run.status != "open":
         return {"summary": run.summary, "counts": run.counts}

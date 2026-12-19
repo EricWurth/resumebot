@@ -231,13 +231,15 @@ def _date(v: Any) -> str | None:
 
 
 def _loose_date(v: Any) -> str | None:
-    """YYYY-MM-DD from `_date`'s forms and from the ones career pages print: "10/7/2026" and "Oct 7, 2026"."""
+    """YYYY-MM-DD from `_date`'s forms and from the ones career pages print: "10/7/2026", "Oct 7, 2026", "7 Oct 2026"
+    and "07-Oct-2026", each with an optional "Date:" label in front."""
     found = _date(v)
     if found or not isinstance(v, str):
         return found
     if re.fullmatch(r"\s*\d{9,}(\.\d+)?\s*", v):  # an epoch printed as text (the recipe's date cell)
         return _date(float(v))
     try:
+        v = re.sub(r"^\s*date\s*:\s*", "", v, flags=re.IGNORECASE)
         m = re.match(r"\s*(\d{1,2})/(\d{1,2})/(\d{2,4})\b", v)
         if m:
             year = int(m.group(3))
@@ -245,6 +247,9 @@ def _loose_date(v: Any) -> str | None:
         m = re.match(r"\s*([A-Za-z]{3})[A-Za-z]*\.? (\d{1,2}),? (\d{4})\b", v)
         if m:
             return datetime.strptime(f"{m.group(1).title()} {m.group(2)} {m.group(3)}", "%b %d %Y").date().isoformat()
+        m = re.match(r"\s*(\d{1,2})(?: |-)([A-Za-z]{3})[A-Za-z]*\.?(?: |-)(\d{4})\b", v)
+        if m:
+            return datetime.strptime(f"{m.group(2).title()} {m.group(1)} {m.group(3)}", "%b %d %Y").date().isoformat()
     except ValueError:
         return None
     return None
@@ -313,6 +318,9 @@ class Posting(dict):
     #: with its zone; None when it says nothing. `postings.store` reads the text again of a posting that changed after
     #: the text was read.
     updated: datetime | None = None
+    #: Whether the title is a part of the link it was read from, cut out of words that were all taken for the title
+    #: before (`html_select.link_title`): it is no change of a title that holds it (`raw_copies.unchanged`).
+    title_cut: bool = False
 
 
 class Detailed(dict):
@@ -324,15 +332,16 @@ class Detailed(dict):
     raw: Any = None
 
 
-def _posting(*, raw: Any = None, **given: Any) -> Posting:
-    """A posting with every key present: None for what the system did not say. `raw` is the item it was read from."""
+def _posting(*, raw: Any = None, title_cut: bool = False, **given: Any) -> Posting:
+    """A posting with every key present: None for what the system did not say. `raw` is the item it was read from, and
+    `title_cut` is `Posting.title_cut`."""
     unknown = set(given) - set(POSTING_KEYS)
     if unknown:
         raise ValueError(f"not a posting field: {sorted(unknown)}")
     out = Posting({key: given.get(key) for key in POSTING_KEYS})
     for key in ("url", "apply_url"):  # a job system's address is shown as a link: only a web address is kept
         out[key] = http_url(out[key])
-    out.raw = raw
+    out.raw, out.title_cut = raw, title_cut
     return out
 
 

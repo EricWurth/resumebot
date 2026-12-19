@@ -378,3 +378,21 @@ async def test_a_role_put_back_for_a_refused_job_system_is_not_closed_again_by_t
         await session.commit()
     role = await _get(role_id)
     assert (role.status, role.ended_reason) == ("followup_needed", None)
+
+
+async def test_a_sweep_whose_only_candidates_are_refused_by_close_begins_no_write_transaction(js):
+    await browser_world(extra_sites=False)
+    await _hard_pass(FRESH_PASS)
+    held = await _role(40, origin="owner")  # the owner's own role, with no address: refused by the owner guard
+    await _item(held, "listing", "dropped", None)
+    paged = await _role(41, posted=_days_ago(100))  # a board page still waiting: refused by the board-page guard
+    await _item(paged, "listing", "waiting", None, tries=0)
+    turns: list[int] = []
+    db.turn_watchers.append(lambda *_a: turns.append(1))
+    try:
+        async with db.session_factory()() as session:
+            assert await noise.sweep(session, OWNER) == 0
+            await session.rollback()
+    finally:
+        db.turn_watchers.pop()
+    assert turns == []

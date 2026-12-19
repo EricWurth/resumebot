@@ -64,8 +64,7 @@ async def _employer(session, name: str) -> Employer:
     # Five open Remote postings (0 to 3 and 6) and two Elsewhere (4, 5), each with a raw item row.
     seed = [_listed(n, 0, "Elsewhere" if n in (4, 5) else "Remote") for n in range(7)]
     await postings.store(session, OWNER, Listing(seed), source_id=employer.id, ats_name=EXAMPLE_SYSTEM,
-                         company=name, now=EARLIER, counts=dict.fromkeys(("seen", "new", "closed", "reopened"), 0),
-                         sliced=True)
+                         company=name, now=EARLIER, counts=dict.fromkeys(("seen", "new", "closed", "reopened"), 0))
     return employer
 
 

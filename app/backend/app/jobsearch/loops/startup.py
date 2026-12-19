@@ -24,7 +24,6 @@ from app.jobsearch.fit import classifier
 from app.jobsearch.missions import core as missions
 from app.jobsearch.owner_actions import runner as owner_runner
 from app.jobsearch.pipeline import stored_order
-from app.jobsearch.postings import same_role
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import settle
 from app.jobsearch.work import instruction_files, stuck
@@ -44,14 +43,11 @@ def tune_gc_threshold() -> None:
 
 
 async def build_lookups(owner: str) -> None:
-    """Build what the work asks for first, before any work starts: the index of the owner's roles and the classifier.
-    Each is made on a reader's session (no writer's turn) and kept in memory, so the first pass of the night finds it
-    kept and holds no turn while it builds (the roles index is seconds of the loop for a large account). A lookup that
-    fails is logged with its traceback and the engine starts without it: the pass that needs it builds it itself."""
-    lookups = (
-        ("the roles index", same_role.known_roles),
-        ("the classifier", classifier.train),
-    )
+    """Build what the work asks for first, before any work starts: the classifier. It is made on a reader's session
+    (no writer's turn) and kept in memory, so the first pass of the night finds it kept and holds no turn while it
+    builds. A lookup that fails is logged with its traceback and the engine starts without it: the pass that needs it
+    builds it itself."""
+    lookups = (("the classifier", classifier.train),)
     for name, build in lookups:
         try:
             async with db.read_session_factory()() as reader:
@@ -76,10 +72,9 @@ BUSY_RETRY_SECONDS = 2.0
 
 async def finish_after_serving(owner: str) -> None:
     """What the start leaves for after the engine serves, as one background task (`main._running`): the browser's
-    queue, the lookups the work asks for (the roles index, the classifier) and the stored order, in that order, so the
-    work that hands out jobs has its queue first and the board's order, which only reads, comes last. Nothing here is
-    waited for: a pass that needs a lookup before it is built makes it itself (the roles index is made by one call at a
-    time, the others wait for it). A step that fails is logged and the rest go on."""
+    queue, the lookups the work asks for (the classifier) and the stored order, in that order, so the work that hands
+    out jobs has its queue first and the board's order, which only reads, comes last. Nothing here is waited for: a
+    pass that needs a lookup before it is built makes it itself. A step that fails is logged and the rest go on."""
     began = time.monotonic()
     try:
         with db.background():  # the start's own limits (`db.background`)

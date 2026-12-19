@@ -268,7 +268,7 @@ async def test_a_drain_wait_is_a_wait_the_box_does_not_count_and_is_bounded_for_
     shared = cf.SharedBrowser(make=_Driver, idle=3600, memory=lambda profile: None)
     async with shared.tab("jobs.example.test"):
         shared._over = True  # over its memory, with a read still holding it (an age alone no longer drains, 2.57.3)
-        token = cf.drain_wait.set(0.001)
+        token = cf.drain_wait.set(0.5)  # well over a tick of the clock and a busy machine: the wait is begun
         try:
             with pytest.raises(browser_code.MemoryHeld):
                 async with shared.tab("other.example.test"):
@@ -377,7 +377,7 @@ async def test_a_browser_over_its_memory_refuses_joins_and_restarts_when_the_rea
         for _ in range(1000):
             if shared._over:
                 break
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.02)  # longer than a tick of the Windows clock (16 ms): a shorter one returns at once
         assert shared._over  # known without a join
         joined = asyncio.ensure_future(shared._enter())
         await asyncio.sleep(0.1)

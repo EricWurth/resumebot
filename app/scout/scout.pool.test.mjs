@@ -284,6 +284,19 @@ describe("a session started for a claimed item", () => {
     }
   });
 
+  it("names no id for a claim that is a summary, which the first call for work may answer with a research", async () => {
+    const claimed = { next: "analysis", claim: "0d7a1e2c-1111-4222-8333-444455556666", item: { id: "summary", ids: ["summary"] } };
+    const r = await runnerFor("claimed-summary", (n) => (n === 0 ? claimed : null), lane);
+    try {
+      await waitFor(() => r.seen.some((s) => s.body?.state === "ended"));
+      const prompt = readCalls().map((c) => arg(c, "-p")).find((p) => /first call for work returns it/.test(p));
+      assert.ok(prompt, "the first prompt still says the first call returns the claim");
+      assert.ok(!/claimed this for you: summary/.test(prompt), "no id is named for a claim that is no id");
+    } finally {
+      r.stop();
+    }
+  });
+
   it("starts as before when the answer carries no claim", async () => {
     const r = await runnerFor("unclaimed", (n) => (n === 0 ? "analysis" : null), lane);
     try {
@@ -741,7 +754,7 @@ describe("the runs log", () => {
     writeFileSync(big, "x".repeat(6 * 1024 * 1024));
     const r = await launch("log-rotate", { SCOUT_LOG: big }, { listening: false });
     try {
-      await waitFor(() => existsSync(`${big}.1`) && statSync(big).size > 0);
+      await waitFor(() => existsSync(`${big}.1`) && existsSync(big) && statSync(big).size > 0);
       assert.ok(statSync(big).size < 1024 * 1024, "the live log started again");
       assert.equal(statSync(`${big}.1`).size, 6 * 1024 * 1024, "the old one is kept once");
     } finally {

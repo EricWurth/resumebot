@@ -556,14 +556,14 @@ async def test_a_posting_the_scout_held_that_is_no_role_yet_becomes_the_owners_r
     """The CLA case: a posting nobody has looked at (no gates run, no role) and one waiting for a role. Pasting its link
     puts it through the gates and makes the role at once: the owner's own, asked for ahead of the line, in Landing
     Zone, and the answer says so (never a retired status name). The role is made from what is stored: the job
-    system's own reader is not run (`fill_details`); the browser queue fills the text later."""
+    system's own reader is not run (`fill_details_told`); the browser queue fills the text later."""
     await analysis_setup()
 
     async def never(*args, **kwargs):
         raise AssertionError("the add read the posting's text with the job system's reader")
 
     serve_page(monkeypatch)
-    monkeypatch.setattr(postings_index, "fill_details", never)
+    monkeypatch.setattr(postings_index, "fill_details_told", never)
     async with db.session_factory()() as session:
         rows = []
         for n, filtered in enumerate((None, datetime.now(UTC))):
@@ -755,7 +755,10 @@ async def test_an_added_job_is_matched_by_its_id_alone_only_until_research_names
 
     async def known() -> same_role.Known[uuid.UUID]:
         async with db.session_factory()() as session:
-            return await same_role.known_roles(session, OWNER)
+            return await same_role.known_roles_for(session, OWNER, [
+                ("Fabrikam", "Programs Director", None, other),
+                ("Umbrella Works", "Head of Programs", None, other),
+                ("Umbrella Works", "Director - Programs", None, ())])
 
     assert (await known()).find("Fabrikam", "Programs Director", other) == uuid.UUID(role_id)
 

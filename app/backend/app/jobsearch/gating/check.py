@@ -45,9 +45,10 @@ from app.jobsearch import ats, judged, stages
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fit import freshness, scoring
 from app.jobsearch.gating import posting_terms, relay, sentence_gates, title_screen
-from app.jobsearch.measures import dials, distance, employer_name
+from app.jobsearch.measures import dials, distance, employer_name, state_limits
 from app.jobsearch.measures.pay_place import (
     CURRENCY_DEFAULT,
+    WORK_MODES,
     Gates,
     age_in_days,
     as_date,
@@ -63,10 +64,12 @@ from app.jobsearch.measures.pay_place import (
     pay_check,
     posted_pay_verdict,
     says_no_place,
+    says_remote,
     sign_of,
     states_a_way,
     text_states_a_way,
 )
+from app.jobsearch.measures.places import match as place_match
 from app.jobsearch.models import Employer, Opportunity
 from app.jobsearch.postings import cleansed
 from app.jobsearch.postings.record import CODE, HAIKU, LISTING, SONNET
@@ -100,6 +103,12 @@ FACTS_SETTLED, FACTS_PENDING, FACTS_GATED = "settled", "pending", "gated"
 #: The mark in `gate_facts` that the step finished a read with no ask for the way of working outstanding (every ask
 #: answered or none needed); its value is whether the posting's copy was whole and said nothing of a way then.
 FACTS_WAY = "way"
+#: Kept beside `FACTS_WAY`: which reading of the words (`WAY_WORDS`) the mark was made under. None is the first.
+FACTS_WAY_WORDS = "way_words"
+#: The version of what counts as a word of remote or hybrid work in a posting (`pay_place.text_states_a_way`). Raise it
+#: when that changes: each role marked as speaking of a way under an older one is then read once more
+#: (`gate_facts._way_due`). 2: said of technology or method it is none (the owner, 2026-12-14).
+WAY_WORDS = 2
 #: The states of a role's research in which the gate-facts step still reads it (`gate_facts.OPEN_STATES`).
 STEP_STATES = (None, "waiting", "no_text", "failed")
 
@@ -165,6 +174,9 @@ class Subject:
     #: Whether `location` is the place the subject's own link names (`link_place`), not one it states: it was taken
     #: only because the subject states none, and it is judged with no way of working. A stop on it writes it on the row.
     place_from_link: bool = False
+    #: The whole text of the role's cleansed copy, which the state limits are read from (`state_limits`): None for a
+    #: subject with no copy, which is then limited by nothing.
+    limits_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -297,6 +309,14 @@ class Rules:
     #: every title.
     title_words: frozenset[str] = frozenset()
     _facts: dict = field(default_factory=dict, repr=False)
+    _home: list = field(default_factory=list, repr=False)
+
+    def home_state(self) -> str | None:
+        """The code of the state the user's home place is in (`dials.home_place`: the app holds no other place of
+        theirs), worked out once for the rules; None when their places name none."""
+        if not self._home:
+            self._home.append(state_limits.home_state(dials.home_place(self.profile.gates)))
+        return self._home[0]
 
     @classmethod
     def of(cls, profile: Profile, *, today: date | None = None, avoided: Iterable[str] = (),
@@ -331,7 +351,8 @@ class Rules:
 #: the night's reads rewrite for every employer) changes nothing here and costs no rebuild.
 GATE_EMPLOYER_COLUMNS = (
     "id", "key", "name", "aliases", "gated", "gated_reason", "founded", "employees", "ownership", "ai_native",
-    "industry", "sectors", "local", "work_style", "events", "sources", "website", "careers_url", "board_url")
+    "industry", "sectors", "local", "work_style", "events", "sources", "website", "careers_url", "board_url", "ats",
+    "board")
 
 async def _employers_digest(session: AsyncSession, owner: str) -> tuple[int, int, int]:
     """A digest (`row_digest`) of every employer record's `GATE_EMPLOYER_COLUMNS`, from one statement over the owner's
@@ -542,13 +563,24 @@ def _step_reads(role) -> bool:
             and getattr(role, "analysis_state", None) in STEP_STATES)
 
 
+def _analyst_read(role) -> bool:
+    """Whether the analyst is the reader a role's way of working was last looked for by: the step reads it no longer
+    (researched, or in Ready to Launch), or it was researched and stands in Gated out now. The second keeps a role this
+    very assumption stopped where it is: judged as never looked for there, each re-gate released it and the next one
+    stopped it again (found in review, 2026-12-14)."""
+    status = getattr(role, "status", None)
+    if status == stages.GATED_OUT:
+        return getattr(role, "analysis_state", None) == "done" or getattr(role, "analysed_at", None) is not None
+    return status in stages.PRE_APPLY and not _step_reads(role)
+
+
 def facts_read(role) -> bool:
     """Whether every reader of a way of working is done with a role, as its stored read says: the step that reads its
     posting for the gate facts finished a read, settled or stopped by a gate (`FACTS_SETTLED`, `FACTS_GATED`), with no
     ask for the way outstanding (the mark `FACTS_WAY`, which holds whether the copy was whole and said nothing of a way
     when it read; none for a read still to come, a role stopped before its asks, or one read before the mark existed:
-    the step reads those again, `gate_facts._due`). A role the step no longer reads (researched, or in Ready to Launch)
-    that holds a read with no mark was read by the analyst, which no Haiku read could improve on: it counts. Found in
+    the step reads those again, `gate_facts._due`). A role the analyst read (`_analyst_read`) that holds a read with no
+    mark counts: no Haiku read could improve on that one. Found in
     review (2026-11-05): a state of `settled` alone said nothing of the asks it was settled with, and a `gated` one
     stopped before any ask."""
     held = getattr(role, "gate_facts", None) or {}
@@ -556,7 +588,17 @@ def facts_read(role) -> bool:
         return False
     if FACTS_WAY in held:
         return held[FACTS_WAY] is True
-    return getattr(role, "status", None) in stages.PRE_APPLY and not _step_reads(role)
+    return _analyst_read(role)
+
+
+def _way_looked_for(role) -> bool:
+    """Whether a role's whole, silent copy may be taken at its word (`role_subject`, which reads the copy as it is now):
+    `facts_read`, or a role the analyst read (`_analyst_read`) whose mark says its copy spoke of a way when the step
+    read it. That mark is never made again, so what the copy says today decides."""
+    if facts_read(role):
+        return True
+    state = (getattr(role, "gate_facts", None) or {}).get("state")
+    return state in (FACTS_SETTLED, FACTS_GATED) and _analyst_read(role)
 
 
 def whole_copy(copy) -> bool:
@@ -576,10 +618,11 @@ def silent_copy(copy) -> bool:
 
 def way_assumed(s: Subject) -> bool:
     """Whether the work location gate judges this subject as on site for want of a stated way of working: its posting
-    was read whole by every reader and said nothing of one (`Subject.way_read`) and neither its way of working nor the
-    words of its place state one (`pay_place.states_a_way`). A stated way is never replaced, and a later one replaces
-    the assumption, since nothing is stored: the next judgement of the same subject reads the way it holds then."""
-    return s.way_read and not states_a_way(s.work_mode, s.location)
+    was read whole by every reader and said nothing of one (`Subject.way_read`) and neither its way of working, the
+    words of its place (`pay_place.states_a_way`) nor its title ("Test Lead - Hybrid") state one. A stated way
+    is never replaced, and a later one replaces the assumption, since nothing is stored: the next judgement of the same
+    subject reads the way it holds then."""
+    return s.way_read and not states_a_way(s.work_mode, s.location) and not text_states_a_way(s.title)
 
 
 def _listed_places(copy_places: list[str], held: str | None) -> str:
@@ -618,10 +661,10 @@ def role_subject(role, employer: Employer | None, copy=None, posted: freshness.P
     `read` says whether the posting has been read whole by every reader of a way of working and said none
     (`Subject.way_read`: the work location gate then assumes on site where none is stated, `way_assumed`). Left out, it
     is true when the copy is whole and says nothing of remote or hybrid work and the gate-facts step is done with the
-    role, no ask for the way outstanding (`silent_copy`, `facts_read`): a role with no copy, a partial one, a copy that
-    speaks of a way, or a read still to come is not assumed to be anything. The step itself says it when it has just
-    finished a read the role does not hold yet. `text` is the text the app holds of the posting (`postings.text.held`),
-    which a gate that searches a part of it reads."""
+    role, no ask for the way outstanding (`silent_copy`, `_way_looked_for`): a role with no copy, a partial one, a copy
+    that speaks of a way, or a read still to come is not assumed to be anything. The step itself says it when it has
+    just finished a read the role does not hold yet. `text` is the text the app holds of the posting
+    (`postings.text.held`), which a gate that searches a part of it reads."""
     day = posted or freshness.posted_basis(role.posted, role.found, ())
     subject = Subject(
         company=role.company, location=role.location, work_mode=role.move_type, comp=role.comp, comp_min=None,
@@ -632,7 +675,7 @@ def role_subject(role, employer: Employer | None, copy=None, posted: freshness.P
         age_from=day.basis, age_board=day.board,
         listed=getattr(role, "screened_out_gate_id", None) == TITLE_SCREEN
         and getattr(role, "status", None) == stages.GATED_OUT,
-        way_read=(facts_read(role) and silent_copy(copy)) if read is None else read,
+        way_read=(_way_looked_for(role) and silent_copy(copy)) if read is None else read,
         in_play=(getattr(role, "analysis_state", None) == "done"
                  or getattr(role, "status", None) == stages.READY_TO_LAUNCH),
         text=text)
@@ -647,7 +690,8 @@ def role_subject(role, employer: Employer | None, copy=None, posted: freshness.P
         stated.update(comp=None, comp_min=copy.pay_min, comp_max=copy.pay_max)
     if _own_way_stands(role, copy):
         del stated["work_mode"]
-    subject = replace(subject, **{k: v for k, v in stated.items() if v})
+    subject = replace(subject, limits_text=getattr(copy, "text_clean", None) or None,
+                      **{k: v for k, v in stated.items() if v})
     return _from_link(subject, subject.found_links + (getattr(role, "source_url", None),))
 
 
@@ -768,10 +812,27 @@ def _counted_from(fact: str, s: Subject) -> str:
     return f"{fact}, counted from {words}" if words else fact
 
 
+def _worked_remote(s: Subject, mine: Gates) -> bool:
+    """Whether the subject is one the work location gate would pass, or leave open, as remote work, which a posting's
+    closed list of states can shut (docs/PRD.md 30.2): its way of working is remote, or it states none and names no
+    town of its own to be worked in. A stated way that is hybrid or in person, a stated place of work and a place of
+    the user's own all keep their own rule."""
+    mode = (s.work_mode or "").strip().lower()
+    if mode != "remote":
+        if mode in WORK_MODES and mode != "unknown":
+            return False
+        if not says_remote((s.location or "").lower()) and names_a_town(s.location):
+            return False
+    own = ((mine.hybrid_ok, mine.hybrid_places), (mine.onsite_ok, mine.onsite_places))
+    return not any(on and place_match(s.location or "", name) is True for on, names in own for name in names)
+
+
 def _scope_lines(s: Subject, scope, mine: Gates, prefix: str, *, place: str, assumed: bool, low, high, worked,
-                 want_location: bool = True, want_pay: bool = True) -> Iterator[Line]:
+                 want_location: bool = True, want_pay: bool = True, home: str | None = None) -> Iterator[Line]:
     """The work location and lowest pay of one scope: All's, then (the id carries the role) the role's own on top
-    of them (docs/PRD.md 31.9). Each is judged alone, so the page says which one stopped the subject."""
+    of them (docs/PRD.md 31.9). Each is judged alone, so the page says which one stopped the subject. `home` is the
+    state of the user's home place: a remote subject whose posting's text closes it to that state (`state_limits`) fails
+    the location line, whatever the countries and places would say of it (docs/PRD.md 30.2)."""
     if want_location and scope.checks_location():
         ok, fact = location_ok(s.location, s.work_mode, mine), place
         if ok is True and (named := matching_place(s.location, s.work_mode, mine)):
@@ -787,6 +848,9 @@ def _scope_lines(s: Subject, scope, mine: Gates, prefix: str, *, place: str, ass
             way = mine.assumed_way
             ok = None if way == "unknown" else location_ok(s.location, way, mine)
             fact = place if ok is None and way != "unknown" else f"{place} · {assumed_way_words(way)}"
+        if (home and s.limits_text and ok is not False and _worked_remote(s, mine)
+                and (shut := state_limits.shut_out(state_limits.limits_in(s.limits_text), home))):
+            ok, fact = False, shut
         yield Line(f"location{prefix}", "location", location_says(scope.location),
                    {True: PASS, False: FAIL, None: UNKNOWN}[ok], fact, "app", StopGate.LOCATION)
     if want_pay and scope.checks_pay():
@@ -868,7 +932,8 @@ def results(s: Subject, rules: Rules) -> Iterator[Line]:
     place = " · ".join(x for x in (s.location, s.work_mode) if x) or "no place stated"
     assumed = way_assumed(s)
 
-    scope_args = {"place": place, "assumed": assumed, "low": low, "high": high, "worked": worked}
+    scope_args = {"place": place, "assumed": assumed, "low": low, "high": high, "worked": worked,
+                  "home": rules.home_state() if s.limits_text else None}
     yield from _scope_lines(s, g, gates, "", **scope_args)
     own = g.role(target)
     if own is not None and target in gates.by_role:

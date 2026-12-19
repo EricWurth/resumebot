@@ -62,6 +62,9 @@ class Ask(Part):
     amount: int | None = None
     #: Which way `amount` or `days` goes. A pay tier: true (the default) is the likely ask over the amount, false under
     #: it. A posting's age: true (the default) is older than the days, false is within them.
+    #: A pay tier's `op` says whether it counts its own amount: ">=" on an `above` line is "at or above", "<=" on a line
+    #: that is not `above` is "at or below"; none is strict (docs/PRD.md 30.6). It is kept as saved, and never a
+    #: choice on the line.
     above: bool = True
     #: "U", "T" or "P" counts the items of that class (per item, to `limit`); "all_P" applies when every one is Proven.
     from_classes: Literal["U", "T", "P", "all_P"] | None = None

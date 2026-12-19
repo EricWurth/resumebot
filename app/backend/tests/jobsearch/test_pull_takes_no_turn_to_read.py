@@ -135,9 +135,9 @@ async def test_a_pull_with_rankable_roles_queues_one_job_and_reads_no_whole_tabl
     picked_in: list[bool] = []
     real = rank.unranked
 
-    async def unranked(session, owner, version):
+    async def unranked(session, owner, version, source=None):
         picked_in.append(db.is_reader(session))
-        return await real(session, owner, version)
+        return await real(session, owner, version, source)
 
     monkeypatch.setattr(rank, "unranked", unranked)
     writer.turns.clear()

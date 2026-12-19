@@ -58,7 +58,7 @@ from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.fetch import polite
 from app.jobsearch.fit import scoring, sibling_bands
 from app.jobsearch.gating import check as gating
-from app.jobsearch.gating import gate_facts, stated_place
+from app.jobsearch.gating import gate_facts, posting_facts, stated_place
 from app.jobsearch.imports.tracker import slugify
 from app.jobsearch.measures.pay_place import match_key, names_a_town
 from app.jobsearch.missions import core as missions
@@ -80,6 +80,7 @@ from app.jobsearch.postings import cleansed, role_postings, same_role, unbuilt, 
 from app.jobsearch.postings import sourced as sourcing
 from app.jobsearch.postings import text as posting_text
 from app.jobsearch.postings.record import phrase_in, quote_in
+from app.jobsearch.profile import documents
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.profile.gates import gate_lines
 from app.jobsearch.profile.views import look_for, look_for_role, scoring_for_agent
@@ -87,10 +88,14 @@ from app.jobsearch.research import line, prioritize, requirement_lines, role_sum
 from app.jobsearch.research.line import (
     ASKED_BY,
     ASKED_BY_OWNER,
+    CLAIMS_KEY,
     DONE,
+    DUTY_ASKED,
     FAILED,
     NO_TEXT,
+    READ_NEXT,
     REANALYSE,
+    REFUSED_KEY,
     RUNNER_KEY,
     SESSION_KEY,
     UNREAD_ASKED,
@@ -157,6 +162,9 @@ DECK_READ = "deck_read"
 #: What a role looked like before the `requeue` action's scope `ready` marked it (`reanalysis.snapshot`), kept on its
 #: analysis through the new research so `reanalysis.compare` can set the two side by side.
 BEFORE_KEY = "reanalysis_before"
+#: The key an explore read carries on its research (`pipeline/deck.py`, `EXPLORE`): it outlives the read, so the line's
+#: miss rate can be measured from what the role came to.
+EXPLORE = "explore"
 #: The versions of the inputs in force when the analyst was handed the role (`staleness.stamp_analysis`), kept on the
 #: role's analysis until the findings come back: the research is stamped with these, not with what is in force later.
 HANDED_UNDER_KEY = "handed_under"
@@ -198,7 +206,19 @@ REQUIREMENT_LINES_SAY = ("The app cut the posting's requirement sections into th
                          "`required` (a required line) or "
                          "`preferred` (a preferred one) with `line` as its number, and the class P, T or U, or N when "
                          "the line can't be measured from a resume (with the reason in `why`). The app puts the line's "
-                         "own words in the item.")
+                         "own words in the item. A list (`required` or `preferred`) the app gives no lines for is the "
+                         "exception: list that part's items yourself when the posting states any, with `item` and no "
+                         "`line`.")
+#: What the task says about the posting's numbered duty bullets (the owner, accuracy plan go, 2026-12-12; docs/PRD.md
+#: 26.12): each is answered once, with the number, and the app writes the words and the heading.
+DUTY_LINES_SAY = ("The app numbered the posting's duty bullets, verbatim. Answer every duty once: one item in "
+                  "`responsibilities` with `line` as its number and the class P, T or U, or N when the duty can't be "
+                  "measured from a resume (with the reason in `why`). The app puts the duty's own words and its "
+                  "heading in the item, so send no `item` and no `group`. A posting that states no qualifications may "
+                  "have its duties stand in as `required` items with `from_duties: true`: those name the duty by the "
+                  "same `line` and are not sent again in `responsibilities`.")
+#: Kept with the research: how many of the posting's numbered duties were left unanswered after that one ask.
+DUTIES_NOT_GRADED = "duties_not_graded"
 
 
 class AnalysisError(DomainError):
@@ -317,6 +337,10 @@ class Pay(Loose):
     note: str = ""
 
 
+#: The most years an item's years numbers may name.
+MOST_YEARS = 60
+
+
 class Required(Loose):
     """One item of the posting's required section, classed against the master resume. A preferred item is classed the
     same way, so `Submission.preferred` holds these too, and so does `Submission.responsibilities` for the posting's
@@ -334,6 +358,19 @@ class Required(Loose):
     #: A required item that is one of the posting's duties standing in for qualifications the posting does not state
     #: (the owner, 2026-10-16): marked so the page can say so. Never set on a stated qualification.
     from_duties: bool = False
+    #: For an item that asks for years in work the cited lines show (the owner, 2026-12-11; docs/PRD.md 24.15c): the
+    #: minimum years the line asks, and the years of that work the cited master lines show. Both or neither; the app
+    #: grades the shortfall on its own curve and the class stays as the analyst sets it.
+    years_asked: float | None = None
+    years_have: float | None = None
+    #: For a P or T item (docs/PRD.md 24.15d): words copied from a cited master line (code checks they are in it), and
+    #: what the posting asks that the cited lines do not show ("none" for a P; a P with more is graded T by code). An
+    #: analysis kept before they existed holds neither and keeps its grades.
+    shown: str | None = None
+    missing: str | None = None
+    #: Set by code, never by the analyst: the class the analyst gave, and why code graded it one down.
+    demoted_from: str | None = None
+    demoted_why: str | None = None
 
 
 class Duty(Required):
@@ -374,6 +411,8 @@ class Submission(Loose):
     #: The work location and the way of working the posting (or the employer) states, kept only where the role has none
     #: (`submit`), as a band is kept only where the role has no pay.
     location: str | None = Field(default=None, max_length=PLACE_CHARS)
+    #: `not_stated` (or none): the posting names a place and does not say how the job is worked. Nothing is stored as
+    #: the way of working; the gate is decided where the on-site assumption holds, and stays undecided elsewhere.
     work_mode: Literal["remote", "hybrid", "onsite"] | None = None
     #: True when neither the posting nor the employer's page says where the work is: the answer to the place when the
     #: work location gate is undecided on what the role holds (`stated_place.problem`).
@@ -397,9 +436,10 @@ class Submission(Loose):
     @field_validator("work_mode", mode="before")
     @classmethod
     def _work_mode_as_written(cls, mode):
-        """A way of working in any case; none, or one that says nothing ("unknown"), is as if it had not been sent."""
-        mode = mode.strip().lower() if isinstance(mode, str) else mode
-        return None if mode in ("", "unknown") else mode
+        """A way of working in any case; none, or one that says nothing ("unknown", "not_stated"), is as if it had not
+        been sent."""
+        mode = mode.strip().lower().replace("-", "_").replace(" ", "_") if isinstance(mode, str) else mode
+        return None if mode in ("", "unknown", "not_stated") else mode
 
 
 # --- asking for an analysis ---------------------------------------------------------------------------------------
@@ -522,11 +562,58 @@ def graded_something():
     return or_(*(func.coalesce(_field(part), empty) != empty for part in GRADED))
 
 
+def graded_measured():
+    """Whether the role's research holds a measured item in its duties or its requirements (SQL: the twin of
+    `graded_read`, which asks it of a loaded role): something non-empty to look at (`graded_something`, which the
+    expression index covers) and at least one item of `responsibilities` or `required` graded P, T or U. An item N
+    says nothing was measured, and a preferred item does not hold a Ready to Launch place (the accuracy plan, F7c,
+    2026-12-12)."""
+    classes = ", ".join(f"'{c}'" for c in sorted(MEASURED_CLASSES))
+    measured = [literal_column(
+        f"EXISTS (SELECT 1 FROM json_each(js_opportunities.analysis, '$.{part}') AS item "
+        f"WHERE CASE WHEN item.type = 'object' THEN json_extract(item.value, '$.class') END "
+        f"IN ({classes}))") for part in ("responsibilities", "required")]
+    return and_(graded_something(), or_(*measured))
+
+
+#: The classes of an item that say the analyst measured something against the posting: proven, partly proven (T) or
+#: unproven. An item graded N (not measurable) says nothing was measured.
+MEASURED_CLASSES = frozenset({"P", "T", "U"})
+
+
 def graded_read(role: Opportunity) -> bool:
-    """Whether the role has a Second Impression that graded something of the posting (`counts`, and `graded_nothing` is
-    not true of its research): the only read a Ready to Launch place stands on (docs/PRD.md 24.13). Reads the research,
-    so the role is loaded with it."""
+    """Whether the role has a Second Impression that graded something of the posting (`counts`, and at least one item of
+    its duties or its requirements graded P, T or U): the only read a Ready to Launch place stands on (docs/PRD.md
+    24.13). A read whose only graded items are N (not measurable) is no read (the accuracy plan, F7c, 2026-12-12). Reads
+    the research, so the role is loaded with it."""
+    if not counts(role):
+        return False
+    found = role.analysis or {}
+    return any(isinstance(item, dict) and item.get("class") in MEASURED_CLASSES
+               for part in ("responsibilities", "required") for item in found.get(part) or ())
+
+
+def stored_read(role: Opportunity) -> bool:
+    """Whether the role's Second Impression is done and holds something in what the posting is graded by (`counts`, and
+    not `graded_nothing`): the read as it counted before F7c, which a hand of the owner's stands on: their star, their
+    move to Ready to Launch. `graded_read` is the stricter rule of the automatic placement. Reads the research."""
     return counts(role) and not graded_nothing(role.analysis)
+
+
+async def reads_grades(session: AsyncSession, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, tuple[bool, bool]]:
+    """Each of these roles that has a Second Impression (`reads`), with whether that read graded something measured of
+    the posting (`graded_read`) and whether it holds anything stored of it (`stored_read`), in one statement and without
+    loading the research. A role with no Second Impression is not in the answer."""
+    if not ids:
+        return {}
+    return {i: (bool(graded), bool(stored)) for i, graded, stored in (await session.execute(
+        select(Opportunity.id, graded_measured(), graded_something()).where(
+            Opportunity.id.in_(ids), Opportunity.analysis_state == DONE, deck_read_flag().is_(True)))).all()}
+
+
+async def reads_stored(session: AsyncSession, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, bool]:
+    """`reads_graded` for the read the owner's hand stands on (`stored_read`)."""
+    return {i: stored for i, (_, stored) in (await reads_grades(session, ids)).items()}
 
 
 async def reads_graded(session: AsyncSession, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, bool]:
@@ -535,7 +622,7 @@ async def reads_graded(session: AsyncSession, ids: Collection[uuid.UUID]) -> dic
     answer."""
     if not ids:
         return {}
-    return {i: bool(graded) for i, graded in (await session.execute(select(Opportunity.id, graded_something()).where(
+    return {i: bool(graded) for i, graded in (await session.execute(select(Opportunity.id, graded_measured()).where(
         Opportunity.id.in_(ids), Opportunity.analysis_state == DONE, deck_read_flag().is_(True)))).all()}
 
 
@@ -562,7 +649,11 @@ async def picks(session: AsyncSession, owner: str, limit: int | None,
 
     places = await placement.load(session, owner, roles, placement.Purpose.GATES)
     best = await pipeline.ordered(session, owner, roles)  # the Haiku rank, the stale rule, the younger posting on a tie
-    return sorted(best, key=lambda r: not places[r.id].held)[:limit]  # a stable sort: the owner's hand first
+    # a stable sort: the owner's hand first, then the explore reads (their share is capped where they are marked,
+    # `deck._explore`; they start in the day's analyses so the miss rate can be measured), then the deck's order. The
+    # tag outlives the read, so only a role not read yet gets the boost: a later re-analysis goes in the deck's order.
+    return sorted(best, key=lambda r: (not places[r.id].held,
+                                       r.analysis_state is not None or EXPLORE not in (r.analysis or {})))[:limit]
 
 
 # --- the owner asks for research (docs/PRD.md 39.28) ----------------------------------------------------------------
@@ -572,12 +663,13 @@ async def ask(session: AsyncSession, owner: str, role_id: uuid.UUID, *, dry_run:
     """The owner asks for the research of one role, whatever its stage: an Ended or Gated out role too, since what the
     roles that went somewhere or nowhere had in common is what the owner wants to learn. The role is put in the
     analyst's line now, through the same process as every research (`start`), ahead of every role that was not asked
-    for (`line_order`); its claims, the one-site rule and the lanes are the ones the rest use. A role with no posting
-    link and no posting text is queued too: the analyst looks for the employer's own posting (`UNREAD_REASON`), and
-    `POSTING_NOT_READ` covers one that is gone everywhere.
+    for (`line_order`); its claims and the one-site rule are the ones the rest use. A role the app holds no link to
+    the original posting for is not queued (it is not Sourced, `postings/sourced.py`), and one with a link but no text
+    waits for the posting's text (`NO_TEXT`): no research of a role without text happens.
 
     A role already researched is researched again, the findings replacing the research it holds, the owner's own
-    corrections of a required item's class (`correct_class`) with it: the role's history says so. A role whose last
+    corrections of an item's class (`correct_class`) carrying over to each item the new research words the same
+    (`carry_corrections`): the role's history says so. A role whose last
     research failed starts afresh. A role already in the line answers that it is queued, and goes first if the owner had
     not asked for it yet and no session has taken it; asking twice changes nothing the second time. Each ask that
     changes something is a line in the role's history.
@@ -619,7 +711,7 @@ async def ask(session: AsyncSession, owner: str, role_id: uuid.UUID, *, dry_run:
     # app gave up on (`POSTING_NOT_FOUND`) is sought again: the owner's ask is what puts it in line. `SENT_BACK` stays,
     # so findings that grade nothing of the text that comes stop it again at once, with no second lap.
     role.analysis = {k: v for k, v in (role.analysis or {}).items()
-                     if k not in ("refused", UNREAD_ASKED, POSTING_NOT_FOUND)}
+                     if k not in ("refused", DUTY_ASKED, UNREAD_ASKED, POSTING_NOT_FOUND)}
     await start(session, owner, role, by_owner=True)
     if role.sourced_at is None and role.analysis_state is None:  # the process left it where it was: it is not Sourced
         return _asked(role, already=False, again=again, said=(
@@ -639,7 +731,8 @@ async def ask(session: AsyncSession, owner: str, role_id: uuid.UUID, *, dry_run:
     if again or corrected:
         yours = "your correction" if corrected == 1 else f"your {corrected} corrections"
         notes.append("The new research replaces the one it has"
-                     + (f", and {yours} of a required item's class go with it." if corrected else "."))
+                     + (f", and {yours} of an item's class carry over to each item it words the same." if corrected
+                        else "."))
     await trail.record(
         session, owner, event="research_asked", actor="person", who=who, link=link,
         sentence=f"You asked for {name} to be researched again." if again else f"You asked for research of {name}.",
@@ -651,10 +744,38 @@ async def ask(session: AsyncSession, owner: str, role_id: uuid.UUID, *, dry_run:
 
 
 def _owner_corrections(role: Opportunity) -> int:
-    """How many required items of the research the role holds carry the owner's own class (`correct_class`): the
-    findings that replace the research (`submit`) do not keep them."""
-    return sum(1 for item in (role.analysis or {}).get("required") or [] if isinstance(item, dict)
-               and item.get("by") == "owner")
+    """How many items of the research the role holds, required, preferred or duties, carry the owner's own class
+    (`correct_class`): the findings that replace the research (`submit`) bring them over (`carry_corrections`)."""
+    return sum(1 for part in GRADED for item in (role.analysis or {}).get(part) or []
+               if isinstance(item, dict) and item.get("by") == "owner")
+
+
+def _item_key(item: object) -> str:
+    """An item's words as corrections are matched across a re-research: case and spacing left out."""
+    return " ".join(str(item or "").lower().split())
+
+
+def carry_corrections(old: dict | None, new: dict) -> int:
+    """The owner's corrections of the research being replaced (`old`) are put on the items of the new one (`new`, the
+    keys `required`, `preferred` and `responsibilities`) that have the same words (`_item_key`): the class, the
+    owner's mark and his reason; the analyst's reading of the item stays. An item the new research words differently
+    keeps the analyst's grade; the owner's line stays in the role's history. Each correction is used once. Returns how
+    many were carried over."""
+    carried = 0
+    for part in GRADED:
+        mine: dict[str, list[dict]] = {}
+        for item in (old or {}).get(part) or []:
+            if isinstance(item, dict) and item.get("by") == "owner":
+                mine.setdefault(_item_key(item.get("item")), []).append(item)
+        if not mine:
+            continue
+        for item in new.get(part) or []:
+            held = mine.get(_item_key(item.get("item")))
+            if held:
+                said = held.pop(0)
+                item.update({"class": said.get("class"), "by": "owner", "owner_why": said.get("owner_why", "")})
+                carried += 1
+    return carried
 
 
 def _asked_dry(role: Opportunity, name: str) -> dict:
@@ -1147,6 +1268,7 @@ async def brief_part(session: AsyncSession, owner: str, role: Opportunity, part:
         **({"other_target_roles": [r for r in look_for(profile.criteria).get("target_roles", [])
                                    if r["id"] != role.target_role]} if confirming else {}),
         **await _requirement_lines(session, role),
+        **await _duty_lines(session, role),
         "employer": employers.view(employer) if employer else None,
         "what_to_look_for": (look_for(profile.criteria) if every
                              else look_for_role(profile.criteria, role.target_role)) or None,
@@ -1167,15 +1289,40 @@ async def brief_part(session: AsyncSession, owner: str, role: Opportunity, part:
     return task
 
 
+async def lines_of(session: AsyncSession, role: Opportunity, text: str | None) -> list[requirement_lines.Line]:
+    """The requirement lines of a role's text: the normal cut (`requirement_lines.split`), and, when it finds none, the
+    cut at the first words of its sections the ranker named and kept with the role's current cleansed copy
+    (`CleansedPosting.sections`, `requirement_lines.cut_at`: a start not found verbatim is ignored). A text the normal
+    cut splits is never cut at them."""
+    found = requirement_lines.split(text)
+    if found:
+        return found
+    copy = await cleansed.copy_of(session, role.owner, role.id)
+    starts = [(str(part), str(words)) for part, words in (copy.sections or [])] if copy is not None else []
+    return requirement_lines.cut_at(text, starts) if starts else []
+
+
 async def _requirement_lines(session: AsyncSession, role: Opportunity) -> dict:
     """The posting's requirement lines, cut by code and numbered, for the analyst to answer one by one (docs/PRD.md
     26.12); nothing when the posting has none (the analyst lists the items itself, as before)."""
-    found = requirement_lines.split((await posting_text.held(session, role)).text)
+    found = await lines_of(session, role, (await posting_text.held(session, role)).text)
     if not found:
         return {}
     return {"requirement_lines": {
         "say": REQUIREMENT_LINES_SAY,
         **{part: [{"line": x.n, "text": x.text} for x in found if x.part == part] for part in requirement_lines.PARTS},
+    }}
+
+
+async def _duty_lines(session: AsyncSession, role: Opportunity) -> dict:
+    """The posting's duty bullets, numbered from 1 in the order they stand, for the analyst to answer once each; nothing
+    when the posting lists none (duties written as prose have no bullet, and the analyst lists them as before)."""
+    duties = requirement_lines.duty_bullets((await posting_text.held(session, role)).text)
+    if not duties:
+        return {}
+    return {"duty_lines": {
+        "say": DUTY_LINES_SAY,
+        "duties": [{"line": n, "group": d.heading, "text": d.text} for n, d in enumerate(duties, 1)],
     }}
 
 
@@ -1261,8 +1408,9 @@ async def name_added(session: AsyncSession, owner: str, role: Opportunity, sub: 
     if not (company and title):
         return False
     key = match_key(company, title)
-    known = await same_role.known_roles(session, owner)
-    held = known.find(company, title, (role.url, role.apply_url, role.board_url), key=key)
+    links = (role.url, role.apply_url, role.board_url)
+    known = await same_role.known_roles_for(session, owner, [(company, title, key, links)])
+    held = known.find(company, title, links, key=key)
     link = ("opportunity", role.id)
     if held is not None and held != role.id:
         other = await session.get(Opportunity, held)
@@ -1280,6 +1428,10 @@ async def name_added(session: AsyncSession, owner: str, role: Opportunity, sub: 
     await trail.record(session, owner, event="role_named", actor="agent", agent_slug="scout", who="Analyst", link=link,
                        sentence=f"The analyst read the link: {title} at {company}.")
     return True
+
+
+SUMMARY_FOR_RESEARCH_REASON = ("not taken: this role waits for research, not a summary alone: research it "
+                               "and send the findings in the response shape")
 
 
 async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
@@ -1301,18 +1453,24 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
         return await role_summary.take(session, owner, role, body)  # a summary alone (`role_summary.summary_task`)
     if role.analysis_state != WAITING:
         raise AnalysisError("that role isn't waiting for research")
+    if "summary" in body and not (sub.required or sub.preferred or sub.responsibilities):
+        # A summary alone sent for a role that waits for research (a session started for a summary claim is handed a
+        # research first) grades nothing: taken, it would replace the research the role holds with nothing. It is not
+        # counted as a refusal, for a counted one ends in the take-anyway path after `MAX_REFUSALS`.
+        return {"ok": False, "taken": False, "reason": SUMMARY_FOR_RESEARCH_REASON}
     text = (await posting_text.held(session, role)).text
     if whole.thin(text):  # none, or the role's own snippet, which `held` gives when it has nothing better
         return {"ok": False, "taken": False, "reason": NO_TEXT_REASON}  # never researched from a summary of a page
-    posting_lines = requirement_lines.split(text)
+    posting_lines = await lines_of(session, role, text)
     if (not (sub.required or sub.preferred or sub.responsibilities) and not posting_lines
             and graded_nothing(role.analysis) and may_send_back(role)):
         # Findings that grade nothing of a text with no requirement lines are the analyst saying the text is not the
         # posting (a careers page, a page's shell): a role graded on the owner's other asks alone would stand in Ready
         # to Launch on no grade. Nothing is kept; the role goes back for its text, once, and the
         # second time it is stopped (`send_back`). A text with lines and no items is refused below, as before, and an
-        # item graded N is an item. Findings for a role that holds research with items (a second research that sent
-        # nothing), a job the owner added and a role nothing can read again are taken as before: that text may be real.
+        # item graded N is an item. Findings for a role that holds research with items are not taken either
+        # (`keep_research`, below); a job the owner added and a role nothing can read again are taken as before: that
+        # text may be real.
         from app.jobsearch.loops import schedule  # the loop reads this module; imported here, never at the top
 
         again = await send_back(session, role, text, notes=sub.notes)
@@ -1345,16 +1503,42 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
         reviews_problem = ("employer.reviews_url must be a public https address, as a web search "
                            "showed it: leave it out otherwise")
     problems += [p for p in (careers_problem, reviews_problem) if p]
-    lines = _master_ids(await profile_store.owner_documents(session, owner))
+    master_docs = await profile_store.owner_documents(session, owner)
+    lines = _master_ids(master_docs)
+    master_text = documents.master_texts(master_docs.resume)
+    # A posting with no qualifications: its duties stand in as required items (`from_duties`), numbered as the task's
+    # `duty_lines` numbered them, so the same number means the same duty on either path.
+    bullets = requirement_lines.duty_bullets(text)
+    stood: set[int] | None = None
+    if bullets and any(r.from_duties for r in sub.required):
+        stood, stand_in_problems = _stand_in_duties(sub, bullets, posting_lines)
+        problems += stand_in_problems
     problems += (_class_problems("required", sub.required, lines) + _class_problems("preferred", sub.preferred, lines)
                  + _class_problems("responsibilities", sub.responsibilities, lines)
+                 + _shown_problems("required", sub.required, master_text)
+                 + _shown_problems("preferred", sub.preferred, master_text)
+                 + _shown_problems("responsibilities", sub.responsibilities, master_text)
+                 + _years_problems("required", sub.required) + _years_problems("preferred", sub.preferred)
+                 + _years_problems("responsibilities", sub.responsibilities)
                  + _line_problems("required", sub.required, posting_lines)
                  + _line_problems("preferred", sub.preferred, posting_lines))
-    problems += [f"responsibilities item {r.item[:60]!r} is N: a duty is P, T or U" for r in sub.responsibilities
-                 if r.cls == "N"]
-    problems += ["responsibilities item has no words: say the duty" for r in sub.responsibilities
-                 if not r.item.strip()]
-    problems += _duty_problems(sub, text)
+    duties = _numbered_duties(sub, text)
+    numbered = duties or (bullets if stood is not None else [])  # the duties a `line` in `responsibilities` names
+    if not numbered:  # a posting with no duty bullets: the analyst's own list of duties, as before
+        problems += [f"responsibilities item {r.item[:60]!r} is N: a duty is P, T or U" for r in sub.responsibilities
+                     if r.cls == "N"]
+        problems += ["responsibilities item has no words: say the duty" for r in sub.responsibilities
+                     if not r.item.strip()]
+    problems += _duty_problems(sub, numbered, stood)
+    unanswered = _unanswered_duties(sub, duties)
+    # The ask belongs to the refusal cycle: kept beside a count of refusals, so a count a fresh try cleared (`line`'s
+    # causes, the catch-up's retry of a failed role) leaves no ask behind that would be skipped on the next try.
+    kept = role.analysis or {}
+    asked_already = bool(kept.get(DUTY_ASKED)) and int(kept.get("refused", 0)) > 0
+    duty_ask = bool(unanswered) and not asked_already
+    if duty_ask:  # one ask only: asked again, the duties left out are counted and the analysis is taken (soft refusal)
+        problems.append("responsibilities: " + "; ".join(f"duty {n} ({duties[n - 1].text[:60]!r})" for n in unanswered)
+                        + " not answered: send one item for each, with `line` as its number, P, T, U or N")
     problems += _posting_ask_problems(sub, text)
     problems += match_problems
     if is_unnamed(role) and not (" ".join((sub.company or "").split()) and " ".join((sub.title or "").split())):
@@ -1376,11 +1560,20 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
     if problems:
         tries = int((role.analysis or {}).get("refused", 0)) + 1
         if tries < MAX_REFUSALS:
-            role.analysis = {**(role.analysis or {}), "refused": tries}
+            role.analysis = {**{k: v for k, v in (role.analysis or {}).items() if k != DUTY_ASKED},
+                             "refused": tries, **({DUTY_ASKED: True} if duty_ask or asked_already else {})}
             await session.flush()
             return {"ok": False, "taken": False, "tries_left": MAX_REFUSALS - tries,
                     "reason": "not taken; fix these and send it all again: " + " | ".join(problems)}
         sub.fit_breakdown = None  # taken without its re-judged score; the scout's stands
+        # A planted sentence the posting does not hold, or an ask its quote does not name, is never kept (PRD 43.11).
+        sub.posting_asks = [a for a in sub.posting_asks if quote_in(text, a.quote) and phrase_in(a.quote, a.ask)]
+    if not (sub.required or sub.preferred or sub.responsibilities) and not graded_nothing(role.analysis):
+        # Here, where they would be taken (nothing wrong with them, or the refusals used up), never before: findings
+        # that left out the posting's lines by mistake are refused above and sent again.
+        return await keep_research(session, owner, role)
+    for items in (sub.required, sub.preferred, sub.responsibilities):
+        grade_by_code(items, master_text)  # the class follows the words of the cited lines
     if careers_problem:
         sub.employer.careers_url = None
     if reviews_problem:
@@ -1399,8 +1592,12 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
     # The analyst's reading of the page (`posting_text`) is a summary and is never kept, even where the role has none.
     await posting_text.take(session, role, posting_text.FromPostings(), now=now)
     if sub.pay.band and len(sub.pay.band) == 2 and not (role.comp or "").strip():
-        # A band the search couldn't see, found by research: the pay gate reads it when the gates run again.
-        role.comp, role.comp_source = f"${sub.pay.band[0]:,}-${sub.pay.band[1]:,}", "research"
+        # A band the search couldn't see, found by research: the pay gate reads it when the gates run again. One the
+        # role's own text prints is a posted band and is labelled as the posting's.
+        low, high = sub.pay.band
+        role.comp = f"${low:,}-${high:,}"
+        currency = (await gating.rules(session, owner, profile)).gates.pay_currency
+        role.comp_source = "posting" if posting_facts.states_band(text, low, high, currency) else "research"
     # The place and the way of working the posting or the employer states, where the role has none: the work location
     # gate reads them when the gates run again. A place that says nothing ("26 Locations", "Multiple Locations", "Not
     # stated") is none, as the board's own is (`says_no_place`), and so, for the gate, is a place that names no town
@@ -1413,28 +1610,30 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
         role.location = place
     stated_place.fill(role, text)
     # What is kept follows what the analyst answered and what the posting says: "not stated" holds unless the
-    # analyst sent a town or the posting's own labels state one. The town on the role's card is no statement of the
-    # posting.
-    posting_states = names_a_town(place) or bool(stated_place.stated(text))
+    # analyst sent a town or the posting's own labels state one in so many words (`marked`). The town on the role's card
+    # is no statement of the posting.
+    posting_states = names_a_town(place) or bool(stated_place.stated(text, marked=True))
     place_answer = (stated_place.NOT_STATED if sub.place_not_stated and not posting_states
                     else stated_place.ASKED if place_problem else stated_place.STATED)
     pay = sub.pay.model_dump(mode="json")
     pay["siblings"] = sibling_bands.merge(await sibling_bands.for_role(session, owner, role), pay["siblings"])
     handed = (role.analysis or {}).get(HANDED_UNDER_KEY)
+    old_research = role.analysis
     role.analysis = {
         "pay": pay,
         "required": _kept("required", sub.required, posting_lines),
         "preferred": _kept("preferred", sub.preferred, posting_lines),
         **({"lines": requirement_lines.as_items(posting_lines)} if posting_lines else {}),
-        "responsibilities": [{**r.model_dump(mode="json", by_alias=True), "by": "analyst"}
-                             for r in sub.responsibilities],
+        "responsibilities": _kept_duties(sub.responsibilities, numbered),
+        **({DUTIES_NOT_GRADED: len(unanswered)} if duties else {}),
         "posting_asks": [a.model_dump(mode="json") for a in sub.posting_asks],
         DECK_READ: True,
         "notes": sub.notes.strip()[:2000], "for_owner": [x.strip()[:400] for x in sub.for_owner if x.strip()][:12],
         "employer_facts_found": filled, "at": now.isoformat(), stated_place.PLACE_KEY: place_answer,
         # The snapshot a re-analysis is compared with (`reanalysis.compare`) outlives the research it was taken of.
-        **{k: v for k, v in (role.analysis or {}).items() if k == BEFORE_KEY},
+        **{k: v for k, v in (role.analysis or {}).items() if k in (BEFORE_KEY, EXPLORE)},
     }
+    carry_corrections(old_research, role.analysis)  # the owner's corrections of the research this replaces
     # The versions the research was made from, so a later change can say which research it touches (`staleness.py`).
     # They are the versions at the hand-out, when the analyst was given its inputs; with none kept, those now.
     role.analysis_made_under = handed if isinstance(handed, dict) else await staleness.stamp_analysis(session, owner)
@@ -1455,21 +1654,88 @@ async def submit(session: AsyncSession, owner: str, body: dict) -> dict:
             "fit_pct": scoring.percent_of(role, scoring.bounds(profile))}
 
 
-def _duty_problems(sub: Submission, text: str) -> list[str]:
-    """Refuse findings that grade none of the duty bullets a posting lists under a responsibilities heading (found
-    2026-11-03: `responsibilities` defaults to none, and only the required and preferred lines were checked against the
-    posting, so a role whose duties were never graded was taken). One graded duty is enough here: which bullets are the
-    job and which are filler is the analyst's call, as the instruction says. Duties written as prose have no bullet and
-    ask nothing. A posting that states no qualifications has its main duties stand in as required items
-    (`from_duties`), and those are not asked for again."""
-    if sub.responsibilities or any(r.from_duties for r in sub.required):
+def _numbered_duties(sub: Submission, text: str) -> list[requirement_lines.DutyBullet]:
+    """The posting's duty bullets the analyst answers by number (`duty_lines`): none for a posting that lists none (its
+    duties are prose, the analyst's own list), and none when a posting that states no qualifications has its main duties
+    stand in as required items (`from_duties`), which are not asked for again."""
+    if any(r.from_duties for r in sub.required):
         return []
-    duties = requirement_lines.duty_bullets(text)
+    return requirement_lines.duty_bullets(text)
+
+
+def _stand_in_duties(sub: Submission, bullets: list[requirement_lines.DutyBullet],
+                     posting_lines: list[requirement_lines.Line]) -> tuple[set[int], list[str]]:
+    """The required items that stand in for a posting's missing qualifications (`from_duties`) and name a duty by its
+    number (`line`, as the task's `duty_lines` numbered it): each takes the duty's own words and keeps no `line`, as a
+    stated qualification would not. Returns the numbers so answered and what is wrong with the rest. A posting that
+    states qualifications of its own is left to `_line_problems`, which refuses a duty marked as one."""
+    used: set[int] = set()
+    if any(x.part == "required" for x in posting_lines):
+        return used, []
+    out = []
+    for r in sub.required:
+        if not r.from_duties or r.line is None:
+            continue
+        if not 1 <= r.line <= len(bullets):
+            out.append(f"required item answers duty {r.line}, which the posting does not number: send `line` as the "
+                       f"task numbered it (1 to {len(bullets)})")
+        elif r.line in used:
+            out.append(f"required duty {r.line} is answered more than once: answer it once")
+        else:
+            used.add(r.line)
+            r.item, r.line = bullets[r.line - 1].text, None
+    return used, out
+
+
+def _duty_problems(sub: Submission, duties: list[requirement_lines.DutyBullet],
+                   stood: set[int] | None = None) -> list[str]:
+    """What is wrong with how the items of `responsibilities` answer the posting's numbered duty bullets: each is
+    answered once, by its number. A duty left unanswered is no problem here (`_unanswered_duties`: asked for once).
+    `stood` is set for a posting whose duties stand in as required items: the numbers they took are answered, an item
+    with no `line` is the analyst's own as before, and no duty is asked for."""
     if not duties:
-        return []
-    return [f"responsibilities: the posting lists {len(duties)} duty bullets under {duties[0].heading!r} (the first is "
-            f"{duties[0].text[:60]!r}) and none is graded: send one item in `responsibilities` for every duty bullet, "
-            "P, T or U (a posting whose duties are written as prose sends none)"]
+        return [f"responsibilities item {r.item[:60]!r} has a `line`, but the posting has no numbered duties" for r in
+                sub.responsibilities if r.line is not None and not r.from_duties]
+    out = []
+    answered: dict[int, int] = {n: 1 for n in stood or ()}
+    for r in sub.responsibilities:
+        if r.line is None:
+            if stood is not None:
+                if not r.item.strip():
+                    out.append("responsibilities item has no words: say the duty")
+                continue
+            out.append(f"responsibilities item {r.item[:60]!r} has no `line`: answer the numbered duties only, one "
+                       "item for each")
+        elif not 1 <= r.line <= len(duties):
+            out.append(f"responsibilities item {r.item[:60]!r} answers duty {r.line}, which the posting does not "
+                       f"number: send `line` as the task numbered it (1 to {len(duties)})")
+        else:
+            answered[r.line] = answered.get(r.line, 0) + 1
+    return out + [f"responsibilities duty {n} is answered {k} times: answer it once"
+                  for n, k in sorted(answered.items()) if k > 1]
+
+
+def _unanswered_duties(sub: Submission, duties: list[requirement_lines.DutyBullet]) -> list[int]:
+    """The numbers of the posting's duty bullets no item answers."""
+    answered = {r.line for r in sub.responsibilities}
+    return [n for n in range(1, len(duties) + 1) if n not in answered]
+
+
+def _kept_duties(items: Sequence[Duty], duties: list[requirement_lines.DutyBullet]) -> list[dict]:
+    """The duties as they are kept: an item answering a numbered duty takes the posting's own words and heading
+    (nothing is reworded), and the duties stand in the posting's order. With no numbered duties they are as sent."""
+    out = []
+    for r in items:
+        kept = {**r.model_dump(mode="json", by_alias=True), "by": "analyst"}
+        for k in ("shown", "missing", "demoted_from", "demoted_why"):
+            if kept.get(k) is None:
+                kept.pop(k, None)
+        if r.line is not None and 1 <= r.line <= len(duties):
+            kept["item"], kept["group"] = duties[r.line - 1].text, duties[r.line - 1].heading
+        else:
+            kept.pop("line", None)
+        out.append(kept)
+    return sorted(out, key=lambda k: k.get("line") or 0) if duties else out
 
 
 def _posting_ask_problems(sub: Submission, text: str) -> list[str]:
@@ -1517,6 +1783,12 @@ def _kept(part: str, items: Sequence[Required], posting_lines: list[requirement_
     out = []
     for r in items:
         kept = {**r.model_dump(mode="json", by_alias=True), "by": "analyst"}
+        if r.years_asked is None:  # an item with no years numbers keeps the shape it had before they existed
+            kept.pop("years_asked", None)
+            kept.pop("years_have", None)
+        for k in ("shown", "missing", "demoted_from", "demoted_why"):
+            if kept.get(k) is None:
+                kept.pop(k, None)
         if r.line in mine:
             kept["item"] = mine[r.line]
         else:
@@ -1544,6 +1816,89 @@ def _class_problems(part: str, items: Sequence[Required], lines: set[str]) -> li
     return out
 
 
+def _norm(words: str) -> str:
+    return " ".join(words.lower().split())
+
+
+def _blank(words: str | None) -> bool:
+    return not (words or "").strip()
+
+
+def _says_none(words: str | None) -> bool:
+    return _norm(words or "").strip(" .") in ("", "none", "nothing", "n/a", "no")
+
+
+def _shown_in(r: Required, master_text: dict[str, str]) -> bool:
+    """Whether the words the analyst says the cited master lines show are in one of those lines (whitespace and case
+    aside): the quote is the evidence, so it is checked by code."""
+    shown = _norm(r.shown or "")
+    return bool(shown) and any(shown in _norm(master_text.get(i, "")) for i in r.from_)
+
+
+def _shown_problems(part: str, items: Sequence[Required], master_text: dict[str, str]) -> list[str]:
+    """What is wrong with `shown` and `missing` on the P and T items of one section (docs/PRD.md 24.15d): both are
+    sent, and `shown` is words from a cited master line. Said again to the analyst; after the last try code grades the
+    item one class down (`grade_by_code`)."""
+    out = []
+    for r in items:
+        if r.cls not in ("P", "T") or not r.from_:
+            continue
+        name = f"{part} item {r.item[:60]!r}" if r.item else f"{part} item for line {r.line}"
+        if _blank(r.shown):
+            out.append(f"{name} is {r.cls}: send `shown`, the words of a cited master line that show it, "
+                       "copied exactly")
+        elif not _shown_in(r, master_text):
+            out.append(f"{name} `shown` {(r.shown or '')[:60]!r} is not in the master line(s) it cites: copy the words "
+                       "exactly from a cited line, or cite the line that has them")
+        if r.missing is None or (not r.missing.strip()):
+            out.append(f"{name} is {r.cls}: send `missing`, what the posting asks that the cited lines do not show "
+                       "(\"none\" when nothing)")
+    return out
+
+
+def grade_by_code(items: Sequence[Required], master_text: dict[str, str]) -> None:
+    """Grade by the words of the cited lines (docs/PRD.md 24.15d): a P whose `missing` names something is graded T; a P
+    or T whose `shown` is not in a cited line (it could not be fixed in the tries) is graded one class down, P to T and
+    T to U, with no master line kept for a U. The class the analyst gave and the reason are kept on the item. It runs on
+    findings as they are taken; an analysis kept before the fields existed is never run through it."""
+    for r in items:
+        if r.cls not in ("P", "T") or not r.from_:
+            continue
+        if _blank(r.shown) or not _shown_in(r, master_text):
+            why = ("the words it quotes are not in the master line it cites" if not _blank(r.shown)
+                   else "it quotes no words of the master line it cites")
+        elif r.cls == "P" and not _says_none(r.missing):
+            why = f"the posting asks for more than the cited lines show: {(r.missing or '').strip()[:200]}"
+        else:
+            continue
+        r.demoted_from, r.demoted_why = r.cls, f"graded by code: {why}"
+        r.cls = "T" if r.cls == "P" else "U"
+        if r.cls == "U":
+            r.from_ = []
+            r.years_asked = r.years_have = None  # a U cites no line, and years numbers need one (`_years_problems`)
+
+
+def _years_problems(part: str, items: Sequence[Required]) -> list[str]:
+    """What is wrong with the years numbers on the items of one section, in words: both or neither, a cited master
+    line behind them, and none on an N item (docs/PRD.md 24.15c)."""
+    out = []
+    for r in items:
+        if r.years_asked is None and r.years_have is None:
+            continue
+        name = f"{part} item {r.item[:60]!r}" if r.item else f"{part} item for line {r.line}"
+        if r.years_asked is None or r.years_have is None:
+            out.append(f"{name} has one years number: send years_asked and years_have together, or neither")
+        if r.years_asked is not None and not 0 < r.years_asked <= MOST_YEARS:
+            out.append(f"{name} years_asked must be above 0 and at most {MOST_YEARS}")
+        if r.years_have is not None and not 0 <= r.years_have <= MOST_YEARS:
+            out.append(f"{name} years_have must be from 0 to {MOST_YEARS}")
+        if r.cls == "N":
+            out.append(f"{name} is N: it carries no years numbers")
+        elif not r.from_:
+            out.append(f"{name} has years numbers but cites no master line: send none when no line shows the work")
+    return out
+
+
 def _master_ids(docs) -> set[str]:
     r = docs.resume
     ids = {b.id for role in r.roles for b in role.bullets} | {role.id for role in r.roles}
@@ -1554,25 +1909,39 @@ def _master_ids(docs) -> set[str]:
 
 #: The clause the role's history gives for the settle that follows a corrected class (`correct_class`).
 CORRECTED_CAUSE = "You corrected a required item's class"
+#: What each graded section's item is called in the history, and the clause its settle gives (`corrected_cause`).
+_ITEM_WORDS = {"required": "required item", "preferred": "preferred item", "responsibilities": "duty"}
+
+
+def corrected_cause(section: str = "required") -> str:
+    """The clause the history gives for the settle after a correction in `section`."""
+    if section == "required":
+        return CORRECTED_CAUSE
+    return f"You corrected a {_ITEM_WORDS.get(section, 'required item')}'s class"
 
 
 async def correct_class(session: AsyncSession, owner: str, role_id: uuid.UUID, index: int, cls: str,
-                        why: str, *, defer_settle: bool = False) -> dict:
-    """The owner corrects a required item's class (docs/PRD.md 26.2): kept in the role's history, then the role is
+                        why: str, *, section: str = "required", defer_settle: bool = False) -> dict:
+    """The owner corrects an item's class (docs/PRD.md 26.2): a required item, a preferred item or a duty (`section`:
+    `required`, `preferred` or `responsibilities`). Kept in the role's history, then the role is
     settled again from the classes (`settle.roles`: the expectation, the score, the gates). With `defer_settle` the
     correction and its line are saved and the settle is left to the caller (the page's route asks the engine, the ask
-    `role.settle`, with `CORRECTED_CAUSE`): the answer is then the research as it stands, with no `said`."""
+    `role.settle`, with `corrected_cause`): the answer is then the research as it stands, with no `said`. A re-research
+    brings the correction over to the item it words the same (`carry_corrections`)."""
     role = await session.get(Opportunity, role_id)
     if role is None or role.owner != owner:
         raise NoSuchRole("no such role")
-    required = list((role.analysis or {}).get("required") or [])
-    if not 0 <= index < len(required):
-        raise NoSuchItem("no such required item")
+    if section not in GRADED:
+        raise NoSuchItem("no such section: required, preferred or responsibilities")
+    noun = _ITEM_WORDS[section]
+    items = list((role.analysis or {}).get(section) or [])
+    if not 0 <= index < len(items):
+        raise NoSuchItem(f"no such {noun}")
     if cls not in ("P", "T", "U"):
         raise AnalysisError("a class is P, T or U")
-    old = required[index]
-    required[index] = {**old, "class": cls, "by": "owner", "owner_why": " ".join(why.split())}
-    role.analysis = {**role.analysis, "required": required}
+    old = items[index]
+    items[index] = {**old, "class": cls, "by": "owner", "owner_why": " ".join(why.split())}
+    role.analysis = {**role.analysis, section: items}
     words = {"P": "Proven", "T": "Transferable", "U": "Unproven"}
     was = {**words, "N": "Not measurable"}.get(old.get("class"), "?")
     await trail.record(session, owner, event="requirement_corrected", actor="person",
@@ -1584,7 +1953,7 @@ async def correct_class(session: AsyncSession, owner: str, role_id: uuid.UUID, i
     # back in play. A role the owner moved by hand, or at Applied or later, stays where it is.
     if defer_settle:  # the caller asks the engine to settle the role (`role.settle`) and reads it again
         return view(role) or {}
-    settled = await settle.roles(session, [role], cause=CORRECTED_CAUSE)
+    settled = await settle.roles(session, [role], cause=corrected_cause(section))
     out = view(role) or {}
     if said := settled.gated.get(role.id):
         out["said"] = said
@@ -1682,6 +2051,45 @@ async def wait_for_text(session: AsyncSession, role: Opportunity, *, detail: str
                          "A role is never researched from a partial text, so it waits until the owner's browser reads "
                          "the whole posting.")
     await session.flush()
+
+
+KEPT_RESEARCH_REASON = ("not taken: the role already holds research with graded items, and findings that grade "
+                        "nothing never replace it. The earlier research stays as it was. Send nothing more for it.")
+#: What a role's analysis carries of its wait in the analyst's line and not of its research: gone once the research it
+#: holds is kept (`keep_research`), as findings that are taken replace them.
+OF_THE_WAIT = frozenset({SESSION_KEY, RUNNER_KEY, CLAIMS_KEY, REFUSED_KEY, DUTY_ASKED, ASKED_BY, HANDED_UNDER_KEY,
+                         READ_NEXT})
+
+
+async def keep_research(session: AsyncSession, owner: str, role: Opportunity) -> dict:
+    """Findings with no required, preferred or duty item, for a role that holds research with some, are never taken
+    (docs/PRD.md 39.30): the earlier research stays with its grades, fit and number. The role leaves the analyst's line
+    researched, as it was before it was asked for again, so it keeps its Second Impression and its place, and its
+    history says so in one line. It is dated and stamped as looked at now, under the inputs the analyst was handed, so
+    the change it was asked again for does not put it back in line by itself, round and round. Research that was never
+    a Second Impression (`DECK_READ`) has no number to keep: that role ends as one the analyst gave up on, since the
+    deck would mark it to be read again at every turn. Services flush."""
+    from app.jobsearch.loops import schedule  # the loop reads this module; imported here, never at the top
+    from app.jobsearch.writing import packets  # imported here: the writer reads this module
+
+    await stuck.cancel_instance(session, role.analysis_instance_id,
+                                "its findings graded nothing and the earlier research was kept",
+                                f"the analysis of role {role.id}")
+    found = role.analysis or {}
+    handed = found.get(HANDED_UNDER_KEY)
+    role.analysis_made_under = handed if isinstance(handed, dict) else await staleness.stamp_analysis(session, owner)
+    role.analysis = {k: v for k, v in found.items() if k not in OF_THE_WAIT}
+    role.analysis_state = DONE if found.get(DECK_READ) is True else FAILED
+    role.analysed_at = datetime.now(UTC)
+    if packets.is_sent_back_skip(role.go_skip) or go_notes.is_recheck(role.go_skip):  # the role is back from research
+        role.go_skip = None
+    await trail.record(session, owner, event="research_kept", actor="agent", agent_slug="scout", who="Analyst",
+                       sentence=(f"{role.title} at {role.company}: the new findings graded nothing, so the earlier "
+                                 "research was kept."),
+                       link=("opportunity", role.id))
+    await session.flush()
+    schedule.signal_after_commit(session)  # its place is worked out in the pipeline's turn, as after any research
+    return {"ok": True, "taken": False, "kept_research": True, "reason": KEPT_RESEARCH_REASON}
 
 
 def graded_nothing(research: dict | None) -> bool:

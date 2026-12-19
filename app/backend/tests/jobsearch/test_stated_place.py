@@ -16,8 +16,9 @@ from app.jobsearch import adapters, ats, stages
 from app.jobsearch.actors import BY_APP
 from app.jobsearch.fit import scoring
 from app.jobsearch.gating import gate_facts, stated_place
-from app.jobsearch.measures.pay_place import Gates, location_ok, match_key
+from app.jobsearch.measures.pay_place import ASSUMED_WAY_WORDS, Gates, location_ok, match_key
 from app.jobsearch.models import Opportunity
+from app.jobsearch.pipeline import placement
 from app.jobsearch.postings import whole
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.research import analysis
@@ -34,6 +35,9 @@ pytestmark = pytest.mark.usefixtures("made_up_boards")
 IN_OAKFIELD = {"in_person": {"on": True, "locations": ["Oakfield"]}}
 #: The posting's own location lines, as a career page writes them.
 LABELLED = POSTING_WORDS + "\n\nGeneral Information\nLocations\n- Riverton, CA\nLocation: Riverton/Bay Area"
+
+#: The only place a posting's labels give is the country the job may be worked anywhere in.
+ANYWHERE = "Location:\nOther locations: Anywhere in Country"
 
 #: A career page as a site draws it: the posting in `main`, and around it everything that is not the posting.
 PAGE = """<!DOCTYPE html>
@@ -109,6 +113,98 @@ def test_the_place_a_posting_states_is_read_from_its_own_location_lines():
     assert stated_place.stated(POSTING_WORDS + "\nOur Locations\n- Riverton, CA") is None, "a site's footer list"
     assert stated_place.stated("Location: United States\n" + POSTING_WORDS) is None, "a country names no town"
     assert stated_place.stated(POSTING_WORDS) is None
+
+
+def test_a_town_and_state_on_the_next_line_after_an_empty_location_label_is_the_place_a_sentence_is_not():
+    assert stated_place.stated("Programs Lead\nLocation\nRiverton, CA\n\n" + POSTING_WORDS) == "Riverton, CA"
+    assert stated_place.stated("Locations:\n\nCerritos, California\nMore.") == "Cerritos, California"
+    assert stated_place.stated("Location\nThis position will be remote, open to candidates in Austin, TX.") is None
+    assert stated_place.stated("Location\nAustin\nMore.") is None  # a town alone is not read from an unmarked line
+    assert stated_place.stated("Location\nRemote, US\nMore.") is None
+
+
+def test_anywhere_in_a_country_on_an_other_locations_label_stands_only_beside_a_town():
+    text = "Locations\n- Riverton, CA\nOther locations:\nAnywhere in Country\nMore."
+    assert stated_place.stated(text) == "Riverton, CA; Anywhere in Country"
+    assert stated_place.stated("Other locations: Boston, MA") is None, "only the words of a place worked anywhere"
+    assert stated_place.stated(ANYWHERE) is None, "alone it names no town: nothing the place gate can judge"
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "onsite"])
+def test_a_job_worked_anywhere_in_a_country_is_never_failed_for_its_place(mode):
+    role = Opportunity(location=None, move_type=mode)
+    stated_place.fill(role, ANYWHERE)
+    assert role.location is None
+    assert location_ok(role.location, mode, Gates(places_gated=True, hybrid_places=["oakfield"],
+                                                  onsite_places=["oakfield"])) is None
+
+
+@pytest.mark.parametrize("sentence", [
+    "Remote, open to candidates in the United States",
+    "This role is remote within the United States",
+    "US residents may work remotely",
+])
+def test_a_remote_place_the_analyst_writes_as_a_sentence_is_taken(sentence):
+    """Only code's own reading refuses a sentence: the analyst's answer decides the gate that names countries."""
+    assert stated_place.would_store(None, "remote", sentence) is True
+    assert location_ok(sentence, "remote", Gates(places_gated=True, remote_ok=True, remote_countries=["United States"]))
+
+
+def test_a_sentence_on_a_label_is_never_read_as_the_place():
+    sentence = "This is a remote position, but candidate must be willing to work during the hours of 8am - 5pm EST"
+    assert stated_place.stated(f"Location: {sentence}") is None
+    towns = "Riverton, CA; Oakfield, OH; Lakeside, WA; Fairview, MN; Hillcrest, TX"
+    assert stated_place.would_store(None, None, towns) is True
+    assert stated_place.would_store(None, "hybrid", "Riverton, CA") is True
+
+
+@pytest.mark.parametrize("towns", [
+    "Live Oak, TX; Riverton, CA; Austin, TX",
+    "Boston, MA; Durham, NC; Remote (Work From Anywhere)",
+    "Riverton, CA; Work At Home-Ohio; Work At Home-Texas",
+    "Riverton, California, USA; Toronto, Ontario, CAN",
+    "Riverton, CA; Oakfield, OH (must live within 50 miles)",
+])
+def test_a_list_of_towns_that_holds_a_word_of_a_sentence_is_still_a_place(towns):
+    assert stated_place.would_store(None, None, towns) is True
+    assert stated_place.stated(f"Location: {towns}") == towns
+
+
+@pytest.mark.parametrize("sentence", [
+    "Candidates must live within 50 miles of Riverton, CA",
+    "This position is remote within the United States; hours are 8am - 5pm",
+    "100% remote, open to candidates residing in Austin, TX",
+])
+def test_a_value_that_opens_as_a_sentence_about_the_job_is_no_place(sentence):
+    assert stated_place.stated(f"Location: {sentence}") is None
+
+
+@pytest.mark.parametrize(("text", "want"), [
+    ("Locations\nOakfield, OH\nRiverton\nLakeside, WA\nMore", None),  # a town alone cuts the list short
+    ("Locations\nOakfield, OH\nSt. Riverton\nBenefits", None),
+    ("Locations\nOakfield, OH\nRiverton, CA - Main Office\nBenefits", None),
+    ("Locations\nOakfield, OH\nRemote\nBenefits", None),  # remote is one of the ways listed
+    ("Locations\nOakfield, OH\nRemote, US\n\nBenefits", None),
+    ("Locations\n\nOakfield, OH\n\nRiverton\n\nLakeside, WA", None),  # a blank line between the towns ends nothing
+    ("Locations\n\nOakfield, OH\n\nLakeside, WA\n\nBenefits", "Oakfield, OH; Lakeside, WA"),
+    ("Locations\nOakfield, OH\nLakeside, WA\nEmployment Type\nRegular", "Oakfield, OH; Lakeside, WA"),
+    ("Locations\nOakfield, OH\nLakeside, WA\n\nContoso", "Oakfield, OH; Lakeside, WA"),
+    ("Locations\nOakfield, OH\nLakeside, WA", "Oakfield, OH; Lakeside, WA"),
+])
+def test_town_lines_under_a_label_are_the_places_only_when_the_list_ends_cleanly(text, want):
+    assert stated_place.stated(text) == want
+
+
+def test_a_town_under_a_label_never_stands_for_a_count_of_more_places():
+    text = "Location\n\nRiverton, CA\n\nJob Type\nRegular"
+    three = Opportunity(location="3 Locations", move_type="hybrid")
+    assert stated_place.fill(three, text) is None and three.location == "3 Locations"
+    two = Opportunity(location="2 Locations", move_type="hybrid")
+    assert stated_place.fill(two, "Locations\nRiverton, CA\nOakfield, OH\n\n") == "Riverton, CA; Oakfield, OH"
+    one = Opportunity(location="United States", move_type="hybrid")
+    assert stated_place.fill(one, text) == "Riverton, CA"
+    labelled = Opportunity(location="3 Locations", move_type="hybrid")  # a label line with its value reads as before
+    assert stated_place.fill(labelled, "Location: Riverton, CA\nMore.") == "Riverton, CA"
 
 
 @pytest.mark.parametrize(("held", "mode", "place", "want"), [
@@ -249,6 +345,25 @@ async def test_the_place_is_kept_stated_when_the_posting_labels_one_though_the_a
     reply = await submit_findings(findings(ids["Contoso"], place_not_stated=True))
     assert reply["taken"] is True
     assert (await _role(ids["Contoso"])).analysis[stated_place.PLACE_KEY] == stated_place.STATED
+
+
+@pytest.mark.parametrize(("held", "labels"), [
+    (None, ANYWHERE),
+    ("3 Locations", "Location\nRiverton, CA"),  # one town answers no count of three (`stated`)
+    ("Riverton, CA", "Location\nRiverton, CA"),
+])
+async def test_the_place_stays_not_stated_when_the_labels_do_not_decide_it_and_the_role_is_not_held(
+        js, monkeypatch, held, labels):
+    monkeypatch.setattr(gate_facts, "ENABLED", False)
+    ids = await _roles(("Contoso", {"description": f"{POSTING_WORDS}\n\n{labels}", "location": held,
+                                    "move_type": None}))
+    reply = await submit_findings(findings(ids["Contoso"], place_not_stated=True))
+    assert reply["taken"] is True
+    role = await _role(ids["Contoso"])
+    assert role.location == held
+    assert role.analysis[stated_place.PLACE_KEY] == stated_place.NOT_STATED
+    async with db.session_factory()() as session:
+        assert (await placement.one(session, OWNER, role, placement.Purpose.QUEUE)).off_deck is None
 
 
 async def _task_of(role_id) -> dict:
@@ -402,3 +517,102 @@ async def test_no_turn_of_the_open_roles_settle_holds_more_than_one_batch_of_rol
         placed = await stated_place.settle_open_places(session, OWNER)
         assert {r.id for r in placed} == {r.id for r in made}
     assert sizes and max(sizes) <= 2 and sum(sizes) == 5, sizes
+
+
+# --- a place without a way of working (docs/PRD.md 24.15d) ---------------------------------------------------------
+
+
+#: The gates under which a town alone decides nothing: remote is open, so a town in none of the owner's places fails
+#: only once the way of working is known or assumed.
+REMOTE_TOO = {"remote": {"on": True}, **IN_OAKFIELD}
+#: A whole posting that says nothing of a way of working, and one that uses a word of one about something else.
+SILENT = POSTING_WORDS + "\n\nAbout the job\nKeep the books in order and the programs on time.\n" * 4
+SAYS_HYBRID_OF_A_CLOUD = SILENT + "\nYou will look after a hybrid cloud."
+
+
+async def _read_whole(text: str) -> object:
+    """A role that names no town and no way of working, its posting read to the end (a whole cleansed copy of `text`,
+    the gate-facts read settled), under gates a town alone does not decide: its id."""
+    ids = await _roles(("Contoso", {"move_type": None, "description": text}), location_gates=REMOTE_TOO)
+    async with db.session_factory()() as session:
+        role = await session.get(Opportunity, ids["Contoso"])
+        role.gate_facts = {"state": gate_facts.SETTLED, "way": "cloud" not in text}
+        await give_copy(session, role, locations=[])
+        await session.commit()
+    return ids["Contoso"]
+
+
+async def test_a_town_with_the_way_of_working_not_stated_is_judged_on_the_on_site_assumption(js, monkeypatch):
+    """A posting read whole can name a town and say nothing of how the job is worked. The analyst says so (`work_mode:
+    not_stated`) instead of guessing: the findings are taken, no way of working is stored, and the gate is decided on
+    the on-site assumption, which the stop names."""
+    monkeypatch.setattr(gate_facts, "ENABLED", False)  # the role holds its finished read already
+    role_id = await _read_whole(SILENT)
+    assert "`not_stated` when the posting" in (await _task_of(role_id))["send_the_place"]
+    reply = await submit_findings(findings(role_id, location="Riverton, CA", work_mode="not_stated",
+                                           place_not_stated=False))
+    role = await _role(role_id)
+    assert reply["taken"] is True, reply
+    assert role.location == "Riverton, CA" and not (role.move_type or "").strip(), "no way of working is stored"
+    assert role.status == stages.GATED_OUT and ASSUMED_WAY_WORDS in role.screened_out_reason
+
+
+async def test_not_stated_is_not_offered_where_the_on_site_assumption_cannot_decide(js, monkeypatch):
+    """The posting uses a word of hybrid work, so nothing is assumed and a town with no way of working decides nothing:
+    the findings are sent back, and neither the task nor the refusal offers the answer that was just refused."""
+    monkeypatch.setattr(gate_facts, "ENABLED", False)
+    role_id = await _read_whole(SAYS_HYBRID_OF_A_CLOUD)
+    asked = (await _task_of(role_id))["send_the_place"]
+    reply = await submit_findings(findings(role_id, location="Riverton, CA", work_mode="not_stated",
+                                           place_not_stated=False))
+    assert reply["taken"] is False and "work location gate" in reply["reason"], reply
+    for text in (asked, reply["reason"]):
+        assert "`not_stated` when the posting" not in text and "`not_stated` does not decide this role" in text, text
+
+
+@pytest.mark.parametrize("sent", [{"location": "Anywhere in Country"}, {}])
+async def test_the_task_and_the_refusal_agree_on_not_stated_for_a_job_worked_anywhere_in_a_country(
+        js, monkeypatch, sent):
+    """The place such a posting names decides nothing without a way of working, so the task does not offer an answer
+    the refusal then says does not decide the role."""
+    monkeypatch.setattr(gate_facts, "ENABLED", False)
+    role_id = await _read_whole(f"{SILENT}\n{ANYWHERE}")
+    asked = (await _task_of(role_id))["send_the_place"]
+    reply = await submit_findings(findings(role_id, work_mode="not_stated", place_not_stated=False, **sent))
+    assert reply["taken"] is False
+    for text in (asked, reply["reason"]):
+        assert "`not_stated` when the posting" not in text and "`not_stated` does not decide this role" in text, text
+
+
+async def test_a_way_of_working_not_stated_with_no_town_is_still_sent_back(js, monkeypatch):
+    """`not_stated` answers the way of working only. Where the place itself is unknown the on-site assumption has
+    nothing to judge, the gate stays undecided and the findings are sent back, as before."""
+    monkeypatch.setattr(gate_facts, "ENABLED", False)
+    ids = await _roles(("Contoso", {"move_type": None}))
+    reply = await submit_findings(findings(ids["Contoso"], work_mode="not_stated", place_not_stated=False))
+    assert reply["taken"] is False and "work location gate" in reply["reason"], reply
+    assert "not_stated" in reply["reason"] and "does not decide this role" not in reply["reason"], (
+        "with a town it would decide, so it stays offered")
+
+
+def test_the_analyst_instructions_and_template_name_not_stated_and_the_two_pay_rules():
+    from pathlib import Path
+
+    sent = Path(analysis.__file__).parents[4]
+    text = (sent / "instructions" / "jobsearch.analyst.instructions.md").read_text(encoding="utf-8")
+    assert "`not_stated`" in text and "offers no `not_stated`" in text, "and what to do where it decides nothing"
+    template = (sent / "templates" / "jobsearch.analysis.template.md").read_text(encoding="utf-8")
+    (mode,) = [line for line in template.splitlines() if line.startswith("work_mode:")]
+    assert "not_stated" in mode, "the shape the analyst fills in offers the same answers"
+    assert "band for the level the title names" in text and "total-earnings" in text
+
+
+def test_every_text_the_analyst_is_sent_asks_for_its_own_items_for_the_list_that_has_no_lines():
+    from pathlib import Path
+
+    sent = Path(analysis.__file__).parents[4]
+    template = (sent / "templates" / "jobsearch.analysis.template.md").read_text(encoding="utf-8")
+    (required,) = [line for line in template.splitlines() if line.startswith("required:")]
+    (preferred,) = [line for line in template.splitlines() if line.startswith("preferred:")]
+    for said in (analysis.REQUIREMENT_LINES_SAY, required, preferred):
+        assert "no lines for" in said, said

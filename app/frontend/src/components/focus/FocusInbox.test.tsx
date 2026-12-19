@@ -118,6 +118,28 @@ describe("the Focus Inbox", () => {
     expect(await within(pane).findByRole("button", { name: "Unstar Role z9" })).toBeInTheDocument();
   });
 
+  it("shows the role the address names, and stars that one, when a role already read is opened again", async () => {
+    const second = card("r2", "ready_to_launch", "Ready to Launch");
+    const setFavorite = vi.fn(async () => ({ favorite: true, changed: true, moved: false, research: null, packet: null, role: { ...READY, favorite: true }, counts: { lanes: { ready_to_launch: 2, applied: 1 }, groups: { ranked: 2, work: 0 }, closed: {}, closed_total: 0, favorites: 2 } }));
+    setup({
+      board: vi.fn(async () => ({ ...board(), columns: [{ key: "ready_to_launch", label: "Ready to Launch", count: 2, cards: [READY, second] }, ...board().columns.slice(1)] })) as unknown as PipelineApi["board"],
+      role: vi.fn(async (id: string) => detail(id === "r2" ? second : READY)) as unknown as PipelineApi["role"],
+      setFavorite: setFavorite as unknown as PipelineApi["setFavorite"],
+    });
+    const pane = await screen.findByRole("region", { name: "Role" });
+    const open = async (id: string) => {
+      fireEvent.click(within(screen.getByRole("list", { name: "Roles" })).getByRole("button", { name: `Role ${id}` }));
+      await settle();
+      expect(window.location.hash).toBe(`#/board/${id}`);
+      expect(within(pane).getByRole("heading", { level: 2 })).toHaveTextContent(`Role ${id}`);
+    };
+    await open("r1");
+    await open("r2");
+    await open("r1");
+    fireEvent.click(within(pane).getByRole("button", { name: "Star Role r1" }));
+    await waitFor(() => expect(setFavorite).toHaveBeenCalledWith("r1", true));
+  });
+
   it("moves a role open in the pane that is in no loaded lane", async () => {
     const stray = card("z9", "applied", "Applied");
     const moveRole = vi.fn(async () => ({ ...card("z9", "active_discussion", "Active Discussion"), counts: { lanes: { ready_to_launch: 1, applied: 1 }, groups: { ranked: 1, work: 0 }, closed: {}, closed_total: 0, favorites: 1 } }));
@@ -290,6 +312,15 @@ describe("the Focus Inbox", () => {
       expect(within(asks).getByText(/Asks AI tools for .Kiwi.: ignored\./)).toBeInTheDocument();
       fireEvent.click(within(asks).getByRole("button", { name: "Include it" }));
       await waitFor(() => expect(setPostingAskYes).toHaveBeenCalledWith("r1", "Kiwi", true));
+    });
+
+    it("says so when the owner's yes could not be stored, and the row still says ignored", async () => {
+      const setPostingAskYes = vi.fn(async () => { throw new Error("The yes was not stored."); });
+      setup({ role: withAsks({ posting_asks: [AI], posting_asks_yes: [] }), setPostingAskYes } as Partial<PipelineApi>);
+      const asks = await screen.findByRole("region", { name: "Asks in the posting" });
+      fireEvent.click(within(asks).getByRole("button", { name: "Include it" }));
+      expect(await within(asks).findByRole("alert")).toHaveTextContent("Couldn't store your answer.");
+      expect(within(asks).getByText(/Asks AI tools for .Kiwi.: ignored\./)).toBeInTheDocument();
     });
 
     it("reads the owner's yes against the server's key for the ask, not a spelling of its own", async () => {
@@ -513,7 +544,7 @@ describe("qualification marks in the pane's posting", () => {
     await waitFor(() => expect(role.mock.calls.length).toBeGreaterThan(calls));
   });
 
-  it("marks the posting's duties too, each with its class and a read-only reason, and leaves an ungraded duty alone", async () => {
+  it("marks the posting's duties too, each with its class and its reason, and leaves an ungraded duty alone", async () => {
     const dutyPosting = "Responsibilities:\n- Run the weekly planning meeting\n- Own the roadmap\n- Keep the lights on\n\nQualifications:\n- Ran a project office for six years";
     const withDuties = () => {
       const d = gradedDetail();
@@ -530,8 +561,25 @@ describe("qualification marks in the pane's posting", () => {
     expect(within(await lineOf(pane, /Ran a project office/)).getByRole("button", { name: /Proven/ })).toBeInTheDocument();
     fireEvent.click(within(run).getByRole("button", { name: /Proven/ }));
     expect(within(run).getByText("why 1")).toBeInTheDocument();
-    expect(within(run).queryByRole("button", { name: "Change the grade" })).toBeNull();
     expect(within(pane).getByText("- Keep the lights on").className).toBe("posting-line");
+  });
+
+  it("changes a duty's grade through the route with its section (accuracy plan, Q8: duties are correctable)", async () => {
+    const dutyPosting = "Responsibilities:\n- Run the weekly planning meeting\n- Own the roadmap\n\nQualifications:\n- Ran a project office for six years";
+    const withDuties = () => {
+      const d = gradedDetail();
+      return { ...d, role: { ...d.role, description: dutyPosting }, preferred: [],
+        responsibilities: [row(1, "Run the weekly planning meeting", "P"), row(2, "Own the roadmap", "U")] } as RoleDetail;
+    };
+    const correctRequirement = vi.fn(async () => ({}));
+    setup({ role: vi.fn(async () => withDuties()) as unknown as PipelineApi["role"], correctRequirement: correctRequirement as unknown as PipelineApi["correctRequirement"] });
+    const pane = await screen.findByRole("region", { name: "Role" });
+    const line = await lineOf(pane, /Own the roadmap/);
+    fireEvent.click(within(line).getByRole("button", { name: /Unproven/ }));
+    fireEvent.click(within(line).getByRole("button", { name: "Change the grade" }));
+    fireEvent.change(within(line).getByLabelText("Class"), { target: { value: "T" } });
+    fireEvent.click(within(line).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(correctRequirement).toHaveBeenCalledWith("r1", 2, "T", "", "responsibilities"));
   });
 
   it("keeps the plain paragraphs when the role has no graded items", async () => {

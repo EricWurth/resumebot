@@ -66,6 +66,7 @@ is what it is made for; the rest of it runs elsewhere too, for the tests.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime as dt
 import hashlib
@@ -462,22 +463,27 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def kill_tree(pid: int) -> None:
-    """End a process and everything it started, at once."""
+def kill_tree(pid: int) -> str:
+    """End a process and everything it started, at once. Returns what went wrong, in words ("" when the kill was
+    accepted): taskkill's exit code and what it printed, or why it could not be run. The caller says it and goes on to
+    its own fallback, which looks at the process and not at this answer."""
     if WINDOWS:
         taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
         try:
-            quiet_run([str(taskkill), "/PID", str(pid), "/T", "/F"], timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass  # what is left is found again by its pid file
-        return
+            done = quiet_run([str(taskkill), "/PID", str(pid), "/T", "/F"], timeout=30)
+        except (OSError, subprocess.SubprocessError) as problem:
+            # what is left is found again by its pid file
+            return f"taskkill could not be run ({type(problem).__name__})"
+        said = " ".join((done.stdout or "").split() + (done.stderr or "").split())
+        return f"taskkill exit {done.returncode}: {said[:300]}" if done.returncode else ""
     try:
         os.killpg(pid, signal.SIGKILL)
     except OSError:
         try:
             os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+        except OSError as problem:
+            return f"kill failed ({problem.strerror or type(problem).__name__})"
+    return ""
 
 
 class PidFile:
@@ -675,7 +681,10 @@ class Child:
             pass
 
     def finish(self, grace: float) -> bool:
-        """Ask it to finish, wait `grace` seconds, then end its tree. True when it finished by itself."""
+        """Ask it to finish, wait `grace` seconds, then end its tree. True when it finished by itself. A tree kill that
+        leaves it alive (2026-12-13: the engine, ten minutes) is followed by a kill of the launcher's own handle, and
+        what taskkill answered is said. It returns when `poll()` says the program ended, or when the failure is said:
+        a program still alive keeps its pid file, so the next stop finds it."""
         if self.proc is None or not self.alive():
             self.pidfile.clear()
             return True
@@ -684,14 +693,32 @@ class Child:
             self.proc.wait(timeout=grace)
             clean = True
         except subprocess.TimeoutExpired:
-            kill_tree(self.proc.pid)
-            try:
-                self.proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                pass  # the rest of the shutdown goes on: the pid file below says nothing is left to wait for
             clean = False
+            failed = kill_tree(self.proc.pid)
+            if failed:
+                supervisor_say(f"the {self.name} (pid {self.proc.pid}): {failed}")
+            if not self._ended(15):
+                supervisor_say(f"the {self.name} (pid {self.proc.pid}) is still there after the tree kill; ending the "
+                               "process itself")
+                try:
+                    self.proc.kill()
+                except OSError as problem:
+                    supervisor_say(f"the {self.name} (pid {self.proc.pid}) could not be killed: "
+                                   f"{problem.strerror or type(problem).__name__}")
+                if not self._ended(15):
+                    supervisor_say(f"the {self.name} (pid {self.proc.pid}) is still there: it could not be ended; "
+                                   "the next look tries again")
+                    return False
         self.pidfile.clear()
         return clean
+
+    def _ended(self, wait: float) -> bool:
+        """Wait up to `wait` seconds for the program to end, and say whether it has."""
+        try:
+            self.proc.wait(timeout=wait)  # type: ignore[union-attr]
+        except subprocess.TimeoutExpired:
+            pass
+        return not self.alive()
 
 
 # --- health --------------------------------------------------------------------------------------------------------
@@ -863,6 +890,7 @@ class Watch:
     def restart(self, now: float) -> None:
         """The app was (re)started at `now`: nothing is counted until it answers, or the grace has passed."""
         self.started, self.next_at, self.missed, self.armed = now, now + self.every, 0, False
+        self.noted = False  # the snapshot of this run's failure is taken: one for each start, however long it stays
 
     def due(self, now: float) -> bool:
         return now >= self.next_at
@@ -873,7 +901,7 @@ class Watch:
         ok since its start, however long it takes."""
         self.next_at = now + self.every
         if healthy:
-            self.missed, self.armed = 0, True
+            self.missed, self.armed, self.noted = 0, True, False  # it recovered: a later hang is a new incident
             return False
         if starting and not self.armed:
             return False
@@ -927,11 +955,15 @@ def watch_child(config: Config, child: Child, watch: Watch, url: str, now: float
     if not watch.saw(bool(found and found.get("status") == "ok"), now,
                      starting=bool(found and found.get("status") == "starting")):
         return False
-    why = (f"the {child.name} did not answer /health {watch.missed} times in a row ({watch.every:.0f}s apart; "
-           f"last answer: {found}); restarting it")
-    kept = db_snapshot(config, why, child.log)
-    supervisor_say(why + (f"; what the database was doing is in {kept}" if kept else ""))
-    night_say(config.logs, "health_restart", program=child.name, missed=watch.missed)
+    if watch.noted:  # the same stuck program, still there after it was ended: no second snapshot, no second note
+        supervisor_say(f"the {child.name} is still there after it was ended ({watch.missed} misses); ending it again")
+    else:
+        why = (f"the {child.name} did not answer /health {watch.missed} times in a row ({watch.every:.0f}s apart; "
+               f"last answer: {found}); restarting it")
+        kept = db_snapshot(config, why, child.log)
+        supervisor_say(why + (f"; what the database was doing is in {kept}" if kept else ""))
+        night_say(config.logs, "health_restart", program=child.name, missed=watch.missed)
+        watch.noted = True
     child.ended_why = "health check failed"
     child.finish(10)
     return True
@@ -941,6 +973,26 @@ def watch_child(config: Config, child: Child, watch: Watch, url: str, now: float
 #: a lane's log: it can hold a session's text).
 QUICK_END = 10.0
 QUICK_END_LOGS = ("page", "engine")
+#: `run/keeps-ending` holds the name of a program (page or engine) that ended `QUICK_END_TIMES` times in a row soon
+#: after it started. `start` and `resumebot start` read it and stop waiting; the supervisor clears it (`clear_ending`).
+ENDING_FILE = "keeps-ending"
+QUICK_END_TIMES = 3
+
+
+def clear_ending(run: Path) -> None:
+    (run / ENDING_FILE).unlink(missing_ok=True)
+
+
+def keeps_ending(config: Config) -> str | None:
+    """The program the supervisor says keeps ending as it starts, if it does."""
+    try:
+        return (config.run / ENDING_FILE).read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def ending_sentence(config: Config, name: str) -> str:
+    return f"the {name} keeps ending as it starts: read {config.logs / f'{name}.log'}"
 
 
 class Keeper:
@@ -953,6 +1005,7 @@ class Keeper:
         self.child, self.url, self.watch, self.wait_url = child, url, watch, wait_url
         self.restart_at: float | None = None
         self.noted: tuple[int, int | None, str, str] | None = None  # old pid, exit code, why, its log's end
+        self.quick_ends = 0  #: ends in a row soon after a start (`QUICK_END_TIMES` of them are written down)
 
 
 def start_child(child: Child, keeper: Keeper, now: float) -> bool:
@@ -984,6 +1037,9 @@ def tend(config: Config, keepers: list[Keeper], now: float, ask: Callable[[str],
             keeper.restart_at = None
             if now - child.started > 60:
                 child.delay = 5.0
+                keeper.quick_ends = 0
+                if keeps_ending(config) == child.name:
+                    clear_ending(config.run)
             if keeper.watch is not None and keeper.url is not None:
                 watch_child(config, child, keeper.watch, keeper.url, now, ask)
             continue
@@ -1003,8 +1059,16 @@ def tend(config: Config, keepers: list[Keeper], now: float, ask: Callable[[str],
                 supervisor_say(f"the {child.name} ended (exit {child.proc.returncode}); "
                                f"starting it again in {child.delay:.0f}s")
                 early = ""
-                if child.name in QUICK_END_LOGS and child.log is not None and now - child.started < QUICK_END:
-                    early = tail(child.log, 5) if child.log.exists() else ""
+                if child.name in QUICK_END_LOGS and now - child.started < QUICK_END:
+                    keeper.quick_ends += 1
+                    if keeper.quick_ends >= QUICK_END_TIMES:
+                        with contextlib.suppress(OSError):
+                            config.run.mkdir(parents=True, exist_ok=True)
+                            (config.run / ENDING_FILE).write_text(child.name, encoding="utf-8")
+                    if child.log is not None and child.log.exists():
+                        early = tail(child.log, 5)
+                else:
+                    keeper.quick_ends = 0
                 keeper.noted = (child.proc.pid, child.proc.returncode,
                                 child.ended_why or "exited", early)
                 child.ended_why = None
@@ -1050,11 +1114,13 @@ def registry_paths() -> list[str]:
 
 
 def known_node_folders() -> list[str]:
-    """Where Node's installer puts it, for the PC whose registry PATH does not name it either."""
+    """Where Node's installer puts it, and the folders the install script unpacks Node and uv into (no PATH edit names
+    them), for the PC whose registry PATH does not name them either."""
     if not WINDOWS:
         return []
     found = []
-    for variable, rest in (("ProgramFiles", "nodejs"), ("ProgramW6432", "nodejs"), ("LOCALAPPDATA", "Programs/nodejs")):
+    for variable, rest in (("ProgramFiles", "nodejs"), ("ProgramW6432", "nodejs"), ("LOCALAPPDATA", "Programs/nodejs"),
+                           ("LOCALAPPDATA", "Programs/uv")):
         base = os.environ.get(variable)
         if base:
             found.append(str(Path(base) / rest))
@@ -1063,7 +1129,7 @@ def known_node_folders() -> list[str]:
 
 def find_program(name: str) -> str | None:
     """A program by name: on this process's PATH, else on the PATH the registry holds now, else in the folders Node's
-    installer uses. None when it is nowhere."""
+    installer and the install script use. None when it is nowhere."""
     found = shutil.which(name)
     if found:
         return found
@@ -1134,18 +1200,80 @@ def venv_state(config: Config) -> tuple[str, str]:
 STEP_HINT = "Check the network and antivirus, then run setup again: it is safe to repeat"
 
 
+class Cancelled(Stop):
+    """A step ended because the step beside it failed: not a cause, and never tried again."""
+
+
+#: The programs a step is running now, and whether the one beside them failed, so a failure can end the other side.
+_RUNNING: list[subprocess.Popen] = []
+_RUNNING_LOCK = threading.Lock()
+_CANCELLED = threading.Event()
+
+
+def end_running_steps() -> None:
+    """Called when one side of `run_beside` failed: every program a step is running is ended (a Windows program with
+    its children, as npm has), and a step that starts after this is not run."""
+    _CANCELLED.set()
+    with _RUNNING_LOCK:
+        children = list(_RUNNING)
+    for child in children:
+        if WINDOWS:
+            quiet_run(["taskkill", "/PID", str(child.pid), "/T", "/F"], timeout=30)
+        else:
+            child.kill()
+
+
+def run_beside(first: Callable[[], None], second: Callable[[], None]) -> None:
+    """Two jobs at once. When one fails the other is ended, and the first failure, the true cause, is raised."""
+    failures: list[BaseException] = []
+    _CANCELLED.clear()
+
+    def work(job: Callable[[], None]) -> None:
+        try:
+            job()
+        except BaseException as problem:  # re-raised below, on the caller's thread
+            with _RUNNING_LOCK:
+                first_failure = not failures
+                failures.append(problem)
+            if first_failure:
+                end_running_steps()
+
+    threads = [threading.Thread(target=work, args=(job,)) for job in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    _CANCELLED.clear()
+    if failures:
+        raise failures[0]
+
+
 def run_step(command: list[str], cwd: Path | None = None, label: str = "", env: dict[str, str] | None = None) -> None:
     """One long program, in this console so its own output shows. Its environment is the shell's without what steers
     Python, pip and Node (`clean_environment`) unless `env` is given. A step that fails says which step and that
-    setup is safe to run again."""
+    setup is safe to run again. One that is ended because the step beside it failed (`run_beside`) raises
+    `Cancelled`."""
     name = label or f"{Path(command[0]).name} {' '.join(command[1:3])}"
+    if _CANCELLED.is_set():
+        raise Cancelled(f"{name} was not started: the step beside it failed")
     try:
-        result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                                env=clean_environment() if env is None else env)
+        child = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                                 env=clean_environment() if env is None else env)
     except OSError as problem:
         raise Stop(f"{name} could not start ({problem.strerror or type(problem).__name__}). {STEP_HINT}") from None
-    if result.returncode != 0:
-        raise Stop(f"{name} failed ({result.returncode}); see above. {STEP_HINT}")
+    with _RUNNING_LOCK:
+        _RUNNING.append(child)
+    try:
+        if _CANCELLED.is_set():
+            end_running_steps()
+        code = child.wait()
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING.remove(child)
+    if _CANCELLED.is_set():
+        raise Cancelled(f"{name} was ended: the step beside it failed")
+    if code != 0:
+        raise Stop(f"{name} failed ({code}); see above. {STEP_HINT}")
 
 
 def link_node_modules() -> None:
@@ -1312,6 +1440,33 @@ def setup(config: Config, dev: bool, page: bool) -> None:
         lock.clear()
 
 
+def package_command(config: Config, *arguments: str) -> list[str]:
+    """`pip install`, quiet, into the app's environment: by uv when it is found (no bytecode is compiled, which is the
+    most of the time saved; the first start compiles what it imports), else by the environment's own pip."""
+    uv = find_program("uv")
+    if uv:
+        return [uv, "pip", "install", "--python", str(config.python), "-q", *arguments]
+    return [str(config.python), "-m", "pip", "install", "-q", "--disable-pip-version-check", *arguments]
+
+
+def install_packages(config: Config, lock: Path) -> None:
+    """The locked packages (every file checked against its hash), the vendored process engine and the `resumebot`
+    command, into the app's environment."""
+    say(f"installing {lock.name} (every file checked against its hash)")
+    run_step(package_command(config, "--require-hashes", "--only-binary=:all:", "--no-deps", "-r", str(lock)),
+             label="installing the app's packages")
+    # The process engine is vendored in this repository (app/packages/process-engine): the environment reads it from
+    # there, so it is never a stale copy and the checkout is not left with build folders.
+    packages = site_packages(config)
+    packages.mkdir(parents=True, exist_ok=True)
+    (packages / "resumebot-process-engine.pth").write_text(str(ENGINE_SRC) + "\n", encoding="utf-8")
+    # The `resumebot` command (pyproject.toml's [project.scripts]), by the same installer: the app is read from this
+    # folder (-e), so after an update the command is the new version; --no-deps, so no package comes from outside the
+    # lock.
+    say("adding the resumebot command to the environment")
+    run_step(package_command(config, "--no-deps", "-e", str(BACKEND)), label="adding the resumebot command")
+
+
 def make_environment(config: Config, dev: bool, page: bool) -> None:
     only_me(config.secrets)
     for name in SECRET_FILES:
@@ -1349,23 +1504,16 @@ def make_environment(config: Config, dev: bool, page: bool) -> None:
         raise Stop(f"the app's Python carries SQLite {detail}, which has the WAL-reset bug "
                    f"(3.51.3 or newer is needed): {SQLITE_REMEDY}", 2)
     lock = BACKEND / ("requirements-dev.lock" if dev else "requirements.lock")
-    say(f"installing {lock.name} (every file checked against its hash)")
-    run_step([str(config.python), "-m", "pip", "install", "-q", "--disable-pip-version-check", "--require-hashes",
-              "--only-binary=:all:", "--no-deps", "-r", str(lock)], label="installing the app's packages")
-    # The process engine is vendored in this repository (app/packages/process-engine): the environment reads it from
-    # there, so it is never a stale copy and the checkout is not left with build folders.
-    packages = site_packages(config)
-    packages.mkdir(parents=True, exist_ok=True)
-    (packages / "resumebot-process-engine.pth").write_text(str(ENGINE_SRC) + "\n", encoding="utf-8")
-    # The `resumebot` command (pyproject.toml's [project.scripts]), by the same pip: the app is read from this folder
-    # (-e), so after an update the command is the new version; --no-deps, so no package comes from outside the lock.
-    say("adding the resumebot command to the environment")
-    run_step([str(config.python), "-m", "pip", "install", "-q", "--disable-pip-version-check", "--no-deps",
-              "-e", str(BACKEND)], label="adding the resumebot command")
-    if page:
-        build_page()
+
+    def packages_then_browser() -> None:
+        install_packages(config, lock)
+        ensure_camoufox_build(config)
+
+    if page:  # the page's build needs Node and not the environment: it runs beside the packages and the browser
+        run_beside(packages_then_browser, build_page)
+    else:
+        packages_then_browser()
     ensure_wireproxy(config)
-    ensure_camoufox_build(config)
     say(f"set up. {next_step(config)}")
 
 
@@ -1451,20 +1599,45 @@ def _camoufox_probe(command: list[str]) -> str | None:
     return lines[-1] if lines else None
 
 
+#: The file in the run folder that says which browser setup ended on: `camoufox`, or `firefox` and, on the next line,
+#: why.
+#: The install's closing summary and `resumebot doctor` read it (setup_cli.PAGE_BROWSER_FILE is the same name).
+PAGE_BROWSER_FILE = "page-browser"
+#: A Camoufox download that fails is tried this many times in all, waiting a little longer between tries.
+CAMOUFOX_FETCH_TRIES = 3
+CAMOUFOX_FETCH_WAITS = (5.0, 15.0)
+
+
+def record_browser(config: Config, browser: str, why: str = "") -> None:
+    """Write which page browser setup ended on. A folder that cannot be written is not worth stopping setup for."""
+    folder = getattr(config, "run", None)
+    if folder is None:
+        return
+    try:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        (Path(folder) / PAGE_BROWSER_FILE).write_text(browser + (f"\n{why}" if why else "") + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def ensure_firefox(config: Config, why: str, run: Callable[..., None] = run_step) -> None:
     """The page browser will use Playwright's own Firefox build, never Chrome: one line says so and why, and the
     environment's Playwright installs its Firefox."""
     say(f"the page browser will use Firefox, not Camoufox: {why}")
     run([str(config.python), "-m", "playwright", "install", "firefox"], label="installing Playwright's Firefox")
+    record_browser(config, "firefox", why)
 
 
 def ensure_camoufox_build(config: Config, probe: Callable[[list[str]], str | None] = _camoufox_probe,
-                          run: Callable[..., None] = run_step) -> None:
+                          run: Callable[..., None] = run_step,
+                          sleep: Callable[[float], None] = time.sleep) -> None:
     """At setup: the pinned Camoufox browser build of this system is fetched when the environment's Camoufox does not
     find it, and the build that is installed must record the pinned archive's SHA-256 in full. Nothing is fetched when
     the right build is there. When there is no pin for this system, the fetch fails, or the installed build is not the
     pinned archive, setup goes on and installs Firefox for the page browser instead. Run the fetch outside the Claude
-    desktop app: its AppData writes are virtualised and the app started through Explorer cannot see them."""
+    desktop app: its AppData writes are virtualised and the app started through Explorer cannot see them. A fetch that
+    fails is tried again (`CAMOUFOX_FETCH_TRIES` in all) before the Firefox fallback, and the browser setup ends on is
+    written to the run folder (`PAGE_BROWSER_FILE`)."""
     system, machine = camoufox_system()
     pinned = CAMOUFOX_SHA256_BY_SYSTEM.get((system, machine))
     if pinned is None:
@@ -1472,18 +1645,31 @@ def ensure_camoufox_build(config: Config, probe: Callable[[list[str]], str | Non
         return
     command = [str(config.python), "-c", _CAMOUFOX_PROBE]
     if probe(command) == pinned:
+        record_browser(config, "camoufox")
         return
     say(f"fetching the Camoufox browser build {CAMOUFOX_BUILD}")
-    try:
-        run([str(config.python), "-m", "camoufox", "fetch", CAMOUFOX_BUILD],
-            label="fetching the Camoufox browser build")
-    except Stop as problem:
-        ensure_firefox(config, f"the Camoufox build could not be fetched ({problem})", run)
-        return
+    for attempt in range(1, CAMOUFOX_FETCH_TRIES + 1):
+        try:
+            run([str(config.python), "-m", "camoufox", "fetch", CAMOUFOX_BUILD],
+                label="fetching the Camoufox browser build")
+            break
+        except Cancelled:
+            raise
+        except Stop as problem:
+            if attempt == CAMOUFOX_FETCH_TRIES:
+                ensure_firefox(config, f"the Camoufox build could not be fetched after {attempt} tries ({problem})",
+                               run)
+                return
+            wait = CAMOUFOX_FETCH_WAITS[min(attempt, len(CAMOUFOX_FETCH_WAITS)) - 1]
+            say(f"the Camoufox download failed ({problem}); trying again in {int(wait)} seconds "
+                f"(try {attempt + 1} of {CAMOUFOX_FETCH_TRIES})")
+            sleep(wait)
     found = probe(command)
     if found != pinned:
         ensure_firefox(config, f"the Camoufox build {CAMOUFOX_BUILD} that is installed records "
                                f"{found or 'no checksum'}, not the pinned {pinned}", run)
+        return
+    record_browser(config, "camoufox")
 
 
 def ensure_wireproxy(config: Config, fetch_bytes: Callable[[str], bytes] = download) -> None:
@@ -1663,6 +1849,7 @@ def supervise(config: Config, hold: bool) -> int:
     rolled = time.monotonic()
     stop_file = config.run / "stop"
     stop_file.unlink(missing_ok=True)
+    clear_ending(config.run)
     wanted = {"stop": False}
 
     def asked(*_: object) -> None:
@@ -1861,18 +2048,21 @@ def start(config: Config, hold: bool, wait: float) -> int:
     if health(config.engine_url):
         raise Stop(f"something already answers at {config.engine_url}: is an engine running without this launcher?", 2)
     log = config.logs / "supervisor.log"
+    clear_ending(config.run)  # the new supervisor clears it too; this one is for the wait below, which starts first
     proc = launch_supervisor(config, hold)
     say(f"starting (supervisor pid {proc.pid}; log {log})")
     began = time.monotonic()
     ours = PidFile(config.run, "supervisor")
 
     def going() -> bool:
-        if proc.poll() is not None:
+        if proc.poll() is not None or keeps_ending(config):
             return False
         return ours.live() is not None or time.monotonic() - began < SUPERVISOR_APPEARS
 
     found_health = wait_for_health(config.app_url, wait, going)
     if not found_health:
+        if (name := keeps_ending(config)) and proc.poll() is None:
+            raise Stop(ending_sentence(config, name))
         if proc.poll() is not None:
             raise Stop(f"it stopped ({proc.returncode}):\n{why_stopped(config, log)}")
         if ours.live() is None:
@@ -1909,6 +2099,7 @@ def stop(config: Config, wait: float = STOP_WAIT) -> int:
         left.clear()
     PidFile(config.run, "supervisor").clear()
     (config.run / "stop").unlink(missing_ok=True)
+    clear_ending(config.run)
     say("stopped")
     return 0
 

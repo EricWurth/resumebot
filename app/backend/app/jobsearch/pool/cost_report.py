@@ -767,15 +767,15 @@ async def report_night(
 ) -> dict | None:
     """Read the night's transcripts, join them to the database, and store the night's row (replacing the one there;
     `store=False` only reads). `final` marks the report as the day's last word (`note_final`). None, storing nothing,
-    when no session started in the window."""
+    when no session started in the window, except the day's last word (`final`) where a row already exists."""
     s = (await profile_store.current(session, owner)).settings
     start, end = window(night)
     sessions = await asyncio.to_thread(read_night, data, start, end, s)
     # the headline is the sessions that began in a ticked hour; the rest are booked to `outside_ticked` (2.58.5)
     outside = [x for x in sessions if not hours.in_ticked(s, hours.DAY, x["start"])]
     sessions = [x for x in sessions if hours.in_ticked(s, hours.DAY, x["start"])]
-    if not sessions and not outside:
-        return None
+    if not sessions and not outside and not (final and await _has_row(session, owner, night)):
+        return None  # a finished day's last word is still a (zero-session) report where the tunnel meter began a row
     timed_out = await asyncio.to_thread(asks_timed_out, data, start, end)
     # the night log's windows (`work/resources.py`): the ticked hours' go to the headline, the rest to outside_ticked
     day = await asyncio.to_thread(
@@ -799,6 +799,11 @@ async def report_night(
     row.computed_at = utc_now()
     await session.flush()
     return report
+
+
+async def _has_row(session: AsyncSession, owner: str, night: date) -> bool:
+    return await session.scalar(
+        select(CostNight.id).where(CostNight.owner == owner, CostNight.night == night)) is not None
 
 
 async def previous_tail(session: AsyncSession, owner: str, night: date, data: Path) -> dict | None:
@@ -857,10 +862,11 @@ def built(row: CostNight | None) -> bool:
     return isinstance(data, dict) and "total" in data and "kinds" in data
 
 
-async def note_night(session: AsyncSession, owner: str, data: Path | None) -> dict | None:
-    """After the day's last ticked block: the newest finished day, worked out once. Nothing when its report is built
-    (a row holding only the tunnel's bytes is not built), when it was looked at and held no session, or when the
-    install keeps no transcripts."""
+async def night_due(session: AsyncSession, owner: str, data: Path | None) -> date | None:
+    """The look of `note_night`, read only (it runs on a reader every few minutes): the newest finished day whose
+    report is still to be built, or None when its report is built (a row holding only the tunnel's bytes is not
+    built), when it was looked at and held no session, when the install keeps no transcripts, or while a Claude
+    session is writing."""
     if data is None or not (data / "claude").is_dir():
         return None
     from app.jobsearch.work import night_backup  # it imports this package's neighbours
@@ -875,6 +881,16 @@ async def note_night(session: AsyncSession, owner: str, data: Path | None) -> di
         return None
     row = (await session.execute(select(CostNight).where(CostNight.owner == owner, CostNight.night == night))).scalar()
     if built(row):
+        return None
+    return night
+
+
+async def note_night(session: AsyncSession, owner: str, data: Path | None) -> dict | None:
+    """After the day's last ticked block: the newest finished day, worked out once. Nothing when its report is built
+    (a row holding only the tunnel's bytes is not built), when it was looked at and held no session, or when the
+    install keeps no transcripts."""
+    night = await night_due(session, owner, data)
+    if night is None or data is None:
         return None
     resources.flush()  # the open window's lines are written now, so the reading below holds this process's latest
     report = await report_night(session, owner, night, data)

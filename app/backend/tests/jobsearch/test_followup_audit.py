@@ -77,8 +77,8 @@ def test_duplicate_groups_follow_a_chain_of_shared_addresses_within_one_employer
         return type("R", (), {"id": uuid.uuid4(), "employer_id": emp, "company": "Co", "url": None, "apply_url": None,
                               "source_url": None, "board_url": None, **kw})
 
-    a, b, c = r(url=SHARED), r(source_url=SHARED + "/", apply_url="https://x.example.test/p/2"), r(
-        apply_url="https://x.example.test/p/2?utm_medium=y")
+    a, b, c = r(url=SHARED), r(source_url=SHARED + "/", apply_url="https://jobs.example.test/posting/1002"), r(
+        apply_url="https://jobs.example.test/posting/1002?utm_medium=y")
     elsewhere = r(url=SHARED, employer_id=other)
     junk = r(url="not a link")
     groups = followup_audit.duplicate_groups([a, b, c, elsewhere, junk])
@@ -131,3 +131,20 @@ def test_two_roles_sharing_a_site_root_are_not_merged():
     assert followup_audit.duplicate_groups([a, b]) == []
     c, d = r(url="https://careers.example.test/jobs/7"), r(apply_url="https://careers.example.test/jobs/7/")
     assert followup_audit.duplicate_groups([c, d]) == [[c.id, d.id]], "a real posting address still groups"
+
+
+def test_two_roles_sharing_a_board_root_with_a_path_are_not_merged():
+    """A job system's board root or a careers home page has a path but opens no one posting: roles holding it are no
+    twins, and a real posting address still groups."""
+    emp = uuid.uuid4()
+
+    def r(**kw):
+        return type("R", (), {"id": uuid.uuid4(), "employer_id": emp, "company": "Co", "url": None, "apply_url": None,
+                              "source_url": None, "board_url": None, **kw})
+
+    a, b = r(url="https://boards.jobsystem.example.test/acme"), r(board_url="https://boards.jobsystem.example.test/acme/")
+    assert followup_audit.duplicate_groups([a, b]) == []
+    c, d = r(url="https://acme.example.test/careers"), r(apply_url="https://acme.example.test/careers/")
+    assert followup_audit.duplicate_groups([c, d]) == []
+    e, f = r(url="https://boards.jobsystem.example.test/acme/jobs/4001"), r(apply_url="https://boards.jobsystem.example.test/acme/jobs/4001/")
+    assert followup_audit.duplicate_groups([e, f]) == [[e.id, f.id]]

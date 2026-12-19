@@ -298,3 +298,23 @@ async def test_a_scheduled_read_skipped_for_the_connection_is_not_that_days_run_
         read = await _read_with_runs(session, *[(utc(7, 1, i, 10), utc(7, 1, i, 10), "skipped") for i in range(1, 4)],
                                      state={"egress": True})
         assert not await missions.due(session, read, utc(7, 3, 0, 10)), "the day's restarts are spent"
+
+
+async def test_a_scheduled_scout_skipped_for_an_open_search_stays_due_however_many_passes_it_waits(js, monkeypatch):
+    """Found in the 2026-12 hunt (B17): the pass skips the scout every five minutes while a search is open, and the
+    fifth skip pushed the oldest out of the restarts' window, so the day's scout was spent. A wait for a search is
+    bounded by the search, not by a count of passes."""
+    monkeypatch.setattr(settings, "timezone", "UTC")
+    async with db.session_factory()() as session:
+        scout = await _scout(session)
+        scout.state = "on"
+        for i in range(5):
+            when = utc(7, 1, 5 * i, 10)
+            session.add(MissionRun(owner=OWNER, mission_id=scout.id, started_by="schedule", started_at=when,
+                                   ended_at=when, outcome="skipped", summary="a search is already running",
+                                   started={"search_running": True}))
+            scout.checked_at = when
+        await session.flush()
+        last = await missions._last_started(session, scout, utc(7, 1, 30, 10))
+        assert last is None or last < utc(7, 0, 0, 10), "the skips are the day's run"
+        assert await missions.due(session, scout, utc(7, 1, 30, 10)), "the scout is due again when the search ends"

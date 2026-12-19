@@ -6,6 +6,7 @@
 import { useId, useState } from "react";
 import type { AgentModels } from "../../api/client";
 import type { ModelPrice, ProfileSettings } from "../../api/types/profile";
+import { numberFrom } from "../../lib/numberText";
 
 type Change = (change: Partial<ProfileSettings>) => Promise<void>;
 
@@ -23,12 +24,6 @@ const PRICE_PARTS: { key: keyof ModelPrice; label: string }[] = [
   { key: "write_1h", label: "cache write (1 hour)" },
   { key: "output", label: "output" },
 ];
-
-/** A number of at least `least` (0 for a price, 0 for a band's score), a fraction allowed unless `whole`, else null. */
-function amountFrom(text: string, least: number, whole: boolean): number | null {
-  const n = Number(text.trim());
-  return text.trim() !== "" && Number.isFinite(n) && n >= least && (!whole || Number.isInteger(n)) ? n : null;
-}
 
 interface AmountProps {
   label: string;
@@ -49,7 +44,7 @@ function Amount({ label, value, least, whole = false, onSave }: AmountProps) {
     setText(String(value));
   }
   const commit = () => {
-    const n = amountFrom(text, least, whole);
+    const n = numberFrom(text, least, whole);
     if (n === null) {
       setProblem(true);
       setText(String(value));
@@ -228,7 +223,7 @@ export function RankingBands({ settings, onChange }: { settings: ProfileSettings
   const meaningId = useId();
   const setBand = (at: number, change: Partial<(typeof bands)[number]>) => onChange({ ranking_bands: bands.map((b, i) => (i === at ? { ...b, ...change } : b)) });
   const add = () => {
-    const n = amountFrom(least, 0, true);
+    const n = numberFrom(least, 0, true);
     if (n === null || !meaning.trim()) {
       setProblem("A band needs a whole score of at least 0 and what it means.");
       return;

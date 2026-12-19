@@ -27,6 +27,7 @@ class SetupLeavesTheCommand(unittest.TestCase):
         found = SimpleNamespace(stdout=f"{purelib}\n", returncode=0)
         with mock.patch.object(stack, "run_step", lambda command, cwd=None, label="", env=None: ran.append(command)), \
                 mock.patch.object(stack, "only_me", lambda path: None), \
+                mock.patch.object(stack, "find_program", lambda name: None), \
                 mock.patch.object(stack, "ensure_camoufox_build", lambda config: None), \
                 mock.patch.object(stack, "taken_ports", lambda config: []), \
                 mock.patch.object(stack, "say", lambda text: None), \

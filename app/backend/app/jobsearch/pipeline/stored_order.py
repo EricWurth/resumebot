@@ -17,10 +17,10 @@ input (a rank, a read, a posting's dates, a role's dates, the profile's four doc
 insert-only so that no writer waits on another. `settle` works the roles named out again, with the roles whose
 `queue_until` has passed, and deletes the lines it handled; it is asked by the engine's look as soon as a line is there
 (`work/queue/loop.py`; a read of the board settles nothing and takes no turn: the owner, 2026-11-10), by the hour's tick
-and at every start (which is also the backfill of the roles a release found with nothing stored). A role another
-transaction holds is left for the next `settle`, never waited for: a read must not queue behind a row lock
-(`db.LOCK_TIMEOUT_MS`). A pass of more than one chunk releases its transaction between chunks, so the roles it has
-written are not held while it works the rest (a long hold would outlast the time a request waits for a lock).
+and at every start (which is also the backfill of the roles a release found with nothing stored). There is no row lock
+(one writer holds the file's turn), so a read never queues behind a role. A pass of more than one chunk releases its
+transaction between chunks, so the turn is not held while it works the rest (a long hold would outlast the time a
+request waits for the write turn).
 **The reads take no turn.** Working a chunk out only reads, and it would be most of the time a
 chunk holds the file's one writer turn; where the session holds nothing yet, the lines, the roles and the profile are
 read in a reader's session (`off_turn.reading`) and only the write of a chunk is a writer's transaction.
@@ -141,20 +141,19 @@ def until(basis: freshness.AgeBasis, posted: freshness.PostedDay, rules: deck.Qu
           now: datetime) -> datetime | None:
     """The next instant after `now` at which time alone changes the number of a role with a score (`deck.points`), or
     None: the end of its first hours (the bonus counts whole days from the posted day, so it ends as the owner's day
-    turns to the day that makes `golden_hours`; a role no day dates counts them from the moment its age is counted from)
-    and the start of its stale days (the owner's day after the `stale_days`th). A rule that adds or takes nothing has
-    no instant."""
+    turns to the day that makes `golden_hours`; only a posted date earns it, 2026-12-12, so a day counted from when the
+    app first saw or found the role, and a role no day dates, has no bonus to end) and the start of its stale days (the
+    owner's day after the `stale_days`th). The bonus fades, so while the first hours last the number changes at every
+    turn of the owner's day. A rule that adds or takes nothing has no instant."""
     found: list[datetime | None] = []
     if posted.day is not None:
-        if rules.golden_bonus != 0 and rules.golden_hours > 0:
-            found.append(_midnight(posted.day, -(-rules.golden_hours // freshness.HOURS_A_DAY)))
+        if rules.golden_bonus != 0 and rules.golden_hours > 0 and posted.has_posted_date:
+            end = _midnight(posted.day, -(-rules.golden_hours // freshness.HOURS_A_DAY))
+            found.append(end)
+            if end is not None and end > now:  # still in its hours: the bonus fades, tomorrow's number is not today's
+                found.append(_midnight(owner_today(now), 1))
         if rules.stale_penalty != 0:
             found.append(_midnight(posted.day, rules.stale_days + 1))
-    elif basis.moment is not None and rules.golden_bonus != 0 and rules.golden_hours > 0:
-        try:
-            found.append(basis.moment + timedelta(hours=rules.golden_hours))
-        except OverflowError:
-            pass
     return min((when for when in found if when is not None and when > now), default=None)
 
 

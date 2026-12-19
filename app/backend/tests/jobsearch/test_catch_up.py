@@ -19,6 +19,7 @@ from app import db
 from app.agents import roster
 from app.jobsearch import cli, stages
 from app.jobsearch.employers import core as employers
+from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.employers import resolve
 from app.jobsearch.fetch import polite
 from app.jobsearch.fetch.polite import Fetcher
@@ -1667,3 +1668,16 @@ async def test_the_sweep_leaves_a_catch_up_whose_process_is_waiting(js):
     async with db.session_factory()() as session:
         assert await catch_up.settle_stuck(session, OWNER) == 0
     assert (await _run()).outcome == "running"
+
+
+async def test_read_ahead_with_no_catch_up_running_asks_nothing_about_sites(js, monkeypatch):
+    """The schedule pass looks every few minutes; with no catch-up running it has nothing to read ahead, so it makes
+    no statement about the job-board hosts (it used to read them first, for nothing)."""
+
+    async def asked(*args, **kwargs):
+        raise AssertionError("the hosts of the job boards were read with no catch-up running")
+
+    monkeypatch.setattr(employer_posting, "job_board_hosts", asked)
+    async with db.session_factory()() as session:
+        assert await catch_up.read_ahead(session, OWNER) == {}
+

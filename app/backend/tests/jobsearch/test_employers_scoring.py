@@ -17,6 +17,7 @@ from app.jobsearch.fit import scoring
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import Employer, Opportunity, SearchRun
 from app.jobsearch.profile import schema as p
+from app.jobsearch.research import employer as employer_research
 from tests.builders import score_like_research
 from tests.support import OWNER, PROFILE, load_profile, reported
 
@@ -472,3 +473,36 @@ def test_a_first_match_on_layoff_count_decides_top_down():
         b = scoring.compute({"asks": []}, prof, {"layoffs_in_2_years": n})
         got = next(r for r in b["asks"] if r["id"] == "layoffs")
         assert (got["level"], got["earned"]) == (level, earned), n
+
+
+async def test_research_of_one_employer_marks_another_whose_new_role_is_in_the_owners_town(js):
+    """Research is what refreshes the local flags between starts (the Employers page's Local view, the gates' facts):
+    a role linked since to another employer is seen by the next research of any employer."""
+    where = {"remote": {"on": True}, "hybrid": {"on": True, "locations": ["Oakfield, OH"]},
+             "in_person": {"on": True, "locations": ["Oakfield, OH"]}}
+
+    def role(company: str, title: str, place: str) -> Opportunity:
+        slug = f"{company} {title}".lower().replace(" ", "-")
+        return Opportunity(owner=OWNER, slug=slug, company=company, title=title, fit=3, origin="tracker",
+                           match_key=slug, status="second_impression", found=date.today(), location=place)
+
+    async with db.session_factory()() as session:
+        await load_profile(session, OWNER, gates={**PROFILE["gates"], "location": where})
+        session.add_all([role("Aco", "Lead", "Denver, CO"), role("Bco", "Lead", "Denver, CO")])
+        await session.flush()
+        await employers.settle(session, OWNER)
+        await session.commit()
+        named = {e.name: e for e in (await session.scalars(select(Employer))).all()}
+        assert (named["Aco"].local, named["Bco"].local) == (False, False)
+        session.add(role("Bco", "Manager", "Oakfield, OH"))
+        await session.flush()
+        await employers.link_roles(session, OWNER)
+        await session.commit()
+        asked = str(named["Aco"].id)
+        await employer_research.action_settle(session, None, {
+            "employer": asked, "board": {"found": None},
+            "pairs": {"employer": asked, "merged": [], "splits": [], "problems": []}})
+        await session.commit()
+        for employer in named.values():
+            await session.refresh(employer)
+        assert (named["Aco"].local, named["Bco"].local) == (False, True)

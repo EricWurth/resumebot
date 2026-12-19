@@ -7,7 +7,7 @@ What the owner set by hand is never changed. A gated employer is never asked abo
 tenant, id, slug or host on the job system, never the system's root host (`ats.own`), and never one that two employers
 hold, which the one whose name it carries keeps and the other looks for again (`from_links`). A board the open feeds
 guessed from the name (`probe`, before 2.54.2; its rows remain) is no word of the employer's, and gives way to the
-board its links name, unless it is known to be real (`_guesses_that_stand`)."""
+board its links name, unless it is known to be real (`_stand_among`)."""
 
 import asyncio
 import logging
@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
@@ -43,7 +43,7 @@ from app.jobsearch.models import Employer, JobPosting, Opportunity
 from app.jobsearch.postings.coop import Cooperate
 from app.jobsearch.states import FetchKind
 from app.jobsearch.work import functions
-from app.sites import registry, where
+from app.sites import avoid, registry, where
 from app.timeutil import owner_today
 
 log = logging.getLogger(__name__)
@@ -336,16 +336,11 @@ async def _held_postings(session: AsyncSession, owner: str, employers: Iterable[
         .distinct())).all())
 
 
-async def _guesses_that_stand(session: AsyncSession, owner: str, guesses: list[Employer]) -> set[uuid.UUID]:
+def _stand_among(held: set[uuid.UUID], guesses: list[Employer]) -> set[uuid.UUID]:
     """Of the employers holding a board the open feeds guessed, the ones whose guess stands against what their links
-    say: it has held a posting (`_held_postings`), or its system is not one that keeps empty accounts
+    say: it has held a posting (`held`, already read), or its system is not one that keeps empty accounts
     (`_empty_accounts`) and no read of it has found it empty. A guess not read yet is real, as its feed answered only
     for a board that exists: the employer's site was never switched on."""
-    return _stand_among(await _held_postings(session, owner, guesses), guesses)
-
-
-def _stand_among(held: set[uuid.UUID], guesses: list[Employer]) -> set[uuid.UUID]:
-    """`_guesses_that_stand`, from the employers that held a posting already read."""
     empty = _empty_accounts()
     return {e.id for e in guesses if e.id in held or (e.ats not in empty and e.fetch_ok is not True)}
 
@@ -392,9 +387,9 @@ async def from_links(session: AsyncSession, owner: str) -> dict:
     the one whose name it carries, keeps it (`losers`), the other is denied it, or has it taken if it held it, and with
     nobody's name on it neither has it and both look again. A careers page that is the app's own copy of a board is not
     a link to it (`_circular`). A board the open feeds guessed (`probe`) is replaced by the one the links name unless it
-    stands (`_guesses_that_stand`), and the site the app made for the employer is aimed at the new board
+    stands (`_stand_among`), and the site the app made for the employer is aimed at the new board
     (`where.reaim_sites`). A record another transaction has merged away or holds is left for the next pass
-    (`flush_changes`). Returns how many employers each system now has, and how many are still unknown."""
+    (`flush_changes`). Returns how many employers were found and how many cleared."""
     # The roles' links are read in a reader's session (no writer's turn) and parsed in slices, before the employers are
     # loaded in `session`: the parse of thousands of addresses is no part of a writer's turn.
     # The held-postings join (`_held_postings`) is read there too, for every employer holding a guess: a superset of
@@ -457,7 +452,7 @@ async def from_links(session: AsyncSession, owner: str) -> dict:
         learn_careers_url_from_board(e)
     left = set(await flush_changes(session, employers))
     await where.reaim_sites(session, owner, [(e, guess) for e, guess in let_go if e.id not in left])
-    return {"found": len(set(found) - left), "cleared": len(set(cleared) - left), **await coverage(session, owner)}
+    return {"found": len(set(found) - left), "cleared": len(set(cleared) - left)}
 
 
 # --- reading careers pages ------------------------------------------------------------------------------------------
@@ -504,7 +499,8 @@ async def from_pages(session: AsyncSession, owner: str, fetch: Fetcher, limit: i
     the employers whose site the owner switched on."""
     rows = (await session.scalars(select(Employer).where(
         Employer.owner == owner, Employer.ats.is_(None), Employer.gated.is_(False),
-        Employer.careers_url.is_not(None)).order_by(Employer.name).execution_options(populate_existing=True))).all()
+        Employer.careers_url.is_not(None), *_in(only)).order_by(Employer.name)
+        .execution_options(populate_existing=True))).all()
     # a host of a job system read only in the page browser is sent nothing plain (the owner, 2026-11-30; 2.58.5): its
     # employers' pages are the browser look's
     rows = [e for e in rows if not robots_kept.page_only(_site_domain(e.careers_url))]
@@ -578,6 +574,12 @@ def _stamp_try(employer: Employer) -> None:
     employer.sources = {**(employer.sources or {}), TRIED: {"at": datetime.now(UTC).isoformat()}}
 
 
+def _in(only: Collection | dict | None) -> list:
+    """The SQL terms that limit a query to the employers of `only` (ids); none when it is not given. The Python filters
+    that follow stay as they were."""
+    return [] if only is None else [Employer.id.in_(list(only))]
+
+
 def _pick(employers: Iterable[Employer], only: Collection | dict | None, limit: int | None,
           *, skip_stopped: bool = False) -> list[Employer]:
     """The employers a night's read takes, `limit` of them: those of `only` when it is given (a dict of employer id to
@@ -617,7 +619,7 @@ async def complete_boards(session: AsyncSession, owner: str, fetch: Fetcher, lim
     from app.jobsearch.postings import person_read  # it reads the gates, which read this module
 
     rows = _pick([e for e in (await session.scalars(select(Employer).where(
-        Employer.owner == owner, Employer.ats.is_not(None), Employer.gated.is_(False)
+        Employer.owner == owner, Employer.ats.is_not(None), Employer.gated.is_(False), *_in(only)
     ).execution_options(populate_existing=True))).all()
         if e.ats in adapters.ADAPTERS and not ats.complete(e.ats, e.board) and _settable(e)
         and not person_read.is_marked(e)], only, limit)
@@ -658,37 +660,8 @@ async def complete_boards(session: AsyncSession, owner: str, fetch: Fetcher, lim
     return {"partial": len(rows), "completed": len(completed - set(left))}
 
 
-# --- asking the open feeds ------------------------------------------------------------------------------------------
-
-
 def _site_domain(url: str | None) -> str:
-    host = (urlsplit(url or "").hostname or "").lower().rstrip(".")
-    return host.removeprefix("www.")
-
-
-def _names_employer(posting: dict, employer: Employer) -> bool:
-    """Whether a posting names the employer (its name or an alias, as a whole word in the posting's own words) or links
-    to the employer's own website domain (its address or its apply address)."""
-    domain = _site_domain(employer.website)
-    for link in (posting.get("url"), posting.get("apply_url")):
-        host = _site_domain(link)
-        if domain and host and (host == domain or host.endswith("." + domain)):
-            return True
-    said = " ".join(str(posting.get(k) or "") for k in ("title", "text", "department", "location"))
-    said = said.lower()
-    names = {n.strip().lower() for n in (employer.name, *(employer.aliases or [])) if n and len(n.strip()) >= 3}
-    return any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", said) for n in names)
-
-
-async def _holds_a_posting_of(fetch: Fetcher, system: adapters.Adapter, board: dict, employer: Employer) -> bool:
-    """A board whose feed never names the employer is taken only when it lists a posting, and one of its postings names
-    the employer or links to its own website (`_names_employer`): a board of that name with no posting says nothing, and
-    one of another company's says it is another's."""
-    try:
-        listing = await system.read(fetch, board)
-    except (adapters.AdapterError, Refused, httpx.HTTPError):
-        return False
-    return any(_names_employer(p, employer) for p in listing.postings)
+    return avoid.host_of(url) or ""
 
 
 #: The mark in an employer's `sources` of the search for its job-system board: `{at, outcome}`. An employer is searched
@@ -748,11 +721,10 @@ async def find_by_search(session: AsyncSession, owner: str, limit: int | None = 
     from app.jobsearch.fetch import engine_search
     from app.jobsearch.postings import person_read  # it reads the gates, which read this module
     from app.jobsearch.profile import store as profile_store
-    from app.sites import avoid
 
     rows = (await session.scalars(select(Employer).where(
-        Employer.owner == owner, Employer.ats.is_(None), Employer.gated.is_(False)).order_by(Employer.name)
-        .execution_options(populate_existing=True))).all()
+        Employer.owner == owner, Employer.ats.is_(None), Employer.gated.is_(False), *_in(only))
+        .order_by(Employer.name).execution_options(populate_existing=True))).all()
     rows = [e for e in rows if _settable(e) and (only is None or e.id in only) and not awaiting_look(e)
             and not person_read.is_marked(e) and not _searched_lately(e)]  # a board read like a person is never asked
     rows = rows[:limit] if limit else rows
@@ -760,7 +732,7 @@ async def find_by_search(session: AsyncSession, owner: str, limit: int | None = 
     skipped: list = []
     address = (await profile_store.current(session, owner)).settings.search_engine_url
     if not rows or not (address or "").strip():
-        return {"asked": 0, "found": {}, "skipped": skipped, **await coverage(session, owner)}
+        return {"asked": 0, "found": {}, "skipped": skipped}
     hosts = await follow.job_board_hosts(session, owner)
     avoided = await avoid.hosts(session, owner)
     asked = 0
@@ -785,7 +757,7 @@ async def find_by_search(session: AsyncSession, owner: str, limit: int | None = 
         if await flush_changes(session, [employer]) and outcome == FOUND and isinstance(what, tuple):
             found[what[0]] -= 1  # merged away while the engine was asked
         await db.release_if_free(session)  # this employer's outcome is stored now, not with the next one's
-    return {"asked": asked, "found": +found, "skipped": skipped, **await coverage(session, owner)}
+    return {"asked": asked, "found": +found, "skipped": skipped}
 
 
 # --- looking at the employer's own page -------------------------------------------------------------------------------
@@ -923,9 +895,7 @@ async def _page_of(url: str) -> tuple[str, list[str], str | None, str, int]:
         if step[0] == "asking the page browser for a tab":
             raise bc.BrowserUnavailable(held) from None  # no tab came: the browser is what is stuck
         raise PageLetGo(held) from None  # a tab was held: this one page hung, the browser is there
-    status = went.status
-    if went.check == camoufox.CLEARED and status in (401, 403, 429):
-        status = 0  # a check that cleared by itself is no refusal (CLAUDE.md, 2026-11-20; 2.58.5)
+    status = went.settled_status  # a check that cleared by itself is no refusal (CLAUDE.md, 2026-11-20; 2.58.5)
     if status in (401, 403, 429):
         return went.url or url, [], f"answered {status}", "", status
     return went.url or url, [a.url for a in went.answers], None, str(html or ""), status
@@ -984,7 +954,7 @@ async def _page_gap(session: AsyncSession, owner: str, url: str) -> float:
 async def _wanting_look(session: AsyncSession, owner: str, only: Collection[uuid.UUID] | None = None) -> list[Employer]:
     """The employers whose careers page wants a look (`_wants_look`), by name; `only` limits them to those."""
     rows = (await session.scalars(select(Employer).where(
-        Employer.owner == owner, Employer.gated.is_(False), Employer.careers_url.is_not(None))
+        Employer.owner == owner, Employer.gated.is_(False), Employer.careers_url.is_not(None), *_in(only))
         .order_by(Employer.name).execution_options(populate_existing=True))).all()
     rows = [e for e in rows if only is None or e.id in only]
     held_posting = await _held_postings(session, owner, [e for e in rows if e.ats_found_by == "probe"])
@@ -1196,20 +1166,3 @@ async def look(session: AsyncSession, owner: str, limit: int | None = None, only
     reported = list(dict.fromkeys(e.id for e in [*rows, *(wanting[:limit] if limit else [])]))
     skipped = [i for i in reported if i not in settled]
     return {**out, "found": dict(found), **({"skipped": skipped} if skipped else {})}
-
-
-async def coverage(session: AsyncSession, owner: str) -> dict:
-    """How many employers are on each system, and how many of them the app can read by feed, by pages, or not yet."""
-    grouped = (await session.execute(select(Employer.ats, func.count()).where(Employer.owner == owner).group_by(
-        Employer.ats).order_by(func.min(literal_column(f"{Employer.__tablename__}.rowid"))))).all()
-    by: Counter = Counter()
-    for k, n in grouped:  # '' and NULL are both "unknown"; first appearance is kept for ties
-        by[k or "unknown"] += n
-    total = sum(by.values())
-    systems = [{"ats": k, "label": ats.label(None if k == "unknown" else k), "how": ats.how(k), "employers": n}
-               for k, n in by.most_common()]
-    how = Counter()
-    for s in systems:
-        how[s["how"]] += s["employers"]
-    return {"employers": total, "systems": systems,
-            "by_how": {k: how.get(k, 0) for k in ("feed", "pages", "hard", "unknown")}}

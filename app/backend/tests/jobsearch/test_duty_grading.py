@@ -127,19 +127,25 @@ NO_REQUIREMENTS = WITH_DUTIES.replace(
     "Requirements\n- Five years of programs experience\n- A bachelor's degree\n\n", "")
 
 
-async def test_an_analysis_that_grades_none_of_the_duty_bullets_is_refused_with_the_reason(js):
+async def test_an_analysis_that_grades_none_of_the_duty_bullets_is_asked_again_once_with_the_numbers(js):
+    # Edited (accuracy plan go, 2026-12-12; docs/PRD.md 26.12). Old: refused with "none is graded" until the third
+    # try. New: the duties are numbered, the unanswered ones are named, and the ask is made once.
     role_id = await _waiting(WITH_DUTIES)
     reply = await submit_findings(findings(role_id, required=REQUIRED))
     assert reply["taken"] is False and reply["tries_left"] == 2
-    assert ("responsibilities: the posting lists 2 duty bullets under 'Responsibilities' (the first is 'Draft the "
-            "quarterly plan with each team') and none is graded") in reply["reason"]
+    assert ("responsibilities: duty 1 ('Draft the quarterly plan with each team'); duty 2 (\"Keep the plan's budget "
+            "current\") not answered") in reply["reason"]
     assert (await _role(role_id)).analysis_state == analysis.WAITING
 
 
-async def test_grading_one_duty_bullet_is_enough_to_take_the_analysis(js):
+async def test_grading_one_duty_bullet_by_its_number_is_taken_after_the_one_ask(js):
+    # Edited (same ruling). Old: one graded duty, sent with its words, was enough. New: a duty is answered by its
+    # number, the one left out is asked for once, and the analysis is then taken with the count stored.
     role_id = await _waiting(WITH_DUTIES)
-    sent = [_duty("Responsibilities", "Draft the quarterly plan with each team")]
+    sent = [{"line": 1, "class": "U"}]
+    assert (await submit_findings(findings(role_id, required=REQUIRED, responsibilities=sent)))["taken"] is False
     assert (await submit_findings(findings(role_id, required=REQUIRED, responsibilities=sent)))["taken"] is True
+    assert (await _role(role_id)).analysis["duties_not_graded"] == 1
 
 
 async def test_duties_written_as_prose_need_no_graded_item(js):

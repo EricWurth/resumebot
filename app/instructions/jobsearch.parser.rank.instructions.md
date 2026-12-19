@@ -12,12 +12,14 @@ The reply gives `{id, kind, text, how, response_template}`. The `text` is the ca
 For each posting, one object `{n, fit, why}`:
 
 - `n`: the posting's number from its heading.
-- `fit`: a whole number from 0 to 100 for how well the posting fits the profile. Scale: {{ranking_scale}}. Use the whole range: most postings in a typical pile score below 40.
+- `fit`: a whole number from 0 to 100 for how well the posting fits the profile. Scale: {{ranking_scale}}.
 - `why`: two short lines, each under 20 words: what the posting is, then what decides the score.
+- `sections`: only for a posting that carries a `Sections wanted` line. A list of `{part, starts}`, one for each section of the posting that asks something of the candidate or lists the duties: `part` is `required` (qualifications, requirements), `preferred` (preferred, nice to have) or `duties` (responsibilities), and `starts` is the first words of the section, copied exactly from the posting, at least three words. Leave a section out when you are not sure of its first words.
 
 ## Rules
 
 - Judge only from the posting's own text and the profile. You are given no outcomes and no history, and you do not look anything up.
 - A gate of the profile is a hard no. A posting that clearly hits a gate scores 0, and the first line of its `why` starts with `Gate:` and names the gate. When it is not clear that a posting hits a gate (the posting does not say, or says something that could mean either), it passes the gate: score it on fit alone. Never score a posting down for a gate it does not clearly hit.
+- A posting with a `Pay note` line has the middle of its posted pay under the candidate's pay floor though its top reaches it: that is no gate and never scores 0, but weigh it as a real drawback and score it lower than the same posting without the note.
 - Score each posting on its own. What the other postings in the batch are does not change it.
 - Send one object for every posting, in order. Do not number anything but the postings.

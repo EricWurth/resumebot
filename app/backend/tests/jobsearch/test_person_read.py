@@ -60,6 +60,9 @@ class World:
         self.body = BODY
         self.known: set[str] = set()
         self.password = False  # the page shows a password field
+        self.box = True  # the search box ever draws on the board's page
+        self.box_late = 0  # the waits for the box that come back empty before it draws
+        self.waits_for_box = 0
 
     def rows(self) -> list[tuple]:
         return self.results.get(self.typed, [])
@@ -135,6 +138,10 @@ class FakeTab:
 
     async def wait_for(self, selector: str) -> bool:
         w = self.world
+        if selector == "input#q" and w.state == "board":
+            w.waits_for_box += 1
+            if not w.box or w.box_late >= w.waits_for_box:
+                return False
         return {"input#q": w.state in ("board", "results"), "a.job": w.state == "results" and bool(w.rows()),
                 "div#desc": w.state == "posting"}.get(selector, False)
 
@@ -147,6 +154,8 @@ class FakeTab:
                     for t, h, p, i in w.rows()]
         if name == "password":
             return {"password": w.password}
+        if name == "look":
+            return {"url": BASE, "title": "Careers", "text": w.body.strip()[:200]}
         if name == "text":
             return {"text": ("Count 12 results" if args[0] == "#count" else w.body)}
         raise AssertionError(f"the visit ran a script it should not: {name}")
@@ -248,6 +257,45 @@ async def test_a_marked_board_is_read_by_search_and_click_and_its_postings_are_s
     assert not texts["R3"], "a row the title screen stopped is stored all the same, with no text and no tab"
     assert employer.fetch_ok and "read like a person: 1 searches, 2 postings opened" in employer.fetch_note
     assert world.sleeps and max(world.sleeps) >= 60, "a person's gap follows the board"
+
+
+async def test_a_search_box_that_draws_after_the_first_wait_is_typed_in_and_the_board_read(js, monkeypatch, world):
+    """12-12: 37 of 51 boards failed as a changed shape after one 12-second wait for a box a loaded browser drew late.
+    Old: the first empty wait raised. New: the box is waited for again, and the board is read."""
+    adapter = Adapter()
+    monkeypatch.setattr(adapters, "ADAPTERS", {EXAMPLE_SYSTEM: adapter})
+    world.box_late = 1
+    await _target("Director of Programs")
+    async with db.session_factory()() as session:
+        await _marked(session, adapter)
+        done = await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
+    assert (done["failed"], done["new"]) == (0, 3) and "type Director of Programs" in world.events
+
+
+async def test_a_box_that_never_draws_on_a_page_with_no_text_is_a_page_not_loaded_and_holds_nothing(
+        js, monkeypatch, world):
+    """Old: kind=shape, and the board's turn held through the 60 to 120 second gap. New (the owner, 2026-12-08: a page
+    that cannot be loaded counts like a site that is down): not begun, no failure, no gap, nothing typed."""
+    adapter = Adapter()
+    monkeypatch.setattr(adapters, "ADAPTERS", {EXAMPLE_SYSTEM: adapter})
+    world.box, world.body = False, ""
+    await _target("Director of Programs")
+    async with db.session_factory()() as session:
+        await _marked(session, adapter)
+        done = await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
+    assert done["failed"] == 0 and done["new"] == 0
+    assert world.events == [f"load {BASE}"] and not world.sleeps
+
+
+async def test_a_box_missing_on_a_page_that_drew_other_content_is_still_a_changed_shape(js, monkeypatch, world):
+    adapter = Adapter()
+    monkeypatch.setattr(adapters, "ADAPTERS", {EXAMPLE_SYSTEM: adapter})
+    world.box = False
+    await _target("Director of Programs")
+    async with db.session_factory()() as session:
+        await _marked(session, adapter)
+        done = await postings.refresh(session, OWNER, _fetch(), now=NIGHT)
+    assert done["failed"] == 1 and world.events == [f"load {BASE}"]
 
 
 async def test_an_unmarked_board_is_read_through_its_feed_as_ever(js, monkeypatch, world):

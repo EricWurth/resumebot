@@ -41,6 +41,9 @@ export const STAGES: Stage[] = [
 /** The statuses that end a role are one stage, Ended; every other status is its own stage. */
 const OF_STATUS: Record<string, StageKey> = { rejected: "ended", gone_quiet: "ended", withdrew: "ended" };
 
+/** The statuses the board shows as one lane, Closed (and the lists that mark a role closed): the page's one list of them. */
+export const CLOSED_STATUSES: ReadonlySet<string> = new Set(["gated_out", "rejected", "gone_quiet", "withdrew"]);
+
 /** The stage a status or a board column key belongs to, or null for a word this page doesn't know. */
 export function stageOf(word: string | null | undefined): StageKey | null {
   if (!word) return null;

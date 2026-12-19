@@ -50,6 +50,6 @@ async def scroll(tools: Any, sid: str, rng: random.Random | None = None,
             made += 1
             if number < len(steps) - 1:
                 await sleep(pause)
-    except Exception as exc:  # the page is read all the same
+    except Exception as exc:  # the page is read all the same (a call that hung shows again at the next page call)
         log.info("a posting's page could not be scrolled (%s): it is read as it is", exc)
     return made

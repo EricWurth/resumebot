@@ -199,3 +199,30 @@ async def test_a_batch_that_fails_midway_still_asks_the_refresh_of_the_merges_it
     assert (await _get("Hooli")) is None or (await _get("Hooli")).name == "Initech"
     assert [name for name, _ in asked] == ["employer.refresh"]
     assert asked[0][1]["employer_ids"] == [ids["b"]]
+
+
+async def test_the_plan_refuses_an_edit_on_an_employer_an_earlier_merge_removes(js):
+    await _world()
+    got = await _do([{"op": "merge", "employer": "Hooli", "to": "Initech", "why": "the same company"},
+                     {"op": "set", "employer": "Hooli", "careers_url": "https://careers.hooli.example.test/jobs",
+                      "why": "its own"}], dry=True)
+    assert "Hooli" in got["result"]["would_be_refused"] and got["result"]["changed"] is False
+    got = await _do([{"op": "merge", "employer": "Hooli", "to": "Initech", "why": "the same company"},
+                     {"op": "set", "employer": "Hooli", "careers_url": "https://careers.hooli.example.test/jobs",
+                      "why": "its own"}])
+    assert got["ok"] is False
+    assert await _get("Hooli") is not None
+    async with db.session_factory()() as session:
+        assert (await session.scalars(
+            select(Employer).where(Employer.owner == OWNER, Employer.name == "Hooli"))).first() is not None
+
+
+async def test_the_plan_refuses_two_renames_to_one_name(js):
+    await _world()
+    got = await _do([{"op": "rename", "employer": "Fabrikam", "to": "Acme", "why": "x"},
+                     {"op": "rename", "employer": "Hooli", "to": "Acme", "why": "x"}], dry=True)
+    assert "Acme" in got["result"]["would_be_refused"] and got["result"]["changed"] is False
+    got = await _do([{"op": "rename", "employer": "Fabrikam", "to": "Acme", "why": "x"},
+                     {"op": "rename", "employer": "Hooli", "to": "Acme", "why": "x"}])
+    assert got["ok"] is False
+    assert (await _get("Fabrikam")).name == "Fabrikam"

@@ -178,7 +178,8 @@ class CheckBackendTests(unittest.TestCase):
         self.assertEqual(pyright[4], "py")
         self.assertEqual(pytest_app[pytest_app.index("-n") + 1], str(dev.worker_count()))
         self.assertEqual(pytest_app[pytest_app.index("--dist") + 1], "worksteal", "no worker waits out another's block")
-        self.assertIn("--durations=15", pytest_app)
+        self.assertIn("--durations=40", pytest_app)
+        self.assertIn("--durations-min=5", pytest_app)
         self.assertNotIn("-n", pytest_engine)
         for command in (pytest_app, pytest_engine):
             self.assertEqual(command.count("-p"), 1, "only the cache provider is switched off: no test is left out")
@@ -978,56 +979,6 @@ class ShotsTests(unittest.TestCase):
 # --- the command line and the files around it ---------------------------------------------------------------------
 
 
-class CopierRunTests(unittest.TestCase):
-    """The copier's tests need a Postgres server: `check` leaves them out by name, `check --copier` is their run."""
-
-    def test_check_leaves_the_copier_tests_out_by_name_and_runs_everything_else(self):
-        _, calls = CheckBackendTests().run_backend({})
-        pytest_app = calls[2][0]
-        self.assertEqual(
-            dev.COPIER_TESTS, ("tests/migrate/test_copy_from_postgres.py", "tests/migrate/test_drop_noise.py"))
-        self.assertEqual(
-            [a for a in pytest_app if a.startswith("--ignore")], [f"--ignore={path}" for path in dev.COPIER_TESTS],
-            "only the copier's modules are left out")
-
-    def test_the_copier_run_names_only_its_modules_and_needs_a_postgres_url(self):
-        calls = []
-
-        def fake_run(cmd, *, cwd=None, env=None, quiet=False):
-            calls.append((list(map(str, cmd)), cwd))
-            return 0
-
-        tree = dev.Tree(Path("repo"))
-        with mock.patch.object(dev, "run", fake_run), mock.patch.object(dev, "app_python", lambda t: Path("py")), \
-                quiet():
-            code = dev.check_copier(tree, {"DATABASE_URL": "postgresql+asyncpg://u:p@127.0.0.1:5999/x"})
-        self.assertEqual(code, 0)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(tuple(calls[0][0][-len(dev.COPIER_TESTS):]), dev.COPIER_TESTS)
-        self.assertNotIn("-n", calls[0][0])
-        self.assertEqual(calls[0][1], tree.backend)
-
-    def test_without_a_postgres_url_it_fails_loudly_and_starts_nothing(self):
-        for environ in ({}, {"DATABASE_URL": ""}, {"DATABASE_URL": "sqlite+aiosqlite:///x.db"}):
-            with self.subTest(environ), mock.patch.object(dev, "run") as ran, \
-                    mock.patch.object(dev.subprocess, "Popen") as popen:
-                with self.assertRaisesRegex(dev.Stop, "needs DATABASE_URL to name a running Postgres"):
-                    dev.check_copier(dev.Tree(Path("repo")), environ)
-                ran.assert_not_called()
-                popen.assert_not_called()
-
-    def test_the_command_line_exits_non_zero_with_a_plain_message_and_takes_no_other_options(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("DATABASE_URL", None)
-            with quiet() as (out, err):
-                self.assertEqual(dev.main(["check", "--copier"]), 1)
-            self.assertIn("DATABASE_URL", err.getvalue())
-        with quiet() as (out, err):
-            self.assertEqual(dev.main(["check", "--copier", "--backend"]), 1)
-        self.assertIn("alone", err.getvalue())
-        self.assertTrue(dev.parser().parse_args(["check", "--copier"]).copier)
-
-
 class CommandLineTests(unittest.TestCase):
     def test_every_command_the_flow_promises_exists(self):
         top = dev.parser()
@@ -1116,6 +1067,43 @@ class SidesRunAtOnceTests(unittest.TestCase):
         self.assertEqual(seen.getvalue().splitlines(), ["[side] one", "[side] two"])
 
 
+class LowPriorityTests(unittest.TestCase):
+    """The whole check shares this PC with the live app, so it runs below everything else, workers included."""
+
+    # The command the check runs: it prints its own priority (Windows' priority class, else its nice value).
+    LEVEL = (
+        "import os\n"
+        "if os.name == 'nt':\n"
+        "    import ctypes\n"
+        "    from ctypes import wintypes\n"
+        "    k = ctypes.WinDLL('kernel32')\n"
+        "    k.GetCurrentProcess.restype = wintypes.HANDLE\n"
+        "    k.GetPriorityClass.argtypes = [wintypes.HANDLE]\n"
+        "    print(hex(k.GetPriorityClass(k.GetCurrentProcess())))\n"
+        "else:\n"
+        "    print(os.nice(0))\n"
+    )
+    # Run in a process of its own, so the test process keeps its priority.
+    PROBE = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import dev\n"
+        "dev.lower_priority()\n"
+        "sys.exit(dev.run([sys.executable, '-c', sys.argv[2]]))\n"
+    )
+
+    def test_a_command_the_check_runs_starts_at_the_lowest_priority(self):
+        # Started at the normal class whatever the class of the shell that runs this test.
+        flags = {"creationflags": getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0)}
+        done = subprocess.run(
+            [sys.executable, "-c", self.PROBE, str(HERE), self.LEVEL],
+            capture_output=True, text=True, timeout=60, **flags,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        expected = "0x40" if os.name == "nt" else "19"  # IDLE_PRIORITY_CLASS; the highest nice value
+        self.assertEqual(done.stdout.split()[-1], expected)
+
+
 class RepositoryFileTests(unittest.TestCase):
     def test_the_workflow_runs_the_check_on_windows_and_no_longer_the_container_gate(self):
         text = (REPO / ".github" / "workflows" / "app.yml").read_text(encoding="utf-8")
@@ -1123,7 +1111,13 @@ class RepositoryFileTests(unittest.TestCase):
         for dearer in ("macos-latest",):
             self.assertNotIn(dearer, text)  # macOS costs ten times a Linux minute
         self.assertIn("app/scripts/dev.py check", text)
-        self.assertIn("scripts/check_migrations.py", text)
+        self.assertNotIn("check_migrations", text, "dev.py check already runs it: one home per check")
+
+    def test_the_guard_tests_are_real_files(self):
+        backend = REPO / "app" / "backend"
+        self.assertTrue(dev.GUARD_TESTS)
+        for path in dev.GUARD_TESTS:
+            self.assertTrue((backend / path).is_file(), path)
 
     def test_the_scripts_name_no_ones_machine(self):
         for name in ("dev.py", "test_dev.py"):

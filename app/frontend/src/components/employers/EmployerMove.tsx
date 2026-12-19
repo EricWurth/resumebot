@@ -5,20 +5,19 @@
 import { useEffect, useState } from "react";
 import { errorMessage } from "../../api/client";
 import type { Employer, EmployerMergePreview, EmployerSplitPreview } from "../../api/types/employers";
+import { plural } from "../../lib/text";
 import { FIND_MS, useEmployersStore } from "../../state/employersStore";
-
-const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** What a merge will do, in the owner's words (the server counted it: nothing has changed yet). */
 export function mergeWords(p: EmployerMergePreview): string {
   const parts = [
-    `${p.away.name} goes into ${p.keep.name}: ${count(p.roles, "role")}, ${count(p.postings, "posting")} and ${count(p.sites, "site")} move over.`,
+    `${p.away.name} goes into ${p.keep.name}: ${plural(p.roles, "role")}, ${plural(p.postings, "posting")} and ${plural(p.sites, "site")} move over.`,
     `It is called ${p.name}${p.names.length ? `, and also ${p.names.join("; ")}` : ""}.`,
   ];
-  if (p.folded) parts.push(`${count(p.folded, "posting")} read under both ${p.folded === 1 ? "is" : "are"} counted once.`);
+  if (p.folded) parts.push(`${plural(p.folded, "posting")} read under both ${p.folded === 1 ? "is" : "are"} counted once.`);
   if (p.hard_pass) {
     parts.push(
-      `A hard pass holds on the one employer left${p.to_gated_out ? `: ${count(p.to_gated_out, "role")} not yet applied to will go to Gated out` : ""}.`,
+      `A hard pass holds on the one employer left${p.to_gated_out ? `: ${plural(p.to_gated_out, "role")} not yet applied to will go to Gated out` : ""}.`,
     );
   }
   return parts.join(" ");
@@ -27,7 +26,7 @@ export function mergeWords(p: EmployerMergePreview): string {
 /** What a split will do, in the owner's words. */
 export function splitWords(p: EmployerSplitPreview): string {
   const parts = [
-    `${count(p.roles, "role")} and ${count(p.postings, "posting")} move from ${p.from.name} to ${p.to.exists ? "the employer called" : "a new employer called"} ${p.to.name}.`,
+    `${plural(p.roles, "role")} and ${plural(p.postings, "posting")} move from ${p.from.name} to ${p.to.exists ? "the employer called" : "a new employer called"} ${p.to.name}.`,
   ];
   if (p.names.length) parts.push(`The ${p.names.length === 1 ? "name" : "names"} ${p.names.join("; ")} ${p.names.length === 1 ? "goes" : "go"} with them.`);
   if (p.still_gated_out) {
@@ -131,7 +130,7 @@ export function MergeForm({ employer, onMerged, onCancel }: { employer: Employer
               <li key={e.id}>
                 <label>
                   <input type="radio" name="merge-into" checked={into === e.id} onChange={() => setInto(e.id)} /> {e.name}{" "}
-                  <span className="fi-emp-quiet">{count(e.roles_total ?? 0, "role")}</span>
+                  <span className="fi-emp-quiet">{plural(e.roles_total ?? 0, "role")}</span>
                 </label>
               </li>
             ))}

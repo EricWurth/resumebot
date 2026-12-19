@@ -3,6 +3,7 @@
 // document as rows, says each in a sentence, and builds the lines the Add a gate and Add a row forms save. Nothing here saves.
 
 import type { Gate, GateSet, PayAgainst, Profile, RoleGates } from "../../api/types/profile";
+import { formatCount } from "../../lib/format";
 import { ticked } from "../profile/gateTicks";
 import { linesIn, scopeView } from "../profile/gateScopes";
 import { CLASS_NAMES, EMPLOYER_FACTS, FACT_OPS, factName, locationSays } from "../profile/profileSpec";
@@ -137,7 +138,7 @@ export function hardRows(profile: Profile, gates: GateSet, tab: string, roleIds:
     const against = AGAINST.find(([v]) => v === view.compensation.against)?.[1] ?? "";
     rows.push({
       key: "pay", kind: "pay", on: ticked(view.compensation),
-      sentence: `Pay at least ${(view.compensation.amount ?? 0).toLocaleString()} a year${against ? `, by ${against}` : ""}`,
+      sentence: `Pay at least ${formatCount(view.compensation.amount ?? 0)} a year${against ? `, by ${against}` : ""}`,
       stopId: lineId("compensation", tab), removable: true, stage: "found",
     });
   }

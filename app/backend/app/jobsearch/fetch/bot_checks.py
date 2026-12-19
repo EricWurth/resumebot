@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch.models import BotCheck
+from app.sites import added
 from app.timeutil import utc_now
 
 log = logging.getLogger(__name__)
@@ -67,7 +68,7 @@ def shows_check(text: str | None, headers=None) -> bool:
 
 
 def _host(host: str | None) -> str:
-    return (host or "").strip().lower().rstrip(".").removeprefix("www.")[:300]
+    return added.key_of(host)[:300]
 
 
 async def add(session: AsyncSession, owner: str, host: str | None, via: str, now: datetime | None = None) -> None:

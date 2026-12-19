@@ -312,3 +312,24 @@ async def test_the_deck_gate_turn_stops_a_role_a_terms_gate_stops(js):
     stopped, clear = await stored_role(ids["Fabrikam"]), await stored_role(ids["Initech"])
     assert stopped.status == stages.GATED_OUT and stopped.screened_out_gate_id == "terms-1"
     assert DUTY in stopped.screened_out_reason and clear.status == stages.CLEANSED_DATA
+
+
+LONG_DUTY = ("Coordinate volunteers, schedule the sites, order supplies, keep the records, answer the families, "
+             "report to the board, train the new staff, visit the partners, balance the budget, review each case, "
+             "audit the files, plan the events, track the donations, write the notes, hold the weekly calls, "
+             "update the calendar, meet the donors, greet the guests, file the reports, mail the letters, "
+             "sort the mail, carry a quota")
+
+
+def test_a_term_past_the_four_hundredth_character_is_still_in_what_the_claude_read_is_given():
+    assert len(LONG_DUTY) > 400 and LONG_DUTY.index("quota") > 400
+    g = pg.Gate.model_validate(gate(claude_check=True))
+    found = posting_terms.hits(posting(LONG_DUTY), g)
+    assert found and "quota" in posting_terms.lines_for_read(found)
+
+
+def test_a_stop_on_a_long_sentence_quotes_the_term_it_names():
+    line = line_of(rules_with(gate()), subject(posting(LONG_DUTY)))
+    assert line.result == gating.FAIL
+    quoted = gating.stop_of(line).role_words.split(': "', 1)[1]
+    assert "quota" in quoted

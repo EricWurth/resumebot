@@ -100,6 +100,16 @@ export interface RowView {
   favorite: boolean;
   url: string | null;
   progress: PacketProgress | null;
+  /** A Ready to Launch role Launch has opened: it sits below the seated roles, in its own group, and holds no seat. */
+  openedInLaunch?: boolean;
+}
+
+/** The heading of the group of Ready to Launch roles that Launch has opened. */
+export const OPENED_IN_LAUNCH = "Opened in Launch";
+
+/** A Ready to Launch list with the roles Launch opened last, each group in the order the server gave it. */
+export function seatedFirst(rows: RowView[]): RowView[] {
+  return [...rows.filter((r) => !r.openedInLaunch), ...rows.filter((r) => r.openedInLaunch)];
 }
 
 function toneOf(status: string): Tone {
@@ -158,6 +168,11 @@ export function buildingProgress(card: BoardCard): PacketProgress | null {
   return card.packet?.status === "writing" ? (card.packet.progress ?? null) : null;
 }
 
+/** What a card and the role page say when the analysis left some of the posting's duty bullets unanswered. */
+export function dutiesNotGraded(n: number): string {
+  return `duties not graded: ${n}`;
+}
+
 /** A board card as a row: the server's words as they are, in the order and colours the list gives them. `showStage` for
  * a list that mixes stages (Favorites). */
 export function fromCard(card: BoardCard, showStage: boolean): RowView {
@@ -171,7 +186,8 @@ export function fromCard(card: BoardCard, showStage: boolean): RowView {
     fit: card.score ?? card.fit_pct ?? null,
     fitEstimate: card.score != null && card.score_estimate === true,
     newTag: newTag(card),
-    meta: [card.work?.words, age].filter((x): x is string => !!x && x !== "Not stated"),
+    meta: [card.work?.words, age, card.duties_not_graded ? dutiesNotGraded(card.duties_not_graded) : null].filter(
+      (x): x is string => !!x && x !== "Not stated"),
     pay: card.pay && !NO_PAY.has(card.pay) ? card.pay : null,
     next,
     nextTone: nextToneOf(card),
@@ -181,6 +197,8 @@ export function fromCard(card: BoardCard, showStage: boolean): RowView {
     favorite: !!card.favorite,
     url: card.url,
     progress: buildingProgress(card),
+    // A starred role holds a seat even when opened (placement.PRECEDENCE puts the star first): it is not in the group.
+    openedInLaunch: card.status === "ready_to_launch" && !!card.opened_at && !card.favorite,
   };
 }
 

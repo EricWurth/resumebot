@@ -143,6 +143,17 @@ class ReadBoards(Kind):
             if not alive:  # nothing runs it, so the process it left open at its step is closed with it
                 await boards_night.end_unfinished(session, entry.owner, "the read ran past the night's end")
 
+    async def reads_as(self, session: AsyncSession, entry: MissionRun) -> None:
+        """What `settle` would leave on a run, on the read's copy: the close alone. The task is not asked to stop and
+        the process it left open is not cancelled (that writes, and the page program has no task), and nothing is said
+        in the night log: the schedule pass does all three."""
+        if not (entry.started or {}).get("reading"):
+            return
+        began = aware(entry.started_at)
+        settings = (await profile_store.current(session, entry.owner)).settings
+        if began is not None and utc_now() > boards_night.lost_after(settings, began):
+            record.end(entry, "failed", boards_night.lost_summary(settings, boards_night.alive(entry.id)), quiet=True)
+
     async def tend(self, session: AsyncSession, owner: str, mission: Mission, entry: MissionRun, peak: bool,
                    now: datetime) -> Woken:
         """The schedule pass found a read marked running that nothing in this program drives (its task died: its steps

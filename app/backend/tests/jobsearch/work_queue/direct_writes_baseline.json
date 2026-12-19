@@ -422,7 +422,7 @@
       "Opportunity"
     ]
   },
-  "app/planengine/handouts.py::_prune": {
+  "app/planengine/handouts.py::_record": {
     "exempt": [
       "the record of what was handed out is kept for the screen only: no loop reads it"
     ],

@@ -21,7 +21,7 @@ Read public pages only: the employer's own website and its careers page, and the
 1. **`website`**: the employer's own site, the main page. Never a job board, a social network, a page anyone can have, or another organisation's site (its parent's, its client's, or the organisation it is named after): leave it out when that is all you find.
 2. **`careers_url`**: the page that lists all its open jobs, on its own site or on its job system (the address of its listing page on that system). It is never a job board's page. The app keeps it only where the employer has none.
 3. **`reviews_url`**: its page on an employer review site, only when a web search result showed the address (an https address). Never open a review site's page, since such a site's terms ban automated access, and never guess an address.
-4. **`industry`** and **`sectors`**: in plain words.
+4. **`industry`** and **`sectors`**: in plain words. `industry` is what the employer itself does; `sectors` may hold the markets it serves.
 5. **`employees`**: a number, the size the employer or a reliable page states. If a page gives only a range, send no number and put the range in `notes`.
 6. **`ownership`**: `public`, `private`, `pe` (owned by a private equity firm), `vc` (funded by venture capital), `nonprofit` or `government`. Leave it out when you are not sure; do not send `unknown`.
 7. **`headquarters`** and **`offices`**: as "City, ST". The offices are where it hires.

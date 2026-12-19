@@ -5,16 +5,9 @@ The engine's start-up and the schedule (`lifespan_for`, `_running`) are here, an
 (`app.jobsearch.factory`) builds the app of any one program: the routers, a health check, the one handler for the app's
 refusals (`app.errors`), the guard, the page's layer (`app.web`) and the doors: the scout's MCP door (`/mcp`, behind a
 bearer token), the browser door (`/mcp-browser`, behind its own token) and the owner's action door (`/mcp-owner`,
-loopback only). `app.jobsearch.page` and `app.jobsearch.engine` are the two programs. The
-JSON the React screens call (`/api/v1/...`) lives in the route modules, one for each part of the screens:
-
-- `agents.routes` (who is here, the roster, Activity), `agents.how_routes` and `agents.edit_routes` (How they work)
-- `inbox.routes` (the Inbox, the task list, notifications)
-- `role_routes` (the Pipeline and a role), `packet_routes` (packets and the export), `employer_routes`, `mission_routes`
-- `profile_routes`, `check_routes` and `parse_routes` (the owner's profile and what is done with it), `site_routes`
-- `gap_routes` (Find Gaps, on My Resume)
-- `agent_ready_routes` (`GET /agent/ready`, the page's own route: whether an agent can take work)
-- `runner_routes` (what the scout's runner says and asks)
+loopback only). `app.jobsearch.page` and `app.jobsearch.engine` are the two programs. The JSON the React screens call
+(`/api/v1/...`) lives in the route modules, one for each part of the screens; which program serves which is
+`page.ROUTERS` and `engine.ROUTERS`.
 
 The page is served by the app itself (`app.web`, from the folder `npm run build:package` fills, with its own headers and
 cache rules).

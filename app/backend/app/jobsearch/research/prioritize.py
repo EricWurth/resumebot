@@ -18,13 +18,15 @@ Services flush; the route or the command that owns the request commits.
 """
 
 import copy
+import json
 import logging
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -116,6 +118,54 @@ def responsibility_classes_of(role: Opportunity) -> list[str] | None:
     return classes or None
 
 
+def _key(text) -> str:
+    """An item's words for matching, as `comp.responsibilities_of` matches them."""
+    return " ".join(str(text or "").lower().split()).rstrip(".;:")
+
+
+_TALLY_KEYS = {"P": "proven", "T": "transferable", "U": "unproven"}
+
+
+def _years_lost(item: dict) -> float:
+    """The credit an item's years take off what its class gives (docs/PRD.md 24.15c): a Proven item loses what the
+    years curve withholds. A Transferable or Unproven item has no credit for the years to take, and they never add
+    any (found integrating 3.3.0: an Unproven item half short earned credit a nearer Transferable one did not). None
+    are counted for an item the owner classed (`by` owner: the class means what he picked), one with no cited master
+    line, or without both years numbers."""
+    asked, have = item.get("years_asked"), item.get("years_have")
+    if item.get("class") != "P" or item.get("by") == "owner" or not item.get("from"):
+        return 0.0
+    if not (isinstance(asked, int | float) and isinstance(have, int | float)) or isinstance(asked, bool):
+        return 0.0
+    if isinstance(have, bool) or asked <= 0 or have < 0:
+        return 0.0
+    return 1.0 - scoring.years_credit(have, asked)
+
+
+def grade_detail_of(role: Opportunity) -> dict:
+    """What the queue number reads of the stored analysis beside the classes (`scoring.compute`'s `detail`): `stood_in`,
+    the tally of the required items that are duties standing in for a posting with no qualifications (`from_duties`),
+    which count as duties, and `years_short`, the credit the years asked and shown take off each section (`required`,
+    `duties`, `preferred`; a stand-in's goes to `duties`). A duty that repeats a stand-in is left out by the same rule
+    as `comp.responsibilities_of`. An N item is in no count."""
+    a = role.analysis or {}
+    stood = {"proven": 0, "transferable": 0, "unproven": 0}
+    short = {"required": 0.0, "duties": 0.0, "preferred": 0.0}
+    stand_ins = {_key(r.get("item")) for r in a.get("required") or [] if isinstance(r, dict) and r.get("from_duties")}
+    for r in (x for x in a.get("required") or [] if isinstance(x, dict) and x.get("class") in _TALLY_KEYS):
+        section = "required"
+        if r.get("from_duties"):
+            stood[_TALLY_KEYS[r["class"]]] += 1
+            section = "duties"
+        short[section] += _years_lost(r)
+    for r in (x for x in a.get("responsibilities") or [] if isinstance(x, dict) and x.get("class") in _TALLY_KEYS):
+        if _key(r.get("item")) not in stand_ins:
+            short["duties"] += _years_lost(r)
+    for r in (x for x in a.get("preferred") or [] if isinstance(x, dict) and x.get("class") in _TALLY_KEYS):
+        short["preferred"] += _years_lost(r)
+    return {"stood_in": stood, "years_short": {k: round(v, 2) for k, v in short.items()}}
+
+
 def _scoreable(breakdown, fit: int | None, state: str | None) -> bool:
     """`scoreable` on a role's stored parts."""
     if scoring.is_asks(breakdown):
@@ -135,7 +185,7 @@ def scoreable(role: Opportunity) -> bool:
 
 def work_out(role: Opportunity, profile: Profile, *, employer: Employer | None, version: int | None,
              before: Profile | None = None, seen: datetime | None = None,
-             posted: freshness.PostedDay | None = None) -> bool:
+             posted: freshness.PostedDay | None = None, duty_prior: float | None = None) -> bool:
     """Work the role's score out from the answers kept on it, the employer's facts, the classes of its requirements, the
     posting's age (`seen`: when the app first saw it; `posted`: the day the role was posted, as the gates count it) and
     the worked ask, and keep both on the role: its answers as they were given, and the score that adds them up with the
@@ -144,20 +194,53 @@ def work_out(role: Opportunity, profile: Profile, *, employer: Employer | None, 
     Returns False, leaving the role as it was, when there is nothing to score from: no one has answered the asks for a
     role that has asks a reader answers (a role scored the old way keeps its own score until they are, and one scored on
     nothing stays without), or no ask of the owner's can earn anything for a role that holds a fit on another scale.
+    `duty_prior` is the install's assumed duty share for a posting that lists no duties (`duty_prior`, the function);
+    left out, the one last read for the owner within the hour is used (`remembered_prior`), else none (1.0).
     Two passes call it with the inputs loaded: `settle.roles` (a role's research or a fact it reads changed) and
     `rescore` (a save of Prioritization); `employer_of` says which employer record they pass."""
     answers = scoring.stamp(scoring.answers_in(role.fit_breakdown), before or profile)
+    if duty_prior is None:
+        duty_prior = remembered_prior(role.owner)
     if role.fit is not None and not scoring.is_asks(role.fit_breakdown) and not scoring.possible(
             profile, role.target_role):
         return False  # a fit on another scale is not replaced by a score of no asks: it would be a share of nothing
     scored = scoring.compute(
         {"answers": answers}, profile, known_of(role, profile, employer, posted), classes=classes_of(role),
         facts=facts_of(role, profile, seen, posted), target_role=role.target_role, version=version,
-        preferred=preferred_classes_of(role), responsibilities=responsibility_classes_of(role))
+        preferred=preferred_classes_of(role), responsibilities=responsibility_classes_of(role),
+        detail={**grade_detail_of(role), "duty_prior": duty_prior})
     if scored is None:  # cannot happen: an `answers` list is always the asks kind
         return False
     role.fit_breakdown, role.fit = {"answers": answers, **scored}, scored["total"]
     return True
+
+
+#: How long an owner's duty prior is remembered in this process: a single role's re-score costs no read.
+PRIOR_KEPT_SECONDS = 3600
+_priors: dict[str, tuple[float, float]] = {}
+
+
+def remembered_prior(owner: str) -> float | None:
+    """The owner's duty prior as last read in this process within `PRIOR_KEPT_SECONDS`, or None."""
+    kept = _priors.get(owner)
+    return kept[1] if kept is not None and time.monotonic() - kept[0] < PRIOR_KEPT_SECONDS else None
+
+
+async def duty_prior(session: AsyncSession, owner: str) -> float:
+    """The install's duty prior (`scoring.duty_prior_of`), read from the graded rows of the owner's researched roles
+    with ONE aggregate query (just those rows, not the analyses) on a reader, and remembered for an hour. A posting that
+    lists no duties is scored with a duty share assumed from it (docs/PRD.md 24.15c, the owner, 2026-12-11)."""
+    if (kept := remembered_prior(owner)) is not None:
+        return kept
+    table = Opportunity.__tablename__
+    async with off_turn.reading(session) as reader:
+        found = (await reader.execute(text(
+            f"SELECT j.value FROM {table} AS o, json_each(o.fit_breakdown, '$.asks') AS j "
+            "WHERE o.owner = :owner AND o.analysis_state = :done AND json_extract(j.value, '$.id') = :grade"),
+            {"owner": owner, "done": RESEARCHED, "grade": scoring.GRADE_ID})).scalars().all()
+    prior = scoring.duty_prior_of(json.loads(v) if isinstance(v, str) else v for v in found)
+    _priors[owner] = (time.monotonic(), prior)
+    return prior
 
 
 # --- every score again ---------------------------------------------------------------------------------------------
@@ -197,6 +280,8 @@ async def rescore(session: AsyncSession, owner: str, profile: Profile, *, before
         found = (await reader.execute(select(Opportunity.id, Opportunity.fit_breakdown, Opportunity.fit)
                                       .where(Opportunity.owner == owner))).all()
     ids = sorted(row.id for row in found if scoring.is_asks(row.fit_breakdown) or row.fit is not None)
+    _priors.pop(owner, None)  # every score is worked out again: the prior is read afresh, once, for the whole pass
+    prior = await duty_prior(session, owner)
     was_span = scoring.bounds(before or profile)
     out = Rescored()
     for start in range(0, len(ids), PAGE):
@@ -211,7 +296,7 @@ async def rescore(session: AsyncSession, owner: str, profile: Profile, *, before
             seen = await freshness.first_seen_by_role(reader, owner, page)
             days = await freshness.posted_by_role(reader, owner, roles)
         stood = {r.id: copy.deepcopy((r.fit_breakdown, r.fit)) for r in roles} if apart else {}
-        counted = _work_page(roles, profile, before, version, was_span, known, seen, days, out)
+        counted = _work_page(roles, profile, before, version, was_span, known, seen, days, out, prior)
         if apart:  # the roles are detached: the changed scores are written to the rows as the lock reads them
             changed = [r for r in roles if (r.fit_breakdown, r.fit) != stood[r.id]]
             held = await as_read.lock(session, Opportunity, [r.id for r in changed],
@@ -233,7 +318,7 @@ async def rescore(session: AsyncSession, owner: str, profile: Profile, *, before
 
 def _work_page(roles: list[Opportunity], profile: Profile, before: Profile | None, version: int | None,
                was_span: tuple[int, int] | None, known: Mapping[uuid.UUID, Employer], seen: Mapping, days: Mapping,
-               out: Rescored) -> dict[uuid.UUID, bool]:
+               out: Rescored, prior: float | None = None) -> dict[uuid.UUID, bool]:
     """Work out the score of each of these roles again, in memory. A role that cannot be worked out is counted into
     `out.failed`; the rest are returned as role id -> whether its percent moved, for `rescore` to count once it knows
     which of them it wrote."""
@@ -247,7 +332,7 @@ def _work_page(roles: list[Opportunity], profile: Profile, before: Profile | Non
         was = scoring.percent_of(role, was_span)
         try:
             worked = work_out(role, profile, employer=employer_of(role, known), version=version, before=before,
-                              seen=seen.get(role.id), posted=days.get(role.id))
+                              seen=seen.get(role.id), posted=days.get(role.id), duty_prior=prior)
         except Exception:  # one role's odd data never stops the others
             log.exception("couldn't work out the score of role %s again", role.id)
             out.failed += 1

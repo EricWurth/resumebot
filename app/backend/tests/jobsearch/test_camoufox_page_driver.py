@@ -638,3 +638,63 @@ async def test_stopping_the_page_driver_clears_no_cookies_and_leaves_the_profile
     await driver.start()
     await driver.stop()
     assert cleared == [] and (profile / "cookies.sqlite").read_text() == "jar"
+
+
+class _HungTab(_WheelTab):
+    """A tab whose wheel, or whose script, never answers."""
+
+    def __init__(self, *, hang_wheel=False, hang_evaluate=False):
+        super().__init__(900)
+        self.hang_wheel, self.hang_evaluate = hang_wheel, hang_evaluate
+
+    async def wheel(self, dx, dy):
+        if self.hang_wheel:
+            await asyncio.Event().wait()
+        await super().wheel(dx, dy)
+
+    async def evaluate(self, expression):
+        if self.hang_evaluate:
+            await asyncio.Event().wait()
+        return await super().evaluate(expression)
+
+
+@pytest.mark.parametrize("hang", ["hang_wheel", "hang_evaluate"])
+async def test_a_scroll_whose_wheel_or_script_never_answers_ends_within_its_bound_as_unavailable(monkeypatch, hang):
+    monkeypatch.setattr(cf, "SCROLL_STEP_SECONDS", 0.05, raising=False)
+    tab = _HungTab(**{hang: True})
+    with pytest.raises(bc.BrowserUnavailable, match="could not be scrolled"):
+        await asyncio.wait_for(cf.PageDriver().scroll(tab, 0.75), 2)
+
+
+@pytest.mark.parametrize("hang", ["hang_wheel", "hang_evaluate"])
+async def test_a_careers_page_whose_scroll_hangs_is_still_read_as_it_is(monkeypatch, hang):
+    from contextlib import asynccontextmanager
+
+    from app.jobsearch.employers import resolve
+    from app.jobsearch.fetch import groups
+
+    monkeypatch.setattr(cf, "SCROLL_STEP_SECONDS", 0.05, raising=False)
+    monkeypatch.setattr(resolve, "PAGE_SECONDS", 5.0)
+    tab = _HungTab(**{hang: True})
+    real = cf.PageDriver()
+
+    async def navigate(_tab, url):
+        return cf.Navigated(200, url)
+
+    async def evaluate(_tab, expression):
+        return "<html>jobs</html>" if "outerHTML" in expression else None
+
+    driver = SimpleNamespace(navigate=navigate, scroll=real.scroll, evaluate=evaluate)
+
+    @asynccontextmanager
+    async def a_tab(_host):
+        yield driver, tab
+
+    @asynccontextmanager
+    async def lease(_host):
+        yield
+
+    monkeypatch.setattr(groups, "page_turn_lease", lease)
+    monkeypatch.setattr(cf, "shared", lambda: SimpleNamespace(tab=a_tab))
+    got = await asyncio.wait_for(resolve._page_of("https://c.example.test/jobs"), 4)  # pyright: ignore[reportPrivateUsage]
+    assert got[2] is None and got[3] == "<html>jobs</html>"

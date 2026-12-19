@@ -177,6 +177,16 @@ describe("timestamps render in the owner's zone, not the browser's", () => {
     expect(ownerToday(new Date("2026-10-01T10:00:00Z"))).toBe("2026-10-02");
   });
 
+  it("tells today again when the owner's zone is changed to a second one", () => {
+    const at = new Date("2026-10-01T09:59:00Z");
+    setOwnerZone("Pacific/Kiritimati");
+    expect(ownerToday(at)).toBe("2026-10-01");
+    setOwnerZone("Pacific/Pago_Pago");
+    expect(ownerToday(at)).toBe("2026-09-30");
+    setOwnerZone("Pacific/Kiritimati");
+    expect(ownerToday(at)).toBe("2026-10-01");
+  });
+
   it("follows a zone it is told, and ignores one it does not know", () => {
     setOwnerZone("Pacific/Pago_Pago");
     expect(timeInWords("2026-10-01T16:56:00Z")).toBe("5:56 am");

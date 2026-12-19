@@ -1,6 +1,6 @@
 [project]
 name = "resumebot-backend"
-version = "3.2.0"
+version = "3.6.4"
 description = "resumebot 1.0: a scout-driven job search (the app, its MCP door and its process engine)"
 requires-python = ">=3.12"
 # Dependencies are hash-locked: requirements.lock (run) and requirements-dev.lock (run + test) hold the exact versions,
@@ -23,8 +23,6 @@ dependencies = [
     # deprecated `.distinct(column)`). The lock files already name 2.1.x.
     "sqlalchemy[asyncio]>=2.1",
     "aiosqlite>=0.21,<0.23",  # the database is SQLite (app/db.py)
-    # <0.31: 0.31.0 changed prepared-statement handling for multi-statement DDL strings.
-    "asyncpg>=0.30,<0.31",
     "alembic>=1.14",  # the schema: backend/migrations (the baseline adopts a create_all database)
     "pydantic>=2.9",
     "pydantic-core>=2.23",  # app.jobsearch.profile.documents imports PydanticCustomError from it directly (pydantic pins its exact version)
@@ -42,6 +40,9 @@ dependencies = [
     # app.jobsearch.browser.camoufox: the browser of code-run page reads of the sites the owner chose it for (Camoufox, driven by Playwright). Its
     # browser build is fetched by `stack.py setup` (camoufox.BROWSER_BUILD); pinned with the board runbook's own requirements.
     "camoufox==0.5.9",
+    # The driver Camoufox runs on. The Python package, its bundled driver and the Camoufox browser build (camoufox.BROWSER_BUILD)
+    # move together: change this pin, the camoufox pin and the build on purpose, in one release, and never one alone.
+    "playwright==1.62.0",
     # app.jobsearch.resume.text: the text of a PDF resume (Me, Import your resume). It reads files a person uploads, so it
     # moves only on purpose: requirements.lock holds the exact version (6.20.0 when the import was built).
     "pypdf>=6.20,<7",

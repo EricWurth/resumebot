@@ -1757,6 +1757,61 @@ async def test_marking_the_held_items_leaves_an_item_a_session_leased_since_it_w
     assert (rows[leased.id].state, rows[leased.id].last_note) == (bp.LEASED, None), "the leased item is left as it is"
 
 
+async def _world_of_closed_rows() -> tuple[list[uuid.UUID], uuid.UUID, uuid.UUID]:
+    """Four roles chased, then: the first item done and the second dropped (both still wanted: they open again), a third
+    left waiting, a waiting item nothing asks for (dropped by the plan), a leased one nothing asks for (left to its
+    worker), and thirty done items nothing asks for (the queue's history, which a plan has no use for)."""
+    await browser_world(extra_sites=False)
+    roles = [await _role(n, status="followup_needed") for n in (1, 2, 3)]
+    await _refresh()
+    by_target = {row.target: row.id for row in await items(kind="source")}
+    stale, leased = uuid.uuid4(), uuid.uuid4()
+    async with db.session_factory()() as session:
+        await session.execute(BrowserItem.__table__.update().where(BrowserItem.id == by_target[str(roles[0])])
+                              .values(state="done", done_at=NOW))
+        await session.execute(BrowserItem.__table__.update().where(BrowserItem.id == by_target[str(roles[1])])
+                              .values(state="dropped"))
+        for item_id, state in ((stale, "waiting"), (leased, bp.LEASED)):
+            session.add(BrowserItem(id=item_id, owner=OWNER, kind="source", target=str(uuid.uuid4()), state=state,
+                                    domain="example.test", tries=0, next_at=NOW, created_at=NOW))
+        for _ in range(30):
+            session.add(BrowserItem(id=uuid.uuid4(), owner=OWNER, kind="source", target=str(uuid.uuid4()),
+                                    state="done", domain="example.test", tries=0, next_at=NOW, created_at=NOW))
+        await session.commit()
+    return [by_target[str(r)] for r in roles], stale, leased
+
+
+async def test_a_plan_over_many_closed_items_opens_the_wanted_ones_again_and_drops_only_the_open_ones_not_asked_for(js):
+    ids, stale, _leased = await _world_of_closed_rows()
+    plan = await in_session(WORKER, lambda s: bq._plan(s, OWNER, NOW + timedelta(minutes=1)))
+    got = (set(plan.reopens), plan.drops, plan.adds, plan.fills, plan.thaws)
+    assert got == ({ids[0], ids[1]}, [stale], [], {}, set())
+
+
+async def test_a_plan_reads_the_open_items_and_looks_up_a_closed_one_only_for_a_piece_of_work_that_has_no_open_item(js):
+    await _world_of_closed_rows()
+    with reads_on("js_browser_items") as seen:
+        await in_session(WORKER, lambda s: bq._plan(s, OWNER, NOW + timedelta(minutes=1)))
+    wheres = [" ".join(statement.split()).split(" WHERE ", 1)[-1] for statement, _ in seen]
+    assert not [w for w in wheres if "state" not in w and "target" not in w], "no read of every item the queue made"
+    assert len([w for w in wheres if "target IN" in w]) == 1, "the two closed items wanted again: one keyed lookup"
+
+
+async def test_marking_the_held_items_with_no_scope_reads_only_the_items_that_hold_the_note(js):
+    free, _, _ = await _three_waiting_items()
+    async with db.session_factory()() as session:
+        await session.execute(BrowserItem.__table__.update().where(BrowserItem.id == free.id)
+                              .values(last_note=bp.held_note(("elsewhere.test",))))
+        await session.commit()
+    with reads_on("js_browser_items") as seen:
+        async with db.session_factory()() as session:
+            assert await bp.mark_held(session, OWNER) == 0
+            await session.commit()
+    first = " ".join(seen[0][0].split()).split(" WHERE ", 1)[-1]
+    assert "last_note" in first, "the scope is empty: only the held ones are read"
+    assert {i.id: i.last_note for i in await items(kind="source")}[free.id] is None, "let go"
+
+
 async def test_a_note_the_queue_clears_asks_the_deck_to_look_again_so_the_role_rejoins_its_walk(js):
     from tests.jobsearch.work_queue.support import posted_now
 

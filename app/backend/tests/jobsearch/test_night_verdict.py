@@ -12,6 +12,7 @@ from app import db
 from app.jobsearch.models import BrowserAttempt, BrowserItem, CostNight, MissionRun
 from app.jobsearch.owner_actions import night_verdict, runner
 from app.jobsearch.owner_actions.registry import REGISTRY
+from app.jobsearch.pool import cost_report
 from app.jobsearch.profile import schema
 from app.jobsearch.work import hours
 from tests.support import OWNER, pin_clock, save_settings
@@ -356,3 +357,73 @@ async def test_a_cost_row_holding_only_the_tunnel_is_not_recorded_for_checks_two
     by_n = {c["n"]: c for c in (await _verdict())["checks"]}
     assert by_n[2]["ok"] is False and str(by_n[2]["evidence"]).startswith("not recorded")
     assert by_n[6]["ok"] is False
+
+
+async def test_a_finished_day_with_no_session_and_a_tunnel_row_is_recorded_once_the_day_is_final(night, monkeypatch):
+    """A day nothing started a session in has a zero-session report, not a missing one (checks 2 and 6)."""
+    monkeypatch.setattr(cost_report, "_FINALISED", set())
+    (night / "claude").mkdir()
+    async with db.session_factory()() as session:
+        row = await session.scalar(select(CostNight))
+        row.total_usd, row.sessions, row.data = 0.0, 0, {"tunnel": {"rx_bytes": 1, "tx_bytes": 0}}
+        await session.commit()
+    async with db.session_factory()() as session:
+        await cost_report.note_final(session, OWNER, DAY, night, datetime(2026, 11, 11, 13, 0, tzinfo=UTC))
+        await session.commit()
+    by_n = {c["n"]: c for c in (await _verdict())["checks"]}
+    assert by_n[2]["ok"] is True and by_n[2]["evidence"]["sessions"] == 0
+    assert by_n[6]["ok"] is True
+    async with db.session_factory()() as session:
+        row = await session.scalar(select(CostNight))
+        assert row.data["tunnel"] == {"rx_bytes": 1, "tx_bytes": 0} and row.data["final"] is True
+
+
+# --- 3.3.1: what the 12-12 morning check found the verdict could not see ---------------------------------------------
+
+
+async def test_a_long_hold_in_a_place_outside_the_top_ten_still_fails_check_five(night):
+    """The turn.window line lists only ten places, ranked by total held time; a function's own peak (`t_max` of its
+    fn.window line) is exact for every place."""
+    win = _local(10, 4)
+    with (night / "logs" / "night.log").open("a", encoding="utf-8") as out:
+        out.write(f"{_stamp(win)} fn.window function=other win={win.isoformat()} pid=1 t_max=6.954 t_wait_max=5.0\n")
+    got = await _verdict()
+    assert _failing(got) == [5] and got["checks"][4]["evidence"]["turn_held_max_s"] == 6.95
+
+
+async def test_an_update_backup_is_not_the_nightly_backup_for_check_six(night):
+    update = night / "backups" / "resumebot-20261110-125500Z-update.sqlite3.gz"
+    update.write_bytes(b"x")
+    late = _local(10, 7) + timedelta(minutes=55)
+    os.utime(update, (late.timestamp(), late.timestamp()))
+    got = await _verdict()
+    assert got["clean"] is True
+    backup = got["checks"][5]["evidence"]["backup"]
+    assert backup["backup_made"] == night_verdict._when(_local(10, 7) + timedelta(minutes=30))
+    (night / "backups" / "resumebot-20261110-123000Z.sqlite3.gz").unlink()
+    assert _failing(await _verdict()) == [6], "an update backup alone is no nightly backup"
+
+
+async def test_a_day_not_finished_says_so_with_its_end_for_the_checks_that_are_not_recorded(night):
+    got = await _verdict(night="2026-11-12")
+    by_n = {c["n"]: c for c in got["checks"]}
+    assert by_n[6]["ok"] is False
+    assert by_n[6]["evidence"] == "not recorded: day not finished (ends 07:00)"
+    assert by_n[1]["evidence"].startswith("not recorded: day not finished")
+
+
+async def test_an_item_held_over_three_times_by_code_fails_check_four_from_the_log(night):
+    """The code worker's holds leave no attempt row: they are `browser.item ... outcome=held` lines."""
+    at = _stamp(_local(10, 4))
+    item = "11111111-2222-3333-4444-555555555555"
+    held = (f'{at} engine 5 INFO app.x: browser.item id={item} kind=read outcome=held group=g '
+            f'reason="its domain\'s next page is not due"\n')
+    with (night / "logs" / "engine.log").open("a", encoding="utf-8") as out:
+        out.write(held * 3)
+    assert (await _verdict())["clean"] is True
+    with (night / "logs" / "engine.log").open("a", encoding="utf-8") as out:
+        out.write(held)
+    got = await _verdict()
+    assert _failing(got) == [4], got['checks'][3]
+    over = got["checks"][3]["evidence"]["over_three"]
+    assert over[0]["item"] == item and over[0]["times"] == 4

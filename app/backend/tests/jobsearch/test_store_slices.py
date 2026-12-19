@@ -3,11 +3,8 @@ and raw rows are read with nothing locked, what needs no row (the hash, the byte
 transaction open, and each slice of a board is locked, written and committed before the next, so no row is held for the
 board. Real index code and synthetic boards; no network."""
 
-import ast
-import inspect
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
@@ -56,11 +53,10 @@ async def _acme(session, name: str = "Acme") -> Employer:
     return acme
 
 
-async def _store(session, acme: Employer, listing, now=NIGHT, *, sliced=True, owner=OWNER, counts=None, **more) -> dict:
+async def _store(session, acme: Employer, listing, now=NIGHT, *, owner=OWNER, counts=None, **more) -> dict:
     counts = counts if counts is not None else _counts()
     await postings.store(session, owner, listing, source_id=acme.id, ats_name=EXAMPLE_SYSTEM, company=acme.name,
-                         now=now,
-                         counts=counts, sliced=sliced, **more)
+                         now=now, counts=counts, **more)
     return counts
 
 
@@ -169,37 +165,24 @@ async def test_each_slice_is_committed_before_the_next_while_they_are_written(js
     assert committed == [0, 4, 8], "every slice but the one being written was committed"
 
 
-async def test_a_sliced_board_is_saved_as_the_one_transaction_save_does_it(js):
-    """The same three reads (new, changed, unchanged, not listed any more, listed again) of the same board under two
-    owners, one saved a slice at a time and the other in one transaction: the same postings, raw rows, copies and
-    counts."""
-    other = "another"
+async def test_a_board_read_new_changed_unchanged_not_listed_and_listed_again_is_saved_as_each_read_says(js):
+    """Three reads of one board (new, then changed with two postings not listed any more, then listed again): the
+    counts, postings, raw rows and copies are what each read says."""
     first, third = _listing(range(10)), _listing(range(10), version=1)
     second = _listing([0, 1, 2, 3, 4, 5, 6, 7, 20, 21])
     second.postings[4] = _listed(4, version=1)  # one posting changed on the way
-    results = {}
-    for owner, sliced in ((OWNER, True), (other, False)):
-        async with db.session_factory()() as session:
-            acme = await employers.find_or_make(session, owner, "Acme")
-            acme.ats, acme.board = EXAMPLE_SYSTEM, {"slug": "acme"}
-            await session.flush()
-            counts = []
-            for step, listing in enumerate((first, second, third)):
-                counts.append(dict(await _store(session, acme, listing, NIGHT + timedelta(days=step), sliced=sliced,
-                                                owner=owner)))
-                await session.commit()
-            rows = (await session.scalars(select(JobPosting).where(JobPosting.owner == owner))).all()
-            raw = (await session.scalars(select(RawPosting).where(RawPosting.owner == owner).order_by(
-                RawPosting.seq))).all()
-            copies = (await session.scalars(select(CleansedPosting).where(CleansedPosting.owner == owner))).all()
-            results[owner] = {
-                "counts": counts,
-                "postings": sorted((p.ext_id, p.title, p.first_seen, p.last_seen, p.closed_at, p.links)
-                                   for p in rows),
-                "raw": [(r.ext_id, r.kind, r.body_sha256, r.reader) for r in raw],
-                "copies": sorted((c.title, c.text_clean, len(c.from_raw)) for c in copies)}
-    assert results[OWNER] == results[other]
-    assert [c["new"] for c in results[OWNER]["counts"]] == [10, 2, 0] and results[OWNER]["counts"][2]["reopened"] == 0
+    async with db.session_factory()() as session:
+        acme = await _acme(session)
+        counts = []
+        for step, listing in enumerate((first, second, third)):
+            counts.append(dict(await _store(session, acme, listing, NIGHT + timedelta(days=step))))
+            await session.commit()
+        rows = (await session.scalars(select(JobPosting).where(JobPosting.owner == OWNER))).all()
+        copies = (await session.scalars(select(CleansedPosting).where(CleansedPosting.owner == OWNER))).all()
+    assert [c["new"] for c in counts] == [10, 2, 0] and counts[2]["reopened"] == 0
+    assert sorted(p.ext_id for p in rows) == sorted([str(n) for n in range(10)] + ["20", "21"])
+    assert all(p.closed_at is None for p in rows), "a posting a read did not list is left as it is"
+    assert copies, "the copies are made"
 
 
 def _boards_read_as_listed(monkeypatch) -> None:
@@ -437,19 +420,18 @@ async def test_the_postings_a_whole_read_does_not_return_are_left_open_and_the_o
     assert counts["seen"] == 1 and _write_transactions(transactions) == [], "nothing was written"
 
 
-@pytest.mark.parametrize("sliced", [True, False], ids=["sliced", "whole"])
-async def test_a_known_posting_is_written_only_when_the_read_says_something_new_of_it(js, sliced):
+async def test_a_known_posting_is_written_only_when_the_read_says_something_new_of_it(js):
     """The owner, 2026-11-24: "Think of it in costs of reads/writes. We want to minimize them." A posting listed again
     as it was is not touched (not stamped as seen); one whose listing changed takes the change and nothing else."""
     async with db.session_factory()() as session:
         acme = await _acme(session)
-        await _store(session, acme, _listing(range(3)), sliced=sliced)
+        await _store(session, acme, _listing(range(3)))
         await session.commit()
         again = _listing(range(3))
         again.postings[1] = _posting(**{**dict(ext_id="1", title="Programs Role 1, Senior", location="Remote",
                                                work_mode="remote", url="https://boards.example.test/acme/jobs/1",
                                                text=_item(1)["content"], posted="2026-11-01"), "raw": _item(1)})
-        counts = await _store(session, acme, again, NIGHT + timedelta(days=1), sliced=sliced)
+        counts = await _store(session, acme, again, NIGHT + timedelta(days=1))
         await session.commit()
         rows = {p.ext_id: p for p in (await session.scalars(select(JobPosting))).all()}
     assert (counts["seen"], counts["new"], counts["closed"]) == (3, 0, 0)
@@ -473,31 +455,3 @@ async def test_a_read_that_asked_for_only_what_is_new_looks_at_the_postings_it_n
     reads_of_every_posting = [s for s in transactions.timeline if s != Transactions.END and "FROM js_postings" in s
                               and "LIMIT" in s and "ext_id IN" not in s]
     assert not reads_of_every_posting, reads_of_every_posting
-
-
-# --- who may ask for slices ------------------------------------------------------------------------------------------
-
-
-def test_the_one_transaction_save_is_the_default_and_the_boards_night_a_site_read_and_boardone_ask_for_slices():
-    """A site's read by its skill (`site_reads.py`) saves its board in slices, like the boards' night (`index.py`),
-    and so does a followed board's search (its reader is restricted code: `test_board_frozen.py` holds the one call,
-    docs/PRD.md path 48). No one else asks."""
-    assert inspect.signature(postings.store).parameters["sliced"].default is False
-    root = Path(postings.__file__).resolve().parents[2]
-    asking = {}
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and any(k.arg == "sliced" for k in node.keywords):
-                asking[path.relative_to(root).as_posix()] = asking.get(path.relative_to(root).as_posix(), 0) + 1
-    assert asking == {"jobsearch/postings/index.py": 1, "jobsearch/postings/site_reads.py": 1}, asking
-
-
-async def test_the_one_transaction_save_ends_no_transaction_of_its_callers(js, transactions):
-    async with db.session_factory()() as session:
-        acme = await _acme(session)
-        transactions.clear()
-        counts = await _store(session, acme, _listing(range(200)), sliced=False)
-        assert transactions.ended == [], "nothing was saved by the call: the caller's transaction is whole"
-        await session.commit()
-    assert counts["new"] == 200

@@ -515,6 +515,31 @@ describe("AgentsScreen, kept fresh by the live stream", () => {
     timers.stop();
   });
 
+  it("keeps the roster on screen when a live re-read of it fails", async () => {
+    let failing = false;
+    let failedReads = 0;
+    stubFetch((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (failing && /\/agents$/.test(url)) failedReads += 1;
+      if (url.endsWith("/agent-kinds/sessions")) return json({ count: 1, max: 5, budget: null });
+      if (url.includes("/agent-kinds")) return json(KINDS);
+      if (url.includes("/trail")) return json({ items: [], next_before: null });
+      const edit = howProcessRoutes(url);
+      if (edit) return edit;
+      if (url.includes("/harness")) return json(OVERVIEW);
+      if (url.includes("/agents/a1")) return json(detail());
+      if (url.includes("/agents")) return failing ? json({ detail: "Engine restarting." }, 503) : json([summary()]);
+      return json({}, 404);
+    });
+    render(<AgentsScreen />, { hash: "#/agents" });
+    expect(await screen.findByText("The scout", { selector: ".agent-roster-name" })).toBeInTheDocument();
+    failing = true;
+    await live.changed("agents", ["a1"]);
+    await waitFor(() => expect(failedReads).toBeGreaterThan(0));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(screen.getByText("The scout", { selector: ".agent-roster-name" })).toBeInTheDocument();
+  });
+
   it("reads the open agent's panel again when the server says agents changed", async () => {
     const calls = renderScreen([summary()], { a1: detail() });
     expect(await screen.findByText("The scout", { selector: ".agent-roster-name" })).toBeInTheDocument();

@@ -18,8 +18,9 @@ from tests.support import OWNER, PROFILE
 RISK, KB = ["b-risk"], ["b-kb"]
 
 
-def _required(cites):
-    return [{"item": "Five years of programs", "class": "P", "why": "the master has it", "from": cites}]
+def _required(cites, shown=None):
+    return [{"item": "Five years of programs", "class": "P", "why": "the master has it", "from": cites,
+             **({"shown": shown, "missing": "none"} if shown else {})}]
 
 
 async def _research(role_id, cites) -> None:
@@ -230,7 +231,8 @@ async def _hand_out_research(session_id=None) -> Opportunity:
 
 async def _submit_research(role_id, cites) -> None:
     async with db.session_factory()() as session:
-        await analysis.submit(session, OWNER, findings(role_id, target_role="builders", required=_required(cites)))
+        await analysis.submit(session, OWNER, findings(role_id, target_role="builders",
+                                                         required=_required(cites, "Led the risk")))
         await session.commit()
 
 

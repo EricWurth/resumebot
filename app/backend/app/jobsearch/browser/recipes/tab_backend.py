@@ -8,6 +8,7 @@
 - `requests()`: what the tab asked for and was answered, as `recipe_record.assemble` lists a page's requests
   (`{request_id, url, status, kind, ...}`), so a refusal and a bot check are read the same."""
 
+import asyncio
 import itertools
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -19,8 +20,16 @@ from app.sites import registry
 
 #: What a bot check that stays answers as, when the document's own status is none of the refusals.
 CHECK_STATUS = 202
-#: The statuses a challenge's own first document answers with; dropped when the wall then cleared.
-CLEARED_DROPS = (401, 403, 429, 202)
+CLEARED_DROPS = camoufox.CLEARED_DROPS
+#: The most seconds one call to the page (a script, a wheel turn) gets before it is given up: the same bound a scroll's
+#: own steps have (`camoufox.SCROLL_STEP_SECONDS`). A call that never answered held a board visit, its job system's
+#: lease and the browser's hourly restart for 3 h 34 min on 2026-12-16.
+STEP_SECONDS = camoufox.SCROLL_STEP_SECONDS
+
+
+class StepTimeout(bc.BrowserUnavailable):
+    """A call to the page did not answer within its bound. Not a refusal, a rest or a try: the read that made it ends,
+    keeping what it has (`recipes/person.py`)."""
 
 
 class TabBackend(Protocol):
@@ -47,10 +56,14 @@ class PageTools:
         params = params or {}
         try:
             if method == "Runtime.evaluate":
-                return {"result": {"value": await self.page.evaluate(params["expression"])}}
+                return {"result": {"value": await asyncio.wait_for(
+                    self.page.evaluate(params["expression"]), STEP_SECONDS)}}
             if method == "Input.dispatchMouseEvent" and params.get("type") == "mouseWheel":
-                await self.page.mouse.wheel(float(params.get("deltaX") or 0), float(params.get("deltaY") or 0))
+                await asyncio.wait_for(self.page.mouse.wheel(float(params.get("deltaX") or 0),
+                                                             float(params.get("deltaY") or 0)), STEP_SECONDS)
                 return {}
+        except TimeoutError as exc:
+            raise StepTimeout(f"the page did not answer {method} within {STEP_SECONDS:g} seconds") from exc
         except Exception as exc:
             raise bc.BrowserUnavailable(f"the page could not be asked: {exc}") from exc
         return {}
@@ -72,6 +85,9 @@ class CamoufoxBackend:
         if 300 <= status < 400:  # a redirect is not an answer: the page it leads to is
             return
         kind = str(getattr(getattr(response, "request", None), "resource_type", "") or "")
+        frame, main = getattr(response, "frame", None), getattr(self.page, "main_frame", None)
+        if kind == "document" and frame is not None and main is not None and frame is not main:
+            kind = "Subdocument"  # an embedded frame's answer is not the page's: no refusal, no status
         self._seen.append(self._entry(status, str(response.url), "Document" if kind == "document" else kind))
 
     def _entry(self, status: int, url: str, kind: str) -> dict:

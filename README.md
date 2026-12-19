@@ -34,7 +34,8 @@ cd resumebot
 claude
 ```
 
-Then tell Claude: `set up resumebot`. The clone only gives Claude the install instructions: [`AGENTS.md`](AGENTS.md)
+Route 2 needs git and a terminal already on the PC; route 1 needs neither, so start there on a fresh PC. Then tell
+Claude: `set up resumebot`. The clone only gives Claude the install instructions: [`AGENTS.md`](AGENTS.md)
 points it to the install skill. The app itself is installed at a release, in its own folders, not in the clone.
 
 **Route 3: an empty project folder.** Make a folder, start `claude` in it, install the setup plugin as in route 1 and say
@@ -61,21 +62,15 @@ update resumebot
 Claude backs up your data folder, replaces the app with the newest release, finishes any setup step that was never
 done, and keeps all your data and settings. If the agents are not signed in yet, approve once in the browser.
 
-**If you installed 2.4.0 or earlier,** first give Claude the new instructions. This repository's history was replaced
-at 2.5.1, so an old copy cannot simply pull:
-
-- **Route 1 (the plugin):** in Claude Code, run `/plugin marketplace update resumebot`, then say `update resumebot`.
-- **Route 2 (a clone):** delete the clone folder, clone again as in route 2 above, start `claude` in it and say
-  `update resumebot`. The clone holds none of your data.
-
 ## What you need
 
-- Windows 10 or 11, or macOS, on an ordinary user account. No administrator rights are needed.
+- Windows 10 or 11, or macOS, on an ordinary user account. No administrator account is needed, and Windows shows no permission prompt.
 - Claude Code, installed and signed in, on a paid Claude subscription. The agents run on that
   subscription and never on an API key.
-- `git`, `uv`, Node 22 or newer and Chrome. Claude installs the first three when they are missing: with `winget` on
-  Windows, with Homebrew on a Mac (Homebrew itself you install first). Chrome is only for the optional browser jobs.
-  The page browser, Camoufox, is not packaged with the app: setup downloads its pinned build (`official/152.0.4-beta.31`, about
+- `uv` and Node 22 or newer (`git` too only for a repository that is not on GitHub). On Windows the install downloads
+  them when they are missing, as pinned files whose checksums it checks (`winget` is the fallback); on a Mac Claude
+  installs them with Homebrew (Homebrew itself you install first). The Launch button opens your roles in your own Chrome or Firefox;
+  the app has no Chrome of its own. The page browser, Camoufox, is not packaged with the app: setup downloads its pinned build (`official/152.0.4-beta.31`, about
   490 MB) from its upstream release; where and how to get it by hand is in [`docs/install.md`](docs/install.md).
 
 ## Where things live
@@ -119,7 +114,7 @@ The install puts **resumebot** on your desktop (on a Mac the file is `resumebot.
   held for a Mac, and the browser jobs have not been run on one yet. There is no Linux install.
 - **United States searches.** Pay is dollars a year; numbers and dates are written the United States way.
 - **Alpha.** Expect rough edges. There is no installer, no first-run wizard in the page, and no `update` command:
-  updating is the same ask as installing, `set up resumebot`: Claude backs up your data folder, replaces the app's code
+  updating is the same ask as installing (`update resumebot` and `set up resumebot` start the same script): Claude backs up your data folder, replaces the app's code
   with the newest release and keeps your data ([`docs/install.md`](docs/install.md)). It also finishes an install that
   stopped half way.
 - **Backups stay on your computer.** Each night, after the work has finished, the app makes a compressed backup in your

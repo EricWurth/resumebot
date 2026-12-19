@@ -1,16 +1,19 @@
 # Install
 
-resumebot installs on Windows 10 and 11, and on macOS (community-tested), for one user, with no administrator rights. Your own Claude Code does the
+resumebot installs on Windows 10 and 11, and on macOS (community-tested), for one user, with no administrator account needed and no permission prompt on Windows. Your own Claude Code does the
 install by following a skill; this page says what it does, where everything goes, and how to check it.
 
 ## What you need
 
 - Claude Code, installed and signed in, on a paid Claude subscription.
 - A Windows or macOS account of your own. The install touches only your user's folders and settings.
-- `git`, `uv` (with its own Python 3.12) and Node 22 or newer. The install checks each and installs the missing
-  ones with `winget` (git, uv and Node). If `winget` is missing, Claude tells you to install "App Installer" from the
-  Microsoft Store and carries on when you have. On a Mac it uses Homebrew (`brew install uv node git`); install
-  Homebrew yourself first if it is missing.
+- `uv` (with its own Python 3.12) and Node 22.12 or newer. On Windows the install fetches what is missing itself: each is a
+  download from the publisher whose checksum is held in the script (read from the publisher's own checksum page),
+  unpacked into its own folder under `%LOCALAPPDATA%\Programs`, with no installer, no permission prompt and no change to
+  your PATH or registry. If a Node download fails it tries `winget`. Git is not needed on Windows for a repository on
+  GitHub; the release comes as one zip. On a Mac it uses Homebrew (`brew install uv node git`); install Homebrew yourself
+  first if it is missing.
+- Keep the computer plugged in or the lid open while it installs: a first install takes several minutes.
 
 The app uses uv's own Python and no other. A Python from python.org, the Store or the system can carry an older SQLite
 with a known bug that can damage a database, and the install refuses to go on with one.
@@ -39,13 +42,27 @@ reads the instructions from; the app is installed at a release tag in its own fo
 
 ## What the install does, in order
 
-The install is one script, `install.py` (in `app/scripts/local/`; the skill fetches the copy at the newest release tag and
-runs it with `uv run --python 3.12 --no-project`). The skill
+The install is one script, `install.py` (in `app/scripts/local/`, run with `uv run --python 3.12 --no-project`). On
+Windows the skill starts it with one command, `bootstrap.ps1` (in the skill's `scripts` folder), from any shell, including one inside the
+Claude desktop app. That app gives the programs it starts a private copy of your AppData, so an install run there would
+land where the real app never looks. `bootstrap.ps1` therefore registers a one-off Windows task, `resumebot-install`, for
+your own user; Windows starts it outside the desktop app, it gets uv and Python 3.12 (uv from a pinned, checksum-checked
+download), downloads the newest release's `install.py` and runs it, and the task always removes itself at the end. The
+install's progress is `%USERPROFILE%\.resumebot\install\status.json`, which the skill reads and your Claude shows at
+the start of a session while the install is running, waiting for you or failed. It holds fixed text only: no name, address
+or token. If this PC does not allow the task, the skill runs `bootstrap.ps1 -Direct` in a terminal outside the desktop
+app instead. On a Mac the skill runs `install.py` itself. The skill
 ([`plugins/resumebot-setup/skills/install-resumebot/SKILL.md`](../plugins/resumebot-setup/skills/install-resumebot/SKILL.md))
-checks the programs, asks for your name, runs the script and tells you the one thing it needs. Claude runs every command
+asks you one question (your name), runs the script and tells you the one thing it needs. Claude runs every command
 itself; you never type or paste one. Your only actions are: answer one question up front (the name your roles are kept
 under), approve the sign-in in the browser tab that opens, and restart Claude Code. `install.py --help` lists its options
-(`--owner`, `--timezone`, `--data`, `--code`, `--repo`).
+(`--owner`, `--timezone`, `--data`, `--code`, `--repo`, `--bootstrap`, `--status-file`, `--no-reexec`).
+
+**What you agree to.** A first install needs about 3 GB of free disk space (an update about 1 GB; it checks first and changes nothing if there
+is less) and downloads at least 0.5 GB, the page browser (Camoufox) being about 490 MB of it. The app is put in its own folders and started, and a Windows task starts it
+once at each sign-in. **resumebot** goes on your desktop, and two doors, `resumebot-owner` and `resumebot-browser`, are
+added to your Claude Code. An update backs up your data, stops the app, replaces the code and starts it again: the app
+is down for a few minutes, and a night's read in flight is cut. Your data stays.
 
 Every step looks first. Done and working: it says `already` and skips. Present but broken: it repairs only that piece.
 Missing: it does it. So the same run installs, finishes an install that stopped half way and updates. A second run on a
@@ -53,34 +70,49 @@ finished install changes nothing under the code folder or the data folder.
 
 | # | Step | What it does |
 |---|---|---|
-| 1 | prelude | rebuild PATH, find git, uv and Node 22 or newer; list any that is missing and stop |
+| 1 | prelude | rebuild PATH, find uv and Node 22.12 or newer (git too for a repository not on GitHub); fetch a missing Node or uv on Windows (pinned, checksum checked), else list what is missing and stop |
 | 2 | look | find the data folder, the code folder, the installed release and the newest `app-v<version>` tag |
-| 3 | fetch | when the code is not the newest release, download it next to the old copy; the app keeps running |
+| 3 | fetch | when the code is not the newest release, download it once next to the old copy (a GitHub release as one zip, no git); the app keeps running |
 | 4 | stop, backup | only when the code is replaced: stop the app, then copy the database (checked), `.env` and `secrets\` to `backups\` in the data folder; if that fails nothing has changed |
 | 5 | replace | the old code folder is set aside as `-old-<time>`, the new one takes its path; the data folder is never touched |
 | 6 | setup | `stack.py setup` (Python environment, locked packages, the page build) unless the environment already answers; refuses an unsafe SQLite |
 | 7 | init | `resumebot init`, only when the settings are incomplete |
 | 8 | start, smoke | `resumebot start` unless this version already runs, then `resumebot smoke --lanes` |
-| 9 | signin | `resumebot signin` unless a token is stored: a browser tab asks you to approve; that is all you do ([`connect-claude.md`](connect-claude.md)) |
-| 10 | connect | `resumebot connect`: register the app's two doors with your Claude Code |
-| 11 | shortcut | put **resumebot** on your desktop (`resumebot.lnk` on Windows, `resumebot.command` on macOS) |
+| 9 | connect | `resumebot connect`: register the app's two doors with your Claude Code (if that fails the install goes on and says so at the end) |
+| 10 | shortcut | put **resumebot** on your desktop (`resumebot.lnk` on Windows, `resumebot.command` on macOS; the same) |
+| 11 | signin | `resumebot signin` unless a token is stored: a browser tab asks you to approve; that is all you do ([`connect-claude.md`](connect-claude.md)). Not approved in ten minutes: the install ends as `waiting-for-user`, exit 0, and you finish with `resumebot signin` |
 | 12 | doctor | `resumebot doctor`: one line per piece |
 
 Progress is in `install\install.json` in the data folder (each step's state, and `waiting-for-user` with the one action
 needed) and `install\install.log` (the same lines with the tail of any child's output, tokens removed). A failure is one
 sentence, `<step>: <what failed>: <what to do>`, and an exit code: 3 a program is missing, 4 the data could not be backed
-up (nothing changed), 5 setup failed, 6 the app would not start, 7 sign-in failed or timed out, 8 a door could not be
-registered, 9 `doctor` found a problem, 10 another install is running. Run the script again after fixing it.
+up (nothing changed), 5 setup failed, 6 the app would not start, 7 sign-in failed, 9 `doctor` found a problem it was not
+already told about, 10 another install is running. Run the script again after fixing it. A door or the shortcut that
+could not be made, and a sign-in not yet approved, are not failures: the script exits 0 and says what to finish.
+`--status-file <path>` keeps a small JSON file (`state`, `step`, `detail`, `failure`, `recovery`, `notes`) that is
+renewed every two seconds while a step runs (`recovery` is the lines that say what the install did to put the old
+version back after a failed update, empty otherwise); `state` is `running`, `waiting-for-user`, `done`,
+`done-with-notes` or `failed`. While it runs the script asks Windows not to sleep the PC.
 
 After the script, the skill has you restart Claude Code (in the desktop app, close and open the whole app) and runs
 `resumebot doctor` once. For the getting-started agent, `resumebot project` then writes three helper agents (career coach,
 master resume help, network-profile draft) into your project folder, and the restart loads the doors and the helper agents;
-onboarding takes over ([`onboarding.md`](onboarding.md)). Rough times: setup about a minute, start 20 seconds or so, sign-in a minute.
+onboarding takes over ([`onboarding.md`](onboarding.md)). The script times itself: `install.json` holds the seconds of each step, `install.log` has them beside each line, a long
+step says "still working" about every ten seconds, and the last lines give the total, the slowest steps, the browser the
+page runs in and, on an update, how long the app was down. No time is promised here: a first install is several minutes,
+mostly downloads (the page browser alone is about 490 MB) and the one-time build of the page.
 
 The project folder is your own: start Claude Code in an empty folder and say `get me started` (the setup plugin's
 `getting-started` agent follows these steps for you). The app is not in that folder; it is in the two folders below.
 `resumebot project [folder]` refuses the app's own folders, writes only `.claude/agents/` in the folder, and never
 changes a helper file that is already there.
+
+When an update fails, the install puts the old version back and keeps the failed copy beside it as `<code>-failed`
+(git's read-only files in an older failed copy no longer get in the way; one that cannot be cleared is kept and the new
+one is named `<code>-failed-<date>-<time>`). The install's lines now appear as they happen, even when another program
+reads them through a pipe. If the page or the engine ends three times in a row soon after it starts, `resumebot start`
+and `stack.py start` stop waiting at once and name the program and its log, instead of waiting the full 300 seconds; a
+slow start that never crashes still gets the full wait.
 
 You may see coloured text and a warning about a large page file while the page builds. Both are harmless.
 
@@ -133,7 +165,7 @@ The data folder holds `.env` (your name, time zone, the database address and a f
 database, one SQLite file), `secrets\` (the doors' tokens and the agents' sign-in), `logs\`, and the page browser's own profile. The two folders are separate: neither is inside the other.
 
 The page listens on `127.0.0.1:8430`, this machine only; the engine behind it is on 8530. To use another port, set
-`RESUMEBOT_APP_URL` in the data folder's `.env` (the engine takes that port plus 100). `stack.py setup` first tests every port the install will use (the page's, the engine's, their UDP notice ports, the five lanes' and, if the stack runs its own Postgres, its port); when one is taken it stops and says which port, what holds it and which setting moves it.
+`RESUMEBOT_APP_URL` in the data folder's `.env` (the engine takes that port plus 100). `stack.py start` tests every port the install will use (the page's, the engine's, their UDP notice ports, the five lanes' and, if the stack runs its own Postgres, its port); when one is taken it stops and says which port, what holds it and which setting moves it. `stack.py setup` binds no port. The install script checks the page's and the engine's ports before it stops or replaces anything, and says so when another program holds one.
 
 `resumebot init` sets `RESUMEBOT_DATA_DIR` to the data folder for your user, so later commands find it in a new terminal.
 Until then, every command also takes `--data "<data folder>"`.
@@ -156,7 +188,7 @@ resumebot status
 | Claude Code is installed | it can find `claude`, on the PATH or where Windows installs put it |
 | Claude Code is signed in | `claude auth status` succeeds |
 | agents sign in | a token is stored (`resumebot signin`); until that step this line is `MISSING` |
-| Node is there | Node 22 or newer |
+| Node is there | Node 22.12 or newer |
 | SQLite is clear of the WAL-reset bug | the version is a safe one |
 | settings | the data folder has its `.env` |
 | the app answers | the page answers at its address |
@@ -253,9 +285,17 @@ above. You are asked only for what is missing: your name on a fresh install, the
 not signed in. If the script is interrupted, run it again: it picks up where it stopped. The backups in `backups\` are
 yours to delete when you are happy with the update.
 
-To go back after an update, stop the app (`stack.py --data "<data folder>" stop`) and copy the newest backup's contents
-over the data folder. Between updates, `scriptsbackup_local.py --data-dir "<data folder>"` (run from the code folder with
-the app's own Python) makes a compressed database backup of its own in `backups\` in the data folder (the app makes one itself after each night's run and keeps 7 days; both are settings in Agent Settings, under Backups).
+To go back after an update, stop the app (`stack.py --data "<data folder>" stop`) and put the database back with
+`scripts\restore_local.py`, run from the code folder with the app's own Python:
+`app\backend\.venv\Scripts\python.exe scripts\restore_local.py "<data folder>\backups\install-<stamp>\resumebot.db.gz"
+--data-dir "<data folder>"`. The installer's backup is compressed (`resumebot.db.gz`), so copying it over `resumebot.db`
+would leave an unreadable file; the tool unpacks and checks it, and sets the current database aside beside it as
+`resumebot.db.before-restore-<time>` (kept, never deleted). The backup folder also holds `.env` and `secrets\`, which an
+update does not change. The older code is the `resumebot-old-<time>` folder beside the code folder: rename the current one
+away and that one back to `resumebot`, then run `stack.py --data "<data folder>" setup` from it. Restore the database and
+the code together; an older app has not been tried against a database a newer one migrated. The script keeps only the
+newest installer backup, and deletes the older ones only after the new version has passed its smoke test. Between updates,
+`scripts\backup_local.py --data-dir "<data folder>"` (run from the code folder with the app's own Python) makes a compressed database backup of its own in `backups\` in the data folder (the app makes one itself after each night's run and keeps 7 days; both are settings in Agent Settings, under Backups).
 
 ## Removing it
 

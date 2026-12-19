@@ -349,11 +349,10 @@ def _fold(kept: JobPosting, other: JobPosting, fuller: bool = False) -> None:
 
 def _moved(to_id: uuid.UUID, from_id: uuid.UUID) -> list[tuple[str, list[object]]]:
     """What moving roles or postings from one employer record to another asks to be looked at: both employers' limits,
-    the one that now holds them for research, the browser's queue, the gates that read every employer, the deck and
+    the one that now holds them for research, the browser's queue, the deck and
     the pool's pull (`employer.picks` reads which employer a role worth researching has)."""
     return [(queue.EMPLOYER_LIMIT, [from_id, to_id]), (queue.EMPLOYER_RESEARCH, [to_id]),
-            (queue.BROWSER_RECONCILE, [queue.ANY]), (queue.RULES_CHANGED, ["employers"]), (queue.DECK_DIRTY, [""]),
-            (queue.POOL_OWED, [""])]
+            (queue.BROWSER_RECONCILE, [queue.ANY]), (queue.DECK_DIRTY, [""]), (queue.POOL_OWED, [""])]
 
 
 async def _move_postings(session: AsyncSession, owner: str, to_id: uuid.UUID, from_id: uuid.UUID,

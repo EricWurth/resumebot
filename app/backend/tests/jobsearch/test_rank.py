@@ -401,7 +401,8 @@ async def test_a_posting_is_sent_whole_however_long_it_is(agent):
     (job,) = await _jobs()
     assert "END OF POSTING long." in job.text, "the last line of the posting is sent"
     async with db.session_factory()() as session:
-        (copy,) = (await cleansed.copies_by_role(session, OWNER)).values()
+        current = await cleansed.current_for_roles(session, OWNER)
+        (copy,) = (await cleansed.copies(session, OWNER, current.values())).values()
     assert len(copy.text_clean) > 12_000 and copy.text_clean in job.text, "the cleansed copy goes in whole"
 
 

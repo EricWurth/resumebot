@@ -1535,9 +1535,10 @@ async def test_a_refused_hand_back_of_a_code_owned_item_waits_an_hour_and_is_not
 # --- a bot check that cleared by itself leaves no refusal status (CLAUDE.md 2026-11-20; PRD 28.5c, 28.20) -----------
 
 
-class _Went:
-    def __init__(self, status, check):
-        self.status, self.check, self.url = status, check, ""
+def _Went(status, check):  # a real `Navigated`, so the code under test reads `settled_status` as it does live
+    from app.jobsearch.browser.camoufox import Navigated
+
+    return Navigated(status=status, url="", check=check)
 
 
 class _TabDriver:

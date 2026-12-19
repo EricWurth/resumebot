@@ -12,8 +12,24 @@ const MONTHS = [
 
 let ownerZone: string | undefined;
 
+// Building a formatter is the slow part of writing a time, and a table writes hundreds. They are kept only while an owner
+// zone is set (a fixed zone cannot change under them); with none, the browser's own zone is read afresh each time, as it
+// may be changed while the page is open. `setOwnerZone` empties the kept ones.
+const kept = new Map<string, Intl.DateTimeFormat>();
+
+function formatter(name: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  if (!ownerZone) return new Intl.DateTimeFormat("en-US", options);
+  let fmt = kept.get(name);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", { ...options, timeZone: ownerZone });
+    kept.set(name, fmt);
+  }
+  return fmt;
+}
+
 /** Tells the page the owner's IANA zone ("Pacific/Auckland"), from /me. An empty or unknown name leaves the browser's own zone. */
 export function setOwnerZone(zone: string | null | undefined): void {
+  kept.clear();
   if (zone) {
     try {
       new Intl.DateTimeFormat("en-US", { timeZone: zone });
@@ -35,9 +51,8 @@ interface Parts { year: number; month: number; day: number; hour: number; minute
 
 /** The calendar fields of an instant on the owner's wall clock. */
 function partsOf(d: Date): Parts {
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: ownerZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric",
-    hour: "numeric", minute: "numeric", second: "numeric",
+  const fmt = formatter("parts", {
+    hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
   });
   const get: Record<string, string> = {};
   for (const p of fmt.formatToParts(d)) get[p.type] = p.value;
@@ -49,7 +64,7 @@ function partsOf(d: Date): Parts {
 
 /** The owner's weekday ("mon" to "sun") and hour (0 to 23) at an instant: which cell of a "When it runs" grid it is. */
 export function ownerWeekdayHour(at: Date = new Date()): { day: string; hour: number } {
-  const fmt = new Intl.DateTimeFormat("en-US", { timeZone: ownerZone, hourCycle: "h23", weekday: "short", hour: "numeric" });
+  const fmt = formatter("weekday", { hourCycle: "h23", weekday: "short", hour: "numeric" });
   const get: Record<string, string> = {};
   for (const p of fmt.formatToParts(at)) get[p.type] = p.value;
   return { day: (get.weekday ?? "Mon").slice(0, 3).toLowerCase(), hour: Number(get.hour) % 24 };
@@ -88,7 +103,7 @@ export function fromOwnerLocalValue(value: string): string | null {
 
 /** A short name for the owner's zone ("CST", "GMT+13"), to label a box where a time is typed. */
 export function ownerZoneLabel(at: Date = new Date()): string {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone: ownerZone, timeZoneName: "short" }).formatToParts(at);
+  const parts = formatter("zone", { timeZoneName: "short" }).formatToParts(at);
   return parts.find((p) => p.type === "timeZoneName")?.value ?? "";
 }
 

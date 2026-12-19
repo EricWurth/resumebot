@@ -407,9 +407,9 @@ async def test_a_posting_no_read_was_begun_for_is_not_marked_as_tried(js, board)
         await session.flush()
         fetch = _fetch()
         fetch.deadline = 0.0  # the time ran out before any page was begun
-        assert await postings.fill_details(session, fetch, [no_reader, late]) == 0
+        assert (await postings.fill_details_told(session, fetch, [no_reader, late])).filled == 0
         assert no_reader.detail_at is None and late.detail_at is None
-        assert await postings.fill_details(session, _fetch(), [late]) == 1 and late.detail_at is not None
+        assert (await postings.fill_details_told(session, _fetch(), [late])).filled == 1 and late.detail_at is not None
 
 
 async def test_the_pipelines_own_turn_reads_the_text_of_roles_that_have_none_and_moves_them_on(js, board, monkeypatch):

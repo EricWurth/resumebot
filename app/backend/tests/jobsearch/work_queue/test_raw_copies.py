@@ -12,10 +12,10 @@ from datetime import UTC, datetime
 from sqlalchemy import delete, select
 
 from app import db
-from app.jobsearch.adapters import _posting
+from app.jobsearch.adapters import Listing, _posting
 from app.jobsearch.adapters._common import Detailed
 from app.jobsearch.models import CleansedPosting, JobPosting, Todo
-from app.jobsearch.postings import hold, raw_copies
+from app.jobsearch.postings import hold, index, raw_copies
 from tests.jobsearch.work_queue import scan
 from tests.jobsearch.work_queue.support import OWNER, make_posting, make_role, without_links
 
@@ -50,10 +50,13 @@ async def test_the_items_a_read_keeps_settle_the_roles_of_their_postings(js):
     role_id, posting_id = await _a_role_and_its_posting()
 
     async def write(session):
-        posting = await session.get(JobPosting, posting_id)
+        employer_id = (await session.get(JobPosting, posting_id)).employer_id
+        await db.release_if_free(session)  # the board is saved a slice at a time: no posting row is held across it
         listed = _posting(raw={"id": 1, "title": "Lead"}, ext_id="1", title="Lead")
-        assert await raw_copies.keep_items(session, OWNER, posting.employer_id, [(posting, listed, "Fabrikam")],
-                                           reader="adapter:employer", reader_version=None, now=NOW) == 1
+        counts = {"seen": 0, "new": 0, "closed": 0, "reopened": 0}
+        await index.store(session, OWNER, Listing([listed]), source_id=employer_id, ats_name="employer",
+                          company="Fabrikam", now=NOW, counts=counts, reader="adapter:employer")
+        assert counts["seen"] == 1
 
     assert await _posted_by(write) == [("role.settle", str(role_id), "copies.made"),
                                        ("pool.owed", "", "copies.made")]
@@ -147,7 +150,7 @@ def test_every_function_of_raw_copies_that_saves_a_copy_tells_the_roles():
     tree = ast.parse(MODULE.read_text(encoding="utf-8"))
     functions = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)}
     savers = {name for name, node in functions.items() if name not in MAKERS and _calls(node) & SAVES}
-    assert {"keep_items", "recleanse", "_keep_sent"} <= savers, "the read of the module finds them"
+    assert {"keep_prepared", "recleanse", "_keep_sent"} <= savers, "the read of the module finds them"
     silent = sorted(name for name in savers if not _calls(functions[name]) & TELLS)
     assert not silent, f"saves a copy of a posting and does not tell the roles it was made for: {silent}"
     # the entry points that hand the work to `_keep_sent` are told through it

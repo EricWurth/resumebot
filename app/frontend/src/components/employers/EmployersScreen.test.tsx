@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api/client";
@@ -6,7 +6,7 @@ import type { LiveHandler } from "../../api/live";
 import type { Employer, EmployerCounts, EmployerMergePreview, EmployerPage, EmployerQuery, EmployerSplitPreview } from "../../api/types/employers";
 import { dateInWords, ownerToday } from "../../lib/dates";
 import { createEmployersStore, EmployersStoreProvider, type EmployersApi } from "../../state/employersStore";
-import { render } from "../../test-utils";
+import { render, settle } from "../../test-utils";
 import { ToastProvider } from "../toast/ToastProvider";
 import { mergeWords, splitWords } from "./EmployerMove";
 import EmployersScreen from "./EmployersScreen";
@@ -75,7 +75,7 @@ function setup(overrides: Partial<EmployersApi> = {}, rows: Employer[] = ROWS) {
       </ToastProvider>
     );
   }
-  return { api, store, push: ((e, d) => push(e, d)) as LiveHandler, Screen };
+  return { api, store, push: ((e, d) => act(() => push(e, d))) as LiveHandler, Screen };
 }
 
 async function openPane(hash = "#/employers/a", overrides: Partial<EmployersApi> = {}) {
@@ -324,7 +324,7 @@ describe("Employers", () => {
     fireEvent.click(within(pane).getByRole("button", { name: "See what moves" }));
     fireEvent.click(within(pane).getByRole("checkbox", { name: "Operations Manager" }));
     answer(preview);
-    await new Promise((r) => setTimeout(r, 0));
+    await settle();
     expect(within(pane).queryByRole("button", { name: "Split them out" })).toBeNull();
     expect(within(pane).queryByText(splitWords(preview))).toBeNull();
     expect(splitEmployer).not.toHaveBeenCalled();

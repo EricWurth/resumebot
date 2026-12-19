@@ -186,6 +186,14 @@ def _to(location: str, status: int = 302) -> httpx.Response:
     return httpx.Response(status, headers={"Location": location})
 
 
+async def test_a_redirect_to_a_malformed_bracketed_address_is_refused_as_not_public_not_a_value_error():
+    seen: list = []
+    fetch = _fetcher(_site({("a.example", "/jobs"): _to("https://[bad/")}, seen))
+    with pytest.raises(NotPublic):
+        await fetch.get("https://a.example/jobs")
+    assert {r.url.host for r in seen} == {"a.example"}
+
+
 async def test_a_redirect_is_followed_and_the_answer_remembers_the_way_it_came():
     fetch = _fetcher(_site({("a.example", "/jobs"): _to("https://b.example/list"),
                             ("b.example", "/list"): httpx.Response(200, text="the list")}))
@@ -967,3 +975,9 @@ async def test_two_fetchers_keep_one_hosts_pace_together(monkeypatch):
     gaps = [y - x for x, y in zip(begun, begun[1:], strict=False)]
     assert len(begun) == 4 and most_open == 1
     assert min(gaps) >= 0.15  # 0.2 s pace, less timer slack
+
+
+def test_the_pool_drops_an_idle_connection_before_a_server_closes_it_at_five_seconds():
+    from app.jobsearch.fetch.polite import GuardedTransport
+
+    assert GuardedTransport()._pool._keepalive_expiry < 4.0

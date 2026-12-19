@@ -134,6 +134,16 @@ def is_calm(group: str) -> bool:
     return bool(getattr(adapters.ADAPTERS.get(group.removeprefix(SYSTEM_PREFIX)), "calm", False))
 
 
+def starts_late(group: str) -> bool:
+    """Whether the group's first read waits for a point later in the night (`CALM_START_SHARE`): a calm job system
+    read through its feed. One read only in the page browser (its reader's `page_only`) is read at a person's pace and
+    begins as any other does (docs/PRD.md 28.5h)."""
+    from app.jobsearch import adapters  # (as in `is_calm`)
+
+    return is_calm(group) and not getattr(
+        adapters.ADAPTERS.get(group.removeprefix(SYSTEM_PREFIX)), "page_only", False)
+
+
 def floor_seconds(group: str) -> float:
     """The shortest wait between two plain requests of a job system's group. 0.0 for a group that is no job system's:
     its host's own pace is all that holds it."""
@@ -718,6 +728,7 @@ class Night:
         self.plan_per_board: dict[str, float] = {}
         self.plan_left: dict[str, int] = {}
         self.owed: Counter[str] = Counter()
+        self.expected_by: dict[str, object] = {}  # the run that last expected each group (`expect`)
         self.done_at_block: Counter[str] = Counter()
         #: The day's ticked seconds still to come (`hours.ticked_left_today` over the grids of the missions that read
         #: the network), set by `begin`: the time a site's share is taken from, so the day's time is divided over the
@@ -739,6 +750,7 @@ class Night:
         self.plan_per_board.clear()
         self.plan_left.clear()
         self.owed.clear()
+        self.expected_by.clear()
         self.done_at_block = Counter(self.boards_done)
         self.sites_in.clear()
         for pacer in self.pacers.values():
@@ -760,6 +772,17 @@ class Night:
             found.waiting = lambda g=group: sum(1 for v in self.site_groups.values() if v == g)
         return found
 
+    def _new_run(self, group: str) -> None:
+        """A second run of the read in the same block expects its own boards, not the first run's again: what the
+        group was expected to owe is dropped (the parts of one run keep adding up, `expect`). The boards the group has
+        done count from here (`finished`)."""
+        pacer = self.pacer(group)
+        pacer.left = max(pacer.left - self.plan_left.pop(group, 0), 0)
+        self.owed.pop(group, None)
+        self.plan_asked.pop(group, None)
+        self.sites_in.pop(group, None)
+        self.done_at_block[group] = self.boards_done[group]
+
     def expect(self, group: str, sites: int, last_requests: int = 0, last_boards: int = 0) -> None:
         """The group's reads of this call, `sites` of them: what the window is spread over. The larger of last night's
         count and the boards owed times what a board took when last read stands for the whole group when it is known;
@@ -769,6 +792,12 @@ class Night:
         group owing 322 boards was planned for 12): the plan is the larger of the stored count and every board owed by
         every call so far, so it is the same in whatever order the calls come and only a later call's own boards
         raise it (the owner, 2026-12-03, "1. B")."""
+        from app.jobsearch.postings.read_progress import READ_RUN  # (a higher layer: no import at the top)
+
+        run = READ_RUN.get()
+        if group in self.expected_by and self.expected_by[group] != run:
+            self._new_run(group)
+        self.expected_by[group] = run
         pacer = self.pacer(group)
         per_board = last_requests / last_boards if last_requests > 0 and last_boards > 0 else 0.0
         if per_board > 0:
@@ -850,7 +879,7 @@ class Night:
         between groups. A calm job system's begins later: at a random point between `CALM_START_SHARE` of the night's
         window, never in its first minutes."""
         rng = random.Random(f"{self.key}|{group}|start")
-        if is_calm(group) and self.end is not None:
+        if starts_late(group) and self.end is not None:
             window = self.end - self.start_base
             low, high = (window * share for share in CALM_START_SHARE)
             return rng.uniform(max(low, START_WITHIN), max(high, START_WITHIN))
@@ -1198,7 +1227,7 @@ def _first_wait(group: str, pacer: Pacer, at: float) -> float:
     """The start spread of a group's first read: up to `START_WITHIN` seconds, or for a calm job system the rest of its
     own late start (`Night.offset`)."""
     night = ACTIVE
-    if is_calm(group) and night is not None and night.end is not None and not _ONE_OFF.get():
+    if starts_late(group) and night is not None and night.end is not None and not _ONE_OFF.get():
         return max(night.offset(group) - (at - night.start_base), 0.0)
     if night is not None and night.spread and not _ONE_OFF.get():  # the moment `plain_slot_in` planned, not a new draw
         return _first_slot(night, group, pacer, at)
@@ -1258,7 +1287,7 @@ def _first_slot(night: "Night", group: str, pacer: Pacer | None, at: float) -> f
         return 0.0
     if last is not None and at - last < QUIET_SECONDS:
         return 0.0
-    if is_calm(group) and night.end is not None:
+    if starts_late(group) and night.end is not None:
         return max(night.offset(group) - (at - night.start_base), 0.0)
     plan = _FIRST_PLANS.get(group)
     if plan is None or plan[:2] != (night.key, last):

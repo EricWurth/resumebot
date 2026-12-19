@@ -21,7 +21,7 @@ from app.jobsearch.owner_actions.reads import DEFAULT_DAY_RULE, NightArgs, _when
 from app.jobsearch.owner_actions.registry import Ctx, Outcome, register
 from app.jobsearch.pool import cost_report
 from app.jobsearch.work import hours, night_backup, resources
-from app.timeutil import owner_zone
+from app.timeutil import owner_zone, utc_now
 
 NOT_RECORDED = "not recorded"
 
@@ -50,6 +50,7 @@ MIN_FREE_MB = 1.5 * 1024
 BACKUP_WITHIN = timedelta(hours=2)
 PROGRAM_LOGS = ("engine.log", "page.log")
 
+_HELD = re.compile(r'browser\.item id=(\S+) .*?outcome=held.*?reason=("[^"]*"|\S+)')
 _LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\S+) (\S+) (\d+) (\w+) (\S+): (.*)$")
 
 
@@ -100,6 +101,28 @@ def _error_blocks(paths: list[Path], start: datetime, end: datetime) -> list[tup
     return [(a, b, c) for a, b, c in out]
 
 
+def _code_holds(paths: list[Path], start: datetime, end: datetime) -> Counter[tuple[str, str]]:
+    """How often each (item, reason) was held untried by the code worker in the window: those holds write no attempt
+    row, only a `browser.item ... outcome=held` line."""
+    counts: Counter[tuple[str, str]] = Counter()
+    for path in paths:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            got = _HELD.search(line)
+            if got is None:
+                continue
+            try:
+                at = datetime.fromisoformat(line.split(" ", 1)[0])
+            except ValueError:
+                continue
+            if start <= at < end:
+                counts[(got.group(1), got.group(2).strip('"'))] += 1
+    return counts
+
+
 def _day_log(folder: Path | None, start: datetime, end: datetime, s) -> dict[str, Any]:
     day = resources.read_day(folder, start, end, ticked=lambda win: hours.in_ticked(s, hours.DAY, win))
     if not day["windows"]:
@@ -112,7 +135,9 @@ def _check_up(day: dict[str, Any]) -> tuple[bool, Any]:
 
 
 def _check_turn_and_gap(day: dict[str, Any]) -> tuple[bool, Any]:
-    held = max((row[4] for row in day["turn_in"].values()), default=0.0)
+    # the turn.window lines list only ten places (ranked by total held time); a function's own peak is exact for all
+    held = max([row[4] for row in day["turn_in"].values()] + [fn.get("t_max", 0.0) for fn in day["in"].values()],
+               default=0.0)
     gap = max((day[k].get("loop_max_s_max", 0.0) for k in ("sys_in",)), default=0.0)
     return held <= MAX_TURN_HELD_S and gap <= MAX_ENGINE_GAP_S, {
         "turn_held_max_s": round(held, 2), "engine_gap_max_s": round(gap, 2)}
@@ -153,7 +178,11 @@ def _backup(folder: Path | None, ends: datetime) -> tuple[bool, Any]:
     found = backups.files.listed(folder / "backups")
     if not found:
         raise _Missing
-    made = [datetime.fromtimestamp(p.stat().st_mtime, ends.tzinfo) for p in found]
+    # an update's backup (marked) is the release's rollback, not the engine's nightly one
+    made = [datetime.fromtimestamp(p.stat().st_mtime, ends.tzinfo) for p in found
+            if not backups.files.is_marked(p.name)]
+    if not made:
+        return False, {"last_block_ended": _when(ends), "backup_made": None, "newest_backup": None}
     near = [m for m in made if ends <= m <= ends + BACKUP_WITHIN]
     return bool(near), {"last_block_ended": _when(ends), "backup_made": _when(max(near)) if near else None,
                         "newest_backup": _when(max(made))}
@@ -215,6 +244,8 @@ async def _build(ctx: Ctx, day: date, start: datetime, end: datetime) -> list[di
             BrowserAttempt.outcome.not_in(EXPECTED_OUTCOMES)).group_by(
             BrowserAttempt.item_id, BrowserAttempt.outcome))).all()
         over = [{"item": str(i), "reason": o, "times": n} for i, o, n in rows if n > MAX_SAME_REASON_HOLDS]
+        logged = await asyncio.to_thread(_code_holds, _logs(folder, ("engine.log",)), start, end)
+        over += [{"item": i, "reason": r, "times": n} for (i, r), n in logged.items() if n > MAX_SAME_REASON_HOLDS]
         return not over, {"over_three": over[:10], "limit": MAX_SAME_REASON_HOLDS}
 
     async def turn_gap():
@@ -241,11 +272,14 @@ async def _build(ctx: Ctx, day: date, start: datetime, end: datetime) -> list[di
               ("backup, cost row and nightly check", housekeeping), ("free memory stayed over 1.5 GB", memory),
               ("boards unread longest went first", order)]
     out: list[dict[str, Any]] = []
+    day_ends = night_backup.day_ends(settings, day)
+    unfinished = (f"{NOT_RECORDED}: day not finished (ends {day_ends.astimezone(owner_zone()).strftime('%H:%M')})"
+                  if utc_now() < day_ends else NOT_RECORDED)
     for n, (name, run) in enumerate(checks, 1):
         try:
             ok, evidence = await run()
         except _Missing:
-            ok, evidence = False, NOT_RECORDED
+            ok, evidence = False, unfinished
         except Exception as exc:  # a source that cannot be read is a check with a reason, never an error
             ok, evidence = False, f"{NOT_RECORDED}: {type(exc).__name__}: {str(exc)[:120]}"
         out.append({"n": n, "name": name, "ok": bool(ok), "evidence": evidence})

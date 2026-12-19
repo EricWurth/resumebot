@@ -138,6 +138,24 @@ def scoring_panel(role: Role, breakdown: dict, profile, span) -> dict:
     return out
 
 
+def _years_and_duty(item: dict) -> dict:
+    """What the role page adds to a graded item beside its class (docs/PRD.md 24.15c, display only): `duty` for a
+    duty that stands in for a posting with no qualifications, and `years` (asked, have, the credit 0 to 1 and a line
+    such as "4 of 5 years: 89%") for a Proven item that shows both years numbers with a cited master line,
+    its class not the owner's. Nothing for any other item."""
+    out: dict = {}
+    if item.get("from_duties"):
+        out["duty"] = True
+    asked, have = item.get("years_asked"), item.get("years_have")
+    if (isinstance(asked, int | float) and isinstance(have, int | float) and not isinstance(asked, bool)
+            and not isinstance(have, bool) and asked > 0 and have >= 0 and item.get("class") == "P"
+            and item.get("by") != "owner" and item.get("from")):
+        credit = round(scoring.years_credit(float(have), float(asked)), 2)
+        out["years"] = {"asked": asked, "have": have, "credit": credit,
+                        "text": f"{have:g} of {asked:g} years: {round(credit * 100)}%"}
+    return out
+
+
 def _with_graded_items(rows: list[dict], role: Role, profile) -> list[dict]:
     """The graded requirements' row with the requirements it
     graded, each with its class and the points the owner's numbers give it, so the page can open the row. The score
@@ -157,7 +175,8 @@ def _with_graded_items(rows: list[dict], role: Role, profile) -> list[dict]:
         weights = {"required": by_required, "responsibilities": by_required,
                    "preferred": {"P": grade.preferred_proven_or_transferable,
                                  "T": grade.preferred_proven_or_transferable, "U": grade.preferred_unproven}}
-        items = [{"side": side, "item": it.get("item", ""), "class": it["class"], "points": weights[side][it["class"]]}
+        items = [{"side": side, "item": it.get("item", ""), "class": it["class"], "points": weights[side][it["class"]],
+                  **_years_and_duty(it)}
                  for side in ("required", "responsibilities", "preferred") if row.get(side) is not None
                  for it in found.get(side) or [] if isinstance(it, dict) and it.get("class") in weights[side]
                  and not (side == "responsibilities"

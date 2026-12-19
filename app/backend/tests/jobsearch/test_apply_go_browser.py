@@ -4,9 +4,9 @@ Chrome or Firefox, else the default browser (and says so)."""
 import subprocess
 
 from app.jobsearch.browser import go as apply_go
+from tests.jobsearch.go_install_paths import CHROME, MAC_APP_FOLDER, MAC_EXECUTABLE, MAC_MACHINE_EXECUTABLE
 
 LINKS = ["https://a.example.test/1", "https://b.example.test/2", "https://c.example.test/3"]
-CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 
 def test_the_command_is_one_new_window_with_the_batch_in_order_and_the_everyday_profile():
@@ -37,9 +37,9 @@ async def test_without_chrome_the_default_browser_gets_a_new_window_then_tabs_an
 def test_chrome_is_found_in_the_applications_folder_on_macos(tmp_path, monkeypatch):
     monkeypatch.setattr(apply_go.sys, "platform", "darwin")
     monkeypatch.setattr(apply_go.Path, "home", lambda: tmp_path)
-    own = tmp_path / "Applications" / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome"
+    own = tmp_path / "Applications" / MAC_APP_FOLDER / "Contents" / "MacOS" / MAC_EXECUTABLE
     # The machine's folder as this system spells it, so the test runs on Windows too.
-    machine = str(apply_go.Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+    machine = str(apply_go.Path(MAC_MACHINE_EXECUTABLE))
     real_is_file = apply_go.Path.is_file
     monkeypatch.setattr(apply_go.Path, "is_file", lambda self: str(self) != machine and real_is_file(self))
     assert apply_go.find_chrome() is None

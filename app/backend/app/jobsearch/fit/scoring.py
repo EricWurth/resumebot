@@ -63,13 +63,32 @@ CLASS_WORDS = {"U": "Unproven", "T": "Transferable", "P": "Proven"}
 #: probability times its points) and half of a partly met one; it was never released. 3 is no partial credit
 #: (docs/PRD.md 30.9, the owner, 2026-10-14): met earns all, anything else earns nothing. 4 is the same points with the
 #: graded row carrying the preferred classes for the queue card whether or not Preferred is on (`CARD_PREFERRED`, the
-#: owner, 2026-11-12): the release re-scores every role by itself, which writes the key to the stored rows.
-MATH = 4
+#: owner, 2026-11-12): the release re-scores every role by itself, which writes the key to the stored rows. 5 is the
+#: queue number weighing duties most, the required qualifications as the baseline and the preferred ones as a bonus,
+#: with a one-sided years curve (docs/PRD.md 24.15c, the owner, 2026-12-11): the grade row carries `stood_in` and
+#: `years_short`, and the shown fit is unchanged. (A row with no duties also carries `duty_prior`, the install's assumed
+#: duty share; 3.3.0 is not released, so this number stays 5.)
+MATH = 5
 #: The sentence of the graded-requirements row, as a role page shows it (the app's own words, not the owner's).
 #: The key of the graded row that holds the tally of the preferred items' classes for the queue card (`match_share`),
 #: kept whether or not the owner's Preferred section is on. `preferred` is what the shown fit counts (None while that
 #: section is off); this key never enters the points or the breakdown the owner reads.
 CARD_PREFERRED = "card_preferred"
+#: Method constants of the queue number (docs/PRD.md 24.15c, the owner, 2026-12-11), not user data.
+QUAL_FLOOR = 0.5
+PREF_BONUS = 0.10
+YEARS_SHORT_LIMIT = 0.6
+#: The fewest researched roles with both duties and qualifications classed that a duty prior is read from (a method
+#: constant: below it the prior is 1.0, no prior).
+MIN_PRIOR_ROLES = 30
+
+
+def years_credit(have: float, asked: float) -> float:
+    """The credit of an item that asks for `asked` years of which the cited lines show `have`, 0 to 1: all of it at the
+    ask or above (more years is never a penalty), falling on a curve as the relative shortfall nears
+    `YEARS_SHORT_LIMIT` (0.9 of the ask 0.97, 0.75 of it 0.83, half 0.31, 0.4 or less none)."""
+    r = have / asked
+    return 1.0 if r >= 1 else max(0.0, 1 - ((1 - r) / YEARS_SHORT_LIMIT) ** 2)
 GRADE_SAYS = "Required and preferred items graded by the research"
 
 
@@ -498,10 +517,14 @@ def _by_age(ask: Ask, days: int, facts: dict) -> tuple[bool, str, int | None] | 
 
 
 def pay_tier_met(ask: Ask, have: float) -> bool:
-    """Whether an ask's pay tier is met by this likely ask: over its amount for an `above` tier, under it otherwise."""
+    """Whether an ask's pay tier is met by this likely ask: over its amount for an `above` tier, under it otherwise. A
+    line that says so counts its own amount (the owner, 2026-12-14): `op` ">=" on an `above` line is "at or above",
+    "<=" on a line that is not `above` is "at or below". Any other op, or none, is strict (docs/PRD.md 30.6)."""
     if ask.amount is None:
         return False
-    return have > ask.amount if ask.above else have < ask.amount
+    if ask.above:
+        return have >= ask.amount if ask.op == ">=" else have > ask.amount
+    return have <= ask.amount if ask.op == "<=" else have < ask.amount
 
 
 def _is_pay_tier(ask: Ask) -> bool:
@@ -684,7 +707,7 @@ def _tally(classes: list[str] | tuple[str, ...]) -> dict[str, int]:
 
 
 def _graded(profile: Profile, classes: list[str] | None, preferred: list[str] | None,
-            responsibilities: list[str] | None = None) -> Built | None:
+            responsibilities: list[str] | None = None, detail: dict | None = None) -> Built | None:
     """"Grade the requirements for me": the row the app decides itself, from the analyst's classes of the required items
     (when Qualifications is on) and of the preferred ones (when Preferred is on). The posting's responsibilities,
     classed the same way, count with the required items, as more of them, by the same points (the owner, 2026-10-16).
@@ -701,7 +724,14 @@ def _graded(profile: Profile, classes: list[str] | None, preferred: list[str] | 
     duties = tuple(c for c in responsibilities or () if c in CLASS_WORDS) if grades_required else ()
     stated = tuple(c for c in classes or () if c in CLASS_WORDS) if grades_required else ()
     required = stated + duties
+    stood = detail.get("stood_in") if detail else None
+    shortfall = {k: round(float(v), 2) for k, v in ((detail or {}).get("years_short") or {}).items()}
     liked = tuple(c for c in preferred or () if c in CLASS_WORDS) if grades_preferred else ()
+    # the install's duty prior travels on a row with no classed duties only (`match_share` assumes the duties from it)
+    no_duties = not duties and not any(_count(stood, k) for k in ("proven", "transferable", "unproven"))
+    given = (detail or {}).get("duty_prior")
+    prior = ({"duty_prior": round(float(given), 4)} if no_duties and isinstance(given, int | float)
+             and not isinstance(given, bool) and 0 < given < 1 else {})
     weights = score_groups.GradeWeights(g.required_proven, g.required_transferable, g.required_unproven,
                                         g.preferred_proven_or_transferable, g.preferred_unproven)
     item = score_groups.Graded(GRADE_ID, required, liked, weights)
@@ -720,14 +750,19 @@ def _graded(profile: Profile, classes: list[str] | None, preferred: list[str] | 
                 "required": _tally(stated) if grades_required else None,
                 "responsibilities": _tally(duties) if grades_required else None,
                 "preferred": _tally(liked) if grades_preferred else None,
-                CARD_PREFERRED: _tally(tuple(c for c in preferred or () if c in CLASS_WORDS))}
+                CARD_PREFERRED: _tally(tuple(c for c in preferred or () if c in CLASS_WORDS)),
+                # what the queue number reads (`match_share`); the shown fit does not
+                "stood_in": {k: _count(stood, k) for k in ("proven", "transferable", "unproven")},
+                "years_short": {k: shortfall.get(k, 0.0) for k in ("required", "duties", "preferred")},
+                **prior}
 
     return item, row
 
 
 def compute(raw: dict | None, profile: Profile, employer_facts: dict | None = None, classes: list[str] | None = None,
             facts: dict | None = None, target_role: str | None = None, version: int | None = None,
-            preferred: list[str] | None = None, responsibilities: list[str] | None = None) -> dict | None:
+            preferred: list[str] | None = None, responsibilities: list[str] | None = None,
+            detail: dict | None = None) -> dict | None:
     """The breakdown and the fit it adds up to, or None when the report has no answers (the report's own fit stands).
 
     `raw` is a reader's report (`{asks: [{id, answer, evidence}]}`) or a role's stored answers (`{answers: [...]}`). An
@@ -737,8 +772,12 @@ def compute(raw: dict | None, profile: Profile, employer_facts: dict | None = No
     `employer_facts` are what the employer record holds, `classes` the analyst's classes of the required items and
     `preferred` of the preferred ones (they decide an ask or a statement set to follow them, and the graded
     requirements), `responsibilities` of the posting's duties (they count in the graded requirements only, as more
-    required items), `facts` what the app knows of the posting (`age_days`, `ask`: the likely ask). Only a met ask earns
-    its points: the rest, unknown and partly met among them, earn nothing, and the classifier's probability is not read.
+    required items), `detail` what the queue number reads beside the classes (`stood_in`, the required items that are
+    duties standing in, `years_short`, the credit lost to years by section: `prioritize.grade_detail_of`, and
+    `duty_prior`, the install's assumed duty share, kept on a row with no duties, when below 1; the shown fit does not
+    read them), `facts` what the app knows of the posting (`age_days`, `ask`: the likely ask). Only a
+    met ask earns its points: the rest, unknown and partly met among them, earn nothing, and the classifier's
+    probability is not read.
     `target_role` is the role the posting matched: only the items that apply to it are scored (docs/PRD.md 31.5), so an
     answer to an ask that does not apply is set aside, and `possible` is that role's own. `version` is the version of
     Prioritization the score is worked out under (39.21), kept with it. The same inputs always give the same
@@ -755,7 +794,7 @@ def compute(raw: dict | None, profile: Profile, employer_facts: dict | None = No
             built.append((_first_match if item.kind == "best" else _any_of)(item, answers, known, classes, facts))
         else:
             built.append(_single(item, answers, known, classes, facts))
-    if (graded := _graded(profile, classes, preferred, responsibilities)) is not None:
+    if (graded := _graded(profile, classes, preferred, responsibilities, detail)) is not None:
         built.append(graded)
     scored = score_groups.score([item for item, _row in built])
     out = {"asks": [row(s) for (_item, row), s in zip(built, scored.items, strict=True)], "earned": scored.earned,
@@ -1000,18 +1039,86 @@ def _count(tally, key: str) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
-def match_share(grade_row: dict) -> float | None:
-    """How well a role's requirements match, 0 to 1: the share of its classed required items, the posting's
-    responsibilities and its preferred items (the owner, 2026-11-12) that the analyst classed Proven. A Transferable or
-    Unproven item is not met; N is in no count. The preferred items count whether or not the owner's Preferred section
-    is on (that setting decides only what the shown fit counts): the row keeps their tally apart for the card
-    (`CARD_PREFERRED`), and a row kept before that key reads `preferred` as it is. A share, so a posting that lists many
-    items weighs no more than one that lists few. None when no item was classed."""
+def _section(tally, short: float) -> tuple[int, float]:
+    """(items classed, credit met) of one section: its Proven items, less the credit the years took."""
+    n = sum(_count(tally, k) for k in ("proven", "transferable", "unproven"))
+    return n, min(float(n), max(0.0, _count(tally, "proven") - short))
+
+
+def _shares(grade_row: dict) -> tuple[int, float, int, float, float | None]:
+    """(duties classed, their Proven credit, qualifications classed, their Proven credit, the preferred share or None)
+    of a graded row: the counts `match_share` and `duty_prior_of` read the same way. The duties are the posting's
+    responsibilities and the required items that stand in as duties (`stood_in`); the credit is the Proven items less
+    the credit the years took (`years_short`)."""
     liked = grade_row[CARD_PREFERRED] if CARD_PREFERRED in grade_row else grade_row.get("preferred")
-    tallies = (grade_row.get("required"), grade_row.get("responsibilities"), liked)
-    proven = sum(_count(t, "proven") for t in tallies)
-    total = proven + sum(_count(t, "transferable") + _count(t, "unproven") for t in tallies)
-    return proven / total if total else None
+    stood = grade_row.get("stood_in")
+    short = grade_row.get("years_short")
+    short = short if isinstance(short, dict) else {}
+
+    def lost(key: str) -> float:
+        value = short.get(key)
+        return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0.0
+
+    required, duties = grade_row.get("required"), grade_row.get("responsibilities")
+    stood_n = {k: min(_count(stood, k), _count(required, k)) for k in ("proven", "transferable", "unproven")}
+    quals = {k: _count(required, k) - stood_n[k] for k in stood_n}
+    duty_tally = {k: _count(duties, k) + stood_n[k] for k in stood_n}
+    dn, dmet = _section(duty_tally, lost("duties"))
+    qn, qmet = _section(quals, lost("required"))
+    pn, pmet = _section(liked, lost("preferred"))
+    return dn, dmet, qn, qmet, (pmet / pn if pn else None)
+
+
+def _prior_of(grade_row: dict) -> float:
+    """The duty prior a graded row carries (`duty_prior`), 1.0 when it has none or it is not a number in (0, 1]."""
+    value = grade_row.get("duty_prior")
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value <= 1:
+        return 1.0
+    return float(value)
+
+
+def match_share(grade_row: dict) -> float | None:
+    """How well a role's requirements match, 0 to 1 (docs/PRD.md 24.15c, the owner, 2026-12-11): the duties weigh most,
+    the required qualifications are the baseline, the preferred ones a bonus only. d is the Proven share of the duties
+    (the posting's responsibilities and the required items that stand in as duties, `stood_in`), q that of the stated
+    qualifications (1 when none is listed), p that of the preferred items. With duties classed the match is
+    d x (`QUAL_FLOOR` + (1 - `QUAL_FLOOR`) x q); with none the duties are assumed, d = q x the install's duty prior
+    (`duty_prior_of`, kept on the row as `duty_prior`, 1.0 when it has none), so the match is
+    q x prior x (`QUAL_FLOOR` + (1 - `QUAL_FLOOR`) x q) and a posting that lists no duties is no better placed than the
+    install's own roles that do; `PREF_BONUS` x p is added to either, to at most 1. With only preferred items classed it
+    is p. A Transferable or Unproven item is not met and N is in no count; the years an item asks for take the credit
+    they cost off its section (`years_short`, `years_credit`). The preferred items count whether or not the owner's
+    Preferred section is on (`CARD_PREFERRED`; a row kept before that key reads `preferred` as it is). A share, so a
+    posting that lists many items weighs no more than one that lists few. None when no item was classed."""
+    dn, dmet, qn, qmet, p = _shares(grade_row)
+    if dn:
+        q = qmet / qn if qn else 1.0
+        base = dmet / dn * (QUAL_FLOOR + (1 - QUAL_FLOOR) * q)
+    elif qn:
+        q = qmet / qn
+        base = q * _prior_of(grade_row) * (QUAL_FLOOR + (1 - QUAL_FLOOR) * q)
+    else:
+        return p
+    return min(1.0, base + PREF_BONUS * p) if p is not None else base
+
+
+def duty_prior_of(rows) -> float:
+    """The install's duty prior from the graded rows of its researched roles: the mean duty share over the mean
+    qualification share (the d and q of `match_share`) of the roles that have both classed, held to (0, 1]. 1.0 (no
+    prior) when fewer than `MIN_PRIOR_ROLES` roles have both, or when the ratio cannot be told (no qualification
+    Proven anywhere, or no duty). It lets a posting that lists no duties be scored as the install's own postings are,
+    by what they show of duties against qualifications."""
+    ds, qs = [], []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        dn, dmet, qn, qmet, _p = _shares(row)
+        if dn and qn:
+            ds.append(dmet / dn)
+            qs.append(qmet / qn)
+    if len(ds) < MIN_PRIOR_ROLES or sum(qs) <= 0 or sum(ds) <= 0:
+        return 1.0
+    return min(1.0, (sum(ds) / len(ds)) / (sum(qs) / len(qs)))
 
 
 def asks_share(breakdown: dict, grade_row: dict) -> float | None:
@@ -1030,14 +1137,14 @@ def asks_share(breakdown: dict, grade_row: dict) -> float | None:
 
 
 def queue_percent(role, span: tuple[int, int] | None) -> int | None:
-    """The number the best-of queue sorts a read role by (`pipeline.score`), 0 to 100: w x the Proven share of its
-    required items, duties and preferred items (`match_share`) + (1 - w) x the share of the owner's other asks with a
-    known answer it earned (`asks_share`: their own points, pay and employer facts among them, so those stay the owner's
-    priorities; the hard gates close roles before any of this). w is the owner's (`Scoring.match_weight`, carried on the
-    span; half on a plain pair). A role with no percent has no queue score either. A role whose score holds
-    no graded requirements (the owner does not grade them, or nothing was classed), or that was scored before this
-    arithmetic, is sorted by its percent (`percent_of`) as before; one with graded requirements and no decided ask
-    that can earn is its match."""
+    """The number the best-of queue sorts a read role by (`pipeline.score`), 0 to 100: w x the match (`match_share`: the
+    duties weighed most, the required items the baseline, the preferred a bonus, docs/PRD.md 24.15c) + (1 - w) x the
+    share of the owner's other asks with a known answer it earned (`asks_share`: their own points, pay and employer
+    facts among them, so those stay the owner's priorities; the hard gates close roles before any of this). w is the
+    owner's (`Scoring.match_weight`, carried on the span; half on a plain pair). A role with no percent has no queue
+    score either. A role whose score holds no graded requirements (the owner does not grade them, or nothing was
+    classed), or that was scored before this arithmetic, is sorted by its percent (`percent_of`) as before; one with
+    graded requirements and no decided ask that can earn is its match."""
     shown = percent_of(role, span)
     if shown is None:
         return None

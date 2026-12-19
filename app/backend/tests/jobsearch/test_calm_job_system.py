@@ -164,6 +164,15 @@ def test_a_calm_systems_first_read_is_at_a_random_point_in_the_first_part_of_the
             == groups.Night("night-1", window_seconds=window).offset("system:calm"))
 
 
+def test_a_calm_system_read_only_in_the_page_browser_starts_in_the_first_ten_minutes_like_any_other(
+        systems, monkeypatch):
+    """The late start is the feed's (docs/PRD.md 28.5h). Found live on 2026-12-17: a job system read only in the page
+    browser waited 53 minutes of a three-hour block, and 104 minutes of the next one after a restart."""
+    monkeypatch.setitem(adapters.ADAPTERS, "calm", SimpleNamespace(calm=True, page_only=True))
+    offsets = [groups.Night(f"night-{n}", window_seconds=6 * 3600.0).offset("system:calm") for n in range(40)]
+    assert len(set(offsets)) > 20 and all(0.0 <= o <= groups.START_WITHIN for o in offsets)
+
+
 async def test_a_calm_systems_first_request_of_the_night_waits_out_its_late_start(js, systems, slept, monkeypatch):
     night = groups.Night("night-7", window_seconds=6 * 3600.0, rng=random.Random(3))
     monkeypatch.setattr(groups, "ACTIVE", night)

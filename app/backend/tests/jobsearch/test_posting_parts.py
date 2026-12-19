@@ -92,3 +92,37 @@ def test_a_part_the_posting_lacks_is_none_and_blank_text_has_no_parts():
 
 def test_the_same_text_gives_the_same_parts():
     assert pp.cut(PROSE) == pp.cut(PROSE)
+
+
+def _count_splits(monkeypatch) -> list[str | None]:
+    calls: list[str | None] = []
+    real = rl.split
+
+    def counting(text):
+        calls.append(text)
+        return real(text)
+
+    monkeypatch.setattr(rl, "split", counting)
+    return calls
+
+
+def test_two_gates_on_one_text_cut_it_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.jobsearch.gating import posting_terms
+
+    text = PROSE + "\nA line made only for the cut-once test.\n"
+    calls = _count_splits(monkeypatch)
+    for part in ("responsibilities", "qualifications"):
+        gate = SimpleNamespace(id=part, part=part, terms=["plan"], claude_check=False)
+        posting_terms.judge(gate, text, None)
+    assert len(calls) == 1
+
+
+def test_the_description_is_answered_without_cutting(monkeypatch):
+    from app.jobsearch.gating import posting_terms
+
+    calls = _count_splits(monkeypatch)
+    text = PROSE + "\nA line made only for the description test.\n"
+    assert posting_terms.part_of(text, "description") == "\n".join(x.strip() for x in text.split("\n") if x.strip())
+    assert calls == []

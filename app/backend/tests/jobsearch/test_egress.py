@@ -244,6 +244,12 @@ def test_the_fetcher_goes_through_the_tunnels_proxy_when_there_is_one_and_checks
     assert transport._pool._proxy_url.host == b"127.0.0.1" and transport._pool._proxy_url.port == 8630
 
 
+def test_a_read_through_the_tunnel_drops_an_idle_connection_before_a_server_closes_it_at_five_seconds(monkeypatch):
+    """Found live on 2026-12-17: the limit was set on the direct pool alone, and the night reads through this one."""
+    monkeypatch.setattr(egress.settings, "egress_proxy", PROXY)
+    assert polite.default_transport()._pool._keepalive_expiry < 4.0
+
+
 def test_the_fetcher_refuses_when_the_vpn_is_wanted_and_not_up_and_is_unchanged_when_not_wanted(monkeypatch):
     monkeypatch.setattr(egress.settings, "egress_proxy", "")
     monkeypatch.setattr(egress.settings, "egress_wanted", True)

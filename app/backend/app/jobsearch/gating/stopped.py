@@ -27,10 +27,10 @@ async def counts(session, owner: str) -> dict[str, dict[str, int]]:
         select(Opportunity.screened_out_gate_id, func.count()).where(
             Opportunity.owner == owner, Opportunity.status == stages.GATED_OUT,
             Opportunity.screened_out_gate_id.is_not(None), ~closed_posting)
-        .group_by(Opportunity.screened_out_gate_id))).tuples().all()
+        .group_by(Opportunity.screened_out_gate_id))).all()
     postings = (await session.execute(
         select(JobPosting.stop_gate_id, func.count()).where(
             JobPosting.owner == owner, JobPosting.is_open, JobPosting.stop_gate_id.is_not(None),
-            JobPosting.opportunity_id.is_(None)).group_by(JobPosting.stop_gate_id))).tuples().all()
+            JobPosting.opportunity_id.is_(None)).group_by(JobPosting.stop_gate_id))).all()
     return {"roles": {line: n for line, n in roles if line is not None},
             "postings": {line: n for line, n in postings if line is not None}}

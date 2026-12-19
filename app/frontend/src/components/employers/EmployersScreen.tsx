@@ -7,6 +7,7 @@ import { useEffect, useRef } from "react";
 import type { Employer, EmployerView } from "../../api/types/employers";
 import { useRefreshKey, useRoute } from "../../lib/appContext";
 import { shortDateInWords } from "../../lib/dates";
+import { formatCount } from "../../lib/format";
 import { SAID_TOAST_MS } from "../../lib/useDraftPage";
 import { routeFor } from "../../lib/route";
 import { NARROW, useMedia } from "../../lib/useMedia";
@@ -36,7 +37,7 @@ const EMPTY: Record<EmployerView, string> = {
 export function rowMeta(e: Employer): string[] {
   return [
     e.industry,
-    e.employees != null ? `${e.employees.toLocaleString()} people` : null,
+    e.employees != null ? `${formatCount(e.employees)} people` : null,
     e.ats ? e.ats_label : null,
     e.fetched_at ? `Board read ${shortDateInWords(e.fetched_at)}` : null,
   ].filter((m): m is string => !!m);
@@ -148,7 +149,7 @@ export default function EmployersScreen() {
         <ListHead
           find={{ value: q, onChange: (text) => void store.find(text), placeholder: "Find an employer", label: "Find an employer" }}
           title={label}
-          action={<span className="fi-emp-total">{total === 1 ? "1 employer" : `${total.toLocaleString()} employers`}</span>}
+          action={<span className="fi-emp-total">{total === 1 ? "1 employer" : `${formatCount(total)} employers`}</span>}
         >
           <label className="fi-emp-industry">
             <span className="fi-vh">Industry</span>

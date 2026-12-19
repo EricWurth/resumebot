@@ -1,6 +1,6 @@
 """The helpers the scripts in this folder share for working on the local database and its data folder: a plain Stop for
-what ends a run, the data folder and its .env, the local database's address, running a program, a file only this user may
-read, and finding PostgreSQL's programs. Stdlib only. backup_local.py is the user; nothing here prints a row, a secret or
+what ends a run, the data folder and its .env, the local database's address, running a program and a file only this user
+may read. Stdlib only. backup_local.py is the user; nothing here prints a row, a secret or
 a database address.
 """
 
@@ -8,19 +8,14 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ENV_URL_KEYS = ("JOBSEARCH_DATABASE_URL", "DATABASE_URL")
-#: Databases that are never worked on, whatever the .env says.
-PROTECTED_DATABASES = {"postgres", "template0", "template1"}
-LOOPBACK = ("localhost", "127.", "::1")
 
 
 class Stop(Exception):
@@ -52,64 +47,14 @@ ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s
 def parse_env(text: str) -> dict[str, str]:
     """The KEY=value lines of a .env file: comments and blank lines skipped, `export ` and one pair of quotes allowed."""
     out: dict[str, str] = {}
-    for raw in text.splitlines():
+    for raw in text.lstrip("\ufeff").splitlines():
         found = ENV_LINE.match(raw)
         if not found:
             continue
         value = found.group(2)
-        quoted = re.fullmatch(r"([\"'])(.*)\1", value)
+        quoted = re.fullmatch(r"([\"'])(.*?)\1\s*(?:#.*)?", value)
         out[found.group(1)] = quoted.group(2) if quoted else re.sub(r"\s+#.*$", "", value)
     return out
-
-
-@dataclass(frozen=True)
-class Target:
-    """The local database: how to reach it, as the environment of a psql or pg_restore (the credentials are never on a
-    command line) and what to call it in a message (never with the user or the password)."""
-
-    env: dict[str, str]
-    host: str
-    port: str
-    database: str
-
-    @property
-    def label(self) -> str:
-        return f"{self.host}:{self.port}/{self.database}"
-
-
-def target_from_url(url: str) -> Target:
-    """The target a database address names (`postgresql://`, with or without a `+driver`, as the app's settings hold it)."""
-    parts = urlsplit(re.sub(r"^postgres(?:ql)?(?:\+\w+)?://", "postgresql://", url.strip()))
-    if parts.scheme != "postgresql" or not parts.hostname:
-        raise Stop("the database address in .env is not a postgresql:// address with a host")
-    database = unquote(parts.path.lstrip("/"))
-    if not database:
-        raise Stop("the database address in .env names no database")
-    host, port = parts.hostname, str(parts.port or 5432)
-    env = {"PGHOST": host, "PGPORT": port, "PGDATABASE": database, "PGCONNECT_TIMEOUT": "10", "PGCLIENTENCODING": "UTF8"}
-    if parts.username:
-        env["PGUSER"] = unquote(parts.username)
-    if parts.password:
-        env["PGPASSWORD"] = unquote(parts.password)
-    return Target(env=env, host=host, port=port, database=database)
-
-
-def load_target(data_dir: Path) -> Target:
-    """The local database named by the data folder's .env, which must be on this machine and not a system database."""
-    env_file = data_dir / ".env"
-    try:
-        values = parse_env(env_file.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        raise Stop(f"there is no .env in the data folder ({data_dir}), so the local database's address is not known") from None
-    url = next((values[key] for key in ENV_URL_KEYS if values.get(key)), "")
-    if not url:
-        raise Stop(f"{env_file} has no {ENV_URL_KEYS[0]}")
-    target = target_from_url(url)
-    if not target.host.lower().startswith(LOOPBACK):
-        raise Stop(f"the database in .env is at {target.host}, not on this machine: these scripts only ever work on a local database")
-    if target.database.lower() in PROTECTED_DATABASES:
-        raise Stop(f"the database in .env is called {target.database}: these scripts never work on a system database")
-    return target
 
 
 # --- running things ------------------------------------------------------------------------------------------------
@@ -158,25 +103,6 @@ def restrict_to_user(path: Path, *, directory: bool = False) -> None:
 def private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     restrict_to_user(path, directory=True)
-
-
-def find_pg_tool(name: str, pg_bin: str | None, data_dir: Path) -> str | None:
-    """A PostgreSQL program: in --pg-bin, in RESUMEBOT_PG_BIN, on the PATH, in the installer's folder, or in a `bin` folder
-    under the data folder (where a runtime kept inside it would be)."""
-    exe = name + (".exe" if os.name == "nt" else "")
-    for folder in (pg_bin, os.environ.get("RESUMEBOT_PG_BIN")):
-        if folder and (Path(folder) / exe).is_file():
-            return str(Path(folder) / exe)
-    on_path = shutil.which(name)
-    if on_path:
-        return on_path
-    folders: list[Path] = []
-    if os.name == "nt":
-        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PostgreSQL"
-        folders += sorted(program_files.glob("*/bin"), reverse=True) if program_files.is_dir() else []
-    for depth in ("*/bin", "*/*/bin", "*/*/*/bin"):
-        folders += sorted(data_dir.glob(depth), reverse=True) if data_dir.is_dir() else []
-    return next((str(f / exe) for f in folders if (f / exe).is_file()), None)
 
 
 # --- SQLite: the database file, and whether the app is using it ------------------------------------------------------

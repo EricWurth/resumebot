@@ -173,8 +173,9 @@ async def _in_batches(session: AsyncSession, ids: list[uuid.UUID],
 
 
 async def _copies_of_looked_at(session: AsyncSession, owner: str) -> dict[uuid.UUID, uuid.UUID]:
-    """`cleansed.current_for_roles` for the roles `settle` looks at (`LOOKED_AT`) alone: the same copy for each of them,
-    without reading the copy of every gated out and gone quiet role the owner holds."""
+    """`cleansed.current_among` for the roles `settle` looks at (`LOOKED_AT`) alone: the copy of each of them, the same
+    one `cleansed.current_for_roles` gives, without reading the copy of every gated out and gone quiet role the owner
+    holds."""
     looked_at = select(Opportunity.id).where(Opportunity.owner == owner, Opportunity.status.in_(LOOKED_AT))
     return {role_id: cleansed_id for role_id, cleansed_id in await off_turn.rows_in_slices(
         session, cleansed.current_among(owner, looked_at))}
@@ -281,6 +282,8 @@ async def _say_left_ready(session: AsyncSession, owner: str, role: Opportunity, 
     ranks."""
     if role.analysis_state == analysis.NO_TEXT:
         why = "the posting's text is missing"
+    elif place.stored:  # a read with items, none of them measured: the automatic placement's rule (F7c)
+        why = placement.NOTHING_MEASURED
     elif place.read:
         why = "its Second Impression graded nothing of the posting"
     else:

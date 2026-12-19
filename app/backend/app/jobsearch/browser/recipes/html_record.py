@@ -466,11 +466,10 @@ async def plain_source(fetch: polite.Fetcher, url: str) -> tuple[dict | None, st
     return None, None, None
 
 
-async def propose_posting(t: page_recipe.Tab, fetch: polite.Fetcher, url: str, host: str,
-                          ) -> tuple[dict | None, str | None, int | None]:
-    """The host recipe the posting page makes: (recipe, why none, the status of a refusal). The text is found in the
-    page a plain fetch gets (`plain_source`); only when that holds none is it looked for in the page the
-    browser rendered, for the verification to say what the plain page lacks."""
+async def render_posting(t: page_recipe.Tab, url: str) -> tuple[str | None, str | None, int | None]:
+    """The part of a posting's recording that needs the tab: (the rendered HTML, why none, the status of a refusal).
+    Nothing is requested plain here: a plain request waits while a tab of the same site is open, so the caller makes
+    it after the tab closes (`propose_posting`)."""
     html, status = await _rendered(t, url)
     if status == 403:  # a bare 403 on one posting's page is that posting gone, not a refusal (polite.posting_gone)
         here = await recipe_interact.snapshot(t.tools, t.sid)
@@ -478,6 +477,15 @@ async def propose_posting(t: page_recipe.Tab, fetch: polite.Fetcher, url: str, h
             return None, gone, None
     if status is not None or html is None:
         return None, None if status is not None else "the page could not be read", status
+    return html, None, None
+
+
+async def propose_posting(html: str, fetch: polite.Fetcher, url: str, host: str,
+                          ) -> tuple[dict | None, str | None, int | None]:
+    """The host recipe the posting page makes, from the HTML the browser rendered (`render_posting`, read inside the
+    tab) and a plain fetch made once the tab is closed: (recipe, why none, the status of a refusal). The text is found
+    in the page a plain fetch gets (`plain_source`); only when that holds none is it looked for in the page the
+    browser rendered, for the verification to say what the plain page lacks."""
     source, why, status = await plain_source(fetch, url)
     if why is not None or status is not None:
         return None, why, status
@@ -496,9 +504,6 @@ async def propose_posting(t: page_recipe.Tab, fetch: polite.Fetcher, url: str, h
     if not html_recipe.covers(parsed, url):
         return None, "the address pattern made does not match the page it was made from", None
     return recipe, None, None
-
-
-# --- verifying on the plain fetch -------------------------------------------------------------------------------------
 
 
 def _blocked(exc: BaseException) -> int | None:
@@ -900,14 +905,17 @@ async def record_by_code(owner: str, rec_id) -> dict:
     if not public_url(url) or (for_host and not host):
         return await _failed(rec_id, "there is no public address to read")
     recipe: dict | None = None
+    html: str | None = None
     rows, rendered, why, status, note = 0, 0, None, None, None
     fetch = polite.make()
     try:
         async with page_recipe.one_tab_for(url), page_recipe.tab(url=url) as t:
             if for_host:
-                recipe, why, status = await propose_posting(t, fetch, url, host)
+                html, why, status = await render_posting(t, url)
             else:
                 recipe, rendered, why, status = await propose_list(t, fetch, url)
+        if for_host and html is not None:  # the tab is closed: a plain request may now take its turn
+            recipe, why, status = await propose_posting(html, fetch, url, host)
         proposed = recipe
         if recipe is not None and status is None:
             if for_host:

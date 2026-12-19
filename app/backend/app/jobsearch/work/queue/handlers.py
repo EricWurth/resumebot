@@ -366,13 +366,26 @@ async def turn(run: Run) -> Outcome:
     read) posts itself again: the old loop's next turn took what was left, and a turn run from to-dos has no clock to
     do it. Its own writes post none of the four topics (the dispatcher suppresses them), since the turn goes on until
     its rounds move nothing."""
+    from app.jobsearch.gating import regate  # the engine's work: loaded when the turn runs, never at the top
     from app.jobsearch.loops import schedule
 
+    # First, so the roles it returns are advanced by this turn: the Gated out roles a to-do names (a posting of the role
+    # joined it or changed) are judged again. A look that names none reads no role and takes no writer's turn.
+    failures: list[Exception] = []
+    rechecked = 0
+    try:
+        async with db.session_factory()() as session:
+            rechecked = await regate.recheck(session, run.owner, run.group.keys, failures=failures)
+            await session.commit()
+    except Exception as error:  # a role that cannot be judged must not hold back the turn of every other role
+        failures.append(error)
     report = await schedule.queued_turn(run.owner)
+    if failures:  # raised after the turn, so the to-dos stay and back off as a failed turn's do
+        raise failures[0]
     timed = topics.CLOCK_CAUSE in run.group.causes
     clocked = {step: n for step, n in report.moved.items() if timed and step in TIME_DRIVEN and n}
     changed = sum(n for step, n in report.moved.items() if step not in clocked)
-    return Outcome(changed=changed, more=report.more, clocked=tuple(sorted(clocked.items())))
+    return Outcome(changed=changed + rechecked, more=report.more, clocked=tuple(sorted(clocked.items())))
 
 
 # --- the pull, the browser's queue and the walk -----------------------------------------------------------

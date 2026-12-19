@@ -52,6 +52,9 @@ _WHEN = (rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|[A-Za-z]{{3,9}}\.?\s+\d{{1,2}}(?:st|nd|rd
          rf"|\d{{1,2}}\s+[A-Za-z]{{3,9}}\.?,?\s+\d{{4}}|\d{{1,2}}/\d{{1,2}}/\d{{4}}"
          rf"|\d+\s*\+?\s*{_UNITS}\s+ago|today|yesterday|just now|moments ago)")
 _LABELLED = re.compile(rf"\b{_WORDS}\s*[:\-–]?\s*({_WHEN})", re.I)
+#: A line that starts with a bare "Date:" label (a colon, so not "Start date" or "Closing date") gives the posting's own
+#: date (found 2026-12-11: "Date: Nov 25, 2026" was missed and the role was aged from the day it was found).
+_BARE_LABEL = re.compile(rf"^\W*date\s*:\s*({_WHEN})", re.I | re.M)
 _JUST_POSTED = re.compile(r"\bjust posted\b", re.I)
 _BARE_AGO = re.compile(rf"^\W*(\d+\s*\+?\s*{_UNITS}\s+ago)\b", re.I | re.M)
 
@@ -145,6 +148,9 @@ def find(text: str | None, read_at: datetime | None = None) -> Posted | None:
     kept = text or ""
     moment = aware(read_at) or utc_now()
     for m in _LABELLED.finditer(kept):
+        if got := parse(m.group(1), moment):
+            return got
+    for m in _BARE_LABEL.finditer(kept):
         if got := parse(m.group(1), moment):
             return got
     header = "\n".join(kept.splitlines()[:HEADER_LINES])

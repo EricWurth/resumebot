@@ -5,8 +5,7 @@
 #   name  VALUE = '-': the file's own path may carry a name (a released migration's file cannot be renamed).
 # A new line needs a reason that names no site. This list is meant to stay small.
 app/backend/app/jobsearch/measures/data/us_places.csv file f35e541d463998e8325ecb620b9d5f301c955aa2148048cb540cf4a2c6d8e5e1 public place names that read like names of sites
-app/backend/app/jobsearch/browser/go.py file c7996ebb5f9eae91b45fb10119a83021f5a75930b58674009df7f746a5fb1e3d the browser maker's install folder name in a path on disk
-app/backend/tests/jobsearch/test_apply_go_browser.py file 7527ce70501ecf15c0e1b2df0521ee2e45d530a20bbc255a8a6824cdbee7a69f the browser maker's install folder name in a path on disk
-app/scout/lanes-local.mjs file 25dfa3b607a907fa9c5b6f8c3283b7f97a7cb7c00c29a618e9684a83052d5eb2 the browser maker's install folder names in paths on disk
-app/scout/lanes-local.test.mjs file 1971d2fcb5b76d703189fadf74278ff0f9cec27a1af0f1b39b858973cb24157c a Node standard-library function name that holds the word 'builtin'
+app/backend/app/jobsearch/browser/go_install_paths.py file 27c5d8347e26ef3b27e1b7d4403728b352a1215087cb0702b8a03d8675eb3d29 the browser maker's folder names as data, apart from the code that looks for the browser
+app/backend/tests/jobsearch/go_install_paths.py file d4b2a2e22250b2018925abe5d57b2276c438ac823a54433eda2c11861a7b3497 the browser maker's folder names as data, apart from the tests of the code that looks for the browser
+app/scout/lanes-local.spy.mjs file 7d8474d34c18658ed9c4ee1e6b9cc8a6e08226839449d38072eb4bd8c0d89493 a Node standard-library function name that holds the word 'builtin', in a spy module kept apart from the test
 app/backend/app/jobsearch/profile/integrity.py file d16daf13d32eada3cbd5997038920d40ea8538a0992869f4ce452a795cfb26df a certification's own name in the list of credentials a resume may hold

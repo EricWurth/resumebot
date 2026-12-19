@@ -2,7 +2,7 @@
   "name": "door-add-fails-after-remove",
   "tier": "fast",
   "plan": 10,
-  "about": "The replacing add is refused after the old door was removed: the old door is put back, and the run says so.",
+  "about": "The replacing add is refused after the old door was removed: the old door is put back, and the run says so and ends with a note (a door is not worth a failed install).",
   "steps": [
     {
       "run": {
@@ -23,7 +23,7 @@
     },
     {
       "run": {
-        "expect_rc": 8
+        "expect_rc": 0
       }
     },
     {

@@ -167,10 +167,12 @@ async def dedupe(session, instance, data):
     roles = taken.get("roles") or []
     fresh, kin, reported = [], {}, {}
     if roles:
-        known = await same_role.known_roles(session, data["owner"])
         reported = best_by_key((await _run(session, data)).reported)
+        raws = {role["key"]: reported.get(role["key"]) or {} for role in roles}
+        known = await same_role.known_roles_for(session, data["owner"], [
+            (raw.get("company"), raw.get("title"), key, _links(raw)) for key, raw in raws.items()])
         for role in roles:
-            raw = reported.get(role["key"]) or {}
+            raw = raws[role["key"]]
             owned = known.find(raw.get("company"), raw.get("title"), _links(raw), key=role["key"])
             if owned is None:
                 fresh.append(role)

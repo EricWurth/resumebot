@@ -18,7 +18,7 @@ from app.errors import Busy, DomainError
 from app.jobsearch import off_turn
 from app.jobsearch.browser import go_status, link_held, link_text
 from app.jobsearch.models import Opportunity
-from app.jobsearch.pipeline import board, ended, favorites, live, posting_asks, search
+from app.jobsearch.pipeline import board, ended, favorites, live, posting_asks, search, snapshot
 from app.jobsearch.pipeline import page as roles
 from app.jobsearch.pipeline import row as role_row
 from app.jobsearch.research import analysis, role_summary
@@ -68,6 +68,7 @@ class Favorite(BaseModel):
 
 
 class ClassBody(BaseModel):
+    section: str = "required"  # the list the item is in: required, preferred or responsibilities (the duties)
     index: int
     cls: str = Field(alias="class")
     why: str = ""
@@ -282,16 +283,28 @@ async def ask_summary(role_id: uuid.UUID, session: Session) -> dict:
     return asked
 
 
+@router.post("/roles/{role_id}/open")
+async def record_open(role_id: uuid.UUID) -> dict:
+    """The owner opened a role's page: the matcher's numbers for it are kept (`snapshot.opened`, accuracy plan 0B).
+    A POST because a GET takes no write turn. Shown nowhere; answers `{"kept": true}`, or 404 for no such role."""
+    if not await snapshot.record_page_open(settings.owner, role_id):
+        raise HTTPException(404, "no such role")
+    return {"kept": True}
+
+
 @router.post("/roles/{role_id}/requirements")
 async def correct_requirement(role_id: uuid.UUID, body: ClassBody, session: Session) -> dict:
-    """The owner corrects a required item's class (docs/PRD.md 26.2); the score and the expectation follow. The page
+    """The owner corrects a required item's, a preferred item's or a duty's class (docs/PRD.md 26.2; `section`, required
+    when left out); the score and the expectation follow. The page
     saves the correction and its line in the role's history, then asks the engine to settle the role again (the ask
     `role.settle`: the expectation, the score, the gates) and waits `ROLE_WAIT_S` seconds. The answer is the research as
     it stands after, with `said` (the line the gates wrote) when the engine answered; with the engine stopped or slow it
     is the research with the correction, and the settle is made when the engine runs."""
-    await analysis.correct_class(session, settings.owner, role_id, body.index, body.cls, body.why, defer_settle=True)
+    await analysis.correct_class(session, settings.owner, role_id, body.index, body.cls, body.why,
+                                 section=body.section, defer_settle=True)
     answer = await engine_calls.ask(session, settings.owner, "role.settle",
-                                    {"role_id": str(role_id), "cause": analysis.CORRECTED_CAUSE}, ROLE_WAIT_S)
+                                    {"role_id": str(role_id), "cause": analysis.corrected_cause(body.section)},
+                                    ROLE_WAIT_S)
     async with off_turn.reading(session) as reader:  # the role as it is now, read apart from the writer's turn
         role = await reader.get(Opportunity, role_id)
         shown = (analysis.view(role) if role is not None else None) or {}

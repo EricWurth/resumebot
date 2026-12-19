@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import delete, insert, select, text
 from sqlalchemy.dialects import sqlite
 
-from app import db
+from app import db, settings
 from app.jobsearch import stages
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fetch import polite
@@ -579,6 +579,24 @@ async def test_a_role_lacking_text_has_it_read_from_its_to_do_and_the_turn_is_as
     assert board.asked == ["new"], "and finds nothing more to read"
     assert [t for t in await posted_now() if t[0] == "role.details"] == [("role.details", "retry")], (
         "its own writes post nothing for its topic; the retry waits for its day")
+
+
+async def test_the_details_run_names_its_steps_in_the_debug_line(js, board, monkeypatch, caplog, request):
+    """The choice of postings, the read of their pages and the write of what they gave, each by its name."""
+    request.addfinalizer(loop.stop_tracing)  # a traced run leaves its hooks on `db` for the process
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(settings.settings, "debug", True)
+    await _thin_role()
+    async with db.session_factory()() as session:
+        queue.post(session, OWNER, queue.ROLE_DETAILS, cause="test")
+        await session.commit()
+    assert await real_dispatcher(queue.ROLE_DETAILS).pass_once() == 1
+    (line,) = [m for m in caplog.messages if m.startswith("handler.run ")]
+    said = dict(part.split("=", 1) for part in line.split(" ")[1:])
+    steps = {v.rsplit(":", 4)[0]: v.rsplit(":", 4)[1:] for k, v in said.items() if k[0] == "s" and k[1:].isdigit()}
+    assert {"choose", "read_pages", "keep"} <= set(steps)
+    assert float(steps["choose"][2]) == float(steps["read_pages"][2]) == 0.0 < float(steps["keep"][2]), (
+        "only the keeping holds the writer's turn")
 
 
 async def test_no_transaction_is_held_across_the_slow_step_of_the_description_read(js, board, monkeypatch):

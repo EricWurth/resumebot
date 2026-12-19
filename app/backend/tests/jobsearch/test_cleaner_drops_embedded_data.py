@@ -168,7 +168,8 @@ async def test_a_role_whose_posting_holds_a_big_embedded_image_is_queued_for_ran
         await session.commit()
     async with db.session_factory()() as session:
         (job,) = (await session.scalars(select(ParseJob).where(ParseJob.kind == "rank"))).all()
-        (copy,) = (await cleansed.copies_by_role(session, OWNER)).values()
+        current = await cleansed.current_for_roles(session, OWNER)
+        (copy,) = (await cleansed.copies(session, OWNER, current.values())).values()
     assert [i["role_id"] for i in job.fields["items"]] == [str(role.id)]
     assert copy.text_clean == "\n".join([*BEFORE, "", *AFTER, "", "END OF POSTING."])
     assert copy.text_clean in job.text and "base64" not in job.text

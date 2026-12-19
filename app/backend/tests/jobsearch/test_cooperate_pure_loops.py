@@ -1,17 +1,12 @@
 """The employer pairs' index and pair loops are pure work over thousands of rows; each gives the event loop back
-(`postings.coop.Cooperate`) instead of holding it for seconds, and a search's end warms the roles index before the
-process steps ask for it. Same results as before. Synthetic data only."""
-
+(`postings.coop.Cooperate`) instead of holding it for seconds. Same results as before. Synthetic data only."""
 
 import pytest
 
 from app import db
-from app.jobsearch import process
 from app.jobsearch.employers import pairs as employer_pairs
-from app.jobsearch.missions import search_run as run
-from app.jobsearch.postings import same_role
 from tests.employer_builders import make_employer
-from tests.support import OWNER, load_profile, reported
+from tests.support import OWNER
 
 
 class Counting:
@@ -43,35 +38,3 @@ async def test_the_pairs_give_the_loop_back_in_the_index_and_for_each_record_and
         after = [(c.keep.name, c.away.name) for c in await employer_pairs.candidates(session, OWNER)]
     assert after == before and len(after) == 1
     assert counting.calls >= 22 + 22, "once for each record in the index build and for each record in the pair loop"
-
-
-async def test_finishing_a_search_warms_the_roles_index_before_the_process_runs(js, monkeypatch):
-    async with db.session_factory()() as session:
-        await load_profile(session, OWNER)
-        search = await run.start_round(session, OWNER, started_by="manual")
-        await run.stage_report(session, search, [reported("Wingtip", "Programs Lead")], done=False)
-        await session.commit()
-    same_role.clear_cache()
-    made: list[str] = []
-    real = same_role._make
-
-    async def make(session, owner, entry, grew):
-        made.append("made")
-        return await real(session, owner, entry, grew)
-
-    monkeypatch.setattr(same_role, "_make", make)
-    engine_cls = type(process.engine())
-    real_complete = engine_cls.complete
-    seen: list[int] = []
-
-    async def complete(self, *a, **k):
-        seen.append(len(made))
-        return await real_complete(self, *a, **k)
-
-    monkeypatch.setattr(engine_cls, "complete", complete)
-    async with db.session_factory()() as session:
-        search = await run.open_run(session, OWNER)
-        await run.finish_round(session, search)
-        await session.commit()
-    assert seen and seen[0] == 1, "the index was made once, before the engine's call"
-    assert len(made) == 1, "the steps in the call found it kept and made nothing"

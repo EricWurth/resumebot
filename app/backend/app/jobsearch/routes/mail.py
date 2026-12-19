@@ -62,6 +62,11 @@ async def login_test(session: ReadSession) -> dict:
         return {"ok": False, "message": "The mailbox took too long to answer.", "folders": []}
     except Exception:  # the answer is words, never the server's text
         return {"ok": False, "message": "The mailbox couldn't be reached.", "folders": []}
+    if await read_mail.refusal_stands(session, settings.owner):
+        await db.release(session)
+        async with db.session_factory()() as writer:  # opened only now: a check with nothing to clear writes nothing
+            await read_mail.login_works(writer, settings.owner)  # the refusal's notice is closed, its pause lifted
+            await writer.commit()
     return {"ok": True, "message": f"Signed in as {who.username}. It reads {', '.join(names)}.", "folders": names}
 
 

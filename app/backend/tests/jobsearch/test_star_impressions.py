@@ -477,3 +477,25 @@ async def test_the_owners_next_move_of_a_role_asked_for_in_ready_withdraws_the_a
     assert moved.status_code == 200
     assert (await _row(role_id)).ready_asked_at is None
     assert await _next(role_id) is None, "back in First Impression the row says nothing of an ask that is gone"
+
+
+NOT_MEASURABLE = counted(required=[{"item": "Programs", "class": "N", "why": "a statement about the employer"}])
+
+
+async def test_a_star_or_a_move_to_ready_of_a_role_whose_stored_read_measured_nothing_is_made_and_asks_no_new_read(
+    world, client
+):
+    """Old (3.4.0): a stored read whose items were all N was no read for the owner's own star or move, so each asked
+    research again with no end. New: the owner's hand keeps working as before 3.4.0 on research that is done and
+    stored; F7c holds for the automatic placement only (the accuracy plan go, 2026-12-12)."""
+    star = await _role("star", stages.FIRST_IMPRESSION, **NOT_MEASURABLE)
+    async with db.session_factory()() as session:
+        await rank_roles(session, {star: 40})
+        await session.commit()
+    body = await _star(client, star)
+    assert body["research"] is None and body["moved"] is True and body["role"]["status"] == stages.READY_TO_LAUNCH
+    hand = await _role("hand", stages.SECOND_IMPRESSION, **NOT_MEASURABLE)
+    moved = await _move_to_ready(client, hand)
+    assert moved["status"] == stages.READY_TO_LAUNCH
+    role = await _row(hand)
+    assert role.ready_asked_at is None and role.analysis_state == analysis.DONE

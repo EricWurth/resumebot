@@ -101,3 +101,72 @@ async def test_a_mark_with_no_page_loaded_by_the_session_still_waits_for_a_later
     await hand_back(WORKER, item_id, "not_found", note="the page never opened for me")
     row = (await items(kind="source"))[0]
     assert (row.state, row.tries) == ("waiting", 0)
+
+
+async def test_a_session_page_open_that_cannot_load_marks_the_item_unloaded_and_spends_no_try(js, page, monkeypatch):
+    """B6 (2026-12-08 rule): a load that times out in the session's own `page_open` is a site that is down, not a
+    not_found the session may hand back for a counted try."""
+    await browser_world(extra_sites=False)
+    await session_role(1)
+    item_id = (await next_item(WORKER))["item"]["item_id"]
+
+    async def never_loads(self, tab, url, *, bodies=False):
+        raise st.bc.PageUnloadable("the page did not load in time")
+
+    monkeypatch.setattr(Driver, "navigate", never_loads)
+    got = await in_session(WORKER, lambda s: st.open_page(s, OWNER, URL))
+    assert got.get("ok") is not True
+    await hand_back(WORKER, item_id, "not_found", note="the page never opened for me")
+    row = (await items(kind="source"))[0]
+    assert (row.state, row.tries) == ("waiting", 0)
+
+
+class _Clicking(Driver):
+    def __init__(self):
+        self.clicked = 0
+
+    async def click(self, tab, selector):
+        self.clicked += 1
+        return True
+
+
+@pytest.mark.parametrize("tool", ["click", "pick"])
+async def test_a_click_or_pick_onto_a_stopped_host_is_refused_before_the_click(js, monkeypatch, tool):
+    """B5: a link that leads to another host goes through `host_stops.refresh` like `page_open`; a host in a pause,
+    rest or stop is not loaded by a click."""
+    await browser_world(extra_sites=False)
+    await session_role(1)
+    await next_item(WORKER)
+    driver = _Clicking()
+    monkeypatch.setattr(st, "shared", lambda: cf.SharedBrowser(make=lambda: driver))
+
+    async def no_room():
+        return None
+
+    monkeypatch.setattr(st.bc, "_room_for_a_tab", no_room)
+    seen: list[str] = []
+
+    async def refresh(session, owner, address, *a, **k):
+        seen.append(address)
+        return "paused for a day" if "other.example.test" in address else None
+
+    monkeypatch.setattr(st.host_stops, "refresh", refresh)
+    link = {"tag": "a", "href": "https://other.example.test/jobs/2", "label": "Head Chef", "n": 1}
+    if tool == "pick":
+        link.update(listbox=True, label="chef")
+
+    async def lookup(held, n):
+        return link
+
+    monkeypatch.setattr(st, "_lookup", lookup)
+    try:
+        await in_session(WORKER, lambda s: st.open_page(s, OWNER, URL))
+        if tool == "pick":
+            held = next(iter(st._held.values()))
+            held.words.append("chef")
+        got = await in_session(WORKER, lambda s: getattr(st, tool)(s, OWNER, 1))
+        assert got.get("ok") is not True
+        assert driver.clicked == 0, "the click went to a stopped host"
+        assert any("other.example.test" in a for a in seen)
+    finally:
+        st._held.clear()

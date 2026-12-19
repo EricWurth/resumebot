@@ -86,14 +86,23 @@ def page_of(employer: Employer) -> tuple[skills.PageRecipe, str | None, Any] | N
 def page_for(employer: Employer) -> tuple[skills.PageRecipe, str | None, Any] | None:
     """`page_of` whether or not the employer is marked: whether its board could be read so."""
     adapter = adapters.ADAPTERS.get(employer.ats or "")
+    data = _page_data(adapter, employer.board or {})
+    return (data[0], data[1], adapter) if data else None
+
+
+def recipe_of(adapter: Any, board: dict) -> skills.PageRecipe | None:
+    """The page a job system's reader says a person sees of a board, or None when it says none."""
+    data = _page_data(adapter, board)
+    return data[0] if data else None
+
+
+def _page_data(adapter: Any, board: dict) -> tuple[skills.PageRecipe, str | None] | None:
     make = getattr(adapter, "person_page", None)
     if not callable(make):
         return None
     try:
-        data: Any = make(employer.board or {})
-        if not data:
-            return None
-        return skills.parse_page(data["recipe"]), data.get("count"), adapter
+        data: Any = make(board)
+        return (skills.parse_page(data["recipe"]), data.get("count")) if data else None
     except (ValueError, KeyError, adapters.AdapterError):
         return None
 
@@ -206,6 +215,7 @@ async def _visit(fetch: Fetcher, employer: Employer, rng: random.Random | None =
         if fixed is None:
             continue
         posting = _posting(raw=row, title=row["title"], location=row.get("location"), apply_url=None,
+                           posted=row.get("posted"),
                            **{k: v for k, v in fixed.items() if k in ("ext_id", "url", "work_mode")})
         if row.get("text"):
             posting["text"] = row["text"]

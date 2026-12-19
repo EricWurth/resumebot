@@ -7,16 +7,14 @@ from logging.config import fileConfig
 
 from alembic import context
 from alembic.script import ScriptDirectory
-from process_engine import models as proc_models  # noqa: F401 - registers the engine's tables on its own metadata
 from process_engine.base import Base as EngineBase
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.database import Base
-from app.db import OWNED_TABLES, create_schema, is_empty
-from app.jobsearch import models  # noqa: F401 - registers the job-search tables
-from app.models import agent, handout, work  # noqa: F401 - registers the agent, hand-out, task and trail tables
-from app.sites import models as site_models  # noqa: F401 - registers the site and site-project tables
+from app.db import OWNED_TABLES, create_schema, is_empty, register_models
+
+register_models()  # every table of the app and of the process engine, on their metadata, before the target is read
 
 config = context.config
 if config.config_file_name is not None and not logging.getLogger().handlers:  # inside the app, its logging stays

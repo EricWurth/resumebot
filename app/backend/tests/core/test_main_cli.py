@@ -27,16 +27,16 @@ def test_help_lists_each_command_with_what_it_does_and_marks_the_planned_ones(ca
     assert main_cli.main(["--help"]) == 0
     out = capsys.readouterr().out
     assert "run the app on this machine (loopback only)" in out
-    for name, package in main_cli.PLANNED.items():
+    for name, advice in main_cli.PLANNED.items():
         assert name in out
-        assert f"not built yet: {package}" in out
+        assert f"no such command: {advice}" in out
 
 
 @pytest.mark.parametrize("name", sorted(main_cli.PLANNED))
-def test_a_planned_command_says_which_package_builds_it_and_changes_nothing(name, capsys):
+def test_a_name_that_is_not_a_command_says_what_does_the_work_and_changes_nothing(name, capsys):
     assert main_cli.main([name, "--anything"]) == main_cli.EXIT_NOT_BUILT == 3
     error = capsys.readouterr().err
-    assert f"resumebot {name} is not built yet" in error
+    assert f"there is no resumebot {name} command" in error
     assert main_cli.PLANNED[name] in error
 
 

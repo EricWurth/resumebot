@@ -11,7 +11,7 @@ parser cannot read, a place the gate does not fail. The owner's places are his d
 
 import logging
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.jobsearch.adapters._common import job_posting, page_facts
 from app.jobsearch.gating.place_screen import PlaceScreen
@@ -70,10 +70,21 @@ def _facts(data: Any) -> tuple[dict, str]:
     return page_facts(markup), head
 
 
-async def read(driver: Any, tab: Any, screen: PlaceScreen, running: Any = None) -> dict | None:
-    """The page's place when it is a clear mismatch: {"location", "work_mode", "reason"}, else None (the page is then
-    read as it always was). `running(tab, what)` is the page browser's own watch on a call. A page that cannot be asked,
-    or answers with anything but data, is no reason to end the read."""
+class Top(NamedTuple):
+    """What the top of a page holds, from its data only: the JobPosting `facts` the place is judged by ({} for anything
+    unclear: no JobPosting, a posting that lists more than one place), the `head` words of its text, and the page's own
+    `block`: whether it embeds a JobPosting at all, and its `datePosted` (`posted`, the day as `adapters.page_facts`
+    gives it), whatever the places it lists."""
+
+    facts: dict
+    head: str
+    block: bool = False
+    posted: str | None = None
+
+
+async def look(driver: Any, tab: Any, running: Any = None) -> Top | None:
+    """The top of the page as its data says it (`Top`), or None for a page that cannot be asked or answers with anything
+    but data. `running(tab, what)` is the page browser's own watch on a call. Asks once and clicks and types nothing."""
     try:
         if running is not None:
             with running(tab, "read the page's place"):
@@ -83,10 +94,27 @@ async def read(driver: Any, tab: Any, screen: PlaceScreen, running: Any = None) 
     except Exception:  # the page is read as it is, scrolled and all
         log.info("a posting's place could not be read at the top of its page: it is read as it is")
         return None
-    facts, head = _facts(data)
-    if not facts:
+    if not isinstance(data, dict):
         return None
-    reason = judge(facts, head, screen)
+    facts, head = _facts(data)
+    listed = data.get("ld")
+    markup = "".join(b for b in (listed if isinstance(listed, list) else []) if isinstance(b, str))
+    block = bool(markup and job_posting(markup))
+    return Top(facts, head, block, page_facts(markup).get("posted") if block else None)
+
+
+def place_out(top: Top | None, screen: PlaceScreen) -> dict | None:
+    """The page's place when it is a clear mismatch: {"location", "work_mode", "reason"}, else None."""
+    if top is None or not top.facts:
+        return None
+    reason = judge(top.facts, top.head, screen)
     if reason is None:
         return None
-    return {"location": facts.get("location"), "work_mode": facts.get("work_mode"), "reason": reason}
+    return {"location": top.facts.get("location"), "work_mode": top.facts.get("work_mode"), "reason": reason}
+
+
+async def read(driver: Any, tab: Any, screen: PlaceScreen, running: Any = None) -> dict | None:
+    """The page's place when it is a clear mismatch: {"location", "work_mode", "reason"}, else None (the page is then
+    read as it always was). `running(tab, what)` is the page browser's own watch on a call. A page that cannot be asked,
+    or answers with anything but data, is no reason to end the read."""
+    return place_out(await look(driver, tab, running), screen)

@@ -54,6 +54,9 @@ MAX_CLAIMS = 3
 #: How long the rows are kept after they lapse, or after the session took them (for a look at what happened).
 KEEP_LAPSED = timedelta(hours=1)
 KEEP_TAKEN = timedelta(days=1)
+#: What `end_taken` sets a session's hold to: a time long past, so a word the session sends late (a resent `alive`)
+#: can tell a hold that was let go from one that lapsed while the session was unheard (`renew_taken`).
+ENDED = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _now(now: datetime | None) -> datetime:
@@ -172,6 +175,8 @@ async def renew_taken(session: AsyncSession, owner: str, kind: str, session_id: 
     others = await held_taken(session, owner, kind, moment, except_session=key)
     with queue.exempt("the hold of a taken claim is read as it is: nothing becomes available"):
         for row in rows:
+            if row.lease_until == ENDED:
+                continue  # the session ended and let this go: a late word does not take it back
             if row.lease_until > moment or not others.intersection(str(i) for i in row.items):
                 row.lease_until = moment + TAKEN_HOLD
         await session.flush()
@@ -183,11 +188,13 @@ async def end_taken(session: AsyncSession, owner: str, kind: str, session_id: st
     moment = _now(now)
     done = await session.execute(update(HandOut).where(
         HandOut.owner == owner, HandOut.kind == kind, HandOut.session_id == session_id[:80],
-        HandOut.lease_until > moment).values(lease_until=moment))
+        HandOut.lease_until > moment).values(lease_until=ENDED))
     freed = bool(done.rowcount)  # pyright: ignore[reportAttributeAccessIssue]
     if freed:  # work of the kind is waiting for a session again
         queue.post(session, owner, queue.ready(kind), [""], cause="core:hand_outs.end_taken")
         queue.post(session, owner, queue.POOL_OWED, [""], cause="core:hand_outs.end_taken")
+    else:  # nothing to free: the write is still answered, as `release` does
+        queue.post(session, owner, queue.POOL_OWED, [], cause="core:hand_outs.end_taken")
     return freed
 
 
@@ -259,6 +266,10 @@ async def _note_double_claim(session: AsyncSession, owner: str, kind: str, ids: 
             (HandOut.session_id.is_not(None)) | (HandOut.lease_until > moment)))).scalars().all()
         for other in others:
             shared = sorted(set(map(str, other.items)) & set(ids))
+            if other.kind != kind and not (other.kind in BROWSER_KINDS and kind in BROWSER_KINDS):
+                continue  # another kind's claim names its own items: the ids of two kinds are not one item
+            if other.kind == SITE and other.lease_until <= moment:
+                continue  # a taken site claim whose hold lapsed no longer holds its project
             if shared and other.session_id is not None and other.kind in BROWSER_KINDS:
                 keys = [k for k in map(_id, shared) if k is not None]
                 leased = {str(i) for i in (await session.scalars(select(BrowserItem.id).where(
@@ -268,7 +279,8 @@ async def _note_double_claim(session: AsyncSession, owner: str, kind: str, ids: 
                 night_log.emit(
                     "claims", "double", other=str(other.id), other_created=_stamp(other.created_at),
                     other_runner=other.runner or "-", other_kind=other.kind,
-                    other_state="taken" if other.session_id else "live", kind=kind, runner=runner or "-",
+                    other_state="taken" if other.session_id else "live", other_taken_at=_stamp(other.taken_at),
+                    other_lease_until=_stamp(other.lease_until), kind=kind, runner=runner or "-",
                     now=_stamp(moment), items=",".join(shared))
     except Exception:  # a log that fails says nothing
         return

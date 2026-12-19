@@ -105,6 +105,19 @@ async def test_the_world_the_queue_leaves_passes_every_board_rule_and_the_cap_is
     assert found["second_below_ready"].detail["on_deck_able"] == 3, "the rule looked at the three on deck"
 
 
+async def test_roles_launch_opened_take_no_seat_so_a_full_queue_beside_them_passes_the_cap_rule(js):
+    """A role Launch opened leaves the seats (the owner's go on the accuracy plan, 2026-12-12): two opened roles
+    beside a queue that fills the size are not counted as seats, so the cap rule still passes."""
+    opened = [_role(f"o{n}", READY, 70 - n, go_opened_at=NOW) for n in range(2)]
+    await _world(3, 2, *_board_world(), *opened)
+    await _queue_settled()
+    found = await _found()
+    cap = found["ready_cap"]
+    assert cap.passed, cap.line
+    assert cap.detail["in_ready"] == 4 and cap.detail["places_held_by_you"] == 0
+    assert cap.detail["chosen_by_the_queue"] == 2
+
+
 async def test_a_release_that_leaves_more_roles_in_ready_than_its_size_fails_the_cap_rule(js):
     await _world(3, 2, *_board_world())
     await _queue_settled()
@@ -113,7 +126,7 @@ async def test_a_release_that_leaves_more_roles_in_ready_than_its_size_fails_the
     assert not found["ready_cap"].passed
     assert found["ready_cap"].line == (
         "Ready to Launch holds 3 roles the queue chose but has 2 places open "
-        "(size 2, 0 taken by roles you starred, opened, placed or skipped).")
+        "(size 2, 0 taken by roles you starred, placed or skipped).")
 
 
 async def test_a_gated_role_that_reaches_ready_fails_the_gate_rule_and_one_that_passes_does_not(js):
@@ -147,6 +160,36 @@ async def test_a_number_the_queue_has_not_settled_is_counted_and_never_failed(js
         await session.commit()
     found = await _found()
     assert found["second_below_ready"].passed and found["second_below_ready"].detail["not_settled"] == 3
+
+
+async def _stale_number(slug: str, points: int) -> None:
+    """Store a number the rules of the number no longer give, with no line in the queue's dirty list: a release that
+    changed scoring, before the start's `settle(everything=True)` has rewritten it."""
+    async with db.session_factory()() as session:
+        await session.execute(update(Opportunity).where(Opportunity.slug == slug).values(queue_points=points))
+        await session.execute(QueueDirty.__table__.delete())
+        await session.commit()
+
+
+async def test_a_stored_number_stale_against_a_fresh_one_is_counted_and_never_failed(js):
+    """Found on 3.4.0 (2026-12-12): right after a release that changed the first-hours bonus, roles on deck still
+    carried their old, higher numbers and no dirty line named them, so the rule failed until the start's settle ran."""
+    await _world(3, 2, *_board_world())
+    await _queue_settled()
+    floor = (await _found())["second_below_ready"].detail["weakest_in_ready"]
+    await _stale_number("s2", floor + 10)  # its fresh number is under the floor: the queue left it on deck
+    found = (await _found())["second_below_ready"]
+    assert found.passed, found.line
+    assert found.detail["not_settled"] == 1 and found.detail["outranking"] == 0
+
+
+async def test_a_stored_number_that_matches_the_fresh_one_and_outranks_ready_still_fails(js):
+    await _world(3, 2, *_board_world())
+    await _queue_settled()
+    await _change("s0", status=SECOND)
+    await _change("s4", status=READY)
+    found = (await _found())["second_below_ready"]
+    assert not found.passed and found.detail["not_settled"] == 0 and found.detail["outranking"] == 3
 
 
 async def test_a_scored_role_with_no_stored_posting_text_fails_the_text_rule(js):

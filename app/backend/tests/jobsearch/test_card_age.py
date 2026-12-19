@@ -80,7 +80,8 @@ async def test_a_cards_age_is_the_days_the_gates_count_not_the_days_since_the_ro
         gate = await freshness.posted_of(session, role)
         row = await role_row.row(session, OWNER, role.id)
     assert gate.days(owner_today()) == 35
-    assert row["age"] == {"days": 35, "words": "35 days", "from": "found"}
+    assert row["age"] == {"days": 35, "words": "35 days", "from": "found", "posted": ago(12).isoformat(),
+                          "found": ago(35).isoformat()}
 
 
 async def test_a_cards_age_is_counted_from_the_newest_employer_date_among_the_roles_postings(js):
@@ -89,7 +90,8 @@ async def test_a_cards_age_is_counted_from_the_newest_employer_date_among_the_ro
         await _posting(session, role, "old", posted=ago(40), first_seen=seen(ago(40)))
         await _posting(session, role, "new", posted=ago(3), first_seen=seen(ago(3)))
         row = await role_row.row(session, OWNER, role.id)
-    assert row["age"] == {"days": 3, "words": "3 days", "from": "posted"}
+    assert row["age"] == {"days": 3, "words": "3 days", "from": "posted", "posted": ago(3).isoformat(),
+                          "found": ago(40).isoformat()}
 
 
 async def test_the_same_card_in_its_column_and_on_its_own_says_the_same_age(client):
@@ -100,7 +102,9 @@ async def test_the_same_card_in_its_column_and_on_its_own_says_the_same_age(clie
         role_id = str(role.id)
     column = (await client.get("/api/v1/board", params={"column": "first_impression"})).json()["columns"][0]["cards"]
     page = (await client.get(f"/api/v1/roles/{role_id}")).json()["role"]
-    assert [c["age"] for c in column] == [page["age"]] == [{"days": 35, "words": "35 days", "from": "found"}]
+    assert [c["age"] for c in column] == [page["age"]] == [
+        {"days": 35, "words": "35 days", "from": "found", "posted": ago(12).isoformat(),
+         "found": ago(35).isoformat()}]
 
 
 def test_an_added_links_age_is_the_day_the_gates_count_for_its_posting():
@@ -247,8 +251,12 @@ def test_the_first_hours_bonus_counts_the_days_its_card_says_and_not_the_hour_of
     three_days = freshness.PostedDay(today - timedelta(days=3), freshness.SEEN, _at(today - timedelta(days=3), 2))
     assert freshness.posting_hours(role, today, now, three_days) == 70, "the order still counts the hour"
     assert deck.points(role, 50, None, False, today, now, three_days) == 50, "no bonus: its card says 3 days"
-    two_days = freshness.PostedDay(today - timedelta(days=2), freshness.SEEN, _at(today - timedelta(days=2), 23, 50))
-    assert deck.points(role, 50, None, False, today, now, two_days) == 50 + deck.GOLDEN_BONUS
+    two_days = freshness.PostedDay(today - timedelta(days=2), freshness.POSTED)
+    assert deck.points(role, 50, None, False, today, now, two_days) == 50 + 7, "a third of the bonus left (fade)"
+    # Edited 2026-12-12 (the owner, "yes to the date proposal"; docs/PRD.md 24.15d): this day was counted from the
+    # moment the app first saw the posting, which earned the bonus; only a posted date does now.
+    seen_two = freshness.PostedDay(today - timedelta(days=2), freshness.SEEN, _at(today - timedelta(days=2), 23, 50))
+    assert deck.points(role, 50, None, False, today, now, seen_two) == 50, "no posted date, no bonus"
 
 
 def test_a_role_is_as_many_hours_old_for_its_first_hours_as_the_days_its_card_says():
@@ -397,9 +405,11 @@ def test_the_row_module_keeps_the_age_it_is_given_for_a_role_in_its_hands():
     """`_age` counts from the day it is given and, with none, from the role's own columns."""
     today = owner_today()
     role = _bare(posted=ago(5), found=ago(5))
-    assert role_row._age(role, today) == {"days": 5, "words": "5 days", "from": "posted"}
+    assert role_row._age(role, today) == {"days": 5, "words": "5 days", "from": "posted",
+                                          "posted": ago(5).isoformat(), "found": ago(5).isoformat()}
     given = freshness.PostedDay(ago(35), freshness.SEEN)
-    assert role_row._age(role, today, given) == {"days": 35, "words": "35 days", "from": "found"}
+    assert role_row._age(role, today, given) == {"days": 35, "words": "35 days", "from": "found", "posted": None,
+                                                 "found": None}
     unknown = role_row._age(role, today, freshness.PostedDay(None, None))
-    assert unknown == {"days": None, "words": "Unknown", "from": None}
+    assert unknown == {"days": None, "words": "Unknown", "from": None, "posted": None, "found": None}
 

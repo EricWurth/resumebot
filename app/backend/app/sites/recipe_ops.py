@@ -114,7 +114,7 @@ def apply_one(step: Transform, value: Any, budget: Any = None) -> Any:
         low, high = _first_of(value, LOW_KEYS), _first_of(value, HIGH_KEYS)
         if isinstance(value, dict) and (low is not None or high is not None):
             nums = [n for n in (_text(low), _text(high)) if n]
-            return " - ".join(f"${int(float(n)):,}" if re.fullmatch(r"[\d.]+", n) else n for n in nums) or None
+            return " - ".join(f"${int(float(n)):,}" if re.fullmatch(r"\d+(\.\d+)?", n) else n for n in nums) or None
         return _text(value)
     if step.op == "regex":
         text = _text(value)

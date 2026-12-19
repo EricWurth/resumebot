@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from collections import Counter
@@ -67,7 +68,8 @@ from app.jobsearch.profile.schema import FULL_READ_EVERY_DAYS
 from app.jobsearch.states import FetchKind
 from app.jobsearch.work import clock as time_clock
 from app.jobsearch.work import functions, hours, queue
-from app.sites import feed_read, robots_refused
+from app.jobsearch.work.queue import steps
+from app.sites import feed_read, registry, robots_refused
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +99,7 @@ FIELDS = ("title", "location", "work_mode", "comp", "comp_min", "comp_max", "url
 LINK_FIELDS = ("url", "apply_url")
 
 
-#: What one slice of a board's save holds (`store` with `sliced`): the postings it looks at, and the rows it writes (new
+#: What one slice of a board's save holds (`store`): the postings it looks at, and the rows it writes (new
 #: postings, raw copies and cleansed copies), whichever is reached first. The shape's own constants, not settings: a
 #: slice is a few statements, committed before the next begins.
 SLICE_SEEN, SLICE_ROWS = 40, 20
@@ -560,7 +562,7 @@ async def refresh(session: AsyncSession, owner: str, fetch: Fetcher, only: list[
                    error=error, counts=counts, faults=faults, clock=clocks.pop(employer.id, None),
                    timed_out=ran_out(fetch, listing))
         # One board's save is its own unit, and a fault in it leaves the other boards alone. The board's postings are
-        # saved a slice at a time (`store` with `sliced`: each slice is committed, so its rows are held for a slice and
+        # saved a slice at a time (`store`: each slice is committed, so its rows are held for a slice and
         # not for the board), so the fault unit is the slice, a savepoint of its own inside `store`; what is written
         # about the employer before and after is a savepoint each. No rollback of the session: it would expire every
         # employer it holds, and the next board's read looks at its employer (`_read`).
@@ -603,7 +605,7 @@ async def refresh(session: AsyncSession, owner: str, fetch: Fetcher, only: list[
                     asked_less += 1
             await db.release_if_free(session)  # the board's first write is let go before its slices are written
             after = await store(session, owner, listing, source_id=employer.id, ats_name=employer.ats,
-                                company=employer.name, now=now, counts=counts, sliced=True,
+                                company=employer.name, now=now, counts=counts,
                                 reader=getattr(listing, "reader", None),
                                 group=group_board.held(employer, names))
             if after == 0 and not before and employer.ats_found_by == "probe" and not (asked and asked.searched):
@@ -700,7 +702,7 @@ def _keeps_places(location: str | None, listed: str) -> bool:
 
 async def store(session: AsyncSession, owner: str, listing, *, source_id: uuid.UUID, ats_name: str, company: str,
                 now: datetime, counts: dict, company_from_postings: bool = False,
-                reader: str | None = None, reader_version: int | None = None, sliced: bool = False,
+                reader: str | None = None, reader_version: int | None = None,
                 group: group_board.Held | None = None) -> int:
     """Bring the index up to date with one whole read of one source: an employer's board (`source_id` is the employer)
     or a site's saved skill (`site_reads.py`: the employer when the site is an employer's, else the site itself). A
@@ -712,7 +714,7 @@ async def store(session: AsyncSession, owner: str, listing, *, source_id: uuid.U
     when its role goes to apply. A posting is `company`'s unless `company_from_postings` and the posting names its own
     company (a job board lists other employers' roles). Counts what it did in `counts` (seen, new, reopened) and returns
     how many postings the read saw. Each posting a reader gave with the item it
-    was read from is kept as a raw copy and a cleansed copy (`raw_copies.keep_items`) when its content changed: a
+    was read from is kept as a raw copy and a cleansed copy (`raw_copies.keep_prepared`) when its content changed: a
     posting whose item is other bytes but gives the cleaner exactly what the posting's last copy was made from (an
     applicant count moved, nothing else) keeps neither, and wakes no role (`raw_copies.unchanged`), while the index row
     is brought up to date as always; the cleansed copy is what the gates and the ranker read (`cleansed.py`), and the
@@ -721,25 +723,19 @@ async def store(session: AsyncSession, owner: str, listing, *, source_id: uuid.U
     posting is then that employer's only when it names it, another company's when it names that, and the parent's
     (the employer the board carries) when it names none, never stopped (2.54.4, narrowed 2.55.1).
 
-    **One transaction, or slices.** By default the whole read is written in the caller's transaction, as it always was;
-    there the loop is given back between postings and between pages of rows, and that is all that changes. The night's
-    board read (`refresh`) asks for `sliced`, and so do a site's read by its skill (`site_reads.py`) and a board
-    search (the board's guest reader, docs/PRD.md path 48): the postings and raw rows are read with
-    nothing locked, what needs no row (the item's hash and bytes, the cleaner's answer: 14 ms a changed posting, most of
-    what a board costs) is made with no transaction open, and the board is written `SLICE_SEEN` postings (or
-    `SLICE_ROWS` rows) at a time, each slice committed before the next, so
-    no row is held for longer than a slice (docs/PRD.md 28.8). The cleaner's answers for a slice are made just before it
-    is written and let go once it is, so memory holds a slice's, not the board's. A slice is locked first, in id order,
-    and each posting is written as it is then (a detail read or a hand-in may have changed it since the read). A slice
-    is a savepoint of its own: one that fails is rolled back alone, the slices before it stay saved, and `counts` say
-    what was saved.
-    `sliced` must be asked by a caller that holds no row of the board's postings (it commits between slices)."""
-    kept = {"source_id": source_id, "ats_name": ats_name, "company": company, "now": now, "counts": counts,
-            "company_from_postings": company_from_postings, "reader": reader,
-            "reader_version": reader_version, "group": group}
-    if sliced:
-        return await _store_sliced(session, owner, listing, **kept)
-    return await _store_whole(session, owner, listing, **kept)
+    **Slices.** The postings and raw rows are read with nothing locked, what needs no row (the item's hash and bytes,
+    the cleaner's answer: 14 ms a changed posting, most of what a board costs) is made with no transaction open, and
+    the board is written `SLICE_SEEN` postings (or `SLICE_ROWS` rows) at a time, each slice committed before the next,
+    so no row is held for longer than a slice (docs/PRD.md 28.8). The night's board read (`refresh`), a site's read by
+    its skill (`site_reads.py`) and a board search (the board's guest reader, docs/PRD.md path 48) all save this way.
+    The cleaner's answers for a slice are made just before it is written and let go once it is, so memory holds a
+    slice's, not the board's. A slice is locked first, in id order, and each posting is written as it is then (a detail
+    read or a hand-in may have changed it since the read). A slice is a savepoint of its own: one that fails is rolled
+    back alone, the slices before it stay saved, and `counts` say what was saved.
+    A caller must hold no row of the board's postings (it commits between slices)."""
+    return await _store_sliced(session, owner, listing, source_id=source_id, ats_name=ats_name, company=company,
+                               now=now, counts=counts, company_from_postings=company_from_postings, reader=reader,
+                               reader_version=reader_version, group=group)
 
 
 @dataclass
@@ -753,6 +749,8 @@ class _Listed:
     prepared: raw_copies.Prepared | None = None
     #: A group's board (`group_board`): the read says whose the posting is (`name`).
     group: bool = False
+    #: The name the read gave, when the link named the posting instead (`_named_by_link`).
+    was: str | None = None
 
 
 def _listed(listing, *, company: str, company_from_postings: bool,
@@ -775,8 +773,45 @@ def _listed(listing, *, company: str, company_from_postings: bool,
     return out
 
 
+def _squashed(words: str | None) -> str:
+    return re.sub(r"[^a-z0-9]", "", (words or "").lower())
+
+
+def _brands() -> dict[str, set[str]]:
+    """The words that are a job system's brand, as the runbooks say them, each with the keys of its runbooks: each job
+    system's name and the domain word of each of its hosts (`Acme Jobs`, `acmejobs` of `acmejobs.example.test`),
+    lower-case with no spaces or marks."""
+    found: dict[str, set[str]] = {}
+    for runbook in registry.current().runbooks:
+        if runbook.kind != "job_system":
+            continue
+        words = {_squashed(runbook.name)}
+        for host in runbook.hosts:
+            labels = host.lower().removeprefix("www.").split(".")[:-1]
+            if len(labels) > 1 and labels[-1] in ("co", "com", "org", "gov", "ac"):
+                labels = labels[:-1]
+            words.add(_squashed(labels[-1]) if labels else "")
+        for word in words - {""}:
+            found.setdefault(word, set()).add(runbook.key)
+    return found
+
+
+def _brand_named(name: str, link: str | None) -> bool:
+    """Whether a company name is only the brand of the job system whose own host the link is on, and the link is not the
+    vendor's own careers board (the customer it names is a brand too): a posting whose site was named after the system
+    it was added from names the vendor, not its employer. On any other host the name stands: the vendor is an employer
+    too, and a job site may list its jobs. What the link then names (an employer that holds its board, or a customer's
+    words) is `_named_by_link`'s to find; a link that names none leaves the name as it was."""
+    brands = _brands()
+    host = registry.by_address(link)
+    if host is None or host.key not in brands.get(_squashed(name), ()):
+        return False
+    return _squashed(ats.customer_name(link)) not in brands
+
+
 async def _named_by_link(session: AsyncSession, owner: str, items: list[_Listed], company_from_postings: bool) -> None:
-    """A job site's posting that names no company of its own (the name is the site's host, the link's own) is named by
+    """A job site's posting that names no company of its own (the name is the site's host, the link's own, or only the
+    brand of the job system the link is on and the link is a customer's, `_brand_named`) is named by
     the customer its link names (docs/PRD.md 32.3l): the existing employer that link belongs to, else the customer's
     words (`ats.customer_name`: never a job system's own domain word, a generic word or a bare host, so then the
     posting keeps the host as it was). Once for each customer, not for each posting."""
@@ -787,14 +822,14 @@ async def _named_by_link(session: AsyncSession, owner: str, items: list[_Listed]
     said: dict[tuple[str, str | None], str | None] = {}
     for item in items:
         link = (item.posting.get("url") if isinstance(item.posting, dict) else getattr(item.posting, "url", None))
-        if item.group or not employers.host_named(item.name, [link]):
+        if item.group or not (employers.host_named(item.name, [link]) or _brand_named(item.name, link)):
             continue
         key = (item.name, ats.customer_name(link))
         if key not in said:
             found, words = await employers.of_link_or_name(session, owner, [link])
             said[key] = found.name if found is not None else words
         if name := said[key]:
-            item.name = name
+            item.was, item.name = item.name, name
 
 
 def judge_again(posting: JobPosting) -> None:
@@ -822,7 +857,7 @@ _MISSING = object()
 def _wanted(current: Mapping[str, Any], item: _Listed) -> dict[str, Any]:
     """What the read says of a posting, as the values its row should hold: open (checked), the listing's fields, the
     title and its key, the date, and every link it appeared under. `current` is what the row holds now (the `_COMPARED`
-    columns). The listing's text is not one of them: it is in the item the raw layer keeps (`raw_copies.keep_items`),
+    columns). The listing's text is not one of them: it is in the item the raw layer keeps (`raw_copies.keep_prepared`),
     and an item that says another text is a new raw row (the owner, 2026-11-25). A known posting is not stamped as seen
     (the owner, 2026-11-24: "We don't care if a posting is 'seen' until we go to apply"): a read that says nothing new
     writes nothing (`_differs`)."""
@@ -872,55 +907,6 @@ def _assign(posting: JobPosting, item: _Listed) -> None:
 def _new_posting(owner: str, source_id: uuid.UUID, ats_name: str, item: _Listed, now: datetime) -> JobPosting:
     return JobPosting(owner=owner, employer_id=source_id, ats=ats_name, ext_id=item.ext_id, company=item.name,
                       first_seen=now, last_seen=now, links=[])
-
-
-async def _store_whole(session: AsyncSession, owner: str, listing, *, source_id: uuid.UUID, ats_name: str,
-                       company: str, now: datetime, counts: dict, company_from_postings: bool,
-                       reader: str | None, reader_version: int | None, group: group_board.Held | None = None) -> int:
-    """`store`, all of it in the caller's transaction."""
-    coop = Cooperate()
-    # The rows are read a page at a time, the loop given back between pages.
-    known: dict[str, JobPosting] = {}
-    after = None
-    while True:
-        query = select(JobPosting).where(JobPosting.owner == owner, JobPosting.employer_id == source_id).order_by(
-            JobPosting.ext_id).limit(PARTITION)
-        page = (await session.scalars(query if after is None else query.where(JobPosting.ext_id > after))).all()
-        known.update((p.ext_id, p) for p in page)
-        if len(page) < PARTITION:
-            break
-        after = page[-1].ext_id
-        await coop()
-    seen_ids = set()
-    copies: list[tuple[JobPosting, dict, str | None]] = []
-    moved: list[JobPosting] = []
-    listed = _listed(listing, company=company, company_from_postings=company_from_postings, group=group)
-    await _named_by_link(session, owner, listed, company_from_postings)
-    for item in listed:
-        await coop()
-        seen_ids.add(item.ext_id)
-        counts["seen"] += 1
-        posting = known.get(item.ext_id)
-        if posting is None:
-            posting = _new_posting(owner, source_id, ats_name, item, now)
-            session.add(posting)
-            counts["new"] += 1
-        elif posting.closed_at is not None:
-            _reopened(posting)
-            counts["reopened"] += 1
-        before = posting.company
-        _assign(posting, item)
-        if item.group and posting.opportunity_id and posting.company != before:
-            moved.append(posting)
-        copies.append((posting, item.posting, item.name))
-    if moved:
-        await session.flush()
-        await group_board.move_roles(session, owner, moved)
-    if any(getattr(listed, "raw", None) is not None for _, listed, _ in copies):
-        await session.flush()  # the index rows are there before the copies that point at them
-        await raw_copies.keep_items(session, owner, source_id, copies, reader=reader or f"adapter:{ats_name}",
-                                    reader_version=reader_version, now=now)
-    return len(seen_ids)
 
 
 async def _known(session: AsyncSession, owner: str, source_id: uuid.UUID,
@@ -1010,7 +996,7 @@ async def _prepare(session: AsyncSession, owner: str, chunk: list[_Listed],
                 await coop()
                 body, content_type, sha = changed[item.ext_id]
                 item.prepared = raw_copies.prepare(item.ext_id, item.posting, item.name, body, content_type, sha,
-                                                   have.get(item.ext_id, []), current)
+                                                   have.get(item.ext_id, []), current, item.was)
                 raw_copies.forget_parse(have.get(item.ext_id, []))
 
 
@@ -1084,6 +1070,11 @@ TEXT_LETGO_DAYS = 14
 TEXT_LETGO_WHY = frozenset({"no_page_data", "gone"})  # `down` (a 5xx, a closed connection) is never held against a site
 
 
+#: The role of a posting in `needing_text`'s subquery, aliased once (an alias built for each call cost most of the
+#: statement's build time). Kept apart from `models._GONE`.
+_ENDED = aliased(Opportunity)
+
+
 def needing_text(owner: str, now: datetime | None = None) -> tuple:
     """The conditions on a posting for its text to be fetched now (docs/PRD.md 39.6): it is open
     (`JobPosting.is_open`), the code gates let it through, it has no text (or under `cleansed.MIN_TEXT` characters: a
@@ -1104,12 +1095,11 @@ def needing_text(owner: str, now: datetime | None = None) -> tuple:
     a posting of a job system read only in the page browser (its reader's `page_only`) has no plain read to try, so
     the step neither stamps it tried nor counts it owed: its text is the browser queue's (28.5c)."""
     now = now or datetime.now(UTC)
-    ended = aliased(Opportunity)
     page_only = page_only_systems()
     return (
         JobPosting.owner == owner, JobPosting.is_open, JobPosting.filtered_at.is_not(None),
         ~posting_of_a_role_given_up(),
-        ~exists().where(ended.id == JobPosting.opportunity_id, ended.status.in_(stages.CLOSED)),
+        ~exists().where(_ENDED.id == JobPosting.opportunity_id, _ENDED.status.in_(stages.CLOSED)),
         *([JobPosting.ats.not_in(page_only)] if page_only else []),
         or_(JobPosting.filtered_by.is_(None),  # any filter stop owes none, bar read-anyway
             and_(JobPosting.owner_override.is_(True), JobPosting.judged_by != judged.GATE)),
@@ -1137,7 +1127,7 @@ def never_read_first() -> tuple:
 
 
 def details_where(owner: str) -> tuple:
-    """What `fill_role_details` takes, for a query that joins each posting to its role (`Opportunity.id ==
+    """What `read_role_details` takes, for a query that joins each posting to its role (`Opportunity.id ==
     JobPosting.opportunity_id`): the postings that need text (`needing_text`, which leaves out a role the app gave up
     on) of roles before Ready to Launch."""
     return (*needing_text(owner), Opportunity.status.in_(stages.PRE_READY))
@@ -1404,21 +1394,6 @@ async def keep_detail(session: AsyncSession, posting: JobPosting, more: dict, no
     return got
 
 
-async def fill_details(session: AsyncSession, fetch: Fetcher, postings: list[JobPosting],
-                       now: datetime | None = None) -> int:
-    """Read the description and true date for postings whose list entry lacked them (a job system's list that gives
-    neither). Returns how many were filled. Up to `READ_AT_ONCE` pages are read at once and the fetcher keeps each host
-    to one request at a time at its pace (one request a second to it) and each job system to `polite.PLATFORM_AT_ONCE` a
-    pace, so a site is no more pressed than reading them one by one, and many employers' postings take about the time of
-    the slowest host's.
-    A posting whose detail can't be read (a refusal, a bot check, an error) is left as it was, marked as tried
-    (`detail_at`) so the night's list passes it over for `DETAIL_RETRY_DAYS`. A posting no read was begun for (no reader
-    for its system or employer, or the time ran out first) is not marked: nothing was tried, so
-    nothing waits for a retry. The pages are read with no transaction open (`db.release_if_free`: what the caller did
-    so far is saved first) and what they gave is kept in a fresh one; `fill_role_details` holds none at all."""
-    return (await fill_details_told(session, fetch, postings, now)).filled
-
-
 @dataclass
 class DetailsTold:
     """What `fill_details_told` did, for the night log: how many were `filled`, and by which reader the pages that gave
@@ -1461,7 +1436,16 @@ def told_of(plan: "DetailPlan", pages: list[object], fetch: Fetcher) -> DetailsT
 
 async def fill_details_told(session: AsyncSession, fetch: Fetcher, postings: list[JobPosting],
                             now: datetime | None = None, *, turn: asyncio.Lock | None = None) -> DetailsTold:
-    """`fill_details`, with the readers and reasons the night log's `texts.end` line carries. With `turn`, several
+    """Read the description and true date for postings whose list entry lacked them (a job system's list that gives
+    neither), and say what was done: how many were filled, and the readers and reasons the night log's `texts.end`
+    line carries. Up to `READ_AT_ONCE` pages are read at once and the fetcher keeps each host to one request at a time
+    at its pace (one request a second to it) and each job system to `polite.PLATFORM_AT_ONCE` a pace, so a site is no
+    more pressed than reading them one by one, and many employers' postings take about the time of the slowest host's.
+    A posting whose detail can't be read (a refusal, a bot check, an error) is left as it was, marked as tried
+    (`detail_at`) so the night's list passes it over for `DETAIL_RETRY_DAYS`. A posting no read was begun for (no reader
+    for its system or employer, or the time ran out first) is not marked: nothing was tried, so nothing waits for a
+    retry. The pages are read with no transaction open (`db.release_if_free`: what the caller did so far is saved
+    first) and what they gave is kept in a fresh one; `read_role_details` holds none at all. With `turn`, several
     calls share one session (one per read group, side by side): each holds the lock for its database work only, and
     its pages are read with the lock free, so a group waiting out a pace holds no other (docs/PRD.md 28.17)."""
     now = now or datetime.now(UTC)
@@ -1702,11 +1686,6 @@ class DetailsRead:
     settled: int = 0
 
 
-async def fill_role_details(owner: str, fetch: Fetcher, limit: int, now: datetime | None = None) -> int:
-    """`read_role_details`, as the count of postings it filled (what the pipeline's turn and the pull ask)."""
-    return (await read_role_details(owner, fetch, limit, now)).filled
-
-
 async def read_role_details(owner: str, fetch: Fetcher, limit: int, now: datetime | None = None) -> DetailsRead:
     """Read the description of up to `limit` postings of roles still in play that have none (or a snippet: under
     `cleansed.MIN_TEXT`), by code from their job system, the newest first. A role waits in Cleansed Data, unranked,
@@ -1727,9 +1706,11 @@ async def read_role_details(owner: str, fetch: Fetcher, limit: int, now: datetim
         return await plan_details(session, rows)
 
     async def read(plan: DetailPlan) -> tuple[DetailPlan, list[object]]:
+        then("read_pages")
         return plan, (await read_details(fetch, plan) if plan.todo else [])
 
     async def keep(session: AsyncSession, read_out: tuple[DetailPlan, list[object]]) -> DetailsRead:
+        then("keep")
         plan, pages = read_out
         filled, still_owed = 0, 0
         for start in range(0, len(plan.todo), DETAILS_WRITE_BATCH):
@@ -1746,7 +1727,8 @@ async def read_role_details(owner: str, fetch: Fetcher, limit: int, now: datetim
             still_owed += sum(1 for _, page in pairs if page is NOT_BEGUN)
         return DetailsRead(filled, len(plan.todo) - still_owed)
 
-    return await db.read_fetch_write(choose, read, keep)
+    with steps.step("choose") as then:  # the steps' names and wall times, for the debug line of `role.details`
+        return await db.read_fetch_write(choose, read, keep)
 
 
 def wants_places(posting: JobPosting) -> bool:

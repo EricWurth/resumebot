@@ -237,7 +237,7 @@ BROWSER = "browser"
 #: What a posting read through a site's own saved skill (a recipe the scout learned, docs/PRD.md 29.2, read by the night
 #: in `site_reads.py`) holds as its system: `own_site` on an employer's own site, `job_site` on a job board or an
 #: association's listing of other employers' roles. Neither is a job system, so neither has a reader of its own: their
-#: descriptions are not filled in from a system (`postings.fill_details`), and a job site's listing is not the
+#: descriptions are not filled in from a system (`postings.fill_details_told`), and a job site's listing is not the
 #: employer's board.
 OWN_SITE, JOB_SITE = "own_site", "job_site"
 #: What the posting of a role holds as its system when the app did not read it from a board (docs/PRD.md 39.4 and 39.9):
@@ -364,9 +364,20 @@ def _customer_words(slug: str) -> str | None:
     return words or None
 
 
+def _customer_label(board: Board) -> str | None:
+    """The name a customer's own host under a job system carries (`acme`, or `careers-acme`, right before the system's
+    domain), for a board that holds only its host. None for a longer one (`west-acme` may be a part of the customer's),
+    for one with a digit and for one under a region of the system's (`abcd.fa.us2`): those are codes."""
+    host = str(board.parts.get("host") or "").lower()
+    under = any(host.partition(".")[2] == domain for domain in SYSTEMS[board.system].domains)
+    labels = customer_labels(board.system, board.parts) if under else []
+    return labels[0] if labels and labels[0].isalpha() else None
+
+
 def customer_name(url: str | None) -> str | None:
     """The customer a link names, in words, for a posting whose read names no company (docs/PRD.md 32.3l): the tenant,
-    slug or company of a job system's board address (`acme` on `acme.wd5.example.test`), else the name in the host of an
+    slug or company of a job system's board address (`acme` on `acme.wd5.example.test`) or the name of a customer's own
+    host under a system (`careers-acme.example.test`, `_customer_label`), else the name in the host of an
     employer's own careers site (`careers.acme-health.example.test` is `Acme Health`). None when the link names none: a
     job system's own root, help or sign-in (a vendor's domain word is no employer), a job board's host, a generic word
     (`careers`, `jobs`, `external`) or no host. Pure: it reads the address and nothing else."""
@@ -381,7 +392,7 @@ def customer_name(url: str | None) -> str | None:
         if found.board is None:
             return None  # a job system's own domain: the vendor's word, not a customer's
         parts = found.board.parts
-        slug = parts.get("tenant") or parts.get("slug") or parts.get("company")
+        slug = parts.get("tenant") or parts.get("slug") or parts.get("company") or _customer_label(found.board)
         return _customer_words(str(slug)) if slug else None
     if board_named(host):
         return None

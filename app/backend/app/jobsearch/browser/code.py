@@ -83,7 +83,7 @@ from app.jobsearch.postings import closed_page, closed_words, noise, this_postin
 from app.jobsearch.postings import index as postings
 from app.jobsearch.profile import store as profile_store
 from app.jobsearch.work import clock, functions
-from app.sites import registry, robots_refused, skills
+from app.sites import html_select, registry, robots_refused, skills
 from app.textutil import squash
 
 log = logging.getLogger(__name__)
@@ -213,12 +213,58 @@ def _section_text(page: str, want) -> str:
     return adapters.html_to_text("".join(parser.parts)) if parser.parts else ""
 
 
+#: An embedded description of this many characters with no line break is a long posting flattened to one line (a short
+#: one loses little: about 250 words, a page of paragraphs the analyst cannot tell apart). 1,500 is the line the audit
+#: of 2026-12 drew; its flat texts were all far over it.
+FLAT_TEXT_MIN = 1500
+
+
+def _description(page: str, link: str | None) -> str:
+    """The text of the page's own description element: the one the link's job system says holds it (its reader's
+    `person_page`, which the board read opens postings by), else one the app knows (`_is_body`)."""
+    from app.jobsearch.postings import person_read  # it reads this module's neighbours; imported here, never at the top
+
+    found = ats.parse(link) if link else None
+    recipe = person_read.recipe_of(found.reader, found.board.parts) if found and found.board else None
+    if recipe is not None and (selector := recipe.text):
+        text = _section_text(page, lambda tag, attrs: html_select.matches(html_select.Node(tag, attrs, None), selector))
+        if text:
+            return text
+    return _section_text(page, _is_body)
+
+
+def lined(page: str, embedded: str, link: str | None = None) -> str:
+    """The description a page embeds, or, when that is one long line with no markup, the same words with the lines the
+    page's own description element gives them (audit class 13). The two are compared by their letters and digits, as
+    markup can split a word. Taken: an element that holds the whole embedded text and not much more (much more is the
+    page's chrome), or one that holds its opening half or more, with the rest kept behind it as the page embeds it (the
+    company's own block, which the page shows elsewhere). No embedded word is ever lost."""
+    if len(embedded) < FLAT_TEXT_MIN or "\n" in embedded.strip():
+        return embedded
+    element = _description(page, link)
+    if "\n" not in element.strip():
+        return embedded
+    said, held = ("".join(re.findall(r"\w+", text)) for text in (embedded, element))
+    if said in held:
+        return element if len(held) <= 1.5 * len(said) + 300 else embedded
+    if not said.startswith(held) or 2 * len(held) < len(said):
+        return embedded
+    left = len(held)
+    for word in re.finditer(r"\w+", embedded):
+        if left <= len(word.group()):
+            rest = embedded[word.start() + left:]
+            return element + "\n" + re.sub(r"^[^\w\s]*\s*", "", rest)  # less the mark the element's last word ends in
+        left -= len(word.group())
+    return embedded
+
+
 def listing_text(page: str | None) -> str | None:
     """A listing's whole text: its embedded JobPosting's description, else the board's own description element, copied
     as the page holds it. None unless it is whole."""
     if not page:
         return None
-    return whole_text(posting_facts(page).get("text")) or whole_text(_section_text(page, _is_body))
+    embedded = posting_facts(page).get("text")
+    return whole_text(lined(page, embedded) if embedded else None) or whole_text(_section_text(page, _is_body))
 
 
 def _unwrap(url: str, hosts: frozenset[str]) -> str:
@@ -369,6 +415,9 @@ def digest(page: str | None, page_url: str, hosts: frozenset[str] = frozenset())
     facts = posting_facts(page)
     apply = apply_link(page, page_url, hosts)
     text, source = facts.get("text"), "job_posting"
+    if text:
+        kept = lined(page, text, page_url)
+        text, source = kept, ("job_posting" if kept == text else "description")
     if not text:
         text, source = _section_text(page, _is_body), "description"
     if not text:
@@ -424,7 +473,8 @@ class PageCrashed(BrowserUnavailable):
 
 #: What the page browser says when the page, not the browser, failed a call (its tab died, it would not load).
 _PAGE_FAULTS = ("the page could not be asked", "a page of the page browser would not load",
-                "the page could not be scrolled")
+                "the page could not be scrolled", "the page did not answer",
+                "the page browser did not answer")
 
 
 def _page_fault(exc: BaseException) -> bool:
@@ -597,11 +647,9 @@ async def _in_tab(url: str, camoufox: Any, natural: Any) -> Page:
                     log.info("a posting's page could not be scrolled (%s): it is read as it is", exc)
         with camoufox.running(tab, "final read (outerHTML)"):
             html = await driver.evaluate(tab, f"document.documentElement.outerHTML.slice(0, {PAGE_MAX_CHARS})")
-    status = went.status
+    status = went.settled_status  # a check that cleared by itself is no refusal (CLAUDE.md, 2026-11-20)
     if went.check == camoufox.STAYS and not _says_no(status):
         status = 403
-    if went.check == camoufox.CLEARED and status in (401, 403, 429):
-        status = 0  # a check that cleared by itself is no refusal (CLAUDE.md, 2026-11-20)
     return Page(url=went.url or url, status=status, html=str(html or ""), check=went.check == camoufox.STAYS,
                 place_out=place_out)
 
@@ -676,7 +724,7 @@ def _from_page(page: str, job: Job) -> dict | None:
         found = None if job.named else adapters.page_text(page)
         text = whole_text(found)
         return {"result": browser_pace.TEXT, "text": text} if text and _is_this_job(page, job) else None
-    text = whole_text(facts.get("text"))
+    text = whole_text(lined(page, facts["text"], job.link))
     if text is None:
         return None
     if not _its_title(job, facts.get("title")):
@@ -764,7 +812,7 @@ async def _read_by_feed(job: Job, found: "ats.Link") -> dict | None:
     finally:
         await api.close()
     if text := whole_text(got.text):
-        return {"result": browser_pace.TEXT, "text": text}
+        return {"result": browser_pace.TEXT, "text": text, "posted": got.facts.get("posted")}
     if got.outcome == postings.CLOSED:
         return {"result": browser_pace.GONE, "url": job.link, "note": got.gone}
     if got.stopped:  # a refusal or a rest of the host (the owner, 2026-11-28, every job system: a rest reads the page)
@@ -846,7 +894,10 @@ async def _named_by_feed(job: Job, found: "ats.Link") -> dict | None:
         host = urlsplit(job.link).hostname or ""
         company = str(said.get("company") or "").strip() or ats.customer_name(job.link) or ""
         if company and company.lower() != host.lower():
-            return {"result": browser_pace.TEXT, "text": text, "title": title, "company": company}
+            out = {"result": browser_pace.TEXT, "text": text, "title": title, "company": company}
+            if said.get("posted"):  # the day the feed gave, never an invented one (PRD 28.9)
+                out["posted"] = said["posted"]
+            return out
     if gone and not text:
         return {"result": browser_pace.GONE, "url": job.link, "note": gone}
     job.page_note = "the job system's own feed gave no whole text, title and company of the posting"
@@ -1001,7 +1052,7 @@ async def read_by_code(job: Job, hosts: frozenset[str], turn) -> dict | None:
             finally:
                 await api.close()
             if text := whole_text(got.text):
-                return {"result": browser_pace.TEXT, "text": text}
+                return {"result": browser_pace.TEXT, "text": text, "posted": got.facts.get("posted")}
             if got.outcome == postings.CLOSED:  # the job system says the posting is gone: its page is not loaded
                 return {"result": browser_pace.GONE, "url": link, "note": got.gone}
             if got.stopped:
@@ -1294,7 +1345,7 @@ def _judged(job: Job, hosts: frozenset[str], html: str | None, landing: "apply_c
         return {"result": browser_pace.GONE, "url": job.link, "note": f"Apply leads to a dead link ({said})"[
             :browser_pace.NOTE_MAX]}
     if is_board_link(landed, hosts):
-        if _host(landed) == _host(job.link):
+        if registry.key_of(_host(landed)) == registry.key_of(_host(job.link)):
             return _stays_on_board(job, hosts, html)
         return {"result": browser_pace.NOT_FOUND, "final": True, "note": "Apply leads to another job board"}
     found = ats.parse(landed, job.employer)
@@ -2178,7 +2229,8 @@ async def _code_once(owner: str, sid: str, now: datetime | None = None, only: uu
                                        text=got.get("text"), note=fit_note(got.get("note")), title=got.get("title"),
                                        company=got.get("company"), source_kind=got.get("source_kind"), now=now,
                                        sid=sid, raw=raw, final=bool(got.get("final")),
-                                       place=got.get("location"), way=got.get("work_mode"))
+                                       place=got.get("location"), way=got.get("work_mode"),
+                                       posted=got.get("posted"))
                     if career_site:
                         await keep_career_site(session, owner, role_id, career_site)
                     await session.commit()
@@ -2345,6 +2397,8 @@ async def digest_text(session: AsyncSession, owner: str, item_id, url=None) -> s
 
 #: The most one call is held silent (seconds): the door's client aborts a tool call that says nothing for 300.
 HOLD_MAX = 240.0
+#: The most a digest call is silent in all, its pace wait and its page load together (seconds).
+CLIENT_SILENCE = 290.0
 async def page_digest(session: AsyncSession, owner: str, url, now: datetime | None = None,
                       owed_until: datetime | None = None) -> dict:
     """The door's `browser.page_digest`: the page at `url` loaded in the app's browser, under the domain's pace (the
@@ -2384,6 +2438,8 @@ async def page_digest(session: AsyncSession, owner: str, url, now: datetime | No
                         "with the same url (it holds the rest for you, and nothing is reserved twice)."}
     if wait:
         await sleep(wait)
+    # the wait above and the load below are one silent call: together they stay under the client's 300 seconds
+    box = max(min(DIGEST_SECONDS, CLIENT_SILENCE - wait), 1.0)
     try:
         from app.jobsearch.browser import camoufox, session_tools  # here: both import this module
 
@@ -2393,10 +2449,10 @@ async def page_digest(session: AsyncSession, owner: str, url, now: datetime | No
         await session_tools.free_host(browser_pace._asker(), br.host_of(address))
         waiting = camoufox.host_wait.set(camoufox.HOST_WAIT_SECONDS)
         try:
-            async with asyncio.timeout(DIGEST_SECONDS):
+            async with asyncio.timeout(box):
                 page = await open_page(address)
         except TimeoutError:
-            raise SiteTimeout(f"the site's page took too long ({DIGEST_SECONDS:g} seconds)") from None
+            raise SiteTimeout(f"the site's page took too long ({box:g} seconds)") from None
         finally:
             camoufox.host_wait.reset(waiting)
         browser_handback.note_tab_opened(str(row.id))

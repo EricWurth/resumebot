@@ -216,13 +216,13 @@ describe("MarkedPosting qualification marks", () => {
       expect(container.textContent).not.toContain("- Lead the project");
     });
 
-    it("opens a duty's reason and master lines in place, read-only", () => {
+    it("opens a duty's reason and master lines in place, with the grade open to change (accuracy plan, Q8)", () => {
       render(<MarkedPosting text={TEXT5} graded={withDuties()} />);
       const mark = screen.getAllByRole("button", { name: /Proven: show why/ }).find((b) => b.parentElement!.textContent!.includes("Lead the project"))!;
       fireEvent.click(mark);
       expect(screen.getByText("why duty 0")).toBeInTheDocument();
       expect(screen.getByText(/Ran the project office/)).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Change the grade" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Change the grade" })).toBeInTheDocument();
     });
 
     it("leaves a duty line that was not graded as it is: plain text, no box, no mark", () => {

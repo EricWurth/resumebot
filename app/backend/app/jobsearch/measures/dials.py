@@ -108,6 +108,9 @@ DIALS: dict[str, Dial] = {d.id: d for d in (
     Dial("main-work", JOB, "Main work", MAIN_WORK, "words", (MUST,), noun="the role's main work", passes_unstated=True),
 )}
 BY_FACT = {d.fact: d for d in DIALS.values()}
+#: The employer's own industry: the industry field alone, where the `industry` fact joins it with the sectors, which can
+#: name the markets the employer serves (docs/PRD.md 21.4). A plain employer fact, with no dial of its own.
+OWN_INDUSTRY = "own_industry"
 #: The facts of a posting a job dial reads.
 JOB_FACTS = tuple(d.fact for d in DIALS.values() if d.side == JOB)
 
@@ -245,6 +248,10 @@ def main_work_words(word: str, why: str | None = None) -> str:
 
 def says(fact: str, op: str | None, value, except_value=None) -> str | None:
     """The sentence for a dial's line, or None when the line is not a dial's: the condition in plain words."""
+    if fact == OWN_INDUSTRY and op == "in":  # a plain employer fact, not a dial: its line has no row of its own
+        words = values_of(value)
+        listed = ", ".join(words[:-1]) + " or " + words[-1] if len(words) > 1 else "".join(words) or "nothing chosen"
+        return f"The employer's own industry is in {listed}."
     dial = BY_FACT.get(fact)
     if dial is None or not is_dial(fact, op):
         return None

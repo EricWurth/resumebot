@@ -547,7 +547,7 @@ async def _paced_ahead(session: AsyncSession, taker: Taker, now: datetime) -> li
     same rules as `takeable.ask`, except that the domains a worker is on or that are claimed for another session are
     read now: a claim's lease runs out before that later moment, and the item it holds is not this session's to wait
     for."""
-    later = await takeable.ask(session, taker, now + PACE_HORIZON)
+    later = await takeable.ask(session, taker, now + PACE_HORIZON, report=False)
     busy = await takeable.busy_groups(session, taker, now)
     return [(row, at) for row, at in later
             if at > now and (aware(row.next_at) or now) <= now + WAIT_UP_TO

@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { Writing } from "../../api/types/me";
-import { json, render, stubFetch } from "../../test-utils";
+import { json, render, settle, stubFetch } from "../../test-utils";
 import { ToastProvider } from "../toast/ToastProvider";
 import SectionedRulesTab from "./SectionedRulesTab";
 import WritingTab from "./WritingTab";
@@ -45,7 +45,7 @@ const num = (name: string) => screen.getByRole("spinbutton", { name });
 describe("Resume Rules: line lengths", () => {
   const show = () => wrap(<SectionedRulesTab saved={WRITING} version={3} onSaved={() => {}} kind="resume" />);
 
-  it("shows the five numbers at what the app always did, each with its plain line", () => {
+  it("shows the five numbers at what the app always did, each with its plain line", async () => {
     serve();
     show();
     expect(num("Most words in a bullet")).toHaveValue(30);
@@ -55,6 +55,7 @@ describe("Resume Rules: line lengths", () => {
     expect(num("Words in a tailored bullet before it is noted")).toHaveValue(45);
     expect(screen.getByText(/The scope line is the line under a role's title/)).toBeInTheDocument();
     expect(bar()).toBeNull();
+    await settle();
   });
 
   it("saves a changed number with the page's one save, and the other four as they were", async () => {
@@ -77,19 +78,20 @@ describe("Resume Rules: line lengths", () => {
     expect(puts[0].body.data.line_lengths).toEqual({ ...WRITING.line_lengths, scope_most: 5000 });
   });
 
-  it("puts a number back with Undo", () => {
+  it("puts a number back with Undo", async () => {
     serve();
     show();
     fireEvent.change(num("Most words in an achievement"), { target: { value: "12" } });
     fireEvent.click(within(bar()!).getByRole("button", { name: "Undo" }));
     expect(num("Most words in an achievement")).toHaveValue(18);
+    await settle();
   });
 });
 
 describe("Cover Letter Rules: letter shape", () => {
   const show = () => wrap(<SectionedRulesTab saved={WRITING} version={3} onSaved={() => {}} kind="letter" />);
 
-  it("shows the eight numbers at what the app always did", () => {
+  it("shows the eight numbers at what the app always did", async () => {
     serve();
     show();
     expect(num("Fewest words in a story block")).toHaveValue(60);
@@ -101,6 +103,7 @@ describe("Cover Letter Rules: letter shape", () => {
     expect(num("Fewest rows of Core Competencies")).toHaveValue(3);
     expect(num("Most rows of Core Competencies")).toHaveValue(4);
     expect(screen.queryByRole("spinbutton", { name: "Page margins (inches)" })).toBeNull();
+    await settle();
   });
 
   it("saves a changed number under the letter shape", async () => {
@@ -120,7 +123,7 @@ describe("Document Creation Rules: how the resume looks", () => {
     fireEvent.click(within(screen.getByRole("heading", { level: 2, name: "How the resume looks" })).getByRole("button"));
   };
 
-  it("starts folded with a line of what it holds, then shows the template's own values", () => {
+  it("starts folded with a line of what it holds, then shows the template's own values", async () => {
     serve();
     wrap(<WritingTab saved={WRITING} version={3} onSaved={() => {}} page="document-rules" />);
     expect(screen.getByText("Calibri, 10.5 points. Default margins.")).toBeInTheDocument();
@@ -139,6 +142,7 @@ describe("Document Creation Rules: how the resume looks", () => {
     expect([1, 2, 3, 4, 5].map((n) => (screen.getByRole("textbox", { name: `Name of section ${n}` }) as HTMLTextAreaElement).value)).toEqual([
       "Professional Summary", "Core Competencies", "Selected Achievements", "Professional Experience", "Education",
     ]);
+    await settle();
   });
 
   it("saves a changed font and size in the look, leaving the rest of it as it was", async () => {
@@ -200,7 +204,7 @@ describe("Resume Rules: the most pages", () => {
 describe("Cover Letter Rules: the letter's words and the I check", () => {
   const show = () => wrap(<SectionedRulesTab saved={WRITING} version={3} onSaved={() => {}} kind="letter" />);
 
-  it("shows the two words limits empty and the I check at two in a row and half", () => {
+  it("shows the two words limits empty and the I check at two in a row and half", async () => {
     serve();
     show();
     expect(num("Fewest words the letter may have")).toHaveValue(null);
@@ -208,6 +212,7 @@ describe("Cover Letter Rules: the letter's words and the I check", () => {
     expect(num("Sentences in a row that may open with I")).toHaveValue(2);
     expect(num("Share of sentences that may open with I")).toHaveValue(50);
     expect(screen.getByText(/A letter block fails when this many in a row open with "I"\./)).toBeInTheDocument();
+    await settle();
   });
 
   it("saves the changed numbers under the same limits, the others as they were", async () => {
@@ -227,7 +232,7 @@ describe("Document Creation Rules: where packets are saved", () => {
     fireEvent.click(within(screen.getByRole("heading", { level: 2, name: "Where packets are saved" })).getByRole("button"));
   };
 
-  it("starts folded with a line, then shows the folder empty and the names at what the app always gave", () => {
+  it("starts folded with a line, then shows the folder empty and the names at what the app always gave", async () => {
     serve();
     wrap(<WritingTab saved={WRITING} version={3} onSaved={() => {}} page="document-rules" />);
     expect(screen.getByText("Not saved to a folder.")).toBeInTheDocument();
@@ -239,6 +244,7 @@ describe("Document Creation Rules: where packets are saved", () => {
     expect(num("Longest part of a name (characters)")).toHaveValue(60);
     expect(screen.getByRole("checkbox", { name: "PDF" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Word" })).toBeChecked();
+    await settle();
   });
 
   it("saves a folder, a pattern, a length and a format with the next version", async () => {
@@ -254,11 +260,12 @@ describe("Document Creation Rules: where packets are saved", () => {
     expect(puts[0].body.data.files).toEqual({ ...WRITING.files, folder: "D:/Packets", file_pattern: "{kind}_{name}", part_most: 30, formats: ["docx"] });
   });
 
-  it("keeps at least one format on", () => {
+  it("keeps at least one format on", async () => {
     serve();
     show();
     fireEvent.click(screen.getByRole("checkbox", { name: "PDF" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Word" }));
     expect(screen.getByRole("checkbox", { name: "Word" })).toBeChecked();
+    await settle();
   });
 });

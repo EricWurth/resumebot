@@ -45,6 +45,7 @@ from app.jobsearch.fetch import light_check, polite
 from app.jobsearch.missions import core as missions
 from app.jobsearch.missions import search_run as run
 from app.jobsearch.models import Employer, Opportunity, Packet, SearchRun
+from app.jobsearch.pipeline import deck
 from app.jobsearch.pool import budget
 from app.jobsearch.postings import cleansed
 from app.jobsearch.postings import index as postings
@@ -196,9 +197,7 @@ async def _day_began(session: AsyncSession, owner: str) -> datetime:
 
 
 async def _research_room(session: AsyncSession, owner: str) -> int:
-    used = int(await session.scalar(select(func.count(Opportunity.id)).where(
-        Opportunity.owner == owner, Opportunity.analysis_asked_at >= await _day_began(session, owner),
-        line.not_owners())) or 0)
+    used = await deck.analyses_begun_today(session, owner, night.day_of(utc_now()), app_only=True)
     return limits.left(int((await missions.standing(session, owner, missions.ANALYSE)).settings["target"]), used)
 
 

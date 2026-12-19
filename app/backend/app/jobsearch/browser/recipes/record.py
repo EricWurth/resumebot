@@ -650,8 +650,10 @@ def _visible_cards(pages: list) -> list[dict]:
 
 def _same_site(a: str, b: str) -> bool:
     """Whether two addresses are on the same site (the last two labels of the host match)."""
+    from app.jobsearch.fetch import polite
+
     def site(u: str) -> str:
-        return ".".join((urlsplit(u).hostname or "").split(".")[-2:])
+        return polite.platform_of(urlsplit(u).hostname or "")
 
     return site(a) == site(b) != ""
 

@@ -58,7 +58,7 @@ class Login:
     password: str = field(repr=False)
 
 
-def _fold(text: str | None) -> str:
+def fold(text: str | None) -> str:
     """Lowercase words with single spaces and a space at each end, so a phrase is found by `f" {words} " in text`."""
     return " " + " ".join(re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split()) + " "
 
@@ -112,20 +112,20 @@ def employer_names(own: Sequence[str | None], aliases: Sequence[str | None] = ()
 
 
 #: Words of a title that say nothing of the role.
-_TITLE_FILLER = frozenset({"a", "an", "and", "the", "of", "for", "in", "at", "to", "with", "or"})
+TITLE_FILLER = frozenset({"a", "an", "and", "the", "of", "for", "in", "at", "to", "with", "or"})
 
 
-def _holds_the_role(hay: str, title: str) -> bool:
-    """Whether a folded message names the role: two words of its title (all of them, when it has one)."""
-    words = [w for w in _fold(title).split() if w not in _TITLE_FILLER]
+def _holds_the_role(hay: str, title_folded: str) -> bool:
+    """Whether a folded message names the role: two words of its (folded) title (all of them, when it has one)."""
+    words = [w for w in title_folded.split() if w not in TITLE_FILLER]
     return bool(words) and sum(f" {w} " in hay for w in words) >= min(2, len(words))
 
 
 def _said_is(said: str | None, names: Names) -> bool:
     """Whether the employer the model read in the message is one of these names (whole words, either holding the
     other: "Globex" is "Globex Corporation")."""
-    phrase = _fold(said)
-    return phrase.strip() != "" and any(phrase in _fold(k) or _fold(k) in phrase for k in (*names.keys, *names.loose))
+    phrase = fold(said)
+    return phrase.strip() != "" and any(phrase in fold(k) or fold(k) in phrase for k in (*names.keys, *names.loose))
 
 
 def match(seen: Seen, names: Names, title: str, *, employer_said: str | None = None,
@@ -139,19 +139,27 @@ def match(seen: Seen, names: Names, title: str, *, employer_said: str | None = N
     model read an employer (`employer_said`), the message names this one only if that is one of its names, or the
     sender's address is: a name or a one-word alias elsewhere in the text ("MS Teams", "Talent Acquisition") is not
     it."""
-    hay = _fold(f"{seen.subject} {seen.sender_name} {seen.text}")
-    said_title = _fold(title_said).strip()
+    hay = fold(f"{seen.subject} {seen.sender_name} {seen.text}")
+    said_title = fold(title_said).strip()
     named_in = hay.replace(f" {said_title} ", " ") if said_title else hay
-    sender = seen.sender_key.replace("-", "")
+    return match_folded(hay, named_in, seen.sender_key, names, fold(title), employer_said=employer_said)
+
+
+def match_folded(hay: str, named_in: str, sender_key: str, names: Names, title_folded: str, *,
+                 employer_said: str | None = None) -> str | None:
+    """`match` over a message already folded: `hay` is its folded subject, sender name and text, `named_in` the same
+    with the title the model read taken out, `sender_key` its sender's key, and `title_folded` the role's folded title.
+    The message is folded once by the caller for all the roles it is tried against; the rules are `match`'s."""
+    sender = sender_key.replace("-", "")
     in_sender = any(len(k.replace(" ", "")) >= 4 and k.replace(" ", "") in sender for k in names.keys)
     if employer_said and employer_said.strip():
         named = _said_is(employer_said, names) or in_sender
     else:
         named = any(f" {k} " in named_in for k in names.keys) or in_sender or (
-            any(f" {k} " in named_in for k in names.loose) and _holds_the_role(hay, title))
+            any(f" {k} " in named_in for k in names.loose) and _holds_the_role(hay, title_folded))
     if not named:
         return None
-    wanted = _fold(title).strip()
+    wanted = title_folded.strip()
     return SURE if wanted and f" {wanted} " in hay else UNSURE
 
 

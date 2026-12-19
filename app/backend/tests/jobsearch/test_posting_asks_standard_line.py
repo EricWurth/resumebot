@@ -28,7 +28,7 @@ POSTING = ("Lead the programs team and keep every client engagement on track. " 
            + PERSON["quote"] + ". " + AI["quote"] + ". We pay a fair salary and offer health cover.")
 
 
-async def _built(asks=None, yes=None, *, text: str | None = None, **compose) -> tuple[Packet, str]:
+async def _built(asks=None, yes=None, *, text: str | None = None, feedback: str = "", **compose) -> tuple[Packet, str]:
     """A packet written for a role whose research lists `asks` and whose owner said yes to `yes`; the packet and the
     composer's whole text."""
     async with db.session_factory()() as session:  # a test may build twice: the role is made once
@@ -42,7 +42,7 @@ async def _built(asks=None, yes=None, *, text: str | None = None, **compose) -> 
             role.description = text
         await session.commit()
     async with db.session_factory()() as session:
-        packet = await packets.start(session, OWNER, role_id, "")
+        packet = await packets.start(session, OWNER, role_id, feedback)
         packet_id = packet.id
         await session.commit()
     seen: list[str] = []
@@ -233,3 +233,11 @@ def test_a_document_with_no_footer_prints_exactly_as_before():
     assert LINE not in _pdf_text(docs_render.resume_pdf(resume))
     assert LINE not in _pdf_text(docs_render.letter_pdf({"paragraphs": ["Dear team,", "Hello."]}, resume, "Globex"))
     assert docs_render.resume_docx({**resume, "footer": []}) is not None
+
+
+async def test_a_revision_is_not_handed_the_earlier_versions_footer_lines(js):
+    first, _ = await _built([PERSON, AI], yes=["pineapple"])
+    assert LINE + "Pineapple" in first.resume["footer"]  # the earlier version holds the yes'd ask
+    _, seen = await _built([PERSON, AI], yes=["pineapple"], feedback="shorter")  # a revision: handed the first
+    earlier = seen.split("THE VERSION THEY ASKED TO CHANGE", 1)[1].split("THE OWNER'S RULES", 1)[0]
+    assert "Adding per instructions" not in earlier and "pineapple" not in earlier.lower()

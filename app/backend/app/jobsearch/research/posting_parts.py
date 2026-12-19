@@ -6,11 +6,14 @@ parts.
 
 Qualifications and Preferred are `requirement_lines.split` as it is. Responsibilities are the lines under a duties
 heading ("Responsibilities", "Duties", "What you'll do", "In this role", "The role"), bullets and prose alike, to the
-next heading of another part (`requirement_lines.duty_bullets` still finds the bullets alone, for the analyst).
+next heading of another part (`requirement_lines.duty_bullets` finds the duties one by one, for the analyst).
 Compensation is the lines under a pay or benefits heading and every line the pay reader (`posting_facts.pay_from_text`)
 reads as pay. Nothing here names a person, an employer, a site or a term of anyone's search."""
 
+import functools
 import re
+from collections.abc import Mapping
+from types import MappingProxyType
 
 from app.jobsearch.gating import posting_facts
 from app.jobsearch.research import requirement_lines as rl
@@ -95,24 +98,38 @@ def _walk(lines: list[str]) -> tuple[dict[int, str], dict[int, str]]:
     return duties, pay
 
 
-def cut(text: str | None) -> dict[str, str | None]:
+def _lines(text: str | None) -> list[str]:
+    return [x.strip() for x in (text or "").replace("\r", "").split("\n") if x.strip()]
+
+
+def whole(text: str | None) -> str | None:
+    """The Description part: the whole text, its lines trimmed and the empty ones dropped; no cut is made."""
+    return "\n".join(_lines(text)) or None
+
+
+def cut(text: str | None) -> Mapping[str, str | None]:
     """The five parts of a posting's text: each its text, or None when the posting has no such part. Description is the
-    whole text."""
-    lines = [x.strip() for x in (text or "").replace("\r", "").split("\n") if x.strip()]
-    whole = "\n".join(lines) or None
+    whole text. The answer is a read-only mapping, kept for the last few texts: a gate set reads one posting's parts
+    many times."""
+    return _cut(text or "")
+
+
+@functools.lru_cache(maxsize=32)
+def _cut(text: str) -> Mapping[str, str | None]:
+    lines = _lines(text)
     split = rl.split(text)
     required = "\n".join(x.text for x in split if x.part == rl.REQUIRED) or None
     preferred = "\n".join(x.text for x in split if x.part == rl.PREFERRED) or None
     duties, pay = _walk(lines)
     for at in _paid(lines):
         pay.setdefault(at, rl._BULLET.sub("", lines[at]).strip())
-    return {
-        DESCRIPTION: whole,
+    return MappingProxyType({
+        DESCRIPTION: "\n".join(lines) or None,
         RESPONSIBILITIES: _joined(duties),
         QUALIFICATIONS: required,
         PREFERRED: preferred,
         COMPENSATION: _joined(pay),
-    }
+    })
 
 
 def _joined(kept: dict[int, str]) -> str | None:

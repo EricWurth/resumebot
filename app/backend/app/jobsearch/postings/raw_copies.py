@@ -22,9 +22,8 @@ not made yet from the raw rows alone; it never fetches.
 
 **Where they are written.** `postings.store` (every adapter's and every recipe's list: the night's board read, a
 site's read and the board's search save their items a slice at a time, `prepare` then `keep_prepared`, with the
-cleaner's answer made before any lock is taken; a caller that asks for no slices keeps them in its one transaction,
-`keep_items`), and the detail reads
-(`postings.fill_details`, `read_places`, `posting_text.take`) call `keep_items` and `hold`; what the owner's
+cleaner's answer made before any lock is taken), and the detail reads
+(`read_places`, `posting_text.take`) call `hold`; what the owner's
 browser reported (an item of a scan, a page it captured), a role the scout reported and a tracker row call
 `hold` (readers `browser`, `browser:page`, `code:page`, `code:text`, a followed board's page reader, `scout`, `import`):
 the report as it came, not bytes of ours.
@@ -66,9 +65,8 @@ from app.jobsearch import off_turn
 from app.jobsearch.measures.pay_place import counted_places, says_no_place
 from app.jobsearch.models import CleansedPosting, JobPosting, Opportunity, RawPosting
 from app.jobsearch.postings import cleanse, cleansed
-from app.jobsearch.postings.coop import Cooperate
 from app.jobsearch.work import queue
-from app.sites import registry
+from app.sites import html_select, registry
 
 ITEM, DETAIL, LEGACY = "item", "detail", "legacy"
 
@@ -273,7 +271,27 @@ def known_day(rows: list[Held], parsed: dict) -> dict:
     return parsed
 
 
-def unchanged(rows: list[Held], parsed: dict, current: Collection[uuid.UUID]) -> bool:
+#: What after a title is more of the title, not a part of the row: a level ("Engineer II", "Engineer 2").
+_MORE_TITLE = re.compile(r"(?:[iv]+|senior|junior|sr|jr)\b|\d$")
+
+
+def _cut_out_of(title: Any, held: Any) -> bool:
+    """Whether a title the reader cut out of its link is the title held, which was read as the link's whole words: it
+    opens the held one, whole words of it, and what follows there is the rest of the row (a place, a date, a work type)
+    and not more of the title: a level or a word that names a job. The parts of a row may have been read with no space
+    between them ("DirectorSpringdale"). Any other difference is the site's own change."""
+    title, held = (" ".join(str(t or "").split()) for t in (title, held))
+    if not title or not held.lower().startswith(title.lower()):
+        return False
+    rest = held[len(title):]
+    if rest and title[-1].isalnum() and rest[0].isalnum() and not (title[-1].islower() and rest[0].isupper()):
+        return False
+    rest = re.sub(r"^\W+", "", rest)
+    return _MORE_TITLE.match(rest.lower()) is None and not html_select.names_job(rest)
+
+
+def unchanged(rows: list[Held], parsed: dict, current: Collection[uuid.UUID], *, title_cut: bool = False,
+              was: str | None = None) -> bool:
     """Whether a new item of a posting (`parsed`: its plain posting) changes nothing the cleaner reads, so that no row
     and no copy is kept for it (docs/PRD.md 28.9). All of: the posting already holds an item row (the first is always
     kept: a rebuild needs the list's bytes once); the newest of its raw rows has a cleansed copy of this cleaner version
@@ -283,14 +301,22 @@ def unchanged(rows: list[Held], parsed: dict, current: Collection[uuid.UUID]) ->
     (`with_parse`). The baseline is the stored parse of those rows, not the parse the posting's current copy was built
     from: after a cleaner-version rebuild (`recleanse`, which parses the old bytes again) the two can differ, and an
     item that parses back to exactly the stored parse is then not kept, though the copy holds the newer parse of the
-    old bytes (it takes an adapter change, then such a later item). Pure: it makes and saves nothing."""
+    old bytes (it takes an adapter change, then such a later item). Two things are no change of the posting, only of how
+    the app reads it, so the copy (and the rank made from it) stays: a title the reader cut out of the one held
+    (`title_cut`, `Posting.title_cut`; `_cut_out_of`), and a company the link now names where the held one is `was`,
+    the name the read gave before that. Pure: it makes and saves nothing."""
     if not rows or rows[-1].id not in current or not any(h.kind == ITEM for h in rows):
         return False
     use = _use(rows)
     if not all(h.loaded for h in use):
         return False
-    after = _use([*rows, Held(uuid.UUID(int=0), ITEM, "", parsed)])
-    return same_inputs(cleaner_inputs(use), cleaner_inputs(after))
+    before = cleaner_inputs(use)
+    after = cleaner_inputs(_use([*rows, Held(uuid.UUID(int=0), ITEM, "", parsed)]))
+    if title_cut and _cut_out_of(after["title"], before["title"]):
+        after["title"] = before["title"]
+    if was is not None and before["company"] == was:
+        after["company"] = was
+    return same_inputs(before, after)
 
 
 async def current_copies(session: AsyncSession, owner: str, postings: Iterable[list[Held]]) -> set[uuid.UUID]:
@@ -619,63 +645,6 @@ def _held_of(row: RawPosting) -> Held:
     return Held(row.id, row.kind, row.body_sha256, restored(row.parsed, row.text))
 
 
-async def keep_items(session: AsyncSession, owner: str, source_id: uuid.UUID,
-                     pairs: list[tuple[JobPosting, dict, str | None]], *, reader: str, reader_version: int | None,
-                     now: datetime) -> int:
-    """Keep the item each of these postings was read from (`pairs`: the index row, the reader's posting with its `raw`,
-    the company it is filed under) and its cleansed copy, for every one whose bytes are new and whose content changed
-    (`unchanged`: a posting that holds an item and a copy of this cleaner version and gives the cleaner the same
-    inputs keeps nothing). The index rows are already flushed. Returns how many raw rows were written. It is one
-    transaction's work, in the caller's (a site's read, a job board's search); the night's board read saves its copies a
-    slice at a time (`keep_prepared`). The raw rows are read as heads and a parse only for the rows a posting's copy is
-    folded from, and the loop is given back between copies (`Cooperate`)."""
-    items = [(p, listed, name, getattr(listed, "raw", None)) for p, listed, name in pairs]
-    items = [i for i in items if i[3] is not None]
-    if not items:
-        return 0
-    coop = Cooperate()
-    have = await heads(session, owner, source_id, {posting.ext_id for posting, *_rest in items})
-    fresh: list[tuple[JobPosting, dict, str | None, bytes, str, str]] = []  # the items whose bytes are not held
-    for posting, listed, name, item in items:
-        await coop()
-        body, content_type = body_of(item)
-        sha = hashlib.sha256(body).hexdigest()
-        if is_new(have.setdefault(posting.ext_id, []), sha):
-            fresh.append((posting, listed, name, body, content_type, sha))
-    # What the cleaner would be given needs the parse of the rows a posting's copy is folded from, and which rows hold a
-    # copy of this cleaner version.
-    await with_parse(session, [have[p.ext_id] for p, *_rest in fresh if any(h.kind == ITEM for h in have[p.ext_id])])
-    current = await current_copies(session, owner, [have[p.ext_id] for p, *_rest in fresh])
-    made: list[tuple[str, RawPosting]] = []
-    for posting, listed, name, body, content_type, sha in fresh:
-        await coop()
-        rows = have[posting.ext_id]
-        parsed = known_day(rows, snapshot(listed, name))
-        carried = carry_text(rows, parsed)
-        if not is_new(rows, sha) or (carried is parsed and unchanged(rows, parsed, current)):
-            continue
-        parsed = carried  # an item that left the text out is kept once, with the text the posting held
-        row = _row(owner, source_id, posting.id, reader=reader, reader_version=reader_version, kind=ITEM,
-                   ext_id=posting.ext_id, url=listed.get("url"), now=now, status=200, content_type=content_type,
-                   body=body, parsed=parsed)
-        session.add(row)
-        rows.append(_held_of(row))
-        made.append((posting.ext_id, row))
-    await session.flush()  # the raw rows are there before the copies that point at them
-    await with_parse(session, [have[ext_id] for ext_id, _written in made])
-    pointers = []
-    for ext_id, _written in made:
-        await coop()
-        copy = build(owner, have[ext_id], now)
-        session.add(copy)
-        pointers.append((source_id, ext_id, copy.id))
-    await session.flush()
-    await _point(session, owner, pointers, now=now, follow=any(p.opportunity_id for p, *_rest in items))
-    written = {ext_id for ext_id, _r in made}
-    _copy_made(session, owner, [p for p, *_rest in items if p.ext_id in written])
-    return len(made)
-
-
 @dataclass
 class Prepared:
     """What the item of one posting needs saved, made with no session and no lock (`prepare`): its bytes and hash (the
@@ -708,18 +677,19 @@ def is_new(rows: list[Held], sha: str) -> bool:
 
 
 def prepare(ext_id: str, listed: Any, name: str | None, body: bytes, content_type: str, sha: str, rows: list[Held],
-            current: Collection[uuid.UUID] = ()) -> Prepared:
+            current: Collection[uuid.UUID] = (), was: str | None = None) -> Prepared:
     """Everything of an item's copy that needs no session, made before the slice that saves it takes a lock: the
     plain parse and the cleaner's answer (14 ms a posting: most of a board's whole save) over the
     rows the copy is folded from, the new item among them. `rows` are the posting's raw rows as read, the parse of the
     ones the copy folds loaded (`with_parse`). An item that `unchanged` calls so (`current`: `current_copies`) is made
-    no further than its mark: the cleaner does not run."""
+    no further than its mark: the cleaner does not run. `was` is the name the read gave when the link named the posting
+    instead (`unchanged`)."""
     parsed = known_day(rows, snapshot(listed, name))
     carried = carry_text(rows, parsed)
     held_then = frozenset(h.id for h in rows)
     # An item that left out a text the posting held is kept once, with that text (it is the item the next night's same
     # bytes are told from), so it is never "unchanged": the first night a list stops carrying its texts keeps them.
-    if carried is parsed and unchanged(rows, parsed, current):
+    if carried is parsed and unchanged(rows, parsed, current, title_cut=getattr(listed, "title_cut", False), was=was):
         return Prepared(ext_id, body, sha, content_type, listed.get("url"), parsed, held_then, None, unchanged=True)
     parsed = carried
     folded = [*rows, Held(uuid.UUID(int=0), ITEM, sha, parsed)]  # the new row: its own id is made when it is saved

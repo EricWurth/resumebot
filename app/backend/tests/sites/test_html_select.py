@@ -82,3 +82,19 @@ def test_a_page_that_is_not_html_at_all_parses_to_an_empty_tree():
 def test_a_very_deep_page_does_not_overflow_the_stack():
     deep = "<div>" * 5000 + "<a href='/x'>x</a>" + "</div>" * 5000
     assert len(hs.select(hs.parse(deep), "a")) == 1
+
+
+def test_a_failing_descendant_chain_on_a_deep_page_answers_fast():
+    import time
+
+    depth = 30
+    html = "<div>" * depth + "<p>x</p>" * 50 + "</div>" * depth
+    root = hs.parse(html)
+    t0 = time.monotonic()
+    assert hs.select(root, "section " + "div " * 8 + "p") == []
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_a_mixed_chain_stays_correct_on_a_deep_page():
+    root = hs.parse("<div><div><span><p>a</p></span></div></div><div><p>b</p></div>")
+    assert [n.text() for n in hs.select(root, "div > div p")] == ["a"]

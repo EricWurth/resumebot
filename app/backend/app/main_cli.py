@@ -12,14 +12,12 @@ import inspect
 import sys
 from collections.abc import Callable
 
-from app.migrate.cli import main as copy_to_sqlite
 from app.project_cli import project
 from app.serve import main as serve
 from app.setup_cli import connect, doctor, init, open_page, shortcut, signin, smoke, start, status
 
 COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "serve": serve,
-    "copy-to-sqlite": copy_to_sqlite,
     "init": init,
     "connect": connect,
     "shortcut": shortcut,
@@ -32,12 +30,12 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "project": project,
 }
 
-#: What is planned and not built yet. `dev.py release` and `dev.py preview` call these once they exist; until then
-#: each says so and changes nothing.
+#: Names that are not commands of this program, each saying what does the work today. Each answers with that and changes
+#: nothing.
 PLANNED = {
-    "backup": "planned",
-    "restore": "planned",
-    "update": "planned",
+    "backup": "run scripts/backup_local.py from the code folder with the app's own Python to make one",
+    "restore": "docs/install.md says how to put one back with scripts/restore_local.py",
+    "update": "say `update resumebot` to Claude: it runs the install script",
 }
 
 EXIT_NOT_BUILT = 3
@@ -49,7 +47,7 @@ def usage() -> str:
         summary = (inspect.getdoc(command) or "").splitlines()
         lines.append(f"  {name:<10} {summary[0] if summary else ''}")
     for name, package in PLANNED.items():
-        lines.append(f"  {name:<10} (not built yet: {package})")
+        lines.append(f"  {name:<10} (no such command: {package})")
     lines += ["", "  --version  say the version"]
     return "\n".join(lines)
 
@@ -79,8 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         return COMMANDS[name](rest)
     if name in PLANNED:
         print(
-            f"resumebot {name} is not built yet ({PLANNED[name]}); "
-            "nothing was changed.",
+            f"there is no resumebot {name} command; {PLANNED[name]}. Nothing was changed.",
             file=sys.stderr,
         )
         return EXIT_NOT_BUILT

@@ -16,6 +16,7 @@ import path, { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DRAIN_WAIT_MS, LANES, checkAppUrl, checkStart, dataFolder, drainBrowser, laneEnv, moveStrays, parseEnvFile, pruneTranscripts, readSettings, startLanes, untilNightly } from "./lanes-local.mjs";
+import { SPY } from "./lanes-local.spy.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCOUT = join(HERE, "scout.mjs");
@@ -74,25 +75,7 @@ const exited = (child) => new Promise((resolve) => (child.exitCode !== null || c
 // The fake apps' servers, closed when the file ends.
 const servers = new Set();
 
-// Preloaded into a runner (NODE_OPTIONS=--import): writes how each process was started (its spawn calls) to SPAWN_SPY.
-const SPY = `
-import { createRequire } from "node:module";
-import { syncBuiltinESMExports } from "node:module";
-import { appendFileSync } from "node:fs";
-const cp = createRequire(import.meta.url)("node:child_process");
-for (const name of ["spawn", "spawnSync"]) {
-  const original = cp[name];
-  cp[name] = function (file, args, options) {
-    if (!Array.isArray(args)) {
-      options = args;
-      args = [];
-    }
-    appendFileSync(process.env.SPAWN_SPY, JSON.stringify({ name, file, first: String(args[0] ?? ""), windowsHide: options?.windowsHide ?? null, stdio: options?.stdio ?? null, cwd: options?.cwd ?? null }) + "\\n");
-    return original.apply(this, arguments);
-  };
-}
-syncBuiltinESMExports();
-`;
+// SPY, from lanes-local.spy.mjs, is preloaded into a runner (NODE_OPTIONS=--import): it writes how each process was started (its spawn calls) to SPAWN_SPY.
 
 before(() => {
   root = mkdtempSync(join(tmpdir(), "lanes-local-test-"));
@@ -361,6 +344,12 @@ describe("the launcher's settings", () => {
     });
   });
 
+  it("reads a byte order mark, a comment after a quoted or a plain value and `export` as the launcher's other readers do", () => {
+    assert.deepEqual(parseEnvFile("\ufeffA=1\nB=\"v\" # c\nC=v # c\nexport D='x y' #z\nE=\"a # b\"\nF=\"a # b\" # c\n"), {
+      A: "1", B: "v", C: "v", D: "x y", E: "a # b", F: "a # b",
+    });
+  });
+
   it("takes the app's address only when it is this machine's, as an origin without a path", () => {
     for (const [given, origin] of [
       ["http://127.0.0.1:8430", "http://127.0.0.1:8430"], ["http://localhost:8430/", "http://localhost:8430"],
@@ -500,14 +489,12 @@ describe("a lane on a PC", () => {
     if (outside) await assert.rejects(fetch(`http://${outside}:${r.port}/health`, { signal: AbortSignal.timeout(3000) }), unreachable);
   });
 
-  it("listens on 127.0.0.1 alone on Windows with nothing said, and on every address elsewhere, as the default mode needs", async () => {
+  it("listens on 127.0.0.1 alone with nothing said, on every platform", async () => {
     const outside = outsideAddress();
-    const r = await startRunner({ tag: "default-bind" });
-    if (WINDOWS) assert.match(r.text(), /listening on :\d+, check-in every 20000 min, only on 127\.0\.0\.1/);
-    else assert.doesNotMatch(r.text(), /only on/);
+    const r = await startRunner({ tag: "default-bind", env: { SCOUT_BIND: undefined } });
+    assert.match(r.text(), /listening on :\d+, check-in every 20000 min, only on 127\.0\.0\.1/);
     if (!outside) return;
-    if (WINDOWS) await assert.rejects(fetch(`http://${outside}:${r.port}/health`, { signal: AbortSignal.timeout(3000) }), unreachable);
-    else assert.equal((await fetch(`http://${outside}:${r.port}/health`, { signal: AbortSignal.timeout(3000) })).ok, true);
+    await assert.rejects(fetch(`http://${outside}:${r.port}/health`, { signal: AbortSignal.timeout(3000) }), unreachable);
   });
 
   it("starts a session in the lane's own Claude folder and empty working folder, signed in by the token file and by nothing else, with nothing of the host's Claude Code or API environment but where Git Bash is (the host session's, not the lane's)", async () => {
@@ -584,9 +571,9 @@ describe("a lane on a PC", () => {
     if (WINDOWS) assert.deepEqual(spawns[0].stdio, ["ignore", "pipe", "pipe"], "Claude Code waits three seconds for piped input before it starts when stdin is an open pipe");
   });
 
-  it("is unchanged in the default mode: no Claude folder of its own, no isolation settings, every address, the token file's login", { skip: WINDOWS }, async () => {
+  it("is unchanged in the default mode: no Claude folder of its own, no isolation settings, the token file's login", { skip: WINDOWS }, async () => {
     const r = await startRunner({ tag: "container", env: { SCOUT_CLAUDE_CONFIG_DIR: undefined, CLAUDE_CODE_ENTRYPOINT: "left alone", ANTHROPIC_API_KEY: "never" } });
-    assert.doesNotMatch(r.text(), /only on|sign in with|no token file/);
+    assert.doesNotMatch(r.text(), /sign in with|no token file/);
     await writer(r);
     await waitFor(() => r.sessions().length === 1, 15000, "a session");
     const [call] = r.sessions();
@@ -594,7 +581,7 @@ describe("a lane on a PC", () => {
     assert.equal(call.noClaudeMds, null);
     assert.equal(call.noMemory, null);
     assert.equal(call.token, "file-token");
-    assert.deepEqual(call.claudeEnv, ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_OAUTH_TOKEN"], "the environment goes along as it always did, but for the API key");
+    assert.deepEqual(call.claudeEnv, ["CLAUDE_CODE_ENABLE_TELEMETRY", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_OAUTH_TOKEN"], "the environment goes along as it always did, but for the API key and the telemetry the app asks for");
   });
 
   it("will not start on Windows without a Claude folder and a working folder of its own, never in the owner's", { skip: !WINDOWS }, async () => {
@@ -727,6 +714,15 @@ describe("the Claude Code a lane finds on Windows", { skip: !WINDOWS }, () => {
     const last = await lane(m);
     assert.equal(found(last)?.[1], onPath);
     assert.equal(found(last)?.[2], "the PATH");
+  });
+
+  it("finds the program in WinGet's package folder where links are off, after its Links folder", async () => {
+    const m = machine();
+    const packaged = program(join(m.localAppData, "Microsoft", "WinGet", "Packages", "Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe", "claude.exe"));
+    desktopCopy(m, "2.1.295", "bbbb", whole());
+    const r = await lane(m);
+    assert.equal(found(r)?.[1], packaged);
+    assert.equal(found(r)?.[2], "WinGet");
   });
 
   it("never runs a .cmd shim: one on the PATH is passed over", async () => {

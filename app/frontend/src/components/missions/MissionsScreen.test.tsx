@@ -343,6 +343,53 @@ describe("MissionsScreen", () => {
     expect(panel.closest("li")).toHaveTextContent("12 of 148");
   });
 
+  it("shows Follow up, a code-only mission that runs elsewhere, no Claude-session setup and no session summary", async () => {
+    const run = { ...RUN, id: "f1", started_by: "schedule", outcome: "done" as const, progress: null, instances: [],
+      summary: "A session summary that only a Claude session writes." };
+    const followup: Mission = { id: "fu", key: "followup", name: "Follow up", purpose: "Read the roles that need following up.",
+      playbook: null, schedule: { kind: "outside" }, schedule_words: "in its ticked hours", needs_claude: false, agent: null,
+      runs_elsewhere: true, done_when: null, settings: {}, state: "on", paused_until: null, checked_at: null,
+      next_run_at: null, last_run: run, numbers: [] };
+    let detailRead = false;
+    stubFetch((input: string) => {
+      if (input.endsWith("/api/v1/missions")) return json({ missions: [followup, ...LIST], peak: PEAK });
+      if (input.includes("/api/v1/missions/fu")) detailRead = true;
+      if (input.includes("/api/v1/missions/fu")) return json({ ...followup, runs: [run], changes: [] });
+      return json({}, 404);
+    });
+    render(<MissionsScreen />, { hash: "#/missions/fu" });
+    const panel = await screen.findByRole("region", { name: "The mission" });
+    const item = panel.closest("li")!;
+    expect(item).toHaveTextContent("Follow up");
+    await waitFor(() => expect(detailRead).toBe(true));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("region", { name: "Set up on your computer" })).toBeNull();
+    expect(item).not.toHaveTextContent("resumebot connect");
+    expect(item.querySelector(".mission-row")).not.toHaveTextContent("A session summary that only a Claude session writes.");
+  });
+
+  it("keeps the Find Gaps form open with what was typed when the save is refused, and closes it when the save lands", async () => {
+    let refuse = true;
+    stubFetch((input: string, init?: RequestInit) => {
+      if (input.endsWith("/api/v1/missions/numbers") && init?.method === "PATCH") {
+        return refuse ? json({ detail: "Not that many." }, 422) : json({ saved: true, version: 2, peak: PEAK, gaps: GAPS });
+      }
+      if (input.endsWith("/api/v1/missions")) return json({ missions: LIST, peak: PEAK, gaps: GAPS });
+      return json({}, 404);
+    });
+    render(<MissionsScreen />, { hash: "#/missions" });
+    const section = (await screen.findByRole("heading", { name: "Find Gaps and the Coach" })).closest("section") as HTMLElement;
+    fireEvent.click(within(section).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(section).getByLabelText("Postings a Find Gaps run reads, at most"), { target: { value: "12" } });
+    fireEvent.change(within(section).getByLabelText(/^Why/), { target: { value: "a truer picture" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Save Find Gaps settings" }));
+    expect(await screen.findByText("Not that many.")).toBeInTheDocument();
+    expect(within(section).getByLabelText("Postings a Find Gaps run reads, at most")).toHaveValue(12);
+    refuse = false;
+    fireEvent.click(within(section).getByRole("button", { name: "Save Find Gaps settings" }));
+    await waitFor(() => expect(within(section).queryByLabelText("Postings a Find Gaps run reads, at most")).toBeNull());
+  });
+
   it("has Find Gaps and the Coach as a section whose numbers are editable fields that save with why", async () => {
     const calls: { url: string; method: string; body: unknown }[] = [];
     stubFetch((input: string, init?: RequestInit) => {

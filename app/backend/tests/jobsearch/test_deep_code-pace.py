@@ -248,3 +248,37 @@ async def test_the_door_keeps_a_digests_owed_wait_and_passes_it_back(js, door, m
     assert seen[-1] is None, "an answered digest owes nothing"
     browser_mcp._owed.clear()  # the fake owes again on every first call
 
+
+
+@pytest.mark.usefixtures("the_queue_is_made_before_a_hand_out", "map_window_open", "example_world")
+async def test_a_digest_pace_wait_and_page_load_stay_silent_under_the_clients_300_seconds(js, monkeypatch):
+    """B3: the pace wait (up to HOLD_MAX) and the load box together stay under the 300 seconds the client waits."""
+    await _hold_an_item()
+
+    async def page_turn(session, owner, domain, now, **kw):
+        return browser_code.HOLD_MAX
+
+    napped: list[float] = []
+
+    async def nap(seconds):
+        napped.append(seconds)
+
+    boxes: list[float] = []
+    real_timeout = asyncio.timeout
+
+    def spy(delay):
+        if delay is not None and delay > 30:
+            boxes.append(delay)
+        return real_timeout(delay)
+
+    async def no_page(url):
+        raise browser_code.BrowserUnavailable("stopped here")
+
+    monkeypatch.setattr(browser_door, "page_turn", page_turn)
+    monkeypatch.setattr(browser_code, "sleep", nap)
+    monkeypatch.setattr(browser_code, "open_page", no_page)
+    monkeypatch.setattr(asyncio, "timeout", spy)
+    with pytest.raises(Exception, match="stopped here"):
+        await in_session(WORKER, lambda s: browser_code.page_digest(s, DEFAULT_OWNER, ADDRESS))
+    assert boxes, "the load had no time box"
+    assert sum(napped) + max(boxes) <= 300

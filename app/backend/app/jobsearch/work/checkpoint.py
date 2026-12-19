@@ -5,7 +5,7 @@ A long loop (the descriptions slice by slice) names the places where everything 
 releases the session before each wait, `db.release_if_free`.) What happens there is the caller's to say. The driver
 of a long read (`saving_as_it_goes`) has the work saved at each, so no row it wrote is held for longer than a slice;
 anywhere else nobody has, and `reached` does nothing (the slice's own read releases the session before it begins:
-`postings.fill_details`).
+`postings.fill_details_told`).
 
 So the loops stay services that flush, and the one that owns the session is the one that commits. A safe point is only
 named where stopping is harmless: the next read takes up what was not reached, as it takes up what a read that ran out

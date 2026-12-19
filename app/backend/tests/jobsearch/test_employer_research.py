@@ -68,7 +68,7 @@ async def _world(**parts) -> None:
 
 async def _employer(name: str, roles: tuple | None = None, **fields) -> Employer:
     """An employer with roles of these titles (or (title, status) pairs), by default one role on deck (only an employer
-    with a role on deck or later is researched, `R.WORTH_RESEARCH`); its id is what a test keeps."""
+    with a role on deck or later is researched, `schema.RESEARCH_STAGES`); its id is what a test keeps."""
     async with db.session_factory()() as session:
         employer = await make_employer(session, name, **fields)
         for item in ("Lead " + name,) if roles is None else roles:

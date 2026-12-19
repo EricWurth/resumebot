@@ -4,6 +4,8 @@ U, or N when a resume can't measure it. N is in no count. Every name, number and
 import uuid
 from types import SimpleNamespace
 
+import pytest
+
 from app import db
 from app.jobsearch.fit import scoring
 from app.jobsearch.models import Opportunity
@@ -182,3 +184,73 @@ def test_a_line_that_cannot_be_measured_adds_nothing_earned_and_nothing_possible
     row = next(r for r in scored["asks"] if r["id"] == ps.GRADE_ID)
     assert row["required"] == {"proven": 1, "transferable": 0, "unproven": 0}
     assert row["earned"] == 2.0 and row["points"] == 2.0
+
+
+# --- years numbers on an item (the owner's ruling of 2026-12-11; docs/PRD.md 24.15c) ----------------------------------
+
+
+def _years(over: dict) -> list[dict]:
+    """The numbered answers with the years item (line 2) changed by `over`."""
+    return [ANSWERS[0], {**ANSWERS[1], **over}, ANSWERS[2]]
+
+
+async def test_years_numbers_on_an_item_are_kept_and_an_old_item_keeps_its_shape(js):
+    role_id = await _waiting()
+    reply = await submit_findings(findings(role_id, required=_years({"years_asked": 5, "years_have": 4.5}),
+                                           preferred=PREFERRED))
+    assert reply["taken"] is True, reply
+    kept = (await _role(role_id)).analysis["required"]
+    assert (kept[1]["years_asked"], kept[1]["years_have"]) == (5, 4.5)
+    assert "years_asked" not in kept[0] and "years_have" not in kept[0]
+
+
+async def test_years_numbers_come_both_or_neither(js):
+    role_id = await _waiting()
+    for one in ({"years_asked": 5}, {"years_have": 4}):
+        reply = await submit_findings(findings(role_id, required=_years(one), preferred=PREFERRED))
+        assert reply["taken"] is False
+        assert "years_asked and years_have" in reply["reason"]
+
+
+@pytest.mark.parametrize("bad", [{"years_asked": 0, "years_have": 1}, {"years_asked": 61, "years_have": 1},
+                                 {"years_asked": 5, "years_have": -1}, {"years_asked": 5, "years_have": 61}])
+async def test_years_numbers_are_held_to_their_ranges(js, bad):
+    role_id = await _waiting()
+    reply = await submit_findings(findings(role_id, required=_years(bad), preferred=PREFERRED))
+    assert reply["taken"] is False
+    assert "years_" in reply["reason"]
+
+
+async def test_years_numbers_need_a_cited_master_line(js):
+    role_id = await _waiting()
+    bad = [{**ANSWERS[0], "years_asked": 2, "years_have": 0}, *ANSWERS[1:]]
+    reply = await submit_findings(findings(role_id, required=bad, preferred=PREFERRED))
+    assert reply["taken"] is False
+    assert "years numbers but cites no master line" in reply["reason"]
+
+
+async def test_years_numbers_on_a_not_measurable_item_are_refused(js):
+    role_id = await _waiting()
+    bad = [*ANSWERS[:2], {**ANSWERS[2], "years_asked": 1, "years_have": 0}]
+    reply = await submit_findings(findings(role_id, required=bad, preferred=PREFERRED))
+    assert reply["taken"] is False
+    assert "is N: it carries no years numbers" in reply["reason"]
+
+
+async def test_years_numbers_are_checked_on_the_preferred_items_too(js):
+    role_id = await _waiting()
+    reply = await submit_findings(findings(role_id, required=ANSWERS,
+                                           preferred=[{**PREFERRED[0], "years_asked": 2}]))
+    assert reply["taken"] is False and "preferred item" in reply["reason"]
+
+
+def test_an_item_stored_before_years_numbers_still_loads():
+    item = analysis.Required.model_validate({"item": "Five years", "class": "P", "from": ["b-risk"]})
+    assert item.years_asked is None and item.years_have is None
+
+
+def test_the_analyst_is_told_to_send_the_years_numbers_and_that_duties_weigh_most():
+    from app.harness import instructions as files
+    said = files.read("instructions", "jobsearch.analyst")
+    assert "`years_asked`" in said and "`years_have`" in said
+    assert "duties carry the most weight" in said.lower()

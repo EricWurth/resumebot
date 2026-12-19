@@ -1,7 +1,7 @@
-import { useRef } from "react";
+import { Fragment, useRef } from "react";
 import RoleRow from "./RoleRow";
 import { useFlip, useLeaving } from "./motion";
-import type { RowView } from "./model";
+import { OPENED_IN_LAUNCH, type RowView } from "./model";
 
 interface Props {
   rows: RowView[];
@@ -23,9 +23,12 @@ export default function RoleList({ rows, listKey, currentId, busy, mark, empty, 
   return (
     <ul className="fi-rows" ref={ref} aria-label="Roles">
       {shown.length === 0 && <li className="fi-empty">{empty}</li>}
-      {shown.map(({ item, leaving }) => (
+      {shown.map(({ item, leaving }, i) => (
+        <Fragment key={item.id}>
+        {item.openedInLaunch && !shown[i - 1]?.item.openedInLaunch && (
+          <li className="fi-group" aria-hidden="true">{OPENED_IN_LAUNCH}</li>
+        )}
         <RoleRow
-          key={item.id}
           row={item}
           current={item.id === currentId}
           leaving={leaving}
@@ -34,6 +37,7 @@ export default function RoleList({ rows, listKey, currentId, busy, mark, empty, 
           onOpen={onOpen}
           onStar={onStar}
         />
+        </Fragment>
       ))}
     </ul>
   );

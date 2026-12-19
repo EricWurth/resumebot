@@ -34,3 +34,16 @@ describe("RoleRow number", () => {
     expect(chip).not.toHaveClass("is-estimate");
   });
 });
+
+// The count of the posting's duty bullets the analysis left unanswered (accuracy plan go, 2026-12-12).
+describe("RoleRow duties not graded", () => {
+  it("says how many duties were not graded when it is above zero", () => {
+    draw({ duties_not_graded: 3 });
+    expect(screen.getByText("duties not graded: 3")).toBeInTheDocument();
+  });
+
+  it("says nothing when every duty was graded or the count is unknown", () => {
+    draw({ duties_not_graded: 0 });
+    expect(screen.queryByText(/duties not graded/)).toBeNull();
+  });
+});

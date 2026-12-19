@@ -59,11 +59,11 @@ def _role(slug: str, classes: str, promotion: str = "not", status: str = stages.
 def test_match_is_the_proven_share_of_the_required_items_and_a_transferable_one_is_not_met():
     assert scoring.match_share({"required": {"proven": 3, "transferable": 0, "unproven": 0}}) == 1.0
     assert scoring.match_share({"required": {"proven": 0, "transferable": 0, "unproven": 2}}) == 0.0
-    assert scoring.match_share({"required": {"proven": 1, "transferable": 1, "unproven": 0}}) == 0.5, (
-        "a Transferable item counts as not met")
+    assert scoring.match_share({"required": {"proven": 1, "transferable": 1, "unproven": 0}}) == 0.375, (
+        "a Transferable item counts as not met: q is 0.5, and with no duties the match is q x (0.5 + 0.5 q)")
     assert scoring.match_share({"required": {"proven": 1, "transferable": 0, "unproven": 0},
-                                "responsibilities": {"proven": 0, "transferable": 0, "unproven": 1}}) == 0.5, (
-        "the duties count with the required items")
+                                "responsibilities": {"proven": 0, "transferable": 0, "unproven": 1}}) == 0.0, (
+        "the duties lead: with none met, the qualifications give only a baseline (2026-12-11, PRD 24.15c)")
     assert scoring.match_share({"required": {}}) is None, "nothing classed: no match to measure"
 
 
@@ -72,11 +72,12 @@ def test_match_counts_the_preferred_items_proven_only_and_n_is_in_no_count():
     # preferred items count with them, a Transferable or Unproven one as not met. N never reaches a tally.
     tally = {"proven": 1, "transferable": 1, "unproven": 0}
     liked = {"proven": 1, "transferable": 0, "unproven": 1}
-    assert scoring.match_share({"required": tally, "preferred": liked}) == 0.5
-    assert scoring.match_share({"required": tally, "card_preferred": liked, "preferred": None}) == 0.5
+    # 2026-12-11 (PRD 24.15c): the preferred items are a bonus on top (0.10 x their Proven share), no longer pooled.
+    assert scoring.match_share({"required": tally, "preferred": liked}) == pytest.approx(0.425)
+    assert scoring.match_share({"required": tally, "card_preferred": liked, "preferred": None}) == pytest.approx(0.425)
     assert scoring.match_share({"required": {}, "card_preferred": liked, "preferred": None}) == 0.5, (
         "a role with only preferred items classed has a match")
-    assert scoring.match_share({"required": tally, "card_preferred": {}, "preferred": liked}) == 0.5, (
+    assert scoring.match_share({"required": tally, "card_preferred": {}, "preferred": liked}) == 0.375, (
         "the card's own tally wins over the shown one")
 
 
@@ -90,7 +91,7 @@ def test_the_card_reads_the_preferred_items_with_the_preferred_section_off_and_t
     grade = next(r for r in liked["asks"] if r.get("kind") == "grade")
     assert grade["preferred"] is None, "the owner's breakdown still shows no preferred tally"
     assert grade["card_preferred"] == {"proven": 0, "transferable": 1, "unproven": 2}
-    assert scoring.match_share(grade) == 0.4
+    assert scoring.match_share(grade) == 1.0, "2026-12-11 (PRD 24.15c): no preferred item Proven, no bonus; was 0.4"
 
 
 def test_a_role_with_only_preferred_items_classed_is_ranked_by_its_match():
@@ -128,21 +129,22 @@ def test_at_equal_asks_the_match_decides_and_at_equal_match_the_asks_do():
 
 
 def test_the_owners_weight_splits_match_and_the_other_asks():
-    role = _role("r", "PPPU", "met")  # 3 of 4 Proven; of the two known asks, promotion met: 1 of 2
+    # 3 of 4 Proven, no duties: match 0.656; of the two known asks, promotion met: 1 of 2
+    role = _role("r", "PPPU", "met")
     assert SPAN.match_weight == MATCH_WEIGHT_DEFAULT == 0.5, "half unless the owner says"
-    assert scoring.queue_percent(role, SPAN) == 63, "0.5 x 0.75 + 0.5 x 0.5 = 0.625, half up"
-    assert scoring.queue_percent(role, _at(0.8)) == 70, "0.8 x 0.75 + 0.2 x 0.5"
-    assert scoring.queue_percent(role, _at(1.0)) == 75, "all match"
+    assert scoring.queue_percent(role, SPAN) == 58, "0.5 x 0.656 + 0.5 x 0.5 = 0.578"
+    assert scoring.queue_percent(role, _at(0.8)) == 63, "0.8 x 0.656 + 0.2 x 0.5 = 0.625"
+    assert scoring.queue_percent(role, _at(1.0)) == 66, "all match"
     assert scoring.queue_percent(role, _at(0.0)) == 50, "all asks"
-    assert scoring.queue_percent(role, (SPAN[0], SPAN[1])) == 63, "a plain pair carries no weight: half"
+    assert scoring.queue_percent(role, (SPAN[0], SPAN[1])) == 58, "a plain pair carries no weight: half"
 
 
 def test_an_ask_nobody_could_tell_is_left_out_of_the_asks_share():
     known_miss, unknown = _role("miss", "PPPU", "met", remote="not"), _role("unk", "PPPU", "met", remote="unknown")
-    assert scoring.queue_percent(known_miss, SPAN) == 63, "promotion met, remote not met: 1 of 2"
-    assert scoring.queue_percent(unknown, SPAN) == 88, "remote unknown: out of both, so 1 of 1 (0.5 x 0.75 + 0.5)"
+    assert scoring.queue_percent(known_miss, SPAN) == 58, "promotion met, remote not met: 1 of 2"
+    assert scoring.queue_percent(unknown, SPAN) == 83, "remote unknown: out of both, so 1 of 1 (0.5 x 0.656 + 0.5)"
     nothing_known = _role("none", "PPPU", "unknown", remote="unknown")
-    assert scoring.queue_percent(nothing_known, SPAN) == 75, "no known ask: the match alone"
+    assert scoring.queue_percent(nothing_known, SPAN) == 66, "no known ask: the match alone"
 
 
 def test_the_asks_share_is_earned_over_the_decided_reach_and_a_penalty_takes_it_down():
@@ -193,3 +195,116 @@ async def test_saving_a_new_weight_keeps_it(js):
         assert (await profile_store.current(session, OWNER)).scoring.match_weight == 0.7
         with pytest.raises(profile_store.ProfileError):
             await profile_store.save(session, OWNER, "scoring", {**GRADED_SCORING, "match_weight": 2}, by="test")
+
+
+def _tallies(p_: int, u: int) -> dict:
+    return {"proven": p_, "transferable": 0, "unproven": u}
+
+
+def test_duties_carry_the_match_and_missing_qualifications_hold_it_back():
+    # 2026-12-11, PRD 24.15c: match = d x (QUAL_FLOOR + (1 - QUAL_FLOOR) x q), the old pooled share was 8/17.
+    assert scoring.match_share({"responsibilities": _tallies(2, 5), "required": _tallies(6, 4)}) == pytest.approx(
+        2 / 7 * (0.5 + 0.5 * 0.6))
+    assert scoring.match_share({"responsibilities": _tallies(6, 0), "required": _tallies(10, 0)}) == 1.0
+    assert scoring.match_share({"responsibilities": _tallies(6, 0), "required": _tallies(4, 6)}) == pytest.approx(0.7)
+
+
+def test_no_duty_list_falls_back_to_the_qualifications():
+    # 2026-12-11, PRD 24.15c: with no duties the duty share is assumed (q x prior; prior 1.0 here) and the match is
+    # that x (QUAL_FLOOR + (1 - QUAL_FLOOR) x q); it was q alone, 0.75.
+    assert scoring.match_share({"required": _tallies(6, 2)}) == pytest.approx(0.75 * (0.5 + 0.5 * 0.75))
+
+
+def test_stand_in_duties_count_as_duties_not_qualifications():
+    # three required items, one of them a duty standing in (`from_duties`), Proven; one real duty Unproven
+    row = {"required": _tallies(2, 1), "stood_in": _tallies(1, 0), "responsibilities": _tallies(0, 1)}
+    d, q = 1 / 2, 1 / 2  # duties: the stand-in P and the Unproven duty; qualifications: one P, one U left
+    assert scoring.match_share(row) == pytest.approx(d * (0.5 + 0.5 * q))
+
+
+def test_a_proven_preferred_item_adds_and_a_transferable_or_unproven_one_costs_nothing():
+    base = {"responsibilities": _tallies(4, 2), "required": _tallies(8, 0)}
+    plain = scoring.match_share(base)
+    assert plain == pytest.approx(2 / 3)
+    assert scoring.match_share({**base, "card_preferred": _tallies(2, 2)}) == pytest.approx(2 / 3 + 0.05)
+    assert round(scoring.match_share({**base, "card_preferred": _tallies(2, 2)}) * 100) == 72
+    assert scoring.match_share({**base, "card_preferred": {"proven": 0, "transferable": 2, "unproven": 2}}) == plain
+    full = {"responsibilities": _tallies(3, 0), "required": _tallies(3, 0), "card_preferred": _tallies(5, 0)}
+    assert scoring.match_share(full) == 1.0, "a bonus never lifts a role past 100"
+
+
+def test_years_curve_is_one_sided():
+    assert scoring.years_credit(9, 10) == pytest.approx(0.97, abs=0.005)
+    assert scoring.years_credit(7.5, 10) == pytest.approx(0.83, abs=0.005)
+    assert scoring.years_credit(5, 10) == pytest.approx(0.31, abs=0.005)
+    assert scoring.years_credit(4, 10) == 0.0
+    assert scoring.years_credit(1, 10) == 0.0
+    assert scoring.years_credit(12, 10) == 1.0, "more years than asked is never a penalty"
+
+
+def test_the_years_shortfall_lowers_the_match_by_the_credit_lost():
+    row = {"required": _tallies(4, 0), "years_short": {"required": 1.0, "duties": 0.0, "preferred": 0.0}}
+    assert scoring.match_share(row) == pytest.approx(0.75 * (0.5 + 0.5 * 0.75)), "no duties: q x (0.5 + 0.5 q)"
+    row = {"responsibilities": _tallies(2, 0), "years_short": {"required": 0.0, "duties": 0.5, "preferred": 0.0}}
+    assert scoring.match_share(row) == pytest.approx(0.75, abs=0.001), "d = 1.5/2, no qualifications: q = 1"
+
+
+def test_the_grade_row_carries_the_stand_ins_and_the_years_shortfall_and_the_shown_fit_is_unchanged():
+    detail = {"stood_in": _tallies(1, 0), "years_short": {"required": 0.0, "duties": 0.25, "preferred": 0.0}}
+    plain = scoring.compute({"asks": []}, GRADED, classes=["P", "U"], responsibilities=["P"])
+    shaped = scoring.compute({"asks": []}, GRADED, classes=["P", "U"], responsibilities=["P"], detail=detail)
+    assert plain is not None and shaped is not None
+    row = next(r for r in shaped["asks"] if r.get("kind") == "grade")
+    assert row["stood_in"] == _tallies(1, 0) and row["years_short"]["duties"] == 0.25
+    for key in ("possible", "earned", "percent", "total"):
+        assert shaped[key] == plain[key], "the shown fit does not read the detail"
+    assert {k: v for k, v in next(r for r in plain["asks"] if r.get("kind") == "grade").items()
+            if k in ("required", "responsibilities", "preferred", "points", "earned")} == {
+        k: row[k] for k in ("required", "responsibilities", "preferred", "points", "earned")}
+
+
+# --- the duty prior (2026-12-11, PRD 24.15c) -------------------------------------------------------------------------
+
+
+def test_a_role_with_no_duties_is_matched_on_the_duty_share_the_install_shows():
+    row = {"required": _tallies(6, 0), "duty_prior": 0.73}
+    assert scoring.match_share(row) == pytest.approx(0.73), "q is 1 and the duties are assumed at 0.73: not 1"
+    half = {"required": _tallies(3, 3), "duty_prior": 0.8}
+    assert scoring.match_share(half) == pytest.approx(0.5 * 0.8 * (0.5 + 0.5 * 0.5))
+
+
+def test_a_row_without_a_prior_reads_a_prior_of_one():
+    assert scoring.match_share({"required": _tallies(3, 3)}) == pytest.approx(0.5 * (0.5 + 0.5 * 0.5))
+    assert scoring.match_share({"required": _tallies(3, 3)}) == scoring.match_share(
+        {"required": _tallies(3, 3), "duty_prior": 1.0})
+
+
+def test_a_role_with_duties_ignores_the_prior():
+    base = {"responsibilities": _tallies(2, 5), "required": _tallies(6, 4)}
+    assert scoring.match_share({**base, "duty_prior": 0.2}) == scoring.match_share(base)
+
+
+def _both(d_proven: int, d_all: int, q_proven: int, q_all: int) -> dict:
+    return {"responsibilities": _tallies(d_proven, d_all - d_proven), "required": _tallies(q_proven, q_all - q_proven)}
+
+
+def test_the_prior_is_mean_duty_share_over_mean_qualification_share_of_roles_with_both():
+    rows = [_both(1, 2, 4, 4)] * 20 + [_both(2, 4, 3, 4)] * 10  # d: .5; q: 1 and .75
+    noise = [{"required": _tallies(1, 1)}, {"responsibilities": _tallies(1, 1)}]  # one list alone is no evidence
+    mean_d, mean_q = 0.5, (20 * 1 + 10 * 0.75) / 30
+    assert scoring.duty_prior_of(rows + noise) == pytest.approx(mean_d / mean_q)
+
+
+def test_the_prior_counts_stand_ins_and_the_years_as_the_match_does():
+    row = {"required": _tallies(4, 1), "stood_in": _tallies(1, 0), "responsibilities": _tallies(0, 1),
+           "years_short": {"required": 0.25, "duties": 0.5, "preferred": 0.0}}
+    d, q = (1 - 0.5) / 2, (3 - 0.25) / 4  # duties: the stand-in P and a U duty; qualifications: three P, one U
+    assert scoring.duty_prior_of([row] * scoring.MIN_PRIOR_ROLES) == pytest.approx(d / q)
+
+
+def test_the_prior_is_one_below_the_least_number_of_roles_and_never_above_one():
+    few = [_both(1, 2, 4, 4)] * (scoring.MIN_PRIOR_ROLES - 1)
+    assert scoring.duty_prior_of(few) == 1.0, "too few roles to read a prior from"
+    assert scoring.duty_prior_of(few + [_both(1, 2, 4, 4)]) == pytest.approx(0.5)
+    assert scoring.duty_prior_of([_both(4, 4, 2, 4)] * scoring.MIN_PRIOR_ROLES) == 1.0, "duties above quals clamp"
+    assert scoring.duty_prior_of([]) == 1.0

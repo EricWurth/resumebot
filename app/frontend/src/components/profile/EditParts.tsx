@@ -2,7 +2,8 @@ import { useId, useState } from "react";
 import type { ReactNode } from "react";
 import type { Ask } from "../../api/types/profile";
 import { fractionOf, percentOf } from "../../lib/percent";
-import { CLASS_WORDS, EMPLOYER_FACTS, FACT_OPS, factName } from "./profileSpec";
+import { CLASS_WORDS, EMPLOYER_FACTS, factName, opsFor } from "./profileSpec";
+import { payWay } from "./payWay";
 
 /** The small pieces Hard pass and Prioritization are written with: a field under its label and one plain hint, a tick, the
  * boxes for a number inside a sentence. Nothing here saves: a Draft (search/common.tsx) hands each change on. */
@@ -82,7 +83,7 @@ export function FactFields({
         ))}
       </select>
       <select aria-label="Must be" className="fi-input" value={op ?? "="} onChange={(e) => onChange({ op: e.target.value })}>
-        {FACT_OPS.map(([v, l]) => (
+        {opsFor(fact, op).map(([v, l]) => (
           <option key={v} value={v}>{l}</option>
         ))}
       </select>
@@ -195,7 +196,7 @@ export function AskFacts({ ask, name, onChange }: { ask: Ask; name: string; onCh
   if (ask.amount !== null && ask.amount !== undefined) {
     lines.push(
       <p key="amount" className="fi-ss-sentence">
-        The likely ask is {down ? "under" : "over"}{" "}
+        The likely ask is {payWay(ask)}{" "}
         <InlineNumber value={ask.amount} label={`Pay a year for ${name}`} onChange={(amount) => amount !== null && onChange({ ...ask, amount })} /> a year
       </p>,
     );

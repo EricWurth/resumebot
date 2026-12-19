@@ -38,13 +38,14 @@ still says older where the time says new. Services flush; nothing here commits.
 """
 
 import asyncio
+import re
 import uuid
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import NamedTuple
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db
@@ -52,7 +53,8 @@ from app.jobsearch import ats
 from app.jobsearch.address import is_board_link
 from app.jobsearch.employers import follow as employer_posting
 from app.jobsearch.fit import role_order as queue
-from app.jobsearch.models import ORIGIN_SCOUT, JobPosting, Opportunity
+from app.jobsearch.models import ORIGIN_SCOUT, CleansedPosting, JobPosting, Opportunity
+from app.jobsearch.postings import dates as posted_dates
 from app.timeutil import aware, owner_today, utc_now
 
 HOURS_A_DAY = 24
@@ -296,6 +298,23 @@ class PostedDay:
     #: True when the day is a job board's date (no employer's date exists, so the oldest board date stands), which the
     #: sentence that says why a role was stopped names as the job board's, not the employer's. No part of equality.
     board: bool = field(default=False, compare=False)
+    #: The earliest day the app first saw a posting of the role or found it (the card's "Found" date), whatever the day
+    #: counted is (2026-12-12, the owner: "show both dates on the card"). No part of equality.
+    first: date | None = field(default=None, compare=False)
+    #: The date the posting gave (an employer's or, with none, the oldest job board's), when one exists, even where the
+    #: day counted is the day first seen because the date was later than that (a repost). No part of equality.
+    given: date | None = field(default=None, compare=False)
+
+    @property
+    def has_posted_date(self) -> bool:
+        """Whether a posted date is known: an employer's or, with none, a job board's, also when the day counted is the
+        day first seen because the date given was later (the new-role bonus needs one)."""
+        return self.basis == POSTED or self.given is not None
+
+    @property
+    def posted_on(self) -> date | None:
+        """The posted date a card shows: the date the posting gave, None when none was given."""
+        return self.given if self.given is not None else self.day if self.basis == POSTED else None
 
     @property
     def posted(self) -> date | None:
@@ -353,28 +372,31 @@ def posted_basis(posted: date | None, found: date | None, postings: Iterable[Hel
     moments = [moment for _, _, moment, _ in held if moment is not None]
     earliest_at = min(moments, default=None)
     earliest = owner_today(earliest_at) if earliest_at is not None else None
-    dated: list[tuple[date, str, datetime | None, bool]] = []
+    first_day = min((d for d in (earliest, found) if d is not None), default=None)
+    dated: list[tuple[date, str, datetime | None, bool, date]] = []
     if posted is not None:
-        dated.append((earliest, SEEN, earliest_at, posted_from_board) if earliest is not None and posted > earliest
-                     else (posted, POSTED, None, posted_from_board))
+        dated.append((earliest, SEEN, earliest_at, posted_from_board, posted) if earliest is not None
+                     and posted > earliest else (posted, POSTED, None, posted_from_board, posted))
     for when, seen, moment, board in held:
         if when is not None:
-            dated.append((seen, SEEN, moment, board) if seen is not None and when > seen
-                         else (when, POSTED, None, board))
+            dated.append((seen, SEEN, moment, board, when) if seen is not None and when > seen
+                         else (when, POSTED, None, board, when))
     if dated:
-        employer = [(d, basis, at) for d, basis, at, board in dated if not board]
-        counted = employer or [(d, basis, at) for d, basis, at, _ in dated]
+        employer = [(d, basis, at, g) for d, basis, at, board, g in dated if not board]
+        counted = employer or [(d, basis, at, g) for d, basis, at, _, g in dated]
         # The employer's newest; with no employer date, the OLDEST of the job boards' (the owner, 2026-11-19: a board
         # copy seen later never makes a role look young again).
         pick = max if employer else min
-        day = pick(d for d, _, _ in counted)
+        day = pick(d for d, _, _, _ in counted)
         on_board = not employer
-        if any(d == day and basis == POSTED for d, basis, _ in counted):
-            return PostedDay(day, POSTED, board=on_board)
-        return PostedDay(day, SEEN, min(at for d, _, at in counted if d == day and at is not None), board=on_board)
+        given = pick(g for _, _, _, g in counted)
+        if any(d == day and basis == POSTED for d, basis, _, _ in counted):
+            return PostedDay(day, POSTED, board=on_board, first=first_day, given=given)
+        return PostedDay(day, SEEN, min(at for d, _, at, _ in counted if d == day and at is not None),
+                         board=on_board, first=first_day, given=given)
     if found is not None and (earliest is None or found < earliest):
-        return PostedDay(found, FOUND)
-    return PostedDay(earliest, SEEN if earliest is not None else None, earliest_at)
+        return PostedDay(found, FOUND, first=first_day)
+    return PostedDay(earliest, SEEN if earliest is not None else None, earliest_at, first=first_day)
 
 
 #: The (date, first seen, from a job board) of each role's postings, by the role's id: what `posted_basis` reads.
@@ -383,16 +405,49 @@ Held = dict[uuid.UUID, list[HeldPosting]]
 SLICE = 2000
 
 
+#: A line of a posting's text that is a label for the day it went up ("Date: Nov 25, 2026", "Posted: 2026-11-25", "Date
+#: posted: ...", "Posting date: ...") with a whole calendar date after it. The label starts its line and ends in a colon
+#: or dash, so a start date, a closing date, a deadline or a date inside a sentence is never taken.
+_TEXT_DATE = (r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
+              r"|\d{1,2}\s+[A-Za-z]{3,9}\.?,?\s+\d{4}")
+_TEXT_LABELLED = re.compile(
+    r"^[ \t>*#_-]*(?:date(?:\s+posted)?|posted(?:\s+(?:on|date))?|posting\s+date)"
+    r"[ \t*_]*[:\-\u2013][ \t*_]*"
+    rf"({_TEXT_DATE})\b", re.I | re.M)
+#: How much of a posting's text is read for its labelled date: the header and the first screens.
+TEXT_DATE_CHARS = 4000
+
+
+def text_posted_day(text: str | None, today: date) -> date | None:
+    """The day a posting's own text labels as when it was posted (the owner, 2026-12-11: a posting whose text said
+    "Date: Nov 25, 2026" was counted from the day the app first saw it), or None: only a labelled, whole calendar date,
+    never a start date, a closing date or a deadline, and never one after `today`."""
+    for m in _TEXT_LABELLED.finditer((text or "")[:TEXT_DATE_CHARS]):
+        got = posted_dates.parse(m.group(1), today)
+        if got is not None and got.day <= today:
+            return got.day
+    return None
+
+
 async def held_postings(session: AsyncSession, owner: str, ids: Collection[uuid.UUID] | None = None,
-                        boards: frozenset[str] | None = None) -> Held:
+                        boards: frozenset[str] | None = None, heads: dict[uuid.UUID, str] | None = None) -> Held:
     """The dates of the postings of the roles `ids` names, or, with none named, of every role of the owner's: one read,
     whatever the number, and which of them a job board gave. A caller that asks for several lanes of roles reads the
     owner's once and hands it to `posted_by_role` for each. `boards`: the job board hosts, when the caller has read
-    them (`follow.job_board_hosts`) already; without them they are read here."""
+    them (`follow.job_board_hosts`) already; without them they are read here. `heads`: the first `TEXT_DATE_CHARS`
+    characters of the postings' texts, by posting id, when the caller read them with its own read of the copies
+    (`cleansed.gate_copy_ids_and_words_for`): the postings' texts are then not joined here."""
     if boards is None:
         boards = await employer_posting.job_board_hosts(session, owner)
-    query = select(JobPosting.opportunity_id, JobPosting.posted, JobPosting.first_seen, JobPosting.ats, JobPosting.url,
-                   JobPosting.apply_url).where(JobPosting.owner == owner, JobPosting.opportunity_id.is_not(None))
+    # The first of a posting's own words, only for a posting that carries no date of its own: its text may label one.
+    columns = (JobPosting.opportunity_id, JobPosting.posted, JobPosting.first_seen, JobPosting.ats, JobPosting.url,
+               JobPosting.apply_url, JobPosting.id)
+    if heads is None:
+        words = case((JobPosting.posted.is_(None), func.substr(CleansedPosting.text_clean, 1, TEXT_DATE_CHARS)))
+        query = select(*columns, words).outerjoin(CleansedPosting, CleansedPosting.id == JobPosting.current_cleansed_id)
+    else:
+        query = select(*columns)
+    query = query.where(JobPosting.owner == owner, JobPosting.opportunity_id.is_not(None))
     if ids is not None:
         query = query.where(db.among(JobPosting.opportunity_id, ids))
     held: Held = {}
@@ -401,8 +456,12 @@ async def held_postings(session: AsyncSession, owner: str, ids: Collection[uuid.
     res = await session.stream(query.execution_options(yield_per=SLICE))
     try:
         async for part in res.partitions(SLICE):
-            for role_id, when, first, system, url, apply_url in part:
+            today = owner_today()
+            for role_id, when, first, system, url, apply_url, posting_id, *rest in part:
                 if role_id is not None:
+                    if when is None:
+                        text = heads.get(posting_id) if heads is not None else rest[0]
+                        when = text_posted_day(text, today)
                     # A job board's, as a link is (`address.is_board_link`): never one read from a job system or the
                     # employer's own site (`ats.from_source`), and not one of a job site's whose address is an
                     # employer's.

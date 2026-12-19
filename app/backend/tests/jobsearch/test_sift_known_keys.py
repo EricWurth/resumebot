@@ -13,7 +13,7 @@ from app import db
 from app.jobsearch.employers import core as employers
 from app.jobsearch.fit import classifier
 from app.jobsearch.gating import sift
-from app.jobsearch.models import ADDED_LINK, ORIGIN_OWNER, JobPosting, Opportunity
+from app.jobsearch.models import ADDED_LINK, ORIGIN_OWNER, Employer, JobPosting, Opportunity
 from app.jobsearch.postings import index as postings
 from app.jobsearch.postings import same_role
 from app.jobsearch.profile import store as profile_store
@@ -27,10 +27,8 @@ LONG_AGO = datetime(2026, 1, 1, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def _nothing_kept():
-    same_role.clear_cache()
     classifier.clear_cache()
     yield
-    same_role.clear_cache()
     classifier.clear_cache()
 
 
@@ -104,10 +102,19 @@ def _writings() -> list[tuple]:
     ]
 
 
+async def _whole(session, owner) -> same_role.Known[uuid.UUID]:
+    """The index of every role the owner has and every name its employer goes by, as the answer to compare with."""
+    rows = (await session.execute(select(*same_role._ROLE_COLUMNS).where(Opportunity.owner == owner).order_by(
+        Opportunity.created_at, Opportunity.id))).all()
+    called = {row.id: [str(name) for name in (row.name, *(row.aliases or [])) if name] for row in (
+        await session.execute(select(Employer.id, Employer.name, Employer.aliases).where(Employer.owner == owner)))}
+    known: same_role.Known[uuid.UUID] = same_role.Known()
+    await same_role._put_in(known, rows, called)
+    return known
+
+
 async def _both(session, asked) -> tuple[same_role.Known, same_role.Known]:
-    same_role.clear_cache()
-    whole = await same_role.known_roles(session, OWNER)
-    return whole, await same_role.known_roles_for(session, OWNER, asked)
+    return await _whole(session, OWNER), await same_role.known_roles_for(session, OWNER, asked)
 
 
 async def test_the_narrowed_index_answers_every_writing_as_the_whole_index_does(js):
@@ -293,7 +300,7 @@ async def _old_and_new(monkeypatch, chunk=None, **world):
         new = await _sifted(session, OWNER, chunk, monkeypatch)
 
         async def whole(session, owner, asked):
-            return await same_role.known_roles(session, owner)
+            return await _whole(session, owner)
 
         monkeypatch.setattr(same_role, "known_roles_for", whole)
         old = await _sifted(session, "other-owner", chunk, monkeypatch)

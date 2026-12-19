@@ -12,6 +12,7 @@ from app.jobsearch.missions import core as missions
 from app.jobsearch.models import Mission, Opportunity
 from app.jobsearch.pool import core as pool
 from app.jobsearch.research import analysis, line
+from app.timeutil import owner_today
 from tests.builders import analysis_setup
 from tests.support import OWNER
 
@@ -41,6 +42,12 @@ async def test_a_sourced_unresearched_role_is_picked(js):
 
 async def test_a_sourced_role_waiting_for_its_text_is_not_picked_but_is_on_deck_with_no_words_on_its_row(js, client):
     ids = await _states({"Hooli": analysis.NO_TEXT})
+    # The made-up roles carry a posted date (2026-12-12, the owner, "yes to the date proposal"; docs/PRD.md 24.15d: the
+    # first-hours bonus needs one; they were found today and had none, and were lifted all the same).
+    async with db.session_factory()() as session:
+        for role in (await session.scalars(select(Opportunity))).all():
+            role.posted = owner_today()
+        await session.commit()
     async with db.session_factory()() as session:
         assert {r.id for r in await analysis.picks(session, OWNER, None)} == {ids["Fabrikam"], ids["Initech"]}
     cols = await _cards(client)

@@ -12,6 +12,7 @@ import EmptyState from "../primitives/EmptyState";
 import ErrorBanner from "../primitives/ErrorBanner";
 import Loading from "../primitives/Loading";
 import StateWords from "../primitives/StateWords";
+import { GRID_KEYS } from "../search/SchedulePart";
 import NumbersForm, { NO_LIMIT, type NumberValue, numbersWords } from "./MissionNumbers";
 
 const OUTCOME_WORDS: Record<MissionRun["outcome"], string> = {
@@ -27,7 +28,7 @@ function Outcome({ run }: { run: MissionRun }) {
 
 /** What a Find Gaps run reads and how many questions the Coach asks for a theme: settings of the profile, drawn from the
  * server's registry like a mission's own (it is no mission: it runs when the owner asks, from My Resume). */
-function GapsSection({ gaps, onSave, busy }: { gaps: GapsView; onSave: (values: Record<string, NumberValue>, why: string) => void; busy: boolean }) {
+function GapsSection({ gaps, onSave, busy }: { gaps: GapsView; onSave: (values: Record<string, NumberValue>, why: string) => Promise<unknown>; busy: boolean }) {
   const [editing, setEditing] = useState(false);
   if (gaps.numbers.length === 0) return null;
   return (
@@ -39,7 +40,7 @@ function GapsSection({ gaps, onSave, busy }: { gaps: GapsView; onSave: (values: 
     >
       {editing && (
         <NumbersForm name="Find Gaps and the Coach" numbers={gaps.numbers} busy={busy} saveLabel="Save Find Gaps settings"
-          onSave={(values, why) => { onSave(values, why); setEditing(false); }} />
+          onSave={async (values, why) => { if (await onSave(values, why)) setEditing(false); }} />
       )}
     </Block>
   );
@@ -52,8 +53,6 @@ function stateWords(m: Mission): string {
 
 /** The standing work (PRD path 18): each mission with what it is for, when it next runs, how its last run ended and
  * whether it is on. One opens beside the list to run, pause or change it, with its playbook, runs and history. */
-/** The missions with a grid on the Schedule tab (backend `RUN_MISSIONS`); the sweep of stuck runs is housekeeping and has none. */
-const HAS_GRID = ["read_boards", "scout_boards", "read_browser", "followup", "research_employers", "analyse_finds", "read_mail", "open_apply_tabs"];
 const scheduleHref = serializeRoute(routeFor("profile", { profilePart: "schedule" }));
 
 export default function MissionsScreen() {
@@ -68,6 +67,7 @@ export default function MissionsScreen() {
   const peak = useAction(async (values: Record<string, NumberValue>, why: string) => {
     await api.saveMissionNumbers(values, why);
     setChanges((n) => n + 1);
+    return true;
   }, { fallback: "Couldn't change it." });
 
   if (error && !data) return <ErrorBanner>{error}</ErrorBanner>;
@@ -109,7 +109,7 @@ export default function MissionsScreen() {
                       <StateWords words={stateWords(m)} ink={m.state === "on" ? "green" : "saffron"} className="mission-state" />
                     </div>
                     <dl className="mission-facts">
-                      <div><dt className="mission-term-quiet">When</dt><dd className="mission-schedule">{HAS_GRID.includes(m.key) ? <a href={scheduleHref}>Its hours</a> : m.schedule_words}</dd></div>
+                      <div><dt className="mission-term-quiet">When</dt><dd className="mission-schedule">{GRID_KEYS.includes(m.key) ? <a href={scheduleHref}>Its hours</a> : m.schedule_words}</dd></div>
                       {!m.runs_elsewhere && (
                         <div><dt>Next</dt><dd>{m.next_run_at ? dateTimeInWords(m.next_run_at) : "–"}</dd></div>
                       )}
@@ -123,7 +123,7 @@ export default function MissionsScreen() {
                               <Outcome run={m.last_run} /> {dateTimeInWords(m.last_run.started_at)}
                               {m.last_run.progress && ` · ${m.last_run.progress.text ?? `${m.last_run.progress.done} of ${m.last_run.progress.target}`}`}
                               {m.last_run.stopped && ` · stopped: ${m.last_run.stopped}`}
-                              {m.runs_elsewhere && ` · ${m.last_run.summary}`}
+                              {m.runs_elsewhere && m.needs_claude && ` · ${m.last_run.summary}`}
                             </>
                           ) : m.checked_at ? (
                             `checked ${dateTimeInWords(m.checked_at)}`
@@ -305,7 +305,7 @@ function MissionPanel({ id, peak, onClose, onChanged }: { id: string; peak: Peak
         </div>
       )}
 
-      {m.runs_elsewhere && <BrowserSetup paused={m.state === "paused"} />}
+      {m.runs_elsewhere && m.needs_claude && <BrowserSetup paused={m.state === "paused"} />}
 
       {m.numbers.length > 0 && (
         <Block id="mission-numbers" level={3} title="Runs with"

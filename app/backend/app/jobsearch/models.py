@@ -166,7 +166,7 @@ class Opportunity(Base):
         # The roles that take their text from a posting, by the posting (migration 0208): what deleting a posting asks
         # (`postings/text.py`, `delete_posting`), 73 times in one employer merge; it read every role each time.
         Index("ix_js_opportunities_text_posting", "owner", "text_posting_id",
-              sqlite_where=text("text_posting_id IS NOT NULL"), postgresql_where=text("text_posting_id IS NOT NULL")),
+              sqlite_where=text("text_posting_id IS NOT NULL")),
         Index("ix_js_opportunities_owner_ranked_number", "owner", text("queue_points DESC"),
               sqlite_where=text("status IN ('first_impression', 'second_impression', 'ready_to_launch')")),
         Index("ix_js_opportunities_owner_queue_until", "owner", "queue_until",
@@ -176,11 +176,11 @@ class Opportunity(Base):
         # not the wide rows (`pipeline/search.py`).
         Index("ix_js_opportunities_owner_search", "owner", text("created_at DESC"), "id", "title", "company",
               "location", "screened_out_reason", "status", "ended_reason",
-              sqlite_where=text("owner <> ''"), postgresql_where=text("owner <> ''")),
+              sqlite_where=text("owner <> ''")),
         # The links of every kept role, newest first (migration 0192): where Where to look finds a role was found, so
         # that read is covered and reads no role row (`sites/where_view.py`, `roles_by_source`).
         Index("ix_js_opportunities_owner_links", "owner", "status", text("created_at DESC"), "id", "board_url", "url",
-              "apply_url", sqlite_where=text("owner > ''"), postgresql_where=text("owner > ''")),
+              "apply_url", sqlite_where=text("owner > ''")),
         # What the turn asks of a read role's research without parsing it (migration 0215): whether it graded
         # something of the posting and the place the analyst stated, from the index alone
         # (`research/analysis.graded_something`, `deck_read_flag`, `pipeline/placement._place_said`). The index holds
@@ -190,6 +190,10 @@ class Opportunity(Base):
         # The roles whose posting the app gave up on (migration 0215), about twenty of 77,000 (`posting_still_sought`).
         Index("ix_js_opportunities_owner_not_found", "owner", "analysis_state",
               sqlite_where=text("json_extract(analysis, '$.posting_not_found') IS NOT NULL")),
+        # The roles whose analysis began, by when (migration 0218): the day's count of analyses begun
+        # (`pipeline/deck.analyses_begun_today`), about 3,000 of 80,000 roles, read from the index and not the table.
+        Index("ix_js_opportunities_owner_asked", "owner", "analysis_asked_at",
+              sqlite_where=text("analysis_asked_at IS NOT NULL")),
         one_of("js_opportunities", "status", STATUSES),
         one_of("js_opportunities", "screened_out_by", StopGate),
         one_of("js_opportunities", "screened_out_step", StopStep),
@@ -250,12 +254,12 @@ class Opportunity(Base):
         Uuid, ForeignKey("js_employers.id", ondelete="SET NULL", name="fk_js_opportunities_employer_id"), index=True)
     #: The fit, part by part: {base, base_why, applied: [{id, points, evidence, by}], not_applied: [{id, why}],
     #: total} (scoring.py). Empty for a role scored before structured scoring, or from the tracker.
-    fit_breakdown: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict,
+    fit_breakdown: Mapped[dict] = mapped_column(JSON, default=dict,
                                                 server_default="{}")
     #: The reader's answer to each of the owner's sentence gates (Other, kind `rule`): [{id, answer: pass | fail |
     #: unknown, evidence}] (sentence_gates.py). A fail screened the role out with that gate as the reason. Empty for a
     #: role no reader judged. (No Python-side default: a row made before this column existed still inserts.)
-    gate_answers: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), server_default="[]")
+    gate_answers: Mapped[list] = mapped_column(JSON, server_default="[]")
     #: The posting's text as it was read, kept after the posting comes down, and when it was read.
     description: Mapped[str | None] = mapped_column(Text)
     description_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
@@ -272,7 +276,7 @@ class Opportunity(Base):
     #: The analyst's research (docs/PRD.md 23.3): none yet | waiting | done | failed, what it found (pay, required
     #: items classed Proven/Transferable/Unproven, notes), its process run, and when it was asked for and finished.
     analysis_state: Mapped[str | None] = mapped_column(String(10))
-    analysis: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict,
+    analysis: Mapped[dict] = mapped_column(JSON, default=dict,
                                            server_default="{}")
     analysis_instance_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     analysis_asked_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
@@ -282,12 +286,12 @@ class Opportunity(Base):
     #: The asks the owner said yes to on this role's role page (docs/PRD.md 43.11): the normalized text of each AI-aimed
     #: posting ask he chose to include (`pipeline/posting_asks.normalize`). Kept here, not in `analysis`, because a new
     #: research writes the whole `analysis` dict again. None or empty: no yes.
-    posting_asks_yes: Mapped[list | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    posting_asks_yes: Mapped[list | None] = mapped_column(JSON)
     analysed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     #: The versions of the inputs the research was made from, kept when it was taken (`staleness.stamp_analysis`):
     #: {resume, criteria, gates, scoring, instructions}, each the version in force then. None for research kept before
     #: this was recorded: the versions are unknown, and unknown is never stale by itself (`staleness.py`).
-    analysis_made_under: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    analysis_made_under: Mapped[dict | None] = mapped_column(JSON)
     # --- path 30 ---
     #: The id of the owner's target role (`profile.TargetRole`) this role was found for, set by the title pass or the
     #: reader; none for a role found before target roles, until the one-off tagging gives it one (`tagging.py`).
@@ -343,7 +347,7 @@ class Opportunity(Base):
     #: fingerprint of what it read, the facts it took (place, way of working, posted pay, travel, the employer the
     #: posting names) each with the line of the posting it rests on, and whether a short Haiku read is still to come.
     #: Empty for a role the step has not looked at.
-    gate_facts: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict,
+    gate_facts: Mapped[dict] = mapped_column(JSON, default=dict,
                                              server_default="{}")
 
     # --- the owner, 2026-10-16: Go's checks ---
@@ -609,8 +613,7 @@ def wants_sourcing() -> ColumnElement[bool]:
 def posting_of_a_role_given_up() -> ColumnElement[bool]:
     """The postings of a role the app gave up on (SQL, for a query on `JobPosting` that joins no role: the same rule as
     `posting_still_sought`, asked of the posting's own role). A posting of no role is not one."""
-    gone = aliased(Opportunity)
-    return exists().where(gone.id == JobPosting.opportunity_id, _posting_given_up(gone))
+    return exists().where(_GONE.id == JobPosting.opportunity_id, _posting_given_up(_GONE))
 
 
 __all__ = ["Opportunity", "SearchRun"]
@@ -622,7 +625,7 @@ class ProfileVersion(Base):
     A save never changes a row: it adds the next version, with who saved it and why, so every earlier one can be read
     and brought back. The newest version is the one in force.
 
-    Portable types only (`Uuid`, `JSON`, stored as JSON on Postgres), so the table also runs on a small embedded
+    Portable types only (`Uuid`, `JSON`), so the table also runs on a small embedded
     database (docs/PRD.md 2.5)."""
 
     __tablename__ = "profile_versions"
@@ -635,7 +638,7 @@ class ProfileVersion(Base):
     owner: Mapped[str] = mapped_column(String(80))
     kind: Mapped[str] = mapped_column(String(20))
     version: Mapped[int] = mapped_column(Integer)
-    data: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    data: Mapped[dict] = mapped_column(JSON)
     #: Who saved it: the owner, an agent by its name, "import" or "restore".
     saved_by: Mapped[str] = mapped_column(String(80))
     why: Mapped[str] = mapped_column(Text, default="", server_default="")
@@ -702,12 +705,12 @@ class Packet(Base):
     #: What the owner asked to change, for a version made on request.
     feedback: Mapped[str] = mapped_column(Text, default="", server_default="")
     #: What the writer was handed, kept as sent.
-    brief: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    resume: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    letter: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    comp: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    reasoning: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    checks: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    brief: Mapped[dict] = mapped_column(JSON, default=dict)
+    resume: Mapped[dict] = mapped_column(JSON, default=dict)
+    letter: Mapped[dict] = mapped_column(JSON, default=dict)
+    comp: Mapped[dict] = mapped_column(JSON, default=dict)
+    reasoning: Mapped[dict] = mapped_column(JSON, default=dict)
+    checks: Mapped[list] = mapped_column(JSON, default=list)
     #: How many times the writer's submission was refused by the checks before this one was taken.
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     instance_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
@@ -716,7 +719,7 @@ class Packet(Base):
     #: What wrote this version, kept once (the owner, 2026-12-02: the outcome read): `files` (each instruction file and
     #: template the writer's seats are sent, `kind/name` -> sha and version in force), `app` (the app's version) and,
     #: once filed, `models` (seat element -> model). `{}` for a packet made before the stamp.
-    writer: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict, server_default="{}")
+    writer: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
 
 
 #: How an employer works, as its postings and policy say.
@@ -739,7 +742,7 @@ class Employer(Base):
     #: The matching key: the name lowercased, without "Inc", "LLC", "The" and punctuation (employers.key_of).
     key: Mapped[str] = mapped_column(String(200))
     name: Mapped[str] = mapped_column(Text)
-    aliases: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    aliases: Mapped[list] = mapped_column(JSON, default=list)
     website: Mapped[str | None] = mapped_column(Text)
     careers_url: Mapped[str | None] = mapped_column(Text)
     #: Its page on an employer-review site, a link only (docs/PRD.md 28.13, 36.2): an https address that a public web
@@ -747,21 +750,21 @@ class Employer(Base):
     reviews_url: Mapped[str | None] = mapped_column(Text)
     headquarters: Mapped[str | None] = mapped_column(Text)
     #: Offices or places it hires near, as written ("Oakfield, ST").
-    offices: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    offices: Mapped[list] = mapped_column(JSON, default=list)
     #: Whether it has a place in the owner's home area (from its offices and its roles' places).
     local: Mapped[bool | None] = mapped_column(Boolean)
     work_style: Mapped[str] = mapped_column(String(10), default="unknown", server_default="unknown")
     employees: Mapped[int | None] = mapped_column(Integer)
     founded: Mapped[int | None] = mapped_column(Integer)
     industry: Mapped[str | None] = mapped_column(Text)
-    sectors: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    sectors: Mapped[list] = mapped_column(JSON, default=list)
     ownership: Mapped[str] = mapped_column(String(12), default="unknown", server_default="unknown")
     ai_native: Mapped[bool | None] = mapped_column(Boolean)
     #: Dated events: [{kind: "layoff" | ..., date: "YYYY-MM", note, source}].
-    events: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    events: Mapped[list] = mapped_column(JSON, default=list)
     #: The employer's own stated mission and values, as research quoted them from its own site:
     #: {mission?, values: [{name, definition?}]}. None until found (docs/PRD.md 36.2).
-    values: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    values: Mapped[dict | None] = mapped_column(JSON)
     #: On the owner's watchlist: its own careers page is checked directly.
     #: Roles from this employer are gated out (the owner's switch on its page), with the owner's reason and when.
     gated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
@@ -773,7 +776,7 @@ class Employer(Base):
     #: The job system it posts on (ats.SYSTEMS, docs/PRD.md 28.1), the parts that address its board, a link to the
     #: board, and how the system was found (ats_found_by, set in resolve.py).
     ats: Mapped[str | None] = mapped_column(String(20))
-    board: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    board: Mapped[dict] = mapped_column(JSON, default=dict)
     board_url: Mapped[str | None] = mapped_column(Text)
     ats_found_by: Mapped[str | None] = mapped_column(String(10))
     #: The last time its board was read, whether that worked (with why not), and how many roles were open then.
@@ -791,14 +794,14 @@ class Employer(Base):
     read_asked: Mapped[str | None] = mapped_column(String(40))
     #: The validator a job system's host sent with this board's list (`{url, etag, modified, at}`): sent back the next
     #: nights until the next full read, so a host that says "not modified" sends nothing (docs/PRD.md 28.8b).
-    read_validator: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    read_validator: Mapped[dict | None] = mapped_column(JSON)
     #: Where each fact came from: {field: {source, at, by}}. Beside the facts, the app's marks of its dealings with the
     #: scout (`doors/tools.py`): `board_asked` {at}, when the scout answered for its job board (the mark stands until
     #: the app's reading of the employer's site fails for good: `employers.core.ask_scout_again`), and `board_offered`
     #: {night, search}, the scout night and search that last handed it to the scout.
-    sources: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    sources: Mapped[dict] = mapped_column(JSON, default=dict)
     #: The fields the owner set by hand, which research leaves alone.
-    owner_fields: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    owner_fields: Mapped[list] = mapped_column(JSON, default=list)
     #: The employer researcher's work on this record (docs/PRD.md path 36): None | waiting (in its line, or with a
     #: session) | done | failed (a session never sent it, or it was refused too often). When it was put in line, when a
     #: session first took it (the stuck time runs from then), the process instance that waits for the report, when the
@@ -810,7 +813,7 @@ class Employer(Base):
     research_claimed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     research_instance_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     researched_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
-    research: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    research: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=utc_now, onupdate=utc_now)
@@ -863,8 +866,8 @@ class Mission(Base):
     #: The process it follows (a process key How they work draws), or None for app-only work.
     playbook: Mapped[str | None] = mapped_column(String(80))
     #: {"kind": "every", "hours": 24} | {"kind": "daily", "at": "02:00"} | {"kind": "on_demand"}
-    schedule: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    settings: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    schedule: Mapped[dict] = mapped_column(JSON, default=dict)
+    settings: Mapped[dict] = mapped_column(JSON, default=dict)
     state: Mapped[str] = mapped_column(String(10), default=MissionState.ON.value)
     paused_until: Mapped[datetime | None] = mapped_column(UtcDateTime)
     #: When the schedule last looked at it (a sweep that closes nothing leaves no run, only this).
@@ -891,7 +894,7 @@ class MissionRun(Base):
     outcome: Mapped[str] = mapped_column(String(10), default=RunOutcome.RUNNING.value)
     summary: Mapped[str] = mapped_column(Text, default="")
     #: What it started: {"search_run": id} or {"packets": [ids]}; the process instances it started, to open live.
-    started: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    started: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
 class HandOut(Base):
@@ -907,7 +910,7 @@ class HandOut(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     owner: Mapped[str] = mapped_column(String(80))
     kind: Mapped[str] = mapped_column(String(20))
-    items: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    items: Mapped[list] = mapped_column(JSON, default=list)
     runner: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=lambda: datetime.now(UTC))
@@ -954,11 +957,35 @@ class StageMove(Base):
     from_status: Mapped[str | None] = mapped_column(String(20))
     to_status: Mapped[str] = mapped_column(String(20))
     at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
+    #: What the matcher said of the role when the owner moved it (`pipeline/snapshot.py`, the accuracy plan's 0B,
+    #: 2026-12-12): the queue number, the shares and counts behind it, the first-hours bonus, the Haiku rank, the shown
+    #: fit and the versions it was made under. None for a move no owner made. Written once, read by no screen.
+    snapshot: Mapped[dict | None] = mapped_column(JSON)
+
+
+class RoleOpen(Base):
+    """One time the owner opened a role: Launch opened it in the browser (`how` = "launch") or its page was opened in
+    the app (`how` = "page"). `snapshot` is what the matcher said of it then (`pipeline/snapshot.py`). Kept apart from
+    the history (`trail_events`), whose lines are all shown and hold words, not numbers. Read by no screen."""
+
+    __tablename__ = "js_role_opens"
+    __table_args__ = (Index("ix_js_role_opens_role_at", "role_id", "at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner: Mapped[str] = mapped_column(String(80))
+    role_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("js_opportunities.id", ondelete="CASCADE", name="fk_js_role_opens_role_id"))
+    at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
+    how: Mapped[str] = mapped_column(String(10))
+    snapshot: Mapped[dict | None] = mapped_column(JSON)
 
 
 #: A key of a session's `info`: while it holds a time, the stage moves the hook below records are stamped with it
 #: instead of the clock at each row (the tracker import's moves share its one time; the next import knows them by it).
 STAGE_MOVES_AT = "stage_moves_at"
+#: A key of a session's `info`: a dict of role id to the snapshot (`pipeline/snapshot.py`) of a move the owner is
+#: making, which the hook below puts on the move's row. The caller reads it before the status changes (the hook cannot).
+MOVE_SNAPSHOTS = "move_snapshots"
 
 
 def _packet_sent(session: OrmSession, role_id: uuid.UUID):
@@ -980,6 +1007,7 @@ def _record_stage_moves(session: OrmSession, _flush_context, _instances) -> None
     """Every new role and every status change becomes a StageMove, whichever code made it: the board, a packet, an
     agent. Nothing has to remember to call this."""
     stamped = {"at": session.info[STAGE_MOVES_AT]} if STAGE_MOVES_AT in session.info else {}
+    snapshots = session.info.get(MOVE_SNAPSHOTS) or {}
     for obj in list(session.new):
         if isinstance(obj, Opportunity):
             if obj.id is None:
@@ -996,7 +1024,7 @@ def _record_stage_moves(session: OrmSession, _flush_context, _instances) -> None
             if history.added and history.deleted and history.added[0] != history.deleted[0]:
                 session.add(StageMove(
                     owner=obj.owner, role_id=obj.id, from_status=history.deleted[0], to_status=history.added[0],
-                    **stamped,
+                    snapshot=snapshots.pop(obj.id, None), **stamped,
                 ))
                 if history.added[0] in (SECOND_IMPRESSION, READY_TO_LAUNCH):
                     from app.jobsearch.research import role_summary  # it reads this module
@@ -1075,8 +1103,7 @@ class JobPosting(Base):
         # The postings a rule stopped before a role was made of them, by the rule (migration 0162): what Search Settings
         # counts per line (`GET /profile/gates/stopped`) without reading the owner's whole table.
         Index("ix_js_postings_owner_stopped", "owner", "stop_gate_id",
-              sqlite_where=text("opportunity_id IS NULL AND stop_gate_id IS NOT NULL"),
-              postgresql_where=text("opportunity_id IS NULL AND stop_gate_id IS NOT NULL")),
+              sqlite_where=text("opportunity_id IS NULL AND stop_gate_id IS NOT NULL")),
         # The postings a night's report counts as screened out by a gate (migration 0193; `night.summary`): the stopped
         # postings with no role, by owner and first seen, holding the gate and the judge so the count reads this index
         # alone. With no statistics SQLite chose the by-role index and read every posting without a role.
@@ -1099,22 +1126,18 @@ class JobPosting(Base):
         # What the Where to look read selects of the postings that became a role (migration 0192): the role, its
         # employer or site, its job system and whether it closed, so the read is covered and reads no posting row.
         Index("ix_js_postings_owner_role_source", "owner", "opportunity_id", "employer_id", "ats", "closed_at",
-              sqlite_where=text("opportunity_id IS NOT NULL AND owner > ''"),
-              postgresql_where=text("opportunity_id IS NOT NULL AND owner > ''")),
+              sqlite_where=text("opportunity_id IS NOT NULL AND owner > ''")),
         # The postings of roles that no target role claims, by owner and first seen (migration 0163): what "Fits none of
         # my roles" counts for this week (`jobs/fits_none.py`), reading the week's unclaimed postings only.
         Index("ix_js_postings_owner_week_unclaimed", "owner", "first_seen", "opportunity_id",
-              sqlite_where=text("target_role IS NULL AND opportunity_id IS NOT NULL"),
-              postgresql_where=text("target_role IS NULL AND opportunity_id IS NOT NULL")),
+              sqlite_where=text("target_role IS NULL AND opportunity_id IS NOT NULL")),
         # The open postings no role was made of, with what a search matches, counts and shows (migration 0164), newest
         # first: a search reads this index and not the table's wide rows (`pipeline/search.py`).
         Index("ix_js_postings_owner_search", "owner", text("first_seen DESC"), "id", "title", "company", "location",
               "filtered_by", "route", "filtered_at", "ats", "judged_by", "work_mode", "url", "apply_url",
               "opportunity_id", "closed_at", "not_checked_at",
               sqlite_where=text("opportunity_id IS NULL AND closed_at IS NULL AND not_checked_at IS NULL "
-                                "AND owner <> ''"),
-              postgresql_where=text("opportunity_id IS NULL AND closed_at IS NULL AND not_checked_at IS NULL "
-                                    "AND owner <> ''")),
+                                "AND owner <> ''")),
         one_of("js_postings", "stop_gate", StopGate),
     )
 
@@ -1574,10 +1597,10 @@ class GoRun(Base):
     __tablename__ = "js_go_runs"
 
     owner: Mapped[str] = mapped_column(String(80), primary_key=True)
-    state: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    state: Mapped[dict] = mapped_column(JSON, default=dict)
     #: The records of the last runs (`{"runs": [...]}`: the times and counts of each, `browser/go.py` `new_kpi`), kept
     #: beside the status and never shown with it (the owner, 2026-12-01: "yes, add the KPIs"; `launch.kpis`).
-    kpi: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"), nullable=True)
+    kpi: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=lambda: datetime.now(UTC))
 
@@ -1853,7 +1876,7 @@ class MailMessage(Base):
     employer_said: Mapped[str | None] = mapped_column(String(200))
     title_said: Mapped[str | None] = mapped_column(String(200))
     opening: Mapped[str | None] = mapped_column(Text)
-    details: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    details: Mapped[dict | None] = mapped_column(JSON)
     claimed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     claims: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     read_at: Mapped[datetime] = mapped_column(
@@ -1873,7 +1896,7 @@ class CostNight(Base):
     night: Mapped[date] = mapped_column(Date)
     total_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     sessions: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    data: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
     computed_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=lambda: datetime.now(UTC))
 
@@ -1962,7 +1985,7 @@ class StoryLibrary(Base):
     #: The master resume and writing rules versions it was built from.
     resume_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     writing_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    data: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
     instance_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
     done_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
@@ -2125,6 +2148,10 @@ class CleansedPosting(Base):
     #: The text is not the whole posting (`whole.why_not`); a gate never fails on a partial copy's empty field.
     partial: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     no_raw: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    #: The first words of the sections of a text the requirement cut finds no line in, as `[[part, words], ...]`, named
+    #: by the ranker and kept when they located lines (`rank.keep`); the analyst's line split cuts the text at them
+    #: (`requirement_lines.cut_at`). None when none were kept.
+    sections: Mapped[list | None] = mapped_column(JSON, nullable=True)
     cleaned_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=lambda: datetime.now(UTC))
 
@@ -2185,7 +2212,7 @@ class Interview(Base):
         String(20), default=RoundKind.OTHER.value, server_default=RoundKind.OTHER.value)
     #: What the employer calls the round, when it names one.
     label: Mapped[str] = mapped_column(Text, default="", server_default="")
-    people: Mapped[list] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=list)
+    people: Mapped[list] = mapped_column(JSON, default=list)
     notes: Mapped[str] = mapped_column(Text, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(
         UtcDateTime, default=lambda: datetime.now(UTC))
@@ -2214,9 +2241,9 @@ class InterviewPrep(Base):
     version: Mapped[int] = mapped_column(Integer)
     state: Mapped[str] = mapped_column(
         String(16), default=PrepState.WAITING.value, server_default=PrepState.WAITING.value)
-    snapshot: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    report: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
-    review: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    report: Mapped[dict] = mapped_column(JSON, default=dict)
+    review: Mapped[dict] = mapped_column(JSON, default=dict)
     error: Mapped[str | None] = mapped_column(Text)
     #: How many times a session took the write, and the review, and was never heard from again (`hand_outs.MAX_CLAIMS`).
     claims: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -2246,7 +2273,7 @@ class ActionRun(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     owner: Mapped[str] = mapped_column(String(80))
     action: Mapped[str] = mapped_column(String(40))
-    arguments: Mapped[dict] = mapped_column(JSON().with_variant(JSON, "postgresql"), default=dict)
+    arguments: Mapped[dict] = mapped_column(JSON, default=dict)
     dry_run: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     by: Mapped[str] = mapped_column(String(20))
     started: Mapped[datetime] = mapped_column(
@@ -2254,7 +2281,7 @@ class ActionRun(Base):
     ended: Mapped[datetime | None] = mapped_column(UtcDateTime)
     state: Mapped[str] = mapped_column(String(10), default="running", server_default="running")
     progress: Mapped[str] = mapped_column(String(200), default="", server_default="")
-    result: Mapped[dict | None] = mapped_column(JSON().with_variant(JSON, "postgresql"))
+    result: Mapped[dict | None] = mapped_column(JSON)
 
 
 class Todo(Base):
@@ -2302,3 +2329,8 @@ class EngineFact(Base):
     value: Mapped[str] = mapped_column(Text, default="", server_default="")
     #: When the text was last written (`facts.put` sets it); the age-out reads it.
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
+
+
+#: The role of a posting in `posting_of_a_role_given_up`, aliased once: building an alias for each call cost most of the
+#: statement's build time. Kept apart from the alias `postings/index.py` uses for its own subquery.
+_GONE = aliased(Opportunity)

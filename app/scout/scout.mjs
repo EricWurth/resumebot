@@ -69,11 +69,11 @@
 //   agent-token         the scout's token for the app (the app's agent-token)
 //   wake-secret         the shared secret the app signs its wake with
 //
-// In local-lanes mode the lanes run this same file under Node, five processes
-// started by lanes-local.mjs, outside any image. What that adds, none of which changes a runner in the default mode (each of
-// these settings is unset there):
-//   SCOUT_BIND               the address the runner listens on. Unset: every address; on Windows: 127.0.0.1 alone, nothing
-//                            else on the network can wake a lane.
+// The lanes run this same file under Node: five processes (the app's five pool sessions, `session-1` to `session-5`),
+// started by lanes-local.mjs on the owner's PC, each listening on 127.0.0.1 for the engine's signed wake (RESUMEBOT_APP_URL is the engine's address,
+// the page's port plus 100, http://127.0.0.1:8530 by default; stack.py sets it). What follows is what a local lane adds:
+//   SCOUT_BIND               the address the runner listens on. Unset: 127.0.0.1 alone, on every platform: nothing else on the
+//                            network can wake a lane.
 //   SCOUT_CLAUDE_CONFIG_DIR  a Claude folder of this runner's own, the `CLAUDE_CONFIG_DIR` of every session it starts. The
 //                            user's own CLAUDE.md, hooks, skills, plugins and memory live under the default folder, so a
 //                            lane never sees them; and with it set a session reads no CLAUDE.md from anywhere (not the working
@@ -172,7 +172,7 @@ const WORKDIR = process.env.SCOUT_WORKDIR || "/home/node";
 const LOG = process.env.SCOUT_LOG || "/data/runs.log";
 // What a local computer's lanes need (see the header).
 const WINDOWS = process.platform === "win32";
-const BIND = process.env.SCOUT_BIND || (WINDOWS ? "127.0.0.1" : "");
+const BIND = process.env.SCOUT_BIND || "127.0.0.1";
 const CLAUDE_CONFIG_DIR = process.env.SCOUT_CLAUDE_CONFIG_DIR || "";
 
 // The app's tools by the name a session sees them (its MCP server is named `jobsearch` in the session's config, so
@@ -1188,7 +1188,7 @@ function holdLane(limit) {
 
 // The user's own Claude Code on Windows, found each time a session starts and never kept: the Claude desktop app's copy lives
 // in a folder that is new with every update, and the old one is removed. In this order: `claude.exe` on the PATH (never a .cmd
-// shim), the native installer's place, WinGet's, then the copy inside the Claude desktop app (`findDesktopClaude`, in each folder
+// shim), the native installer's place, WinGet's (its link, then its package folder), then the copy inside the Claude desktop app (`findDesktopClaude`, in each folder
 // of `desktopClaudeRoots`: a whole copy beats one that cannot be told whole, then the newest version wins).
 // Returns { path, via } or null.
 function findClaude(env = process.env) {
@@ -1197,10 +1197,15 @@ function findClaude(env = process.env) {
   for (const dir of String(env.PATH || "").split(";").map((d) => d.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean)) {
     if (isFile(join(dir, "claude.exe"))) return { path: join(dir, "claude.exe"), via: "the PATH" };
   }
+  const winget = join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "Microsoft", "WinGet");
   const places = [
     [join(home, ".local", "bin", "claude.exe"), "the native install"],
-    [join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "Microsoft", "WinGet", "Links", "claude.exe"), "WinGet"],
+    [join(winget, "Links", "claude.exe"), "WinGet"],
   ];
+  // Where WinGet's links are off, the program stays in its package's own folder.
+  let packages = [];
+  try { packages = readdirSync(join(winget, "Packages")).filter((n) => /^Anthropic\.ClaudeCode_.+/i.test(n)).sort(); } catch { /* no packages folder */ }
+  for (const name of packages) places.push([join(winget, "Packages", name, "claude.exe"), "WinGet"]);
   for (const [path, via] of places) if (isFile(path)) return { path, via };
   const copies = desktopClaudeRoots(env, home).map(findDesktopClaude).filter(Boolean);
   copies.sort((a, b) => (Boolean(b.proven) - Boolean(a.proven)) || compareVersions(b.version, a.version));
@@ -1476,7 +1481,13 @@ async function run(reason) {
     const started = Date.now();
     const kind = await sessionKind(work, reason);
     // A browser session's first message is the same every time (cacheable): its claim is in the door's `X-Claim` header.
-    if (claim && !kind.browser) kind.prompt += ` The app has claimed this for you: ${claim.ids.join(", ")}. Your first call for work returns it.`;
+    if (claim && !kind.browser) {
+      // A claim that is no id (a summary alone) names nothing: the first call for work may answer with a research.
+      const named = claim.ids.filter((i) => i !== "summary");
+      kind.prompt += named.length
+        ? ` The app has claimed this for you: ${named.join(", ")}. Your first call for work returns it.`
+        : " The app has claimed work for you. Your first call for work returns it.";
+    }
     mode = kind.mode;
     sessionId = `${kind.prefix}-${randomBytes(6).toString("hex")}`;
     claudeSessionId = randomUUID();

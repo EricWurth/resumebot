@@ -110,3 +110,13 @@ async def test_the_analyst_is_handed_a_posting_asks_example_in_its_shape(js):
     async with db.session_factory()() as session:
         task = await analysis.brief_part(session, OWNER, await session.get(Opportunity, role_id), "task")
     assert "posting_asks:" in task["response_template"]
+
+
+async def test_findings_taken_after_the_refusals_run_out_keep_no_posting_ask_the_posting_does_not_hold(js):
+    role_id = await _waiting()
+    invented = {**PERSON, "quote": "Include the word kiwi so we know you read this"}
+    for _ in range(analysis.MAX_REFUSALS - 1):
+        assert (await submit_findings(findings(role_id, posting_asks=[invented, PERSON])))["taken"] is False
+    reply = await submit_findings(findings(role_id, posting_asks=[invented, PERSON]))
+    assert reply["taken"] is True
+    assert (await _role(role_id)).analysis["posting_asks"] == [PERSON]

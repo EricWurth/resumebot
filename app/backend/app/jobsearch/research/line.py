@@ -54,6 +54,9 @@ SESSION_KEY, RUNNER_KEY = "session", "runner"
 CLAIMS_KEY = "claims"
 #: Kept on a role's analysis when findings were refused (their count): a stop for the analyst to read.
 REFUSED_KEY = "refused"
+#: Kept beside the refusals while they stand: the one ask for the duties a refused try left unanswered has been made. It
+#: is part of the refusal state, so whatever clears the refusals clears it (`GATE_FAILED`, `SEND_BACK_TEXT`).
+DUTY_ASKED = "duty_asked"
 #: Who asked for the research of a role that waits, kept on its analysis under `ASKED_BY`: the owner (`ask`). Such a
 #: role goes first in the analyst's line (`line_order`) and is never taken back to the queue by a sweep of a night or of
 #: a catch-up (`asked_by_owner`). It is dropped when the findings are taken (they replace the analysis) and when
@@ -68,6 +71,12 @@ REANALYSE = "reanalyse"
 #: (`pipeline.rebalance`): `startable` puts only such a role in front of the analyst. It stays in First Impression while
 #: it is read; the research that follows replaces it.
 READ_NEXT = "read_next"
+
+
+def clear_refusals(role: Opportunity) -> None:
+    """A fresh try: the refusals of an earlier one, and the one ask to look again that went with them, are dropped from
+    the role's analysis."""
+    role.analysis = {k: v for k, v in (role.analysis or {}).items() if k not in (REFUSED_KEY, DUTY_ASKED)}
 
 
 def field(key: str):
@@ -217,7 +226,7 @@ OFF_DECK = Cause(
 #: and clears the findings' refusals. The owner's ask stays on the role, as it did. (`gate_facts.gate_out`)
 GATE_FAILED = Cause(
     "gate failed", frozenset({Standing.FREE, Standing.TAKEN, Standing.NEEDS_TEXT}),
-    "a gate failed on the posting's facts", pops=frozenset({REFUSED_KEY}))
+    "a gate failed on the posting's facts", pops=frozenset({REFUSED_KEY, DUTY_ASKED}))
 #: The role is not Sourced, so it is not researched; its sourcing is tried again every night. The refusals stay.
 #: (`analysis.action_not_sourced`)
 NOT_SOURCED = Cause(
@@ -228,7 +237,7 @@ NOT_SOURCED = Cause(
 #: `POSTING_NOT_FOUND` stay. (`analysis.wait_for_text`)
 SEND_BACK_TEXT = Cause(
     "wait for text", frozenset(Standing), "the role waits for the posting's text",
-    pops=frozenset({REFUSED_KEY, UNREAD_ASKED}), ends_in=Standing.NEEDS_TEXT)
+    pops=frozenset({REFUSED_KEY, DUTY_ASKED, UNREAD_ASKED}), ends_in=Standing.NEEDS_TEXT)
 #: The role ended (the posting is gone) or was closed as noise: out of line whatever its standing, except research that
 #: is done, which stays done. (`quiet.end_gone`, `noise.close`)
 ROLE_CLOSED = Cause(

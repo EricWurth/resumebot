@@ -35,6 +35,8 @@ from app.jobsearch.postings import dates, stems, whole
 #: build a copy of every posting again, and with it a settle and a rank for each, where all but a handful of texts come
 #: out the same. A copy made before that day may still hold a `data:` run until its posting is cleaned again: the
 #: `heal-embedded-copies` command (`raw_copies.heal_embedded`) makes those copies again, once.
+#: The pay of a text with several ranges (`posting_facts.generous` in place of the first range) came in under it too,
+#: for the same reason: a copy made before keeps its figures until its posting is cleaned again.
 CLEANER_VERSION = 1
 
 #: What each odd space becomes: a plain space (no-break, thin and narrow no-break spaces) or nothing (the zero-width
@@ -233,8 +235,8 @@ def cleanse(parsed: dict) -> Cleansed:
     if low is not None or high is not None:
         said = _words(parsed.get("comp")) or "-".join(f"${n:,}" for n in (low, high) if n is not None)
         fields["pay"] = Field(f"${low or high:,}-${high or low:,}", pf.LISTING, said)
-    elif facts.bands:
-        low, high = facts.bands[0][0], facts.bands[0][1]
+    elif band := pf.generous(facts.bands):  # the band the gate-facts step judges, never the first zone's alone
+        low, high = band
     posted = dates.iso_day(parsed.get("posted"))
     marks = {name: f.as_dict() for name, f in fields.items()}
     Record.from_dict({"fields": marks})  # a mark with no source or quote is refused here, not stored

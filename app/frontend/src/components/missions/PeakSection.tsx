@@ -6,7 +6,7 @@ import NumbersForm, { type NumberValue } from "./MissionNumbers";
 /** Claude's peak hours (docs/PRD.md 25.8): one section for every mission that uses Claude, its settings drawn from the
  * server's registry like a mission's own. It sits beside the grids of the Schedule tab (the owner, 2026-11-28), where
  * the box greys the peak cells. */
-export default function PeakSection({ peak, onSave, busy }: { peak: PeakView; onSave: (values: Record<string, NumberValue>, why: string) => void; busy: boolean }) {
+export default function PeakSection({ peak, onSave, busy }: { peak: PeakView; onSave: (values: Record<string, NumberValue>, why: string) => Promise<unknown>; busy: boolean }) {
   const [editing, setEditing] = useState(false);
   const canEdit = !!peak.numbers && peak.numbers.length > 0;
   return (
@@ -22,7 +22,7 @@ export default function PeakSection({ peak, onSave, busy }: { peak: PeakView; on
       )}
       {editing && canEdit && (
         <NumbersForm name="Claude's peak hours" numbers={peak.numbers ?? []} busy={busy} saveLabel="Save peak hours"
-          onSave={(values, why) => { onSave(values, why); setEditing(false); }} />
+          onSave={async (values, why) => { if (await onSave(values, why)) setEditing(false); }} />
       )}
     </Block>
   );

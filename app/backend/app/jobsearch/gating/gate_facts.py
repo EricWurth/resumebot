@@ -45,7 +45,8 @@ only after a full analysis. The order of work is:
    the read is done only when no ask is left (`process`) or the answer has come (`take_answers`). It stores that as the
    mark `way` (`gating.FACTS_WAY`: the copy was whole and said nothing of a way), which every other path reads
    (`gating.facts_read`). A role settled or stopped with no mark (read before it existed, or stopped before its asks) is
-   read again for the way (`_way_due`), asked first, then judged. Nothing is stored as the way itself.
+   read again for the way (`_way_due`), asked first, then judged, and so is one marked as speaking of a way under an
+   older reading of the words (`gating.WAY_WORDS`). Nothing is stored as the way itself.
 
 Priority 1 is the best data, so nothing here guesses: a fact stands on a quote of the posting, a role the owner moved by
 hand is never moved, a role already researched is left to its own gates, and `ENABLED` is the switch (the tests turn it
@@ -130,6 +131,8 @@ KIND = "facts"
 #: What a Haiku read may be asked: the place, the way of working, the pay, and whether the job leads business
 #: development (only for a role whose profile holds a line on that dial: `bd_wanted`).
 ASK_PLACE, ASK_MODE, ASK_PAY, ASK_BD = "place", "work_mode", "pay", dials.LEADS_BD
+#: The fact the place is stored under.
+ASK_LOCATION = "location"
 #: And, when the owner's Main work list holds a word (`mw_words`), whether one of those words is the role's main work.
 ASK_MW = dials.MAIN_WORK
 #: And, when a Hard pass terms gate is on a Claude check (`posting_terms`) and a part of the posting holds one of its
@@ -141,8 +144,10 @@ MWQ = "asked"
 #: The version of what the step reads of a posting. A role read under an older one (its gate facts hold no `reader`: 1)
 #: has the facts the newer ones added read once more from the text it holds, nothing else read again and its fingerprint
 #: unchanged, so a fact a release adds reaches the roles already read; the fingerprint has no version of its own, and a
-#: role is otherwise read again only when what it was read from changes. 2 adds `ADDED`.
-READER = 2
+#: role is otherwise read again only when what it was read from changes. 2 adds `ADDED`. 3 puts the place a short read
+#: found on the role once the read is done (`fill`, `_catch_up_place`) and asks once more a role that was asked for its
+#: place and got none when the read is now handed a line it was not (`posting_facts.handed_more_than_before`).
+READER = 3
 #: The facts reader 2 added: the percent of travel a posting states and whether it names its employer (PRD 46.4).
 ADDED = ("travel_percent", "employer_named")
 #: The stages the step reads: a role before Ready whose research is not done. Past that, or researched, the role's own
@@ -372,19 +377,28 @@ def decide(role: Opportunity, rules: gating.Rules, found: Extracted | None = Non
 # --- the facts on the role -----------------------------------------------------------------------------------------
 
 
-def fill(role: Opportunity, found: Extracted) -> list[tuple[str, Found]]:
+def put_place(role: Opportunity, place: Found) -> list[tuple[str, Found]]:
+    """Put a place the posting states on the role when `stated_place.fills` says so (never over a town it holds, never
+    on a remote role). Returns what was put."""
+    if not stated_place.fills(role.location, role.move_type, place.value):
+        return []
+    role.location = place.value
+    return [("location", place)]
+
+
+def fill(role: Opportunity, found: Extracted, read: bool = False) -> list[tuple[str, Found]]:
     """Put the facts the posting states on the role, only where the role holds none: the place when the role's names no
     town (never over a town it holds, never on a remote role: `stated_place.fills`), the way of working when it holds
-    none, the pay when it holds none. Returns what was put, with the line each rests on."""
+    none, the pay when it holds none. Returns what was put, with the line each rests on. `read`: every reader of a way
+    of working is done with the posting and its copy is whole and says none (`gating.silent_copy`)."""
     done: list[tuple[str, Found]] = []
     held_mode = (role.move_type or "").strip().lower()
     mode_known = found.mode is not None or held_mode in (*posting_facts.MODES, "restricted_remote")
-    # A place read with no way of working stated beside it decides nothing: it is left off the role, so no gate can fail
-    # on it (the owner's rule, an unknown passes).
-    if (found.place is not None and mode_known
-            and stated_place.fills(role.location, role.move_type, found.place.value)):
-        role.location = found.place.value
-        done.append(("location", found.place))
+    # A place read with no way of working stated beside it is left off the role while a reader is still to come (the
+    # owner's rule, an unknown passes). Once every reader is done and the whole copy says no way, the posting is judged
+    # on site (the owner, 2026-11-05; docs/PRD.md 30.2, 46.7), so the place goes on the role and the gate judges it.
+    if found.place is not None and (mode_known or read):
+        done += put_place(role, found.place)
     if found.mode is not None and (role.move_type or "").strip().lower() in ("", "unknown"):
         role.move_type = found.mode.value
         done.append(("work_mode", found.mode))
@@ -492,7 +506,7 @@ def _terms_catch_up(role: Opportunity, rules: gating.Rules, held: dict, text: st
 def _extract(role: Opportunity, text: str, currency: str = CURRENCY_DEFAULT) -> Extracted:
     """What the posting's text states of the cheap facts (`posting_facts.extract`), for this role. What depends on the
     owner's words (`_with_leads_bd`, `_with_main_work`) is added by the caller that holds the rules."""
-    return posting_facts.extract(text, role.company, role.title, currency=currency)
+    return posting_facts.extract(text, role.company, role.title, currency=currency, held=role.location)
 
 
 def _with_leads_bd(found: Extracted, role: Opportunity, text: str, rules: gating.Rules | None) -> Extracted:
@@ -756,48 +770,66 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
             answered = bool(haiku.get("answered")) and ASK_MODE in (haiku.get("asks") or [])
             asks = [] if answered else _way_asks(role, rules, text, copy)
             read = not asks and gating.silent_copy(copy)
+        placed, asked_again = _catch_up_place(role, rules, held, text, copy, asks) if older else ([], [])
+        if placed:
+            read = True  # the read was done and the copy said no way: the same answer `fill` was given
+        elif asked_again:
+            asks, read = asked_again, False  # asked for the place once more: not judged on a way it has not looked for
         stop = decide(role, rules, found, copy, posted, read, text)
         now = {"pay_floor": rules.gates.comp_floor, "reader": READER,
                "pay_gate": pay_mark(_subject(role, rules, found, copy, posted, read), rules)}
         if way_due and not asks:
-            now[gating.FACTS_WAY] = bool(read)
+            now.update(_way_mark(bool(read)))
         kept = held.get("facts") or {}
         if older:
             now["facts"] = {**kept, **{k: v for k, v in found.facts().items() if k in ADDED and k not in kept}}
+        if placed:
+            now["fp"] = fingerprint(role, text)  # a column the fingerprint hashes: not read again
+        if asks and stop is None:
+            # The way is asked first: the role waits for a read of it, and what the lines below ask joins that.
+            now.update(state=PENDING, at=_now().isoformat(), haiku=_haiku(asks, rules, role))
         if bd_due:
-            now.update(_bd_catch_up(role, rules, held, found, text, now.get("facts") or kept))
+            now.update(_bd_catch_up(role, rules, {**held, **now}, found, text, now.get("facts") or kept))
         if mw_due:
             now.update(_mw_catch_up(role, rules, {**held, **now}, found, text, now.get("facts") or kept))
         if terms_due:
             now.update(_terms_catch_up(role, rules, {**held, **now}, text, now.get("facts") or kept))
         if stop is None:
-            if asks:  # the way is asked first: the role waits for a read of this alone, as for the dial on business
-                now.update(state=PENDING, at=_now().isoformat(), haiku=_haiku(asks, rules, role))
-            role.gate_facts = {**held, **now}
+            # A role asked once more is not looked for yet: its `way` mark goes until the answer makes it.
+            role.gate_facts = {**{k: v for k, v in held.items() if not (asked_again and k == gating.FACTS_WAY)}, **now}
+            if placed:
+                await trail.record(
+                    session, role.owner, event="gate_facts_read", actor="app", who=trail.APP_WHO,
+                    link=("opportunity", role.id), sentence="Read the gate facts from the posting.",
+                    detail=_evidence({}, placed))
             await session.flush()
-            return Outcome(WAITS if role.gate_facts.get("state") == PENDING else CLEAR)
+            return Outcome(WAITS if role.gate_facts.get("state") == PENDING else CLEAR, None,
+                           tuple(name for name, _ in placed))
         role.gate_facts = {**held, **now, "state": GATED, "stop": stop.gate_id}
         # A stop here is never on the Leads business development dial: code's `no` is no fact a gate reads, so the dial
         # being set is no reason to give for it.
-        how = ("Read in code, the pay floor having changed" if not floor_same
+        how = ("Read in code, the place the short read found put on the role" if placed
+               else "Read in code, the pay floor having changed" if not floor_same
                else "Read in code, the percent of travel and the employer named read again from the posting" if older
                else "Read in code, the way of working looked for before it was assumed" if way_due
                else "Read in code, the gates decided again on what the role holds")
-        await gate_out(session, role, stop, rules, evidence=_evidence(held.get("facts") or {}, []), how=how,
+        await gate_out(session, role, stop, rules, evidence=_evidence(held.get("facts") or {}, placed), how=how,
                        inside=inside)
-        return Outcome(STOPPED, stop)
+        return Outcome(STOPPED, stop, tuple(name for name, _ in placed))
     if (prepared.standing if prepared else await placement.one(
             session, role.owner, role, placement.Purpose.GATES)).held:
         return Outcome(LEFT)
     found = prepared.found if prepared else _read_in_code(role, text, rules)
     changes = fill(role, found)
-    fp = prepared.fp if prepared and prepared.fp and not changes else fingerprint(role, text)  # fill moves its columns
     copy = prepared.copy if prepared else await cleansed.gate_copy_of(session, role.owner, role.id)
     posted = prepared.posted if prepared else await freshness.posted_of(session, role)
     # What a Haiku read is still to answer is asked before the gates decide, so a way of working the posting does not
     # state is assumed (on site, `gating.way_assumed`) only once every reader is done: not while a read is to come.
     asks = _asks(role, rules, found, text, copy)
     reading_done = not asks and gating.silent_copy(copy)
+    if reading_done and found.place is not None and not any(name == "location" for name, _ in changes):
+        changes += put_place(role, found.place)  # after `_asks`: a way code read and put took the way's ask away
+    fp = prepared.fp if prepared and prepared.fp and not changes else fingerprint(role, text)  # fill moves its columns
     stop = decide(role, rules, found, copy, posted, reading_done, text)
     facts = {**_held_facts(role), **found.facts()}
     names = tuple(name for name, _ in changes)
@@ -810,7 +842,7 @@ async def process(session: AsyncSession, role: Opportunity, *, rules: gating.Rul
     floor_now = {"pay_floor": rules.gates.comp_floor, "bd": wanted, **({"mw": sorted(words)} if words else {}),
                  **({"tm": sorted(owed)} if owed else {}),
                  "pay_gate": pay_mark(_subject(role, rules, found, copy, posted, reading_done), rules),
-                 **({} if asks else {gating.FACTS_WAY: reading_done})}
+                 **({} if asks else _way_mark(reading_done))}
     if stop is not None:
         role.gate_facts = {"fp": fp, "at": _now().isoformat(), "state": GATED, "facts": facts,
                            "stop": stop.gate_id, "reader": READER, **floor_now}
@@ -926,18 +958,59 @@ async def _judged_texts(session: AsyncSession, owner: str, roles: list[Opportuni
     return texts
 
 
+def _catch_up_place(role: Opportunity, rules: gating.Rules, held: dict, text: str, copy,
+                    asks: list[str]) -> tuple[list[tuple[str, Found]], list[str]]:
+    """What a role read under an older reader gains of the place a short read found (reader 3). Only a role the step
+    still reads: never one researched or in Ready to Launch (`in_play`), and `stale` leaves the ones the owner moved by
+    hand and the ones past the stages the step reads.
+    - The place the read stored is put on the role (`put_place`), as `fill` puts it, when the read was done (settled or
+      stopped, no ask left) and the whole copy says no way of working. Returns what was put.
+    - Else a role that was asked for its place, got none, and is now handed a line it was not (`posting_facts.
+      handed_more_than_before`) is asked for the place and the way once more. Returns the asks."""
+    if in_play(role) or held.get("state") not in (SETTLED, GATED) or asks:
+        return [], []
+    stored = (held.get("facts") or {}).get(ASK_LOCATION) or {}
+    if stored.get("value") and stored.get("by") != posting_facts.LISTING:
+        if not gating.silent_copy(copy):
+            return [], []
+        by = stored.get("by", posting_facts.HAIKU)
+        return put_place(role, Found(stored["value"], stored.get("quote", ""), by)), []
+    haiku = held.get("haiku") or {}
+    if (held.get("state") == SETTLED and haiku.get("answered") and ASK_PLACE in (haiku.get("asks") or [])
+            and posting_facts.handed_more_than_before(text)):
+        again = _way_asks(role, rules, text, copy)
+        if ASK_PLACE in again:
+            return [], again
+    return [], []
+
+
+def _way_mark(silent: bool) -> dict:
+    """The mark a finished read stores of the way of working: whether the copy was whole and said nothing of one, and
+    the reading of the words it was made under."""
+    return {gating.FACTS_WAY: silent, gating.FACTS_WAY_WORDS: gating.WAY_WORDS}
+
+
+def _way_unread(held: dict) -> bool:
+    """Whether what a role holds says nothing of its way under the present reading of the words: no `way` mark, or one
+    that says its copy spoke of a way made under an older reading (`gating.WAY_WORDS`)."""
+    return gating.FACTS_WAY not in held or (
+        held[gating.FACTS_WAY] is False and held.get(gating.FACTS_WAY_WORDS, 1) < gating.WAY_WORDS)
+
+
 def _way_due(held: dict) -> bool:
     """Whether a finished read (settled, or stopped by a gate) was made with no look for the way of working: it holds no
     `way` mark, being read before the mark existed or stopped before its asks, so the way is looked for now (the owner,
-    2026-11-05: the readers go first). A read still to come has no mark and is not due for it: its answer ends it."""
-    return held.get("state") in (SETTLED, GATED) and gating.FACTS_WAY not in held
+    2026-11-05: the readers go first). A read still to come has no mark and is not due for it: its answer ends it. One
+    that says the copy spoke of a way, made under an older reading of the words (`gating.WAY_WORDS`), is due once too:
+    the words it went by may be none now."""
+    return held.get("state") in (SETTLED, GATED) and _way_unread(held)
 
 
 def _due(role: Opportunity, text: str, rules: gating.Rules, fp: str | None = None) -> bool:
     """Whether a role is to be read: no session holds it (`process` leaves it), and what the step read of it is not
     what it is now (its fingerprint, on `text`, or the pay floor it was decided under has changed, or it was read under
     an older `READER`, or the Leads business development dial is on for it and it was read with the dial off: no `bd`
-    mark, or the way of working was never looked for: no `way` mark, `_way_due`)."""
+    mark, or the way of working was never looked for, or under an older reading of the words: `_way_due`)."""
     if role.analysis_state == "waiting" and role.analysis_claimed_at is not None:
         return False
     held = _stored(role)
@@ -1038,8 +1111,9 @@ async def _moved_since(session: AsyncSession, owner: str, roles: list[Opportunit
     are read from the locked row). Three statements for all of them (the copies, the sites that say which postings are a
     board's, the postings' dates), never one for each role."""
     ids = [r.id for r in roles]
-    chosen = await cleansed.gate_copy_ids_for(session, owner, ids)
-    held = await freshness.held_postings(session, owner, ids)
+    # The text a posting's date may be labelled in comes with the copies' read, so the postings' read joins no copy.
+    chosen, heads = await cleansed.gate_copy_ids_and_words_for(session, owner, ids, freshness.TEXT_DATE_CHARS)
+    held = await freshness.held_postings(session, owner, ids, heads=heads)
     days = await freshness.posted_by_role(session, owner, roles, held)
     moved: set[uuid.UUID] = set()
     for role in roles:
@@ -1500,19 +1574,23 @@ async def take_answers(session: AsyncSession, owner: str, answers: list[dict], s
                     link=("opportunity", role.id), sentence="Read the gate facts from the posting's header lines.",
                     detail=_evidence({}, [(ASK_MW, found.main_work)]))
             continue
-        changes = fill(role, found)
+        copy = await cleansed.gate_copy_of(session, role.owner, role.id)
+        posted = await freshness.posted_of(session, role)
+        # The Haiku read was the last reader: a way of working the posting still does not state is assumed on site. Not
+        # when it was asked something else and the way is still to be asked (the words that counted as a way when it was
+        # asked are none now): the read then leaves no mark, so the step asks it next (`_way_due`).
+        looked = (ASK_MODE in asked or not _way_unread(_stored(role))
+                  or not _way_asks(role, rules, text, copy))
+        read = looked and gating.silent_copy(copy)
+        changes = fill(role, found, read)
         said_word = found.main_work is not None and found.main_work.value != "none"
         shown = [*changes, *([(ASK_BD, found.leads_bd)] if found.leads_bd is not None else []),
                  *([(ASK_MW, found.main_work)] if found.main_work is not None and said_word else [])]
-        copy = await cleansed.gate_copy_of(session, role.owner, role.id)
-        posted = await freshness.posted_of(session, role)
-        # The Haiku read was the last reader: a way of working the posting still does not state is assumed on site.
-        read = gating.silent_copy(copy)
         stop = decide(role, rules, found, copy, posted, read, text)
         facts = {**(_stored(role).get("facts") or {}), **found.facts()}
         done = {**_stored(role), "fp": fingerprint(role, text), "at": _now().isoformat(), "state": SETTLED,
                 "facts": facts, "haiku": {**(_stored(role).get("haiku") or {}), "answered": _now().isoformat()},
-                "pay_floor": rules.gates.comp_floor, gating.FACTS_WAY: read,
+                "pay_floor": rules.gates.comp_floor, **(_way_mark(read) if looked else {}),
                 "pay_gate": pay_mark(_subject(role, rules, found, copy, posted, read), rules)}
         taken += 1
         evidence = _evidence(facts, shown)

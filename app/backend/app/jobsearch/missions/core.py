@@ -156,11 +156,6 @@ def _name(key: str | None) -> str | None:
     return kind.name if kind is not None else None
 
 
-def _defaults(key: str) -> dict:
-    kind = kind_of(key)
-    return kind.defaults if kind is not None else {}
-
-
 def _early(key: str) -> bool:
     """Whether the mission goes first in the schedule pass."""
     kind = kind_of(key)
@@ -336,6 +331,12 @@ def _skipped_for_egress(run: MissionRun) -> bool:
             and bool(started.get("egress") or started.get("search_running")))
 
 
+def _skipped_for_a_search(run: MissionRun) -> bool:
+    """A scheduled run skipped because a search was open: it waits for that search, however many passes that takes, and
+    is not counted against the day's restarts (the day's scout is not spent by a long search)."""
+    return run.outcome == "skipped" and run.started_by == "schedule" and bool((run.started or {}).get("search_running"))
+
+
 async def _last_started(session: AsyncSession, mission: Mission, now: datetime | None = None) -> datetime | None:
     # The catch-up after an import (catch_up.py) is in the history of Analyse the finds but not on its schedule.
     # A scheduled run of a kind that `starts_again` (a failed read) that failed on the owner's calendar day `now` is on
@@ -353,7 +354,8 @@ async def _last_started(session: AsyncSession, mission: Mission, now: datetime |
         for run in recent:
             ended, began = aware(run.ended_at), aware(run.started_at)
             if ((kind.starts_again(run) or _skipped_for_egress(run))
-                    and (run.outcome == "done" or len(left_out) < RESTARTS_A_DAY) and ended is not None
+                    and (run.outcome == "done" or _skipped_for_a_search(run) or len(left_out) < RESTARTS_A_DAY)
+                    and ended is not None
                     and began is not None and night.day_of(ended) == today):
                 left_out.append(began)
             else:
@@ -805,7 +807,6 @@ async def schedule_pass(session: AsyncSession, owner: str, now: datetime | None 
     (`db.release_if_free`), so no row one of them writes (a mission's, the browser's queue, a catch-up's) is held for
     the rest of the pass; the caller commits the last."""
     from app.jobsearch.browser import queue as browser_queue  # these read this module, so they are brought in here
-    from app.jobsearch.fetch import polite
     from app.jobsearch.missions import catch_up
     from app.jobsearch.research import analysis
     from app.jobsearch.research import employer as employer_research
@@ -879,37 +880,8 @@ async def schedule_pass(session: AsyncSession, owner: str, now: datetime | None 
     except Exception:
         log.exception("couldn't look after the browser's queue")
     await db.release_if_free(session)
-    # The catch-up after a tracker import runs beside the missions (catch_up.py): the next role goes to the analyst, a
-    # hold on Claude (peak hours, its usage limit) ends, and a few employers' job systems are looked for.
-    # While the continuous look is alive (catch_up.keep_looking) it owns the network step: the pass only carries the
-    # cheap part on, and leaves the look for job systems to it.
-    on_its_own = catch_up.looping(owner)
-    try:
-        answers = await catch_up.read_ahead(session, owner, now)  # the hand-outs' postings, before the savepoint
-        async with session.begin_nested():
-            with polite.read_ahead(answers):
-                knocks += await catch_up.advance(session, owner, heavy=not on_its_own, now=now)
-    except Exception:
-        log.exception("the catch-up after an import failed in the schedule pass")
-    await db.release_if_free(session)
-    if not on_its_own:
-        # Its job system look-ups read other sites: run once the savepoint is over, with no transaction open while
-        # reading.
-        try:
-            knocks += await catch_up.look_for_boards(session, owner)
-        except Exception:
-            log.exception("the catch-up's look for job systems failed in the schedule pass")
-        await db.release_if_free(session)
-        # More employers wait and the Research employers hours run: a background task goes on with them, round after
-        # round with no sleep between (the pass does not wait for it).
-        try:
-            profile = await profile_store.current(session, owner)
-            if await schedule_gate.running(session, owner, profile.settings, "research_employers", now) and (
-                    await catch_up.boards_wanted(session, owner) or await catch_up.looks_wanted(session, owner)):
-                catch_up.start_looking(owner)
-        except Exception:
-            log.exception("couldn't start the catch-up's continuous look for job systems")
-        await db.release_if_free(session)
+    # The catch-up after a tracker import runs beside the missions (catch_up.py).
+    knocks += await catch_up.pass_part(session, owner, now)
     # Work still waiting with the runner between sessions (after peak hours, or a wake it missed): wake it.
     if not knocks and not peak:
         waiting = session_kinds.kind(await session_kinds.next_kind(session, owner) or "")

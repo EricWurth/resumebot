@@ -34,7 +34,9 @@ KINDS = (ANALYSIS, BROWSER_READER, PATHFINDER)
 async def resume_part(session: AsyncSession, owner: str) -> dict:
     """The master resume as the analyst reads it (`jobs.analysis` part `resume`). Once the master's claims are made
     (`cleansed_master`), the line-by-line read (Second Impression) is given them first: the claims with their line
-    ids and the full text of every line they cite, the whole master still after them."""
+    ids and the full text of every line they cite, the whole master still after them. The claims are an index that
+    locates lines; the analyst's class and its `shown` quote rest on the words of the cited lines
+    (docs/PRD.md 24.15d)."""
     docs = await profile_store.owner_documents(session, owner)
     r = docs.resume.model_dump(mode="json")
     out = {k: r[k] for k in ("summary", "achievements", "competencies", "roles", "education")}

@@ -129,10 +129,10 @@ async def test_a_posting_recording_that_answers_a_bare_403_is_that_posting_gone_
     import app.jobsearch.browser.recipes.html_record as module
     module.recipe_interact.snapshot, before = snap, module.recipe_interact.snapshot
     try:
-        recipe, why, status = await html_record.propose_posting(Tab(), object(), URL, HOST)
+        html, why, status = await html_record.render_posting(Tab(), URL)
     finally:
         module.recipe_interact.snapshot = before
-    assert recipe is None and status is None and "taken down" in why
+    assert html is None and status is None and "taken down" in why
 
 
 async def test_no_posting_recording_is_asked_for_on_a_job_system_host_that_has_a_feed_reader(js, monkeypatch):

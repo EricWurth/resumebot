@@ -227,3 +227,32 @@ async def test_a_summary_of_an_older_voice_is_asked_again_and_the_new_one_replac
     async with db.session_factory()() as session:
         assert bool(await analysis.free(session, OWNER)) is False
     assert await _want(old, current, other_stage) == 0
+
+
+def test_a_retried_failed_role_carries_neither_refusal_key():
+    from app.jobsearch.research import line
+
+    role = Opportunity(analysis={line.REFUSED_KEY: 2, line.DUTY_ASKED: True, "keep": 1})
+    line.clear_refusals(role)
+    assert role.analysis == {"keep": 1}
+
+
+async def test_a_summary_sent_for_a_role_waiting_for_research_never_replaces_its_graded_research(js):
+    await _setup()
+    one_line = " ".join(POSTING_WORDS.split())  # one unbroken line: no requirement line, no duty bullet
+    async with db.session_factory()() as session:
+        role = await _waiting_role()
+        row = await session.get(Opportunity, role.id)
+        row.description = one_line
+        row.analysis = {"notes": "A real programs role.", "required": [{"item": "Programs", "class": "P"}]}
+        await session.commit()
+    for body in ({"role": str(role.id), "summary": SUMMARY, "target_role": "none"},
+                 {"role": str(role.id), "summary": SUMMARY, "target_role": "none", "place_not_stated": True}):
+        async with db.session_factory()() as session:
+            reply = await analysis.submit(session, OWNER, body)
+            await session.commit()
+        assert reply["taken"] is False and "waits for research" in reply["reason"]
+    after = await _get(role.id)
+    assert after.analysis_state == analysis.WAITING
+    assert after.analysis["required"] == [{"item": "Programs", "class": "P"}]
+    assert not after.analysis.get("refused")

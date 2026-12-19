@@ -4,10 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { Profile, ProfileSaved } from "../../api/types/profile";
 import { profileOf, site } from "../../state/searchFixtures";
 import { createSearchStore, SearchStoreProvider, type SearchApi } from "../../state/searchStore";
-import { render } from "../../test-utils";
+import { render, settle } from "../../test-utils";
 import { ToastProvider } from "../toast/ToastProvider";
 import SearchScreen from "./SearchScreen";
-import { numberFrom } from "./SettingFields";
 
 // What the search reads and how sites are read, on screen (docs/PRD.md 30.3a and 30.5d, the owner, 2026-11-21): results per
 // search and the search focus on What to look for; the reading limits, the switch-off rules and the websites the browser may
@@ -46,7 +45,8 @@ function setup() {
   return { api, Screen };
 }
 
-async function edit(box: HTMLElement, value: string) {
+/** Types in a box and leaves it. It does not wait: the test waits for the save, or settles, itself. */
+function edit(box: HTMLElement, value: string) {
   fireEvent.focus(box);
   fireEvent.change(box, { target: { value } });
   fireEvent.blur(box);
@@ -62,10 +62,10 @@ describe("Results per search and Search focus", () => {
     const focus = within(pane).getByLabelText("Search focus");
     expect(results).toHaveValue(20);
     expect(focus).toHaveValue("all of the profile's target functions");
-    await edit(results, "35");
+    edit(results, "35");
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
     expect(vi.mocked(api.saveProfile).mock.calls[0]).toEqual(["criteria", expect.objectContaining({ results_per_search: 35 }), expect.anything(), 3]);
-    await edit(focus, "  the data roles ");
+    edit(focus, "  the data roles ");
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(2));
     expect(vi.mocked(api.saveProfile).mock.calls[1][1]).toMatchObject({ default_focus: "the data roles", results_per_search: 35 });
   });
@@ -74,10 +74,12 @@ describe("Results per search and Search focus", () => {
     const { Screen, api } = setup();
     render(<Screen />, { hash: "#/profile/criteria" });
     fireEvent.click(await screen.findByRole("button", { name: "Company" }));
-    const results = within(await screen.findByRole("region", { name: "Company" })).getByLabelText("Results per search");
-    for (const bad of ["0", "-3", "2.5", ""]) await edit(results, bad);
+    const pane = await screen.findByRole("region", { name: "Company" });
+    // A refused number puts the stored one back by remounting the box, so each try finds it again.
+    for (const bad of ["0", "-3", "2.5", ""]) edit(within(pane).getByLabelText("Results per search"), bad);
+    await settle();
     expect(api.saveProfile).not.toHaveBeenCalled();
-    await edit(results, "90000");
+    edit(within(pane).getByLabelText("Results per search"), "90000");
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
     expect(vi.mocked(api.saveProfile).mock.calls[0][1]).toMatchObject({ results_per_search: 90000 });
   });
@@ -111,21 +113,21 @@ describe("How sites are read", () => {
 
   it("saves each number as the next version of the settings, the others kept", async () => {
     const { pane, api } = await open();
-    await edit(within(pane).getByLabelText("Scan a site again after, in hours"), "2");
+    edit(within(pane).getByLabelText("Scan a site again after, in hours"), "2");
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(1));
     expect(vi.mocked(api.saveProfile).mock.calls[0]).toEqual(["settings", expect.objectContaining({ scan_again_hours: 2, site_read_pages: 400 }), expect.anything(), 1]);
-    await edit(within(pane).getByLabelText("Read a filtered board in full every, in days"), "3.5");
-    await edit(within(pane).getByLabelText("Most pages one site read takes"), "999");
+    edit(within(pane).getByLabelText("Read a filtered board in full every, in days"), "3.5");
+    edit(within(pane).getByLabelText("Most pages one site read takes"), "999");
     await waitFor(() => expect(api.saveProfile).toHaveBeenCalledTimes(3));
     expect(vi.mocked(api.saveProfile).mock.calls[2][1]).toMatchObject({ scan_again_hours: 2, full_read_every_days: 3.5, site_read_pages: 999 });
   });
 
   it("takes no number under one, and a fraction only where days allow it", async () => {
     const { pane, api } = await open();
-    for (const bad of ["0", "-1", "", "x"]) await edit(within(pane).getByLabelText("Failed learns allowed"), bad);
-    await edit(within(pane).getByLabelText("Most pages one site read takes"), "1.5");
+    for (const bad of ["0", "-1", "", "x"]) edit(within(pane).getByLabelText("Failed learns allowed"), bad);
+    edit(within(pane).getByLabelText("Most pages one site read takes"), "1.5");
+    await settle();
     expect(api.saveProfile).not.toHaveBeenCalled();
-    expect([numberFrom("6.5", false), numberFrom("6.5"), numberFrom("0.5", false), numberFrom(" 3 ")]).toEqual([6.5, null, null, 3]);
   });
 
   it("is an editable list of websites for the browser: add, remove, and empty means all", async () => {

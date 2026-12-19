@@ -89,12 +89,17 @@ async def test_the_picks_take_the_highest_rank_first_the_younger_posting_on_a_ti
         await session.commit()
     async with db.session_factory()() as session:
         picked = [r.company for r in await analysis.picks(session, OWNER, None)]
-        assert picked == ["SeenYesterday", "TwoDaysFound", "Today", "TwoHours", "Yesterday", "DatedLastWeek",
+        # Edited 2026-12-12 (the owner, "yes to the date proposal"; PRD 24.15d): the bonus needs a posted date, so
+        # the roles dated by the hour the app saw them or the day it found them get none: Today's 60 plus 20 ties the
+        # 80s and, the youngest, goes first; TwoHours falls to its 60.
+        assert picked == ["Today", "SeenYesterday", "TwoDaysFound", "DatedLastWeek", "Yesterday", "TwoHours",
                           "Undated"], (
-            "rank 80 plus the first hours' bonus first (the role seen 30 hours ago before the one found two days ago, "
+            "(since the bonus fades, accuracy plan 2026-12-12: Yesterday's 60 has 13 of the 20, 73, under the 80 the "
+            "week old one holds with none; it was a tie of 80 before) "
+            "rank 80 (Today with its bonus, then the role seen 30 hours ago before the one found two days ago, "
             "though the app made it just now: its day is the day it was found, PRD 40.1), "
-            "then 60 plus it by age, then the one a week old; no rank is last")
-        assert [r.company for r in await analysis.picks(session, OWNER, 2)] == ["SeenYesterday", "TwoDaysFound"], (
+            "then the one a week old, then 73, then 60; no rank is last")
+        assert [r.company for r in await analysis.picks(session, OWNER, 2)] == ["Today", "SeenYesterday"], (
             "the number to research a night takes the best ranked")
 
 
@@ -104,14 +109,14 @@ async def test_roles_go_by_rank_the_younger_first_on_a_tie_and_a_role_without_a_
     async with db.session_factory()() as session:
         await load_profile(session, OWNER, scoring=ON_A_SCALE_OF_FIVE)
         ranks = {}
-        for company, rank, days in (("Low", 40, 3), ("High", 100, 3), ("Mid", 60, 3), ("YoungLow", 20, 1)):
+        for company, rank, days in (("Low", 40, 3), ("High", 100, 3), ("Mid", 60, 3), ("YoungLow", 27, 1)):
             ranks[(await _add(session, _role(company, 1, posted=today - timedelta(days=days), found=today))).id] = rank
         await rank_roles(session, ranks)
         await _add(session, _role("Unscored", 1, posted=today - timedelta(days=3), found=today))
         await session.commit()
     async with db.session_factory()() as session:
         assert [r.company for r in await analysis.picks(session, OWNER, None)] == [
-            "High", "Mid", "YoungLow", "Low", "Unscored"], "YoungLow's 20 and the bonus tie Low's 40: the younger"
+            "High", "Mid", "YoungLow", "Low", "Unscored"], "YoungLow's 27 and its bonus of 13 tie Low's 40"
 
 
 async def test_the_missions_own_run_sends_the_youngest_find_before_a_better_scored_older_one(js):

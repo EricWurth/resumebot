@@ -60,14 +60,13 @@ class BackupMaking(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.log: list[str] = []
 
-    def test_a_sqlite_url_is_backed_up_compressed_without_pg_dump_even_while_a_writer_holds_the_database_open(self):
+    def test_a_sqlite_url_is_backed_up_compressed_even_while_a_writer_holds_the_database_open(self):
         data, db = make_sqlite_data_dir(self.root)
         writer = sqlite3.connect(db)
         self.addCleanup(writer.close)
         writer.execute("INSERT INTO parent (id, note) VALUES (100, 'late')")
         writer.commit()  # lives in the -wal file only: a plain file copy would miss it
-        with mock.patch.object(b.base, "find_pg_tool", side_effect=AssertionError("pg_dump must not be looked for")):
-            self.assertEqual(b.backup_once(data, None, self.log.append, NOW), 0)
+        self.assertEqual(b.backup_once(data, self.log.append, NOW), 0)
         made = f.listed(data / "backups", f.COMPRESSED_NAME)
         self.assertEqual([p.name for p in made], ["resumebot-20261122-080000Z-update.sqlite3.gz"])  # the update's mark
         self.assertEqual([p.name for p in (data / "backups").iterdir()], [made[0].name])  # no .part, -wal or -shm left
@@ -130,7 +129,7 @@ class BackupMaking(unittest.TestCase):
         conn.commit()
         conn.close()
         with self.assertRaises(f.base.Stop) as raised:
-            b.backup_once(data, None, self.log.append, NOW)
+            b.backup_once(data, self.log.append, NOW)
         self.assertIn("foreign_key_check", str(raised.exception))
         self.assertEqual(list((data / "backups").iterdir()), [])
 
@@ -161,13 +160,13 @@ class BackupMaking(unittest.TestCase):
         nightly.write_bytes(b"x")
         with mock.patch.object(f.base, "check_sqlite_file", return_value="quick_check: broken"):
             with self.assertRaises(f.base.Stop):
-                b.backup_once(data, None, self.log.append, NOW)
+                b.backup_once(data, self.log.append, NOW)
         self.assertEqual(sorted(p.name for p in backups.iterdir()), sorted([older.name, nightly.name]))  # no .part left
 
     def test_the_update_backup_is_made_with_back_up_every_night_switched_off(self):
         data, db = make_sqlite_data_dir(self.root)
         save_settings(db, 1, backup_nightly=False)
-        self.assertEqual(b.backup_once(data, None, self.log.append, NOW), 0)
+        self.assertEqual(b.backup_once(data, self.log.append, NOW), 0)
         made = f.listed(data / "backups")
         self.assertEqual(len(made), 1)
         self.assertTrue(f.is_marked(made[0].name))
@@ -188,7 +187,7 @@ class BackupMaking(unittest.TestCase):
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         data, _ = make_sqlite_data_dir(self.root, extra_env=f"RESUMEBOT_BACKUP_DIR={elsewhere.as_posix()}\n")
-        self.assertEqual(b.backup_once(data, None, self.log.append, NOW), 0)
+        self.assertEqual(b.backup_once(data, self.log.append, NOW), 0)
         self.assertEqual(list(elsewhere.iterdir()), [])
         self.assertFalse(any(word in line for line in self.log for word in ("second", "RESUMEBOT_BACKUP_DIR")))
         for name in ("second_place", "copy_to", "BACKUP_KEY", "KEEP"):
@@ -232,11 +231,11 @@ class DaysKept(unittest.TestCase):
         for days_ago in (1, 10):
             (backups / f.stamp_name("sqlite3.gz", NOW - timedelta(days=days_ago))).write_bytes(b"x")  # nightly, one past 7 days
         (backups / f.stamp_name("sqlite3.gz", NOW - timedelta(days=3), marked=True)).write_bytes(b"x")
-        b.backup_once(data, None, lambda _t: None, NOW)
+        b.backup_once(data, lambda _t: None, NOW)
         self.assertEqual([p.name for p in f.listed(backups)],
                          ["resumebot-20261112-080000Z.sqlite3.gz", "resumebot-20261121-080000Z.sqlite3.gz",
                           "resumebot-20261122-080000Z-update.sqlite3.gz"])  # the old marked one went; no nightly one did
-        b.backup_once(data, None, lambda _t: None, NOW + timedelta(minutes=1))
+        b.backup_once(data, lambda _t: None, NOW + timedelta(minutes=1))
         self.assertEqual([p.name for p in f.listed(backups) if f.is_marked(p.name)], ["resumebot-20261122-080100Z-update.sqlite3.gz"])
         self.assertEqual(len(f.listed(backups)), 3)
 
@@ -327,46 +326,14 @@ class Pruning(unittest.TestCase):
 
 
 class PostgresBackup(unittest.TestCase):
-    def test_a_postgresql_url_still_runs_pg_dump_into_a_dump_file(self):
+    def test_a_postgresql_url_is_refused_with_exit_status_two_and_nothing_is_made(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
             (data / ".env").write_text("JOBSEARCH_DATABASE_URL=postgresql+asyncpg://u:p@127.0.0.1:5433/resumebot\n", encoding="utf-8")
-            calls = []
-
-            def run(cmd, **kwargs):
-                calls.append(Path(cmd[0]).name)
-                if Path(cmd[0]).name == "pg_dump":
-                    out = next(a for a in cmd if a.startswith("--file=")).split("=", 1)[1]
-                    Path(out).write_bytes(b"dump")
-                return mock.Mock(returncode=0, stdout=b"toc", stderr=b"")
-
-            with mock.patch.object(b.base, "find_pg_tool", side_effect=lambda name, *a: name), \
-                    mock.patch.object(b.base, "run", side_effect=run), mock.patch.object(b.base, "restrict_to_user"):
-                status = b.backup_once(data, None, lambda _text: None)
-            self.assertEqual(status, 0)
-            self.assertEqual(calls, ["pg_dump", "pg_restore"])
-            self.assertEqual(len(f.listed(data / "backups")), 1)
-
-    def test_the_update_s_dump_deletes_no_older_backup_the_days_kept_are_the_nightly_rule_s(self):
-        """Deep review 2, item 63: the update's pg_dump path pruned every backup older than a fixed 7 days, though the
-        update's script never deletes a nightly backup (the days kept are the user's setting, read by the nightly one)."""
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp)
-            (data / ".env").write_text("JOBSEARCH_DATABASE_URL=postgresql+asyncpg://u:p@127.0.0.1:5433/resumebot\n", encoding="utf-8")
-            old = data / "backups" / f.stamp_name("dump", datetime.now(UTC) - timedelta(days=30))
-            old.parent.mkdir()
-            old.write_bytes(b"old dump")
-
-            def run(cmd, **kwargs):
-                if Path(cmd[0]).name == "pg_dump":
-                    out = next(a for a in cmd if a.startswith("--file=")).split("=", 1)[1]
-                    Path(out).write_bytes(b"dump dump")
-                return mock.Mock(returncode=0, stdout=b"toc", stderr=b"")
-
-            with mock.patch.object(b.base, "find_pg_tool", side_effect=lambda name, *a: name),                     mock.patch.object(b.base, "run", side_effect=run), mock.patch.object(b.base, "restrict_to_user"):
-                self.assertEqual(b.backup_once(data, None, lambda _text: None), 0)
-            self.assertTrue(old.exists(), "a 30 day old backup is not the update's to delete")
-            self.assertEqual(len(f.listed(data / "backups")), 2)
+            self.assertEqual(b.main(["--data-dir", tmp]), 2)
+            with self.assertRaisesRegex(b.base.Stop, r"update to 1\.188\.0 first"):
+                b.backup_once(data, lambda _text: None)
+            self.assertEqual(f.listed(data / "backups"), [])
 
     def test_a_missing_env_stops_with_exit_status_two(self):
         with tempfile.TemporaryDirectory() as tmp:

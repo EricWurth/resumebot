@@ -489,7 +489,7 @@ async def test_handing_in_postings_makes_no_same_role_lookup_at_all(js, monkeypa
         looked.append("lookup")
         raise AssertionError("the hand-in looked for the same role")
 
-    monkeypatch.setattr(same_role, "known_roles", never)
+    monkeypatch.setattr(same_role, "known_roles_for", never)
     monkeypatch.setattr(same_role, "same_posting", never)
     await hand([browser_card(1), browser_card(2)])
     later = NOW + timedelta(days=1)

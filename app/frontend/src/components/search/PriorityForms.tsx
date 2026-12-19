@@ -4,7 +4,7 @@
 
 import { useState } from "react";
 import type { Ask, Group } from "../../api/types/profile";
-import { FACT_OPS, factValues } from "../profile/profileSpec";
+import { factValues, opsFor } from "../profile/profileSpec";
 import { DIALS } from "./dials";
 import { CommitInput, DialValue } from "./HardRowForms";
 import {
@@ -72,7 +72,7 @@ function FactForm({ taken, roles, onSave, onCancel }: { taken: readonly { id: st
       {f.field.startsWith("emp:") && (
         <div className="fi-ss-fact">
           <select aria-label="Must be" className="fi-input" value={f.op} onChange={(e) => setF({ ...f, op: e.target.value })}>
-            {FACT_OPS.map(([v, l]) => (
+            {opsFor(f.field.slice(4)).map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
               </option>

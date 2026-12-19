@@ -20,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobsearch.models import CloudflareHost
+from app.sites import added
 from app.timeutil import utc_now
 
 log = logging.getLogger(__name__)
@@ -47,7 +48,7 @@ def behind(headers: Mapping[str, str] | None) -> bool:
 
 
 def _host(host: str | None) -> str:
-    return (host or "").strip().lower().rstrip(".").removeprefix("www.")[:300]
+    return added.key_of(host)[:300]
 
 
 def reset() -> None:

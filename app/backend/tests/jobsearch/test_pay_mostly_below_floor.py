@@ -2,11 +2,13 @@
 closes only a top under the floor); its card says so in the next-step line and the ranker is given the fact as input.
 Synthetic data only."""
 
+from pathlib import Path
+
 from app import db
 from app.jobsearch.measures.pay_place import mostly_below_floor
 from app.jobsearch.models import CleansedPosting, Opportunity
 from app.jobsearch.pipeline import row as role_row
-from app.jobsearch.research.rank import HOW, block
+from app.jobsearch.research.rank import block
 from tests.support import OWNER, load_profile
 
 GATES = {"compensation": {"amount": 120_000, "against": "maximum"}}
@@ -27,7 +29,9 @@ def test_the_ranker_is_given_the_pay_note_as_a_field_and_told_to_weigh_it():
     note = "Pay note: the middle of $70,000 to $150,000 is under the candidate's $120,000 floor"
     assert note in block(1, copy, 120_000)
     assert "Pay note" not in block(1, copy, 100_000) and "Pay note" not in block(1, copy)
-    assert "Pay note" in HOW and "never scores 0" in HOW
+    told = (Path(__file__).parents[2].parent / "instructions" / "jobsearch.parser.rank.instructions.md").read_text(
+        encoding="utf-8")  # the rank instruction file is the one copy of the rules (accuracy plan go, 2026-12-12)
+    assert "Pay note" in told and "never scores 0" in told
 
 
 async def _card(comp: str, status="second_impression") -> dict:
